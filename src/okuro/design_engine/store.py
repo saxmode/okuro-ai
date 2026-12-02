@@ -31,6 +31,7 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from . import kits as shipped
+from .fork import shade_for_own_colour
 from .schema import Brand
 from okuro.db.engine import okuro_home
 from okuro.fsutil import data_entries
@@ -233,9 +234,18 @@ def load(kit_id: str) -> Brand:
 
     The shipped path goes through `kits.get`, so okuro-ds is always the kit
     module's version and never a stale copy someone saved beside it.
+
+    THE ENGINE SHAPES EVERY LOAD, with the same recipe `save` runs: a pole
+    nobody authored, and that the lint flags, is shaded from the brand's own
+    colour (`fork.shade_for_own_colour`). Computed, never written back -- the
+    file stays what its author wrote. Before this a kit file with such a pole
+    (written before the save rule, copied in, edited by hand) rendered it
+    collapsed onto canonical until something re-saved it. Owner decision
+    2026-11-28, option B. Load and save running ONE recipe is what keeps a
+    load from showing a pole a save would not write.
     """
     if kit_id in shipped.KITS:
-        return shipped.get(kit_id).brand
+        return shade_for_own_colour(shipped.get(kit_id).brand)
     path = _path(kit_id)
     if not path.is_file():
         raise FileNotFoundError(
@@ -249,7 +259,7 @@ def load(kit_id: str) -> Brand:
     # the base's id would shadow the shipped kit.
     merged = _model_merge(payload, shipped.get(BASE_KIT).brand)
     merged["id"] = payload.get("id", kit_id)
-    return Brand.model_validate(merged)
+    return shade_for_own_colour(Brand.model_validate(merged))
 
 
 def save(brand: Brand, *, create: bool = False) -> Path:
@@ -260,6 +270,11 @@ def save(brand: Brand, *, create: bool = False) -> Path:
     typo with no undo.
     """
     kit_id = _validate_id(brand.id)
+    # THE ENGINE SHAPES EVERY WRITE. A pole nobody authored is shaded from the
+    # brand's own colour here, once, for every writer -- the editor, Settings,
+    # the CLI, a scan -- so "the engine re-proposes" is true on disk and not
+    # only on screen. See `fork.shade_for_own_colour` for what it leaves alone.
+    brand = shade_for_own_colour(brand)
     if kit_id in shipped.KITS:
         raise ShippedKit(
             f"{kit_id!r} is a kit okuro ships; saving it here would shadow the "

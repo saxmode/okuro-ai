@@ -7,12 +7,20 @@
 //   flow designer (/flow?id=…). This is the module NO surveyed competitor ships:
 //   a deck that is a window into a live agent flow.
 // index: box | FlowSVG | FlowEmbed
+//   ELEMENT MODE (owner 2026-11-27): under a page that hosts the Dock (the prism reader)
+//   the block carries no Edit / Open of its own — a click picks it and they are the Dock's
+//   line at the block; without a host (the exported deck) it keeps its own.
 // AGENT_HEADER_END -->
-import { Maximize2, X } from "lucide-react";
-import { Suspense, lazy, useEffect, useState } from "react";
-import { Link } from "react-router";
+import { ArrowUpRight, Maximize2, X } from "lucide-react";
+import { Suspense, lazy, useEffect, useId, useState } from "react";
+import { Link, useNavigate } from "react-router";
 
+import { dockRow } from "@/components/ui/dock-row";
+import { useDockFunctions } from "@/hooks/dock-functions";
+
+import { SvgNodeMedia, nodeIcon, nodeImages } from "@/components/graph/nodes";
 import { flowDesignerApi, type FlowDesignerGraph } from "@/lib/api";
+import { FrameOverlay } from "@/shell/components/PageTitle";
 
 // The full ReactFlow editor — heavy, so lazy-loaded and mounted ONLY when the
 // user maximizes a flow module to edit it in-context. Its `embed` mode drops
@@ -21,7 +29,7 @@ const FlowDesigner = lazy(() =>
   import("@/components/flow-designer/flow-designer").then((m) => ({ default: m.FlowDesigner })),
 );
 
-type NodeBox = { id: string; x: number; y: number; w: number; h: number; color: string; label: string };
+type NodeBox = { id: string; x: number; y: number; w: number; h: number; color: string; label: string; data: unknown };
 
 /** Node header colour by category (mirrors flow-designer CAT), accent fallback. */
 const CAT_COLOR: Record<string, string> = {
@@ -34,7 +42,7 @@ function box(n: any, accent: string): NodeBox {
   const h = Number(n?.height ?? n?.measured?.height ?? n?.style?.height ?? 80) || 80;
   const label = String(n?.data?.label ?? n?.data?.title ?? n?.data?.name ?? n?.id ?? "");
   const color = n?.data?.color || CAT_COLOR[n?.type] || accent;
-  return { id: String(n?.id ?? Math.random()), x: Number(n?.position?.x ?? 0), y: Number(n?.position?.y ?? 0), w, h, color, label };
+  return { id: String(n?.id ?? Math.random()), x: Number(n?.position?.x ?? 0), y: Number(n?.position?.y ?? 0), w, h, color, label, data: n?.data };
 }
 
 function FlowSVG({ graph, accent }: { graph: FlowDesignerGraph; accent: string }) {
@@ -66,15 +74,23 @@ function FlowSVG({ graph, accent }: { graph: FlowDesignerGraph; accent: string }
         if (!s || !t) return null;
         return <line key={"e" + i} x1={s.cx} y1={s.cy} x2={t.cx} y2={t.cy} stroke={accent} strokeOpacity={0.4} strokeWidth={2} />;
       })}
-      {bs.map((b) => (
-        <g key={b.id}>
-          <rect x={b.x} y={b.y} width={b.w} height={b.h} rx={8} fill="var(--color-background-base, #0b0b0f)" stroke={b.color} strokeWidth={2} />
-          <rect x={b.x} y={b.y} width={b.w} height={Math.min(8, b.h)} rx={4} fill={b.color} />
-          <text x={b.x + b.w / 2} y={b.y + b.h / 2 + fs / 3} textAnchor="middle" fontSize={fs} fill="var(--color-fg, #e8eaf0)">
-            {b.label.length > 22 ? b.label.slice(0, 21) + "…" : b.label}
-          </text>
-        </g>
-      ))}
+      {bs.map((b) => {
+        // a node with a screenshot keeps its label in the upper half, above it
+        const shot = nodeImages(b.data).length > 0;
+        const ty = shot ? b.y + b.h * 0.3 + fs / 3 : b.y + b.h / 2 + fs / 3;
+        // the icon sits in the top-left corner: indent the label past it
+        const tx = nodeIcon(b.data) ? b.x + b.w / 2 + Math.min(b.w, b.h) * 0.12 : b.x + b.w / 2;
+        return (
+          <g key={b.id}>
+            <rect x={b.x} y={b.y} width={b.w} height={b.h} rx={8} fill="var(--color-background-base, #0b0b0f)" stroke={b.color} strokeWidth={2} />
+            <rect x={b.x} y={b.y} width={b.w} height={Math.min(8, b.h)} rx={4} fill={b.color} />
+            <text x={tx} y={ty} textAnchor="middle" fontSize={fs} fill="var(--color-fg, #e8eaf0)">
+              {b.label.length > 22 ? b.label.slice(0, 21) + "…" : b.label}
+            </text>
+            <SvgNodeMedia data={b.data} x={b.x} y={b.y + Math.min(8, b.h)} w={b.w} h={b.h - Math.min(8, b.h)} iconColor={b.color} />
+          </g>
+        );
+      })}
     </svg>
   );
 }
@@ -85,6 +101,14 @@ export default function FlowEmbed({ flowId, caption, accent = "var(--color-accen
   const [name, setName] = useState<string>("");
   const [err, setErr] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
+  const navigate = useNavigate();
+  const key = `flow:${useId()}`;
+  const host = useDockFunctions((k) => (k === key ? [
+    { id: "el:edit", icon: Maximize2, label: "Edit — maximize the flow and edit it here", member: "ui:prism.block-actions",
+      onSelect: () => { host?.clear("Edit"); setEditing(true); } },
+    { id: "el:open", icon: ArrowUpRight, label: "Open the flow in the designer", primary: true, member: "ui:prism.block-actions",
+      onSelect: () => navigate(`/work/flow/${encodeURIComponent(flowId)}`) },
+  ] : null));
 
   useEffect(() => {
     let cancelled = false;
@@ -104,11 +128,12 @@ export default function FlowEmbed({ flowId, caption, accent = "var(--color-accen
   }, [flowId, editing]);
 
   return (
-    <figure className="rounded-lg border border-current/10">
+    // a named group, not a button: it holds a flow diagram a button's name would flatten
+    <figure {...(host ? dockRow(key, { shape: "group", label: name || flowId }) : {})} className="rounded-lg border border-current/10">
       <div className="flex items-center gap-2 border-b border-current/10 px-3 py-1.5 text-xs">
         <span className="rounded-full bg-accent/10 px-2 py-0.5 text-accent">okuro flow</span>
         <span className="truncate opacity-70">{name || flowId}</span>
-        <div className="ml-auto flex shrink-0 items-center gap-2">
+        {!host && <div className="ml-auto flex shrink-0 items-center gap-2">
           <button
             onClick={(e) => { e.stopPropagation(); setEditing(true); }}
             title="maximize & edit in-context"
@@ -119,7 +144,7 @@ export default function FlowEmbed({ flowId, caption, accent = "var(--color-accen
           <Link to={`/work/flow/${encodeURIComponent(flowId)}`} className="underline decoration-dotted underline-offset-2 opacity-70 hover:opacity-100">
             Open →
           </Link>
-        </div>
+        </div>}
       </div>
       <div className="p-2">
         {err ? (
@@ -132,7 +157,10 @@ export default function FlowEmbed({ flowId, caption, accent = "var(--color-accen
       </div>
       {caption && <figcaption className="px-3 pb-2 text-xs opacity-60">{caption}</figcaption>}
 
+      {/* In the frame's overlay layer (FrameOverlay): rendered in the leaf it
+          would cover the scrolled page instead of the window. */}
       {editing && (
+        <FrameOverlay>
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
           onClick={(e) => { e.stopPropagation(); setEditing(false); }}
@@ -166,6 +194,7 @@ export default function FlowEmbed({ flowId, caption, accent = "var(--color-accen
             </div>
           </div>
         </div>
+        </FrameOverlay>
       )}
     </figure>
   );

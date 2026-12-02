@@ -10,6 +10,10 @@ import { AlertTriangle, ArrowLeft, Ban, Check, Clock, Plus, Swords, Trash2, X, Z
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 
+import { Dock, dockRow, type DockItem } from "@/components/ui/dock";
+import { useElementDock } from "@/hooks/use-element-dock";
+import { useDeferredRemove } from "@/hooks/use-deferred-remove";
+
 import {
   sparringApi,
   type Move,
@@ -76,18 +80,27 @@ function SessionList() {
     }
   }
 
-  async function remove(id: string, e: React.MouseEvent) {
-    e.stopPropagation();
-    try {
-      await sparringApi.remove(id);
-      setSessions((prev) => prev.filter((s) => s.id !== id));
-    } catch (err) {
-      setError(String(err));
-    }
-  }
+  // DELETE WITH UNDO (owner 2026-11-27): the card leaves at once, the DELETE goes when the toast ends
+  const gone = useDeferredRemove(async (ids) => {
+    await Promise.all(ids.map((i) => sparringApi.remove(i)));
+    setSessions((prev) => prev.filter((s) => !ids.includes(s.id)));
+  }, "The session could not be deleted — it is back");
+  const shown = sessions.filter((s) => !gone.hidden.has(s.id));
+
+  // ELEMENT MODE: a click on a card still opens it; right-click / long-press picks it and the Dock
+  // comes to the card with its functions (the card carries none)
+  // not pointable by okuro: /sparring has no page in the manual (shell/routes.ts "no ruling")
+  const { selection, sel, surface, scroller, containerRef } = useElementDock((key) => {
+    const s = shown.find((x) => `session:${x.id}` === key);
+    if (!s) return null;
+    return [
+      { id: "el:delete", icon: Trash2, label: "Delete session — Undo in the toast", primary: true,
+        onSelect: () => { sel.clear("Delete"); gone.remove([s.id], `Deleted “${s.topic}”`); } },
+    ] satisfies DockItem[];
+  });
 
   return (
-    <div className="flex h-full flex-col gap-3 p-4">
+    <div ref={surface} className="relative flex h-full flex-col gap-3 p-4">
       <div className="flex items-center gap-2">
         <Swords size={15} className="text-accent" />
         <span className="text-sm font-semibold text-fg">okuro·prism sparring</span>
@@ -121,17 +134,17 @@ function SessionList() {
 
       {loading ? (
         <p className="text-sm text-tertiary">Loading…</p>
-      ) : sessions.length === 0 ? (
+      ) : shown.length === 0 ? (
         <div className="flex flex-1 items-center justify-center rounded-xl border border-border text-sm text-tertiary">
           No sessions yet — open one above.
         </div>
       ) : (
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(260px,1fr))] gap-3 overflow-y-auto">
-          {sessions.map((s) => (
+        <div ref={scroller} className="grid grid-cols-[repeat(auto-fill,minmax(260px,1fr))] gap-3 overflow-y-auto">
+          {shown.map((s) => (
             <div
               key={s.id}
-              onClick={() => navigate(`/sparring?id=${encodeURIComponent(s.id)}`)}
-              className="group relative flex cursor-pointer flex-col gap-2 rounded-lg border border-border p-3 hover:border-accent/60"
+              {...dockRow(`session:${s.id}`, { onOpen: () => navigate(`/sparring?id=${encodeURIComponent(s.id)}`), shape: "tile" })}
+              className="relative flex cursor-pointer flex-col gap-2 rounded-lg border border-border p-3 hover:border-accent/60"
             >
               <div className="flex items-center gap-2">
                 <Swords size={14} className="text-tertiary" />
@@ -152,17 +165,11 @@ function SessionList() {
                 </span>
               </div>
               {s.person_id && <div className="text-[11px] text-tertiary">↳ {s.person_id}</div>}
-              <button
-                onClick={(e) => remove(s.id, e)}
-                title="delete session"
-                className="absolute right-2 top-2 hidden h-5 w-5 items-center justify-center rounded-full bg-[var(--color-status-error,#f92f77)] text-white group-hover:flex"
-              >
-                <Trash2 size={11} />
-              </button>
             </div>
           ))}
         </div>
       )}
+      <Dock id="sparring" label="Session functions" containerRef={containerRef} groups={[]} selection={selection} />
     </div>
   );
 }

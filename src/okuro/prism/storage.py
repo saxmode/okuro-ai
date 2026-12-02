@@ -317,6 +317,9 @@ def save_doc(
 
         doc["id"] = doc_id
         doc["title"] = title
+        # Stored as the brand's own id (A19): the viewer compares it exactly.
+        from okuro.stack.registry import normalise_brand_ref
+        brand_id = normalise_brand_ref(brand_id)
         if brand_id:
             doc["brand_id"] = brand_id
         doc_json = json.dumps(doc, separators=(",", ":"))
@@ -364,7 +367,8 @@ def update_doc_meta(
     new_brand = existing.brand_id
 
     if brand_id is not _UNSET:
-        new_brand = (brand_id or "").strip() or None
+        from okuro.stack.registry import normalise_brand_ref
+        new_brand = normalise_brand_ref(brand_id)  # the brand's own id (A19)
         if new_brand:
             doc["brand_id"] = new_brand
         else:

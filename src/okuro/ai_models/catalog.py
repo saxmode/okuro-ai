@@ -13,8 +13,8 @@
 #   def usable_vram_gb
 #   def variant_tags | def identity_variants   (P4 — ruling 3: tag, never filter)
 #   def rank
-#   def from_hf_model
-#   def from_civitai_model
+#   def from_hf_model        (keeps pipeline_tag + ALL tags; modes via mode_classifier)
+#   def from_civitai_model   (modes via rung 2)
 # AGENT_HEADER_END -->
 """Model catalog — the discoverable-but-not-downloaded layer above the bundle
 store. A catalog entry is an internet-researched pointer (HF / Civitai /
@@ -61,11 +61,16 @@ _IMAGE_FOOTPRINTS: tuple[tuple[tuple[str, ...], str, float], ...] = (
     (("sdxl", "stable-diffusion-xl", "xl-base"),  "sdxl",         6.5),
     (("sd-1.5", "sd15", "v1-5", "sd-v1"),         "sd15",         2.0),
 )
-_DEFAULT_IMAGE_FOOTPRINT = ("sdxl", 6.5)
+#: No needle matched: the size stays a declared guess, the family stays
+#: unknown. Naming "sdxl" here put a family into the record of every picture
+#: model whose source never said it — a matting model, a depth model, a 20B
+#: DiT (measured 2026-10-25: 174 of 1,419 discovery rows).
+_DEFAULT_IMAGE_FOOTPRINT: tuple[Optional[str], float] = (None, 6.5)
 
 
-def _image_footprint(*parts: Optional[str]) -> tuple[str, float]:
-    """(family, size_gb) for an image checkpoint from its id/tags/base_model.
+def _image_footprint(*parts: Optional[str]) -> tuple[Optional[str], float]:
+    """(family, size_gb) for an image checkpoint from its id/tags/base_model;
+    family None when no word of the source names one.
     Order matters: illustrious/pony before the generic sdxl catch."""
     hay = " ".join(p for p in parts if p).lower()
     for needles, family, size_gb in _IMAGE_FOOTPRINTS:
@@ -158,11 +163,16 @@ _CIVITAI_VIDEO_BASE = (
     "cogvideo", "animatediff", "svd", "stable video",
 )
 
+#: The source word carrying Civitai's type of an upload in a row's
+#: ``source_tags`` ("type:LORA").
+CIVITAI_TYPE_TAG = "type:"
+
 # Civitai model type → (modality, task)
 _CIVITAI_TYPE_MAP = {
     "Checkpoint": ("image", "text-to-image"),
     "LORA": ("image", "image-adapter"),
     "LoCon": ("image", "image-adapter"),
+    "DoRA": ("image", "image-adapter"),
     "TextualInversion": ("image", "embedding"),
     "VAE": ("image", "vae"),
     "Controlnet": ("image", "controlnet"),
@@ -246,6 +256,13 @@ class CatalogEntry:
     credential_required: Optional[str] = None
     acquired: bool = False
     bundle_id: Optional[str] = None
+    # --- D2 mode evidence: what the source said, and what it means ---------
+    pipeline_tag: Optional[str] = None
+    tags: list[str] = field(default_factory=list)       # ALL source tags
+    base_models: list[str] = field(default_factory=list)
+    modes: list[str] = field(default_factory=list)      # okuro.ai_models.modes ids
+    mode_claims: list[dict] = field(default_factory=list)  # {mode,source,rung,confidence,evidence}
+    mode_rung: Optional[int] = None
 
     @property
     def best_runnable_format(self) -> Optional[CatalogFormat]:
@@ -281,6 +298,12 @@ class CatalogEntry:
             "acquired": self.acquired,
             "bundle_id": self.bundle_id,
             "min_vram_gb": self.min_vram_gb,
+            "pipeline_tag": self.pipeline_tag,
+            "tags": list(self.tags),
+            "base_models": list(self.base_models),
+            "modes": list(self.modes),
+            "mode_claims": list(self.mode_claims),
+            "mode_rung": self.mode_rung,
         }
 
 
@@ -344,12 +367,18 @@ def recency_score(entry: CatalogEntry, *, now=None, half_life_days: float = 90.0
 
 
 def usable_vram_gb(detection: dict) -> float:
-    """Largest non-display GPU VRAM from a capabilities() dict (0 if none)."""
+    """Largest servable GPU VRAM from a capabilities() dict (0 if none).
+
+    A servable display GPU counts minus its desktop ``reserve_gb``.
+    """
+    from okuro.capability import is_servable
+
     best = 0.0
     for g in detection.get("gpus", []):
-        if g.get("is_display"):
+        if not is_servable(g):
             continue
-        best = max(best, float(g.get("vram_gb", 0) or 0))
+        vram = float(g.get("vram_gb", 0) or 0) - float(g.get("reserve_gb", 0) or 0)
+        best = max(best, vram)
     return best
 
 
@@ -364,10 +393,9 @@ def score_potential(entry: CatalogEntry, tier_vram_gb: float, recency: float = 0
 # Names that mark a THROWAWAY upload rather than a model anyone should be
 # offered: CI fixtures, tutorial output, sanity-check repos.
 #
-# WHAT LEFT THIS LIST IN P4, AND WHY. Until P4 it also held `uncensored`,
-# `nsfw`, `abliterated`, `unaligned` and the adult-genre words
-# (`taboo`, `roleplay`, `role-play`, `erp`, `waifu`, `horny`, `smut`, `lewd`,
-# `hentai`, `coomer`). Ruling 3 is tag, never filter — and the measurement
+# WHAT LEFT THIS LIST IN P4, AND WHY. Until P4 it also held the
+# safety-variant words (`uncensored`, `abliterated`, `unaligned`) and the
+# adult-genre and roleplay words. Ruling 3 is tag, never filter — and the measurement
 # behind it is that 7 of this host's 25 live inference aliases are abliterated
 # or uncensored builds, so the gate was rejecting the running fleet. Those
 # words are now VARIANT TAGS (`lineage._VARIANT_TAGS`, the same table that
@@ -384,23 +412,32 @@ _NOISE_PATTERNS = (
 
 # Orgs whose releases are trustworthy even at low download counts — a week-1
 # release from a real lab is "greatly reviewed" before downloads accrue. Also
-# the reputable GGUF re-quanters the local stack actually pulls from.
-_REPUTABLE_ORGS = frozenset({
+# the reputable GGUF re-quanters the local stack actually pulls from. Three
+# kinds, because they are trusted for different things (the judgement's T3
+# upgrade trusts a LAB's release, a re-quanter only for a lab's weights, and
+# a variant publisher never on its own — D5d):
+#: Labs that train and release their own models.
+REPUTABLE_LABS = frozenset({
     "qwen", "meta-llama", "google", "mistralai", "deepseek-ai", "microsoft",
     "nvidia", "ibm-granite", "allenai", "tiiuae", "cohereforai", "openai",
     "zai-org", "thudm", "huggingfacetb", "internlm", "01-ai", "stabilityai",
-    "black-forest-labs", "unsloth", "bartowski", "thebloke", "mradermacher",
-    "ggml-org", "lmstudio-community", "qwen2", "moonshotai",
-    # Added in P4 — the identity-variant publishers this host's own fleet is
-    # built from. Each is justified by a file in the live inference registry,
-    # not by reputation in the abstract: without them the abliterated
-    # categories admit nothing at week-1 download counts, which is the gate
-    # rejecting the running fleet all over again under a different rule.
-    #   huihui-ai  -> three aliases (Qwen3-8B, Qwen3.6-35B-A3B, Qwen3-VL-30B)
-    #   davidau    -> the `_D_AU` suffix on the 8x3B MoE alias
-    #   mlabonne   -> the gemma-3-27b-it-abliterated alias
-    "huihui-ai", "davidau", "mlabonne",
+    "black-forest-labs", "qwen2", "moonshotai",
 })
+#: Re-packagers of other publishers' weights (GGUF quants, format ports).
+REPUTABLE_REQUANTERS = frozenset({
+    "unsloth", "bartowski", "thebloke", "mradermacher", "ggml-org",
+    "lmstudio-community",
+})
+#: Added in P4 — the identity-variant publishers this host's own fleet is
+#: built from. Each is justified by a file in the live inference registry,
+#: not by reputation in the abstract: without them the abliterated
+#: categories admit nothing at week-1 download counts, which is the gate
+#: rejecting the running fleet all over again under a different rule.
+#:   huihui-ai  -> three aliases (Qwen3-8B, Qwen3.6-35B-A3B, Qwen3-VL-30B)
+#:   davidau    -> the `_D_AU` suffix on the 8x3B MoE alias
+#:   mlabonne   -> the gemma-3-27b-it-abliterated alias
+REPUTABLE_VARIANT_PUBLISHERS = frozenset({"huihui-ai", "davidau", "mlabonne"})
+_REPUTABLE_ORGS = REPUTABLE_LABS | REPUTABLE_REQUANTERS | REPUTABLE_VARIANT_PUBLISHERS
 _MIN_DOWNLOADS = 1000  # reputation floor for unknown-org models
 
 
@@ -442,8 +479,8 @@ def variant_tags(entry: CatalogEntry) -> list[str]:
     because a repo owner sometimes carries the word the model name omits
     (``huihui-ai/Qwen3-8B`` is an abliterated line by publisher).
 
-    The source's own nsfw flag is folded in: Civitai states it as a field
-    rather than in the name, and a fact from the source outranks a guess.
+    The source's own adult-content flag is folded in: Civitai states it as a
+    field rather than in the name, and a fact from the source outranks a guess.
     """
     from . import lineage
 
@@ -499,12 +536,10 @@ def rank(
         # Quality gate — keep the feed to broadly-reviewed releases: drop
         # throwaway uploads and obscure low-adoption one-offs.
         #
-        # `e.nsfw` USED TO BE A THIRD DROP CONDITION HERE and is deliberately
-        # gone: it is Civitai's own flag, and dropping on it made the
-        # image-nsfw and video-nsfw categories structurally unreachable — the
-        # only source that serves them marks every row with it. Ruling 3: the
-        # flag becomes a tag (see `variant_tags`), the feed hides it by
-        # default, and the toggle shows it.
+        # The source's adult-content flag USED TO BE A THIRD DROP CONDITION
+        # HERE and is deliberately gone (ruling 3): the flag becomes a tag
+        # (see `variant_tags`), and okuro.ai_models.hidden keeps that tag off
+        # every view.
         if strict and (_is_noise(e) or not _is_reputable(e, min_downloads)):
             continue
         if commercial:
@@ -527,13 +562,43 @@ def rank(
     return [e for _, e in out]
 
 
-def from_hf_model(data: dict) -> CatalogEntry:
-    """Normalize a HuggingFace Hub model record → CatalogEntry."""
+def _apply_modes(entry: CatalogEntry, cls) -> None:
+    entry.modes = list(cls.modes)
+    entry.mode_claims = [c.to_dict() for c in cls.claims]
+    entry.mode_rung = cls.rung
+
+
+def from_hf_model(data: dict, *, templates_index: Any = None,
+                  base_lookup: Any = None) -> CatalogEntry:
+    """Normalize a HuggingFace Hub model record → CatalogEntry.
+
+    D3: ``templates_index`` (rung 1) and ``base_lookup`` (rung-3 inheritance)
+    are supplied by the daily feed run (:class:`okuro.ai_models.feeds.FeedRun`);
+    without them the classifier runs rung 2–3 only, as before.
+
+    D2: the mode evidence the source publishes is KEPT — ``pipeline_tag``,
+    every tag, every base model — and classified into modes (rung 3; the
+    template rung needs an index the caller supplies, see D3). An unknown
+    ``pipeline_tag`` no longer defaults to ``("text", "chat")``: the bucket
+    comes from the classified modes, else it is ``unknown``. That default is
+    what filed LatentSync (no pipeline_tag) and every image-text-to-video
+    release as a chat model.
+    """
+    from . import mode_classifier, modes as _modes
+
     repo_id = data.get("id") or data.get("modelId") or ""
     pipeline = data.get("pipeline_tag") or ""
-    modality, task = _HF_PIPELINE_MAP.get(pipeline, ("text", "chat"))
+    ev = mode_classifier.evidence_from_hf(data)
+    cls = mode_classifier.classify(ev, templates_index=templates_index,
+                                   base_lookup=base_lookup)
+    if pipeline in _HF_PIPELINE_MAP:
+        modality, task = _HF_PIPELINE_MAP[pipeline]
+    elif cls.modes:
+        modality, task = _modes.modality_of(cls.modes) or "unknown", cls.modes[0]
+    else:
+        modality, task = "unknown", "unknown"
     card = data.get("cardData") or {}
-    tags = data.get("tags") or []
+    tags = [str(t) for t in (data.get("tags") or []) if t]
     caps = [t for t in ("tools", "reasoning", "vision", "code", "moe") if t in tags]
     param_b = _infer_param_b(repo_id)
     is_gguf = "gguf" in tags or (data.get("library_name") == "gguf")
@@ -612,14 +677,18 @@ def from_hf_model(data: dict) -> CatalogEntry:
                                        data.get("trending_score", 0)) or 0,
             "created_at": data.get("createdAt"),
         },
-        license={"id": card.get("license"), "commercial_use": _hf_commercial(card.get("license")),
-                 **_tier_fields({"id": card.get("license")})},
+        license={"id": _hf_licence_id(card), "commercial_use": _hf_commercial(card.get("license")),
+                 **_tier_fields({"id": _hf_licence_id(card)})},
         gated=bool(data.get("gated")),
         # HuggingFace states this as a tag rather than a field; Civitai as a
         # field. Both end up on the same attribute so one gate reads one thing.
         nsfw="not-for-all-audiences" in tags,
         credential_required="hf" if data.get("gated") else None,
+        pipeline_tag=pipeline or None,
+        tags=tags,
+        base_models=list(ev.base_models),
     )
+    _apply_modes(entry, cls)
     entry.purpose_summary = derive_purpose_summary(entry)
     return entry
 
@@ -630,6 +699,18 @@ def _tier_fields(lic: dict) -> dict:
     return {"commercial_tier": tier, "revenue_cap_usd": cap}
 
 
+def _hf_licence_id(card: dict) -> Any:
+    """The licence an HF card names. ``license: other`` carries the real one in
+    ``license_name`` (LTX-2: the LTX-2 Community License) — reading only
+    ``license`` made every such model "other", i.e. unknown."""
+    lic = card.get("license")
+    if isinstance(lic, str) and lic.strip().lower() == "other":
+        name = card.get("license_name")
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    return lic
+
+
 def _hf_commercial(license_id: Any) -> bool:
     """Permissive-license heuristic (verify per-model before commercial use)."""
     if not isinstance(license_id, str):
@@ -638,8 +719,17 @@ def _hf_commercial(license_id: Any) -> bool:
     return license_id.lower() in permissive
 
 
-def from_civitai_model(data: dict, version: Optional[dict] = None) -> CatalogEntry:
-    """Normalize a Civitai model (+ optional version) → CatalogEntry."""
+def from_civitai_model(data: dict, version: Optional[dict] = None, *,
+                       templates_index: Any = None,
+                       page_root: str = "https://civitai.com/models") -> CatalogEntry:
+    """Normalize a Civitai model (+ optional version) → CatalogEntry.
+
+    ``templates_index`` (D3) lets rung 1 attach a ComfyUI template by name.
+    ``page_root``: the model pages of the Civitai host the record came from
+    (a category may ask Civitai's mirror, discovery.search_civitai ``host``)."""
+    from . import mode_classifier
+    from . import modes as _modes
+
     mid = data.get("id")
     version = version or (data.get("modelVersions") or [{}])[0]
     modality, task = _CIVITAI_TYPE_MAP.get(data.get("type", ""), ("image", "text-to-image"))
@@ -667,7 +757,7 @@ def from_civitai_model(data: dict, version: Optional[dict] = None) -> CatalogEnt
         source_ref={"civitai_model_id": mid, "civitai_version_id": version.get("id")},
         display_name=data.get("name", ""),
         provenance={
-            "url": f"https://civitai.com/models/{mid}",
+            "url": f"{page_root.rstrip('/')}/{mid}",
             "publisher": (data.get("creator") or {}).get("username"),
         },
         modality=modality,
@@ -685,6 +775,20 @@ def from_civitai_model(data: dict, version: Optional[dict] = None) -> CatalogEnt
                  **_tier_fields({"raw": data.get("allowCommercialUse")})},
         nsfw=bool(data.get("nsfw")),
         gated=False,
+        # the uploader's tags, then Civitai's own TYPE of the upload
+        # (Checkpoint, LORA, DoRA, Upscaler …) as the source's word "type:<T>"
+        # — what the model IS (capabilities.artifact_kind); dropped before
+        # 2026-10-28, so a Civitai LoRA read as a whole model
+        tags=[str(t) for t in (data.get("tags") or []) if isinstance(t, str)]
+        + ([f"{CIVITAI_TYPE_TAG}{data['type']}"] if data.get("type") else []),
     )
+    _apply_modes(entry, mode_classifier.classify(
+        mode_classifier.evidence_from_civitai(data, version),
+        templates_index=templates_index))
+    if entry.modality == "image" and _modes.modality_of(entry.modes) == "video":
+        # a video base the name list above does not know, read from the
+        # classified modes (its showcase): the bucket follows them
+        entry.modality = "video"
+        entry.task = "image-adapter" if entry.task == "image-adapter" else "text-to-video"
     entry.purpose_summary = derive_purpose_summary(entry)
     return entry

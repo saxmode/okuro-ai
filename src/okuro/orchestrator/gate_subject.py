@@ -5,8 +5,9 @@
 # diff" and "refuse a decision whose basis moved" are the same arithmetic.
 #
 # index: imports | SubjectError + subclasses | def content_sha256 |
-#   def _fetch_parts | def gate_subject_for | dataclass SubjectCheck |
-#   def verify_gate_subject | def subject_title
+#   def _fetch_parts | def gate_subject_for | def resolve_subject_from_phase |
+#   def own_report_of | def bind_late_subject | dataclass SubjectCheck |
+#   def verify_gate_subject | def subject_title | def subject_info
 #
 # Why this exists: a DecisionGate recorded the choice but not the world the
 # choice was made against. A user approves a diff artifact, a later agent
@@ -85,6 +86,33 @@ class SubjectChanged(SubjectError):
             f"(recorded {recorded[:12]}, now {current[:12]}). Read the "
             f"current version and pose the gate again, or skip it.",
             artifact_id=artifact_id, gate_id=gate_id,
+        )
+
+
+class SubjectUnbound(SubjectError):
+    """A gate declares ``subject_from_phase`` and that phase produced nothing.
+
+    NOT a variant of :class:`SubjectMissing`. Missing means the basis was
+    named and has gone; unbound means it was never produced, so the fix
+    is different and the sentence has to say so: the phase has to write a
+    deliverable, or the gate has to stop asking for one.
+
+    Raised at POSE time, so the gate is never shown. A gate that asks for
+    an approval with no basis is precisely the approval-attached-to-
+    nothing this module exists to prevent, and offering it and refusing
+    it later would spend a human round-trip to reach the same answer.
+    """
+
+    def __init__(self, phase_id: str, *, gate_id: str = "", kinds: tuple = ()):
+        self.phase_id = phase_id
+        kind_list = " or ".join(kinds) if kinds else "deliverable"
+        super().__init__(
+            f"{_lead(gate_id)} subject is declared as "
+            f"subject_from_phase: {phase_id}, but phase {phase_id} has "
+            f"produced no {kind_list} artifact for this task, so there is "
+            f"nothing to decide against. Let that phase finish and write "
+            f"its deliverable, or remove subject_from_phase from the gate.",
+            gate_id=gate_id,
         )
 
 
@@ -178,6 +206,147 @@ def gate_subject_for(artifact_id: str) -> tuple[str, str]:
     return aid, content_sha256(body, blob)
 
 
+#: Artifact kinds that can be a gate's basis, in no preference order — the
+#: NEWEST wins, whichever kind it is. A gate asks about the work a phase
+#: just did, and the work is a report or a plan; an ``evidence`` row or a
+#: ``handover`` is a byproduct of producing one, not the thing a human is
+#: being asked to approve.
+DELIVERABLE_KINDS: tuple[str, ...] = ("report", "plan")
+
+
+def resolve_subject_from_phase(
+    task,
+    phase_id,
+    *,
+    gate_id: str = "",
+    kinds: tuple[str, ...] = DELIVERABLE_KINDS,
+) -> str:
+    """The id of the newest deliverable artifact ``phase_id`` produced for
+    ``task`` — the late-bound answer to a gate's ``subject_from_phase``.
+
+    SCOPED TO THIS TASK AND THIS PHASE'S OWN SUBTASKS. Artifacts carry
+    ``task_id`` and ``subtask_id`` but no phase column, so the phase is
+    resolved through its subtask ids. Widening to ``task_id`` alone would
+    pick up a later phase's report the moment one exists and quietly move
+    the basis of a decision the user already sees.
+
+    Superseded rows are excluded: ``verify_gate_subject`` refuses a
+    superseded subject at resolve time, so binding to one would pose a
+    gate that can never be answered.
+
+    Raises :class:`SubjectUnbound` when the phase produced nothing.
+    """
+    from okuro.sense.artifacts import artifact_list
+
+    want = str(phase_id)
+    subtasks: dict[str, object] = {}
+    for phase in getattr(task, "phases", None) or []:
+        if str(getattr(phase, "id", "")) != want:
+            continue
+        for st in getattr(phase, "subtasks", None) or []:
+            sid = str(getattr(st, "id", "") or "")
+            if sid:
+                subtasks[sid] = st
+    subtask_ids = set(subtasks)
+    if not subtask_ids:
+        raise SubjectUnbound(want, gate_id=gate_id, kinds=kinds)
+
+    # ONE newest-first walk over the task's artifacts, filtered in Python.
+    # NOT one query per kind: the two result sets would have to be merged
+    # on ``created_at``, which defaults to whole seconds, so two artifacts
+    # written in the same second would pick their winner by which kind the
+    # loop happened to read first. Here the store's own order decides, and
+    # the FIRST match is the answer.
+    task_id = str(getattr(task, "id", "") or "")
+    page, offset = 200, 0
+    for _ in range(50):          # bounded: 10k rows is far past any real task
+        try:
+            rows = artifact_list(
+                task_id=task_id, include_superseded=False,
+                limit=page, offset=offset, order="created_at_desc",
+            )
+        except Exception as exc:  # noqa: BLE001 — fails closed, as everywhere here
+            raise SubjectUnverifiable(
+                "", f"{type(exc).__name__}: {exc}", gate_id=gate_id,
+            ) from exc
+        for row in rows or []:
+            if str((row or {}).get("kind") or "") not in kinds:
+                continue
+            sid = str((row or {}).get("subtask_id") or "")
+            if sid not in subtask_ids:
+                continue
+            # A JOB STEP writes the engine's wrapper ("Job step 1.1 —
+            # research job done", Internal) AND an owner document — the job's
+            # own report, or the deterministic result summary. The owner
+            # reads and decides on the latter, whichever row is newest.
+            from okuro.orchestrator.job_step import user_doc_of
+
+            return user_doc_of(subtasks[sid]) or str(row.get("id") or "")
+        if len(rows or []) < page:
+            break
+        offset += page
+    raise SubjectUnbound(want, gate_id=gate_id, kinds=kinds)
+
+
+def own_report_of(subtask) -> str:
+    """The artifact a JOB STEP's job wrote ITSELF, or ``""``.
+
+    Class rule, not a kind list: any job whose result JSON names an
+    ``artifact_id`` (research today: the agent's ARTIFACT_ID line, verified
+    in the brain) wrote its own report, and that report — not the engine's
+    "Job step N — <kind> job done" wrapper around it — is the deliverable a
+    gate decides on. Jobs that write none (test_batch renders its results
+    INTO the wrapper, pull has no report) keep the wrapper.
+
+    Fail-soft to ``""`` (= keep the wrapper): an unreadable result file, a
+    report that no longer exists. A superseded report resolves to its
+    newest successor, because a superseded subject could never be answered.
+    """
+    import json
+    from pathlib import Path
+
+    run = getattr(subtask, "job_run", None) or {}
+    path = str(run.get("result_path") or "")
+    if not path:
+        return ""
+    try:
+        res = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return ""
+    aid = str((res or {}).get("artifact_id") or "").strip() if isinstance(res, dict) else ""
+    if not aid:
+        return ""
+    try:
+        from okuro.sense.artifacts import artifact_get, artifact_successor
+
+        if artifact_get(aid, include_body=False) is None:
+            return ""
+        return artifact_successor(aid) or aid
+    except Exception:  # noqa: BLE001 — fail-soft: the wrapper stays the basis
+        return ""
+
+
+def bind_late_subject(task, gate) -> str:
+    """Pin ``gate``'s late-bound subject IN PLACE. Returns the artifact id.
+
+    A no-op returning ``""`` when the gate declares no
+    ``subject_from_phase``, or already carries a literal
+    ``subject_artifact_id`` — an explicit id is the author overriding the
+    late binding, and an already-pinned gate must not re-bind on a second
+    pose or the basis would move under a user who is mid-decision.
+
+    Both fields are written together, by :func:`gate_subject_for`, so the
+    pair can never disagree. The caller persists the plan.
+    """
+    want = str(getattr(gate, "subject_from_phase", "") or "")
+    if not want or (getattr(gate, "subject_artifact_id", "") or ""):
+        return ""
+    aid = resolve_subject_from_phase(
+        task, want, gate_id=str(getattr(gate, "id", "") or ""))
+    gate.subject_artifact_id, gate.subject_sha256 = gate_subject_for(aid)
+    return gate.subject_artifact_id
+
+
 @dataclass(frozen=True)
 class SubjectCheck:
     """The outcome of verifying a gate's basis.
@@ -252,6 +421,25 @@ def subject_title(artifact_id: str) -> str:
     except Exception:  # noqa: BLE001 — display path, never load-bearing
         return ""
     return str((row or {}).get("title") or "")
+
+
+#: How much of an artifact's summary a gate carries as its evidence line.
+SUMMARY_MAX = 600
+
+
+def subject_info(artifact_id: str) -> dict:
+    """``{title, summary}`` of a gate's subject in ONE read, ``""`` each when
+    it cannot be read. Display-only, like :func:`subject_title`."""
+    try:
+        from okuro.sense.artifacts import artifact_get
+
+        row = artifact_get(artifact_id, include_body=False) or {}
+    except Exception:  # noqa: BLE001 — display path, never load-bearing
+        row = {}
+    summary = str(row.get("summary") or "").strip()
+    if len(summary) > SUMMARY_MAX:
+        summary = summary[: SUMMARY_MAX - 1].rstrip() + "…"
+    return {"title": str(row.get("title") or ""), "summary": summary}
 
 
 def is_basis_refusal(exc: BaseException | None) -> bool:

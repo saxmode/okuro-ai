@@ -20,6 +20,7 @@
 # Usage:
 #   ./bootstrap.sh            # install or update
 #   ./bootstrap.sh --check    # report toolchain state, change NOTHING
+#   ./bootstrap.sh --accept-terms  # accept okuro's terms of use unasked
 #   ./bootstrap.sh --help
 #
 # Env overrides:
@@ -37,7 +38,10 @@ CHECK=0
 for a in "${@:-}"; do
     case "$a" in
         --check) CHECK=1 ;;
-        -h|--help) if [ -f "$0" ]; then sed -n '2,28p' "$0"; else echo "okuro bootstrap — install or update okuro; --check reports the toolchain and changes nothing"; fi; exit 0 ;;
+        # Reaches install.sh / update.sh through the environment: both are
+        # exec'd with fixed arguments below.
+        --accept-terms) export OKURO_ACCEPT_TERMS=1 ;;
+        -h|--help) if [ -f "$0" ]; then sed -n '2,29p' "$0"; else echo "okuro bootstrap — install or update okuro; --check reports the toolchain and changes nothing"; fi; exit 0 ;;
         "") ;;
         *) echo "unknown arg: $a" >&2; exit 1 ;;
     esac
@@ -54,6 +58,14 @@ ensure_brew_env() {
     [ -x /usr/local/bin/brew ]   && eval "$(/usr/local/bin/brew shellenv)"   2>/dev/null || true
 }
 
+# First line of `brew --version` WITHOUT `| head -1`: see the pipefail note
+# further down — head exits after one line and SIGPIPEs brew.
+brew_version_line() {
+    local out
+    out="$(brew --version 2>/dev/null)" || return 1
+    printf '%s' "${out%%$'\n'*}"
+}
+
 # ── check mode — report only, no mutations ──────────────────────────────────
 if [ "$CHECK" = "1" ]; then
     ensure_brew_env
@@ -63,7 +75,7 @@ if [ "$CHECK" = "1" ]; then
     printf '  %-22s %s\n' "node"      "$(have node && node --version 2>/dev/null || echo MISSING)"
     if [ "$(uname)" = "Darwin" ]; then
         printf '  %-22s %s\n' "xcode CLT" "$(xcode-select -p 2>/dev/null || echo MISSING)"
-        printf '  %-22s %s\n' "homebrew"  "$(have brew && brew --version 2>/dev/null | head -1 || echo MISSING)"
+        printf '  %-22s %s\n' "homebrew"  "$(have brew && brew_version_line || echo MISSING)"
     fi
     printf '  %-22s %s\n' "okuro checkout" "$([ -d "$INSTALL_DIR/.git" ] && echo "$INSTALL_DIR (update)" || echo "absent (fresh install)")"
     exit 0
@@ -73,6 +85,40 @@ fi
 step "okuro bootstrap starting ($(uname)) — log: $LOG"
 
 # ── toolchain ───────────────────────────────────────────────────────────────
+#
+# CLASS: this script PROVISIONED the toolchain by presence (`have node`) while
+# install.sh GATES it by version (node >= 18, python >= 3.11). Any box whose
+# package manager ships an older runtime therefore got a toolchain the very
+# next step refused. Measured 2026-09-20 in a fresh Ubuntu 22.04 container
+# running the real one-liner: apt installed nodejs 12.22.9 and python3 3.10.6,
+# install.sh stopped at "[1/11] Python 3.11+ not found", and the remedy it
+# printed — `sudo apt install python3.12 python3.12-venv` — names a package
+# that does not exist on 22.04 at all. Dead end with no route out.
+#
+# The floors below are the same numbers install.sh enforces, and the probes
+# are the same probes. Nothing here may check mere presence again.
+NODE_MIN_MAJOR=20
+PY_MIN_MINOR=11
+
+node_ok() {
+    local v
+    v="$(node --version 2>/dev/null)" || return 1
+    v="${v#v}"; v="${v%%.*}"
+    [ -n "$v" ] && [ "$v" -ge "$NODE_MIN_MAJOR" ] 2>/dev/null
+}
+
+# Mirrors install.sh's pick_python: a VERSIONED interpreter counts even when
+# the unversioned python3 is too old — which is the normal shape on exactly
+# the distros this function exists for.
+python_ok() {
+    local c
+    for c in python3.12 python3.11 python3.13 python3.14 python3; do
+        command -v "$c" >/dev/null 2>&1 || continue
+        "$c" -c "import sys; sys.exit(0 if sys.version_info >= (3, $PY_MIN_MINOR) else 1)" 2>/dev/null && return 0
+    done
+    return 1
+}
+
 ensure_macos_toolchain() {
     if ! xcode-select -p >/dev/null 2>&1; then
         step "Installing Apple Command Line Tools — click Install in the Apple dialog"
@@ -106,24 +152,145 @@ ensure_macos_toolchain() {
         step "Installing $PY_FORMULA"
         brew install "$PY_FORMULA" || die "python install failed"
     fi
-    if ! have node; then
-        step "Installing node"
-        brew install node || die "node install failed"
+    if ! node_ok; then
+        if have node; then
+            step "node $(node --version 2>/dev/null) is below okuro's floor (>= $NODE_MIN_MAJOR) — installing a current one"
+        else
+            step "Installing node"
+        fi
+        brew install node 2>/dev/null || brew upgrade node || die "node install failed"
+        ensure_brew_env
+        node_ok || die "node is still below $NODE_MIN_MAJOR after brew install — an older node earlier on your PATH (nvm, volta, /usr/local/bin) is shadowing Homebrew's. Remove it from PATH, open a new terminal, re-run this installer."
     fi
 }
 
-ensure_linux_toolchain() {
-    if have git && have python3 && have node; then return 0; fi
-    step "Installing git / python / node via the system package manager"
-    if have apt-get; then
-        sudo apt-get update && sudo apt-get install -y git python3 python3-venv nodejs npm || die "apt install failed"
-    elif have dnf; then
-        sudo dnf install -y git python3 nodejs npm || die "dnf install failed"
-    elif have pacman; then
-        sudo pacman -S --noconfirm git python nodejs npm || die "pacman install failed"
-    else
-        die "no supported package manager — install git, python3, node manually"
+# True only when THIS release actually offers the package. The old code named
+# a fixed package list, which is how a 22.04 user was sent after a python3.12
+# that the release does not carry.
+# PIPEFAIL + AN EARLY-EXIT CONSUMER SILENTLY INVERTS A MATCH.
+# Every script here runs with `set -o pipefail`. `grep -q` exits the instant it
+# matches, the producer still writing gets SIGPIPE, and pipefail reports the
+# pipeline as 141 — a FAILURE — even though the match succeeded. Measured
+# 2026-09-20 on Ubuntu 22.04: `apt-cache policy python3.11 | grep -q 'Candidate:
+# [0-9]'` returns 141 with pipefail and 0 without it, five runs out of five.
+# That is how a 22.04 box was handed python3.10 when python3.11 was right there
+# in the archive. So: capture and test, or let grep read to EOF (`grep … >/dev/
+# null`). Never `grep -q` or `head -n` on the tail of a pipe in these scripts.
+apt_has() {
+    local out
+    out="$(apt-cache policy "$1" 2>/dev/null)" || return 1
+    case "$out" in *"Candidate: "[0-9]*) return 0 ;; *) return 1 ;; esac
+}
+dnf_has()  { dnf -q list --available "$1" >/dev/null 2>&1 || dnf -q list --installed "$1" >/dev/null 2>&1; }
+
+NVM_VERSION="v0.40.7"
+
+# Install Node LTS into ~/.nvm and put it on PATH for the rest of this run.
+# install.sh is exec'd from here, so it inherits the PATH; nvm's own installer
+# appends the shell hook to the user's rc file, so later terminals get it too.
+ensure_node_via_nvm() {
+    local nvm_dir="${NVM_DIR:-$HOME/.nvm}" rc=0
+    have curl || { log "  cannot reach nvm without curl"; return 1; }
+    if [ ! -s "$nvm_dir/nvm.sh" ]; then
+        step "Installing Node LTS via nvm into $nvm_dir (no root, nothing outside your home)"
+        curl -fsSL "https://raw.githubusercontent.com/nvm-sh/nvm/${NVM_VERSION}/install.sh" | bash >>"$LOG" 2>&1 \
+            || { log "  nvm install failed — see $LOG"; return 1; }
     fi
+    [ -s "$nvm_dir/nvm.sh" ] || return 1
+    # nvm.sh is not written for `set -u`; unsetting it across the source and the
+    # two nvm calls is required, not cosmetic.
+    set +u
+    # shellcheck disable=SC1091
+    . "$nvm_dir/nvm.sh" >/dev/null 2>&1 || rc=1
+    [ "$rc" = "0" ] && { nvm install --lts >>"$LOG" 2>&1 || rc=1; }
+    [ "$rc" = "0" ] && { nvm use --lts    >>"$LOG" 2>&1 || rc=1; }
+    set -u
+    [ "$rc" = "0" ] || { log "  nvm could not provide Node LTS — see $LOG"; return 1; }
+    node_ok || return 1
+    log "  node $(node --version) via nvm"
+    return 0
+}
+
+ensure_linux_toolchain() {
+    local want="" pkgs="" p
+    have git  || want="$want git"
+    python_ok || want="$want python"
+    node_ok   || want="$want node"
+    [ -n "$want" ] || return 0
+    step "Installing:$want — via the system package manager"
+
+    if have apt-get; then
+        sudo apt-get update || die "apt-get update failed — check your network"
+        case "$want" in *git*) pkgs="$pkgs git" ;; esac
+        case "$want" in *python*)
+            # Newest versioned interpreter this release carries that meets the
+            # floor. Falls back to unversioned python3 only when none exists.
+            for p in python3.13 python3.12 python3.11; do
+                if apt_has "$p" && apt_has "${p}-venv"; then pkgs="$pkgs $p ${p}-venv"; break; fi
+            done
+            case "$pkgs" in *python3.*) ;; *) pkgs="$pkgs python3 python3-venv" ;; esac
+            ;;
+        esac
+        case "$want" in *node*) pkgs="$pkgs nodejs npm" ;; esac
+        # shellcheck disable=SC2086
+        sudo apt-get install -y $pkgs || die "apt install failed ($pkgs)"
+    elif have dnf; then
+        case "$want" in *git*) pkgs="$pkgs git" ;; esac
+        case "$want" in *python*)
+            for p in python3.13 python3.12 python3.11; do
+                if dnf_has "$p"; then pkgs="$pkgs $p"; break; fi
+            done
+            case "$pkgs" in *python3.*) ;; *) pkgs="$pkgs python3" ;; esac
+            ;;
+        esac
+        case "$want" in *node*) pkgs="$pkgs nodejs npm" ;; esac
+        # shellcheck disable=SC2086
+        sudo dnf install -y $pkgs || die "dnf install failed ($pkgs)"
+    elif have pacman; then
+        case "$want" in *git*)    pkgs="$pkgs git" ;; esac
+        case "$want" in *python*) pkgs="$pkgs python" ;; esac
+        case "$want" in *node*)   pkgs="$pkgs nodejs npm" ;; esac
+        # shellcheck disable=SC2086
+        sudo pacman -S --noconfirm $pkgs || die "pacman install failed ($pkgs)"
+    else
+        die "no supported package manager — install git, python3 >= 3.$PY_MIN_MINOR and node >= $NODE_MIN_MAJOR manually, then re-run"
+    fi
+
+    # Installing is not the same as satisfying the floor. Re-probe, and if
+    # something is still short, say so HERE — with a route that exists on this
+    # box — instead of letting install.sh stop at [1/11] or [2/11] with a
+    # package name borrowed from another release.
+    have git || die "git is still missing after the package manager ran"
+
+    # NODE, LAST RUNG — root-free, and the only rung that reaches an LTS whose
+    # archive predates okuro's floor. Ubuntu 24.04 ships node 18.19.1 and
+    # Debian 12 ships 18.20.4; both are below 20, and neither release has a
+    # newer nodejs to offer. Measured 2026-09-20: node 18 cannot build the SPA
+    # at all (vite dies loading PostCSS's native binding after 3 modules),
+    # node 20 builds all four targets. So without this rung the two most common
+    # Linux targets are a dead end, not a slow path.
+    #
+    # nvm rather than NodeSource deliberately: it writes only inside $HOME, adds
+    # no APT source, needs no sudo, and is already the route install.sh's own
+    # hint text names. Pinned to a tag — never a moving ref.
+    node_ok || ensure_node_via_nvm || true
+    local short=""
+    python_ok || short="${short}
+  - python >= 3.${PY_MIN_MINOR} (this box has: $(python3 --version 2>&1 || echo none))
+    Ubuntu 20.04/22.04 and Debian 11 do not ship one. Root-free route:
+      curl -LsSf https://astral.sh/uv/install.sh | sh && uv python install 3.12
+    or add the deadsnakes PPA (Ubuntu):
+      sudo add-apt-repository -y ppa:deadsnakes/ppa && sudo apt-get install -y python3.12 python3.12-venv"
+    node_ok || short="${short}
+  - node >= ${NODE_MIN_MAJOR} (this box has: $(node --version 2>&1 || echo none))
+    Your package manager has nothing newer and the automatic nvm route did
+    not complete. Run it by hand, open a NEW terminal, then re-run:
+      curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/${NVM_VERSION}/install.sh | bash
+      . \"\$HOME/.nvm/nvm.sh\" && nvm install --lts"
+    [ -z "$short" ] && return 0
+    die "your distribution's packages are older than okuro needs:${short}
+
+  Install the missing piece, open a NEW terminal, then re-run this installer."
 }
 
 case "$(uname)" in
@@ -162,6 +329,20 @@ snapshot_okuro_home() {   # <dest>
         die "snapshot to $dest failed — nothing was changed"
     fi
     log "  full copy of $src kept at $dest (everything but caches; delete it once the new install checks out)"
+}
+
+# Where the pre-reclone home copy goes: okuro's configured backup directory
+# (`okuro backup dir`) when one is set, else beside the okuro home as
+# always — no okuro installed yet, one too old to know the command, or the
+# default dir (which sits INSIDE the home being copied).
+reclone_snapshot_dest() {   # <okuro-bin or ""> <ts>
+    local home="${OKURO_HOME:-$HOME/.okuro}" root=""
+    if [ -n "$1" ] && [ -x "$1" ]; then root="$("$1" backup dir 2>/dev/null)" || root=""; fi
+    if [ -n "$root" ] && [ -d "$root" ] && [ "$root" != "$home/backups" ]; then
+        echo "$root/okuro-home-pre-reclone-$2"
+    else
+        echo "$home.pre-reclone-$2"
+    fi
 }
 
 # ── clone or update, then hand off ──────────────────────────────────────────
@@ -204,7 +385,11 @@ if [ -d "$INSTALL_DIR/.git" ]; then
     log "  this directory is code plus build output install.sh rebuilds."
 
     ts="$(date +%Y%m%d-%H%M%S)"
-    snapshot_okuro_home "${OKURO_HOME:-$HOME/.okuro}.pre-reclone-${ts}"
+    snap_bin=""
+    for cand in "$INSTALL_DIR/.venv/bin/okuro" "$INSTALL_DIR/venv/bin/okuro"; do
+        [ -x "$cand" ] && { snap_bin="$cand"; break; }
+    done
+    snapshot_okuro_home "$(reclone_snapshot_dest "$snap_bin" "$ts")"
 
     # Then the installed okuro's own backup too — its database copy is
     # WAL-consistent, which a file copy of a live database is not. A failed

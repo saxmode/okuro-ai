@@ -59,7 +59,7 @@ from __future__ import annotations
 
 import re
 
-__all__ = ["sanitize_role_body", "SANITIZE_NOTES"]
+__all__ = ["sanitize_role_body", "leftover_problems", "SANITIZE_NOTES"]
 
 
 #: Comment lines that address whoever maintains the catalog. Matched on a
@@ -139,6 +139,61 @@ _INVOCATION_SECTION = re.compile(
 # workflow), not builder text leaking into an agent channel. Stripping them
 # would mangle the directive this module exists to protect. Reported separately
 # rather than silently rewritten.
+
+#: The stub ``scripts/m5_fix_broken_roles.py`` writes for a role with NO body:
+#: "This role card is a minimal scaffold — its prompt body has not been fleshed
+#: out by the role-researcher." True for a stub; a lie once an authored body was
+#: added below it. Measured 2026-11-28: tui-designer and tech-launch-writer (2 of
+#: 111 roles) carry it above a complete IDENTITY/EXPERTISE/PROTOCOL body, in
+#: their full AND lean grades, so the agent was told the body it was reading did
+#: not exist (todo c4ade6e0). One whole line, matched on its own words.
+_SCAFFOLD_STUB_LINE = re.compile(
+    r"^\s*[-*]?\s*This role card is a minimal scaffold\b.*$", re.IGNORECASE)
+#: An authored body: one of the canonical H2 sections a researched role carries.
+_AUTHORED_SECTION = re.compile(r"^\#\#\s+(?:IDENTITY|EXPERTISE|PROTOCOL)\b", re.MULTILINE)
+#: Micro list fields; an iterated string in one is a generator leftover
+#: (``success: [K, e, i]``, roles/repair_plan.py ``micro_items``).
+_MICRO_LIST_FIELDS = ("expertise", "constraints", "skills", "protocol", "tools", "success")
+
+
+def _stub_over_authored_body(body: str) -> bool:
+    return bool(body and _AUTHORED_SECTION.search(body)
+                and any(_SCAFFOLD_STUB_LINE.match(ln) for ln in body.splitlines()))
+
+
+def leftover_problems(body: str | None, *, column: str = "body") -> list[str]:
+    """Generator leftovers in one stored grade — the shape check on write.
+
+    The reader (:func:`sanitize_role_body`) keeps them away from agents; this
+    keeps a writer from storing a new one. Two shapes, both measured in the
+    live store: the scaffold stub's "not fleshed out" line above an authored
+    body, and a micro list field stored as a string iterated letter by letter.
+    """
+    problems: list[str] = []
+    if not body:
+        return problems
+    if _stub_over_authored_body(body):
+        problems.append(
+            f"{column}: carries the scaffold stub line ('This role card is a minimal "
+            "scaffold …') above an authored body; drop that line — it tells the agent "
+            "the body it is reading does not exist")
+    if column == "micro_prompt":
+        try:
+            import yaml
+
+            data = yaml.safe_load(body)
+        except Exception:  # noqa: BLE001 — a micro that is not YAML has no list fields
+            data = None
+        if isinstance(data, dict):
+            from okuro.roles.repair_plan import is_iterated_string
+
+            for name in _MICRO_LIST_FIELDS:
+                if is_iterated_string(data.get(name)):
+                    problems.append(
+                        f"micro_prompt: {name} is a string iterated letter by letter "
+                        f"({data[name][:4]!r}…); write the text or a list of items")
+    return problems
+
 
 SANITIZE_NOTES = (
     "Role bodies are sanitised before delivery: maintainer comments, "
@@ -246,6 +301,8 @@ def sanitize_role_body(body: str) -> str:
     text = _GENERATED_BLOCK.sub("", body)
     text = _INVOCATION_BLOCK.sub("", text)
     text = _INVOCATION_SECTION.sub("", text)
+    # Only over an authored body: on a real stub the notice is true and stays.
+    drop_stub = _stub_over_authored_body(text)
 
     out: list[str] = []
     in_tools_block = False
@@ -285,6 +342,8 @@ def sanitize_role_body(body: str) -> str:
             in_tools_block = in_output_block = False
 
         if _MAINTAINER_COMMENT.match(line):
+            continue
+        if drop_stub and _SCAFFOLD_STUB_LINE.match(line):
             continue
         if in_tools_block:
             rewritten_item = _rewrite_tool_list_item(line)

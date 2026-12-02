@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { type DragEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   RefreshCw,
@@ -15,15 +15,28 @@ import {
   Layers,
   Pencil,
   Search,
+  GripVertical,
+  ChevronUp,
+  ChevronDown,
 } from "lucide-react";
-import { Link } from "react-router";
+import { useNavigate } from "react-router";
 import { Button } from "@/components/ui/button";
+import {
+  Dock,
+  DOCK_GRID,
+  dockRow,
+  useDockSelection,
+  useDockToast,
+  type DockItem,
+  type DockSelection,
+} from "@/components/ui/dock";
 import { Badge } from "@/components/ui/badge";
 import {
   ChangeSummary,
   SourceStatusBadge,
 } from "@/components/sources/source-status";
 import { EmptyState } from "@/components/ui/empty-state";
+import { Progress } from "@/components/ui/progress";
 import { toast } from "@/components/ui/toast";
 import {
   Dialog,
@@ -36,6 +49,7 @@ import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { formatAge, parseApiDate } from "@/lib/format";
 import { useSectionTitle } from "@/shell/components/PageTitle";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
 
 /**
  * /repos — clone and manage repositories for AI code work.
@@ -50,12 +64,28 @@ import { useSectionTitle } from "@/shell/components/PageTitle";
 
 // ── Types ────────────────────────────────────────────────────────────
 
-type Tier = "air" | "advanced" | "pro";
+/** Retrieval depth (managed_repos.tier). Not the edition: air/advanced/pro
+ *  name the edition only (cortex/tier_policy.py owns this vocabulary). */
+type Tier = "graph" | "semantic";
+
+/** The one Sync all / Re-tier all batch the server runs (GET /sync-all/status). */
+type BatchStatus = {
+  running: boolean;
+  full?: boolean;
+  total?: number;
+  done?: number;
+  ok?: number;
+  current?: string | null;
+  failed?: { id: string; error: string }[];
+  finished_at?: string | null;
+};
 
 type Repo = {
   id: string;
   url: string;
+  /** Storage workspace — part of the id and clone dir; never changes. */
   workspace: string;
+  display_workspace?: string | null;
   name: string;
   path: string;
   tier: Tier;
@@ -103,9 +133,17 @@ type UpdatePayload = {
   token_key?: string | null;
   username?: string | null;
   pr_username?: string | null;
+  display_workspace?: string;
   verify?: boolean;
   force?: boolean;
 };
+
+/** A display group on this page (repos.workspaces) — not the storage
+ *  workspace, which stays part of the repo id and clone dir. */
+type Workspace = { name: string; position: number; repo_count: number };
+
+/** /repos workspace the repo shows in; older rows fall back to storage. */
+const shownIn = (r: Repo) => r.display_workspace ?? r.workspace;
 
 /** What the backend proves before it writes a credential. */
 type VerifyResult = {
@@ -119,7 +157,12 @@ type UpdateResult = {
   verified: VerifyResult | null;
   status: string;
   refused?: string;
+  /** Set when the depth moved to graph: that repo's embeddings were deleted. */
+  vectors_dropped?: number;
 };
+
+/** One repo's answer to a (multi-)edit — a result, or the request's error. */
+type EditOutcome = { id: string; result?: UpdateResult; error?: string };
 
 type DiscoveredRepo = {
   name: string;
@@ -182,6 +225,7 @@ const reposApi = {
       `/api/repos/sync-all${full ? "?full=true" : ""}`,
       { method: "POST" },
     ),
+  batchStatus: () => api<BatchStatus>("/api/repos/sync-all/status"),
   push: (id: string) =>
     api<{
       id: string;
@@ -204,16 +248,46 @@ const reposApi = {
       method: "PATCH",
       body: JSON.stringify(body),
     }),
+  workspaces: () => api<Workspace[]>("/api/repos/workspaces"),
+  createWorkspace: (name: string) =>
+    api<Workspace>("/api/repos/workspaces", { method: "POST", body: JSON.stringify({ name }) }),
+  renameWorkspace: ({ from, to }: { from: string; to: string }) =>
+    api<Workspace>(`/api/repos/workspaces/${encodeURIComponent(from)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name: to }),
+    }),
+  deleteWorkspace: (name: string) =>
+    api<{ name: string; deleted: boolean }>(
+      `/api/repos/workspaces/${encodeURIComponent(name)}`,
+      { method: "DELETE" },
+    ),
+  reorderWorkspaces: (names: string[]) =>
+    api<Workspace[]>("/api/repos/workspaces", { method: "PUT", body: JSON.stringify({ names }) }),
   discover: () => api<DiscoverResult>("/api/repos/discover/forge"),
   insights: (id: string) =>
     api<Insights>(`/api/repos/${encodeURIComponent(id)}/insights?top_n=15`),
 };
 
 const TIERS: { value: Tier; label: string; hint: string }[] = [
-  { value: "air", label: "Air", hint: "CPU · tree-sitter code graph" },
-  { value: "advanced", label: "Advanced", hint: "+ local embeddings (on demand)" },
-  { value: "pro", label: "Pro", hint: "+ cross-repo symbols (on demand)" },
+  { value: "graph", label: "Code graph", hint: "no model needed · tree-sitter graph + keyword search" },
+  { value: "semantic", label: "Code graph + Semantic", hint: "adds local embeddings · needs an embedding model" },
 ];
+
+const tierLabel = (tier: Tier) => TIERS.find((t) => t.value === tier)?.label ?? tier;
+
+// Drag payloads. Distinct types so a dragged workspace never reads as repos
+// (dragover can see the types, never the data).
+const REPO_MIME = "application/x-okuro-repos";
+const WS_MIME = "application/x-okuro-workspace";
+
+/** ``list`` with the item at ``from`` moved to ``to`` — drop onto a workspace
+ *  takes its slot, so the first and the last slot are both reachable. */
+function moveItem<T>(list: T[], from: number, to: number): T[] {
+  const next = [...list];
+  const [item] = next.splice(from, 1);
+  if (item !== undefined) next.splice(to, 0, item);
+  return next;
+}
 
 const BUSY = new Set(["pending", "cloning", "indexing"]);
 
@@ -273,13 +347,32 @@ function RepoChangeSummary({ change }: { change: RepoChange | null }) {
 
 export function ReposPage() {
   const qc = useQueryClient();
+  // CO-PRESENCE: Add repo and the list are steps of okuro's guide.
+  const { ref: coAddRef } = useCopresenceTarget("ui:repos.add", "Add repo");
+  const { ref: coListRef } = useCopresenceTarget("ui:repos.list", "The repositories");
   const [addOpen, setAddOpen] = useState(false);
   /** R5 — the full re-index of EVERY repo is armed before it fires. */
   const [armRetier, setArmRetier] = useState(false);
-  const [removing, setRemoving] = useState<Repo | null>(null);
-  const [editing, setEditing] = useState<Repo | null>(null);
+  /** The repos the edit dialog writes to — one (the Dock's Edit) or the selection. */
+  const [editingIds, setEditingIds] = useState<string[]>([]);
   const [discoverOpen, setDiscoverOpen] = useState(false);
   const [insightsOf, setInsightsOf] = useState<Repo | null>(null);
+  /** Multi-edit — the repos the selection bar opens the edit dialog on. */
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  /** Workspace being renamed inline, and the new-workspace input. */
+  const [renaming, setRenaming] = useState<string | null>(null);
+  const [newWorkspace, setNewWorkspace] = useState<string | null>(null);
+  /** The workspace a drag is hovering over — highlighted as the drop target. */
+  const [dropTarget, setDropTarget] = useState<string | null>(null);
+
+  // The bulk batch is polled on its own: between two repos no row is busy, so
+  // the row poll alone used to stop mid-batch and the page went silent.
+  const { data: batch } = useQuery({
+    queryKey: ["repos-batch"],
+    queryFn: reposApi.batchStatus,
+    refetchInterval: (q) => ((q.state.data as BatchStatus | undefined)?.running ? 2000 : false),
+  });
+  const batchRunning = !!batch?.running;
 
   const { data: repos = [], isLoading } = useQuery({
     queryKey: ["repos"],
@@ -287,11 +380,41 @@ export function ReposPage() {
     // Poll while any repo is mid clone/ingest so status flips to ready live.
     refetchInterval: (q) => {
       const rows = (q.state.data as Repo[] | undefined) ?? [];
-      return rows.some((r) => BUSY.has(r.status)) ? 2000 : false;
+      return batchRunning || rows.some((r) => BUSY.has(r.status)) ? 2000 : false;
     },
   });
 
-  const invalidate = () => qc.invalidateQueries({ queryKey: ["repos"] });
+  const { data: workspaces = [] } = useQuery({
+    queryKey: ["repo-workspaces"],
+    queryFn: reposApi.workspaces,
+  });
+
+  // When a batch ends, say how it went — once, with the first failure named.
+  const wasRunning = useRef(false);
+  useEffect(() => {
+    if (wasRunning.current && batch && !batch.running) {
+      const kind = batch.full ? "Re-tier all" : "Sync all";
+      const failed = batch.failed ?? [];
+      const first = failed[0];
+      if (!first) {
+        toast.success(`${kind} finished — ${batch.ok}/${batch.total} repos up to date`);
+      } else {
+        const more = failed.length > 1 ? ` (+${failed.length - 1} more, see the red rows)` : "";
+        toast.error(`${kind} finished — ${batch.ok} ok, ${failed.length} failed`, {
+          description: `${first.id}: ${first.error}${more}`,
+          duration: 20_000,
+        });
+      }
+      qc.invalidateQueries({ queryKey: ["repos"] });
+    }
+    wasRunning.current = batchRunning;
+  }, [batch, batchRunning, qc]);
+
+  // Workspace counts move with every repo change, so both refresh together.
+  const invalidate = () => {
+    qc.invalidateQueries({ queryKey: ["repos"] });
+    qc.invalidateQueries({ queryKey: ["repo-workspaces"] });
+  };
 
   const addMut = useMutation({
     mutationFn: reposApi.add,
@@ -324,6 +447,7 @@ export function ReposPage() {
           : "Nothing to sync — all repos busy",
       );
       invalidate();
+      qc.invalidateQueries({ queryKey: ["repos-batch"] });
     },
     onError: (e: unknown) =>
       toast.error(e instanceof Error ? e.message : "sync-all failed"),
@@ -349,53 +473,311 @@ export function ReposPage() {
       toast.error(e instanceof Error ? e.message : "push failed"),
   });
 
-  const anyBusy = repos.some((r) => BUSY.has(r.status));
+  const anyBusy = batchRunning || repos.some((r) => BUSY.has(r.status));
 
+  // REMOVE WITH UNDO (owner 2026-11-27: destructive = an Undo toast, never a confirm). The repo
+  // leaves the list at once; the DELETE is sent when the Dock's toast is gone "ended" — "undone"
+  // brings it back untouched. A refused DELETE brings the row back and says so.
+  const [hidden, setHidden] = useState<Set<string>>(new Set());
+  const unhide = useCallback((keys: string[]) => setHidden((h) => {
+    const next = new Set(h);
+    keys.forEach((k) => next.delete(k));
+    return next;
+  }), []);
   const removeMut = useMutation({
     mutationFn: ({ id, deleteFiles }: { id: string; deleteFiles: boolean }) =>
       reposApi.remove(id, deleteFiles),
-    onSuccess: () => {
-      toast.success("Repo removed");
-      setRemoving(null);
-      invalidate();
+    // the row comes back only once the list is read again (gone, or back after a refusal)
+    onSettled: async (_r, _e, v) => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["repos"] }),
+        qc.invalidateQueries({ queryKey: ["repo-workspaces"] }),
+      ]);
+      unhide([`repo:${v.id}`]);
     },
     onError: (e: unknown) =>
-      toast.error(e instanceof Error ? e.message : "remove failed"),
+      toast.error(e instanceof Error ? `${e.message} — the repo is back in the list` : "remove failed"),
   });
 
+  // One PATCH per repo, each caught on its own, so one failure or refusal
+  // never hides how the others went. A credential field is still probed per
+  // repo by the backend — repos behind one token can differ in access.
   const editMut = useMutation({
-    mutationFn: reposApi.update,
-    onSuccess: (r) => {
+    mutationFn: (items: (UpdatePayload & { id: string })[]): Promise<EditOutcome[]> =>
+      Promise.all(
+        items.map((it) =>
+          reposApi.update(it).then(
+            (result) => ({ id: it.id, result }),
+            (e: unknown) => ({ id: it.id, error: e instanceof Error ? e.message : "update failed" }),
+          ),
+        ),
+      ),
+    onSuccess: (outcomes) => {
+      invalidate();
       // A refusal is a 200 with a reason — the credential was PROVEN bad and
       // deliberately not written. Surfacing it as success would be a lie.
-      if (r.refused) {
-        toast.error(r.refused);
+      const bad = outcomes.filter((o) => o.error || o.result?.refused);
+      const first = bad[0];
+      if (first) {
+        const why = first.result?.refused ?? first.error ?? "update failed";
+        if (outcomes.length === 1) toast.error(why);
+        else
+          toast.error(`${outcomes.length - bad.length} updated, ${bad.length} not saved`, {
+            description: `${first.id}: ${why}`,
+            duration: 20_000,
+          });
         return;
       }
-      const n = Object.keys(r.updated).length;
+      const fields = [...new Set(outcomes.flatMap((o) => Object.keys(o.result?.updated ?? {})))];
+      const verified = outcomes.some((o) => o.result?.verified?.git.ok);
+      const dropped = outcomes.reduce((n, o) => n + (o.result?.vectors_dropped ?? 0), 0);
       toast.success(
-        n === 0
+        fields.length === 0
           ? "No changes"
-          : `Updated ${Object.keys(r.updated).join(", ")}${
-              r.verified?.git.ok ? " — credential verified" : ""
+          : `Updated ${fields.join(", ")}${
+              outcomes.length > 1 ? ` on ${outcomes.length} repos` : ""
+            }${verified ? " — credential verified" : ""}${
+              dropped > 0 ? ` · ${dropped} embeddings removed` : ""
             }`,
       );
-      setEditing(null);
-      invalidate();
+      if (outcomes.length > 1) setSelected(new Set());
+      setEditingIds([]);
     },
-    onError: (e: unknown) =>
-      toast.error(e instanceof Error ? e.message : "update failed"),
   });
 
+  // Drag-and-drop between workspaces: display_workspace only, so no probe.
+  const moveMut = useMutation({
+    mutationFn: ({ ids, to }: { ids: string[]; to: string }) =>
+      Promise.all(
+        ids.map((id) =>
+          reposApi.update({ id, display_workspace: to }).then(
+            () => null,
+            (e: unknown) => ({ id, error: e instanceof Error ? e.message : "move failed" }),
+          ),
+        ),
+      ),
+    onSuccess: (outcomes, { ids, to }) => {
+      invalidate();
+      const failed = outcomes.filter((o) => o !== null);
+      const first = failed[0];
+      if (first)
+        toast.error(`${ids.length - failed.length} moved, ${failed.length} failed`, {
+          description: `${first.id}: ${first.error}`,
+        });
+      else toast.success(`Moved ${ids.length} ${ids.length === 1 ? "repo" : "repos"} to ${to}`);
+    },
+  });
+
+  const wsError = (verb: string) => (e: unknown) =>
+    toast.error(e instanceof Error ? e.message : `${verb} failed`);
+  const createWsMut = useMutation({
+    mutationFn: reposApi.createWorkspace,
+    onSuccess: (w) => {
+      toast.success(`Workspace ${w.name} created`);
+      setNewWorkspace(null);
+      invalidate();
+    },
+    onError: wsError("create"),
+  });
+  const renameWsMut = useMutation({
+    mutationFn: reposApi.renameWorkspace,
+    onSuccess: () => {
+      setRenaming(null);
+      invalidate();
+    },
+    onError: wsError("rename"),
+  });
+  // an empty workspace's Delete has its Undo too (sent when the toast ends)
+  const deleteWsMut = useMutation({
+    mutationFn: reposApi.deleteWorkspace,
+    onSettled: async (_r, _e, name) => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["repos"] }),
+        qc.invalidateQueries({ queryKey: ["repo-workspaces"] }),
+      ]);
+      unhide([`ws:${name}`]);
+    },
+    onError: wsError("delete"),
+  });
+  const reorderWsMut = useMutation({
+    mutationFn: reposApi.reorderWorkspaces,
+    onSuccess: () => invalidate(),
+    onError: wsError("reorder"),
+  });
+
+  // Derived from the live list, so a repo removed elsewhere drops out of the
+  // selection instead of being PATCHed into a 404.
+  const chosen = repos.filter((r) => selected.has(r.id));
+  const editingRepos = repos.filter((r) => editingIds.includes(r.id));
+  const toggleSelected = (ids: string[], on: boolean) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (on) next.add(id);
+        else next.delete(id);
+      }
+      return next;
+    });
+
+  // Every workspace in its stored order, empty ones included. A repo whose
+  // group is missing from the list (written by an older client) still shows,
+  // in a trailing group, rather than vanishing.
+  // (a removal waiting for its toast to end is not listed — `hidden`)
   const grouped = useMemo(() => {
-    const m = new Map<string, Repo[]>();
+    const m = new Map<string, Repo[]>(
+      workspaces.filter((w) => !hidden.has(`ws:${w.name}`)).map((w) => [w.name, []]),
+    );
     for (const r of repos) {
-      const arr = m.get(r.workspace) ?? [];
+      if (hidden.has(`repo:${r.id}`)) continue;
+      const arr = m.get(shownIn(r)) ?? [];
       arr.push(r);
-      m.set(r.workspace, arr);
+      m.set(shownIn(r), arr);
     }
-    return [...m.entries()].sort((a, b) => a[0].localeCompare(b[0]));
-  }, [repos]);
+    return [...m.entries()];
+  }, [repos, workspaces, hidden]);
+  const order = workspaces.map((w) => w.name);
+  const reorder = (name: string, to: number) => {
+    const from = order.indexOf(name);
+    if (from < 0 || to < 0 || to >= order.length || from === to) return;
+    reorderWsMut.mutate(moveItem(order, from, to));
+  };
+
+  /* ELEMENT MODE (owner 2026-11-27): a repo row, a workspace's head and a discovered repo carry no
+     icons of their own — a click picks one and the page's Dock comes under (or over) it with that
+     item's functions; Esc, a tap on empty space or the person's scroll send it away. The page has
+     no home line (its tools are the plate's), so the Dock is drawn only while something is picked. */
+  const pageRef = useRef<HTMLDivElement | null>(null);
+  const sel = useDockSelection(pageRef);
+  const navigate = useNavigate();
+  const dockToast = useDockToast();
+  const { ref: coRepoActions } = useCopresenceTarget("ui:repos.repo-actions", "Repo functions");
+  const { ref: coWsActions } = useCopresenceTarget("ui:repos.workspace-actions", "Workspace functions");
+  const { ref: coFoundActions } = useCopresenceTarget("ui:repos.discover-actions", "Add a discovered repo");
+  // the discovered repos, read from Discover's own query (it fetches; this only watches the cache)
+  const { data: found } = useQuery({ queryKey: ["repos", "discover"], queryFn: reposApi.discover, enabled: false });
+  // deletes waiting for their toast; the page leaving sends them now, never left half-done
+  const pending = useRef(new Map<string, () => void>());
+  useEffect(() => {
+    const waiting = pending.current;
+    const flush = () => { for (const [k, send] of [...waiting]) { waiting.delete(k); send(); } };
+    window.addEventListener("pagehide", flush);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      flush();
+    };
+  }, []);
+  const withUndo = (key: string, text: string, send: () => void) => {
+    setHidden((h) => new Set([...h, key]));
+    pending.current.set(key, send);
+    dockToast(text, {
+      action: { label: "Undo", onClick: () => unhide([key]) },
+      onGone: (how) => {
+        const go = pending.current.get(key);
+        pending.current.delete(key);
+        if (how === "ended") go?.();
+      },
+    });
+  };
+
+  const picked = sel.selected?.key ?? "";
+  const pickedRepo = picked.startsWith("repo:") ? repos.find((r) => `repo:${r.id}` === picked) : undefined;
+  const pickedWs = picked.startsWith("ws:") ? grouped.find(([w]) => `ws:${w}` === picked) : undefined;
+  const pickedFound = picked.startsWith("found:") ? found?.repos.find((r) => `found:${r.url}` === picked) : undefined;
+  const home = (how: string) => sel.clear(how);
+  const repoItems = (r: Repo): DockItem[] => {
+    const ready = r.status === "ready";
+    const busy = BUSY.has(r.status) || syncMut.isPending;
+    const m = "ui:repos.repo-actions";
+    return [
+      { id: "el:insights", icon: Sparkles, label: "Insights — hub symbols and subsystems", member: m, disabled: !ready,
+        onSelect: () => { home("Insights"); setInsightsOf(r); } },
+      { id: "el:sync", icon: RefreshCw, label: "Sync — git pull and an incremental re-ingest", member: m, disabled: busy,
+        onSelect: () => { home("Sync"); syncMut.mutate({ id: r.id, full: false }); } },
+      { id: "el:reindex", icon: Layers, fold: true, member: m, disabled: busy,
+        label: "Full re-index — re-parse every file to re-tier the code graph (extracted / inferred / ambiguous)",
+        onSelect: () => { home("Full re-index"); syncMut.mutate({ id: r.id, full: true }); } },
+      { id: "el:push", icon: Upload, fold: true, member: m, disabled: BUSY.has(r.status) || pushMut.isPending,
+        label: "Push — local commits to a new branch and a PR (never the default branch)",
+        onSelect: () => { home("Push"); pushMut.mutate(r.id); } },
+      { id: "el:edit", icon: Pencil, fold: true, member: m, label: "Edit — credentials, url, depth, branch, workspace",
+        onSelect: () => { home("Edit"); editMut.reset(); setEditingIds([r.id]); } },
+      { id: "el:remove", icon: Trash2, fold: true, member: m, label: "Remove — Undo in the message",
+        open: () => ({ kind: "values", closeOnAnswer: true, values: [
+          { id: "keep", label: "Keep the files" },
+          { id: "delete", label: "Delete the files" },
+        ], onPick: (how) => {
+          home("Remove");
+          const deleteFiles = how === "delete";
+          withUndo(`repo:${r.id}`, deleteFiles ? `Removed ${r.name} and its files` : `Removed ${r.name}`,
+            () => removeMut.mutate({ id: r.id, deleteFiles }));
+        } }) },
+      { id: "el:open", icon: Network, primary: true, member: m, disabled: !ready,
+        label: ready ? "Open code intelligence" : "Open code intelligence — once the repo is ready",
+        onSelect: () => { home("Open"); navigate(`/know/repos/${encodeURIComponent(r.id)}`); } },
+    ];
+  };
+  const wsItems = (ws: string, rows: Repo[]): DockItem[] => {
+    const pos = order.indexOf(ws);
+    const m = "ui:repos.workspace-actions";
+    return [
+      // a move keeps the pick: the head moves and the bar goes with it
+      { id: "el:up", icon: ChevronUp, label: "Move up", member: m, disabled: pos <= 0 || reorderWsMut.isPending,
+        onSelect: () => reorder(ws, pos - 1) },
+      { id: "el:down", icon: ChevronDown, label: "Move down", member: m,
+        disabled: pos === order.length - 1 || reorderWsMut.isPending, onSelect: () => reorder(ws, pos + 1) },
+      { id: "el:rename", icon: Pencil, label: "Rename — the name becomes editable", member: m,
+        onSelect: () => { home("Rename"); setRenaming(ws); } },
+      ...(rows.length === 0 ? [{ id: "el:delete", icon: Trash2, label: "Delete this empty workspace — Undo in the message",
+        member: m, onSelect: () => { home("Delete"); withUndo(`ws:${ws}`, `Deleted workspace ${ws}`, () => deleteWsMut.mutate(ws)); } }] : []),
+    ];
+  };
+  const foundItems = (r: DiscoveredRepo): DockItem[] => {
+    const m = "ui:repos.discover-actions";
+    return r.managed
+      ? [{ id: "el:open", icon: Network, primary: true, member: m, label: "Open — already managed",
+        onSelect: () => { home("Open"); navigate(`/know/repos/${encodeURIComponent(r.repo_id ?? "")}`); } }]
+      : [{ id: "el:add", icon: Plus, primary: true, member: m, disabled: addMut.isPending,
+        label: "Add — clone and index it with the credential that listed it",
+        onSelect: () => {
+          home("Add");
+          // Send the credential that LISTED this repo. Omitting it does NOT make add_repo infer one —
+          // it stores null and clones anonymously, which fails on every private repo.
+          addMut.mutate({ url: r.url, workspace: "default", tier: "graph", token_key: r.token_key ?? undefined,
+            username: r.username ?? undefined, pr_username: r.pr_username ?? undefined });
+        } }];
+  };
+  const dockItems = pickedRepo ? repoItems(pickedRepo) : pickedWs ? wsItems(pickedWs[0], pickedWs[1])
+    : pickedFound ? foundItems(pickedFound) : [];
+  const dockSelection: DockSelection | null = sel.selected && dockItems.length
+    ? { key: sel.selected.key, element: sel.selected.element, items: dockItems, onClear: home }
+    : null;
+  const coActions = pickedRepo ? coRepoActions : pickedWs ? coWsActions : coFoundActions;
+  // the line's co-presence target only while a line shows (at home the bar is empty and inert)
+  const showing = !!dockSelection;
+  const dockRoot = useCallback((el: HTMLElement | null) => (showing ? coActions(el) : undefined), [coActions, showing]);
+
+  const dropOn = (ws: string) => (e: DragEvent) => {
+    e.preventDefault();
+    setDropTarget(null);
+    const repoIds = e.dataTransfer.getData(REPO_MIME);
+    if (repoIds) {
+      const ids = (JSON.parse(repoIds) as string[]).filter((id) => {
+        const r = repos.find((x) => x.id === id);
+        return r && shownIn(r) !== ws;
+      });
+      if (ids.length) moveMut.mutate({ ids, to: ws });
+      return;
+    }
+    const dragged = e.dataTransfer.getData(WS_MIME);
+    if (dragged) reorder(dragged, order.indexOf(ws));
+  };
+  const overWs = (ws: string) => (e: DragEvent) => {
+    const t = e.dataTransfer.types;
+    if (t.includes(REPO_MIME) || t.includes(WS_MIME)) {
+      e.preventDefault();
+      setDropTarget(ws);
+    }
+  };
 
   /* THE FOUR CHROME ACTIONS GO TO THE PLATE — the sketch's ADD slot plus the
      leaf's three bulk actions. R5's TWO-STEP ARM travels with Re-tier all: it
@@ -449,14 +831,14 @@ export function ReposPage() {
           >
             <Search /> Discover
           </Button>
-          <Button onClick={() => setAddOpen(true)} className="gap-2">
+          <Button ref={coAddRef} onClick={() => setAddOpen(true)} className="gap-2">
             <Plus /> Add repo
           </Button>
         </>
       ),
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [repos.length, anyBusy, syncAllMut.isPending, armRetier],
+    [repos.length, anyBusy, syncAllMut.isPending, armRetier, coAddRef],
   );
   useSectionTitle(header);
 
@@ -475,12 +857,29 @@ export function ReposPage() {
        with ~120px of dead gutter each side. R2 rules that pages absorb the
        pane; a second width authority inside the ring is the old frame's
        assumption surviving the move (p3 Q-R1, recommendation A). */
-    <div className="flex w-full flex-col gap-6">
+    // the page is the Dock's surface
+    <div ref={pageRef} className="relative flex w-full flex-col gap-6">
       {/* THE FOUR CONTROLS ARE ON THE PLATE NOW — see the memo above. The
           sentence stays as the block's lead. */}
       <p className="type-small text-fg-muted">
         Clone repositories and prepare them for precise AI code work.
       </p>
+
+      {batchRunning && batch && (
+        <div className="flex flex-col gap-2" role="status" aria-live="polite">
+          <div className="type-small flex flex-wrap items-center gap-x-3 gap-y-1">
+            <Loader2 className="size-4 animate-spin" />
+            <span className="text-foreground">
+              {batch.full ? "Re-tier all" : "Sync all"} · {batch.done}/{batch.total}
+            </span>
+            {batch.current && <span className="text-fg-muted">now: {batch.current}</span>}
+            {(batch.failed?.length ?? 0) > 0 && (
+              <span className="text-error">{batch.failed!.length} failed</span>
+            )}
+          </div>
+          <Progress value={batch.total ? ((batch.done ?? 0) / batch.total) * 100 : 0} />
+        </div>
+      )}
 
       {isLoading ? (
         <div className="flex justify-center py-16 text-fg-muted">
@@ -498,200 +897,282 @@ export function ReposPage() {
           }
         />
       ) : (
-        <div className="flex flex-col gap-8">
-          {grouped.map(([ws, rows]) => (
-            <section key={ws} className="flex flex-col gap-3">
-              <h2 className="text-xs font-medium case-label tracking-wider text-fg-muted">
-                {ws}
-              </h2>
-              <div className="flex flex-col divide-y divide-border rounded-lg border border-border">
-                {rows.map((r) => (
+        <div ref={coListRef} className="flex flex-col gap-8">
+          {chosen.length > 0 && (
+            <div
+              role="region"
+              aria-label="Edit selected repos"
+              className="flex flex-wrap items-center gap-3 rounded-lg border border-border px-4 py-3"
+            >
+              <span className="text-sm font-medium">{chosen.length} selected</span>
+              <Button
+                size="sm"
+                className="gap-2"
+                onClick={() => {
+                  editMut.reset();
+                  setEditingIds(chosen.map((r) => r.id));
+                }}
+              >
+                <Pencil className="size-4" />
+                Edit {chosen.length} {chosen.length === 1 ? "repo" : "repos"}
+              </Button>
+              <span className="text-xs text-fg-muted">or drag them onto a workspace</span>
+              <Button size="sm" variant="ghost" onClick={() => setSelected(new Set())}>
+                Clear
+              </Button>
+            </div>
+          )}
+          {grouped.map(([ws, rows]) => {
+            const pos = order.indexOf(ws);
+            const all = rows.length > 0 && rows.every((r) => selected.has(r.id));
+            const some = rows.some((r) => selected.has(r.id));
+            return (
+              <section
+                key={ws}
+                aria-label={`Workspace ${ws}`}
+                className={cn(
+                  "flex flex-col gap-3 rounded-lg transition-colors",
+                  dropTarget === ws && "bg-accent-subtle ring-1 ring-accent",
+                )}
+                onDragOver={overWs(ws)}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropTarget(null);
+                }}
+                onDrop={dropOn(ws)}
+              >
+                {/* ONE GRID PER WORKSPACE (todo 2afb4931, option A): its head and its repos are the
+                    grid's rows; each row's one gridcell is the pick (↑ / ↓ walk them, Enter / Space
+                    picks) and holds the row's checkbox, rename field and drag handle — a widget that
+                    holds controls, where a focusable named group (or a focusable div row) is none. */}
+                <div {...DOCK_GRID(`Repos in ${ws}`)} className="flex flex-col gap-3">
+                {/* the head is an element of the page's Dock (Move up · Move down · Rename · Delete) —
+                    not while its name is being edited: the selection's keys (Space, Enter) would
+                    act on the head instead of typing into the field. A row of the grid either way */}
+                <div role="row">
                   <div
-                    key={r.id}
-                    className="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3"
+                    role="gridcell"
+                    className="flex items-center gap-2 rounded-md"
+                    {...(pos >= 0 && renaming !== ws ? dockRow(`ws:${ws}`, { shape: "cell" }) : {})}
                   >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="truncate font-medium">{r.name}</span>
-                        <SourceStatusBadge status={r.status} />
-                        <span className="case-label text-xs text-fg-muted">
-                          {r.tier}
-                        </span>
-                      </div>
-                      <div className="mt-0.5 flex items-center gap-3 text-xs text-fg-muted">
-                        {r.default_branch && (
-                          <span className="inline-flex items-center gap-1">
-                            <GitBranch className="size-3" />
-                            {r.default_branch}
-                          </span>
-                        )}
-                        {r.last_indexed_sha && (
-                          <span className="font-mono">
-                            {r.last_indexed_sha.slice(0, 8)}
-                          </span>
-                        )}
-                        {r.last_synced_at && (
-                          <span
-                            className={cn(
-                              "inline-flex items-center gap-1",
-                              (ageDays(r.last_synced_at) ?? 0) >= STALE_AFTER_DAYS &&
-                                "font-medium text-warning",
-                            )}
-                            title={
-                              (ageDays(r.last_synced_at) ?? 0) >= STALE_AFTER_DAYS
-                                ? `Stale — last synced ${r.last_synced_at} UTC. Answers drawn from this repo may describe old code.`
-                                : `Last synced ${r.last_synced_at} UTC`
-                            }
-                          >
-                            <RefreshCw className="size-3" />
-                            {formatAge(r.last_synced_at)}
-                            {(ageDays(r.last_synced_at) ?? 0) >= STALE_AFTER_DAYS && " · stale"}
-                          </span>
-                        )}
-                        <RepoChangeSummary change={r.last_change} />
-                        {r.status === "error" && r.error && (
-                          <span className="truncate text-error" title={r.error}>
-                            {r.error}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-1">
-                      <Button
-                        asChild
-                        variant="ghost"
-                        size="sm"
-                        disabled={r.status !== "ready"}
-                        className={cn(r.status !== "ready" && "pointer-events-none opacity-40")}
-                      >
-                        <Link
-                          to={`/know/repos/${encodeURIComponent(r.id)}`}
-                          title="Open code intelligence"
-                        >
-                          <Network className="size-4" />
-                        </Link>
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        disabled={r.status !== "ready"}
-                        className={cn(r.status !== "ready" && "opacity-40")}
-                        onClick={() => setInsightsOf(r)}
-                        title="Insights — hub symbols + subsystems"
-                      >
-                        <Sparkles className="size-4" />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        disabled={BUSY.has(r.status) || syncMut.isPending}
-                        onClick={() => syncMut.mutate({ id: r.id, full: false })}
-                        title="Sync (git pull + incremental re-ingest)"
-                      >
-                        <RefreshCw
-                          className={cn(
-                            "size-4",
-                            syncMut.isPending &&
-                              syncMut.variables?.id === r.id &&
-                              !syncMut.variables?.full &&
-                              "animate-spin",
-                          )}
-                        />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        disabled={BUSY.has(r.status) || syncMut.isPending}
-                        onClick={() => syncMut.mutate({ id: r.id, full: true })}
-                        title="Full re-index — re-parse every file to re-tier the code graph (extracted / inferred / ambiguous)"
-                      >
-                        <Layers
-                          className={cn(
-                            "size-4",
-                            syncMut.isPending &&
-                              syncMut.variables?.id === r.id &&
-                              syncMut.variables?.full &&
-                              "animate-spin",
-                          )}
-                        />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        disabled={BUSY.has(r.status) || pushMut.isPending}
-                        onClick={() => pushMut.mutate(r.id)}
-                        title="Push local commits to a new branch & open a PR (never pushes to the default branch)"
-                      >
-                        <Upload
-                          className={cn(
-                            "size-4",
-                            pushMut.isPending &&
-                              pushMut.variables === r.id &&
-                              "animate-pulse",
-                          )}
-                        />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => setEditing(r)}
-                        title="Edit — credentials, url, tier, branch"
-                      >
-                        <Pencil className="size-4" />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => setRemoving(r)}
-                        title="Remove"
-                      >
-                        <Trash2 className="size-4" />
-                      </Button>
-                    </div>
+                  {pos >= 0 && (
+                    <span
+                      draggable
+                      onDragStart={(e) => {
+                        e.dataTransfer.setData(WS_MIME, ws);
+                        e.dataTransfer.effectAllowed = "move";
+                      }}
+                      onDragEnd={() => setDropTarget(null)}
+                      title="Drag to reorder workspaces"
+                      className="cursor-grab text-fg-muted active:cursor-grabbing"
+                    >
+                      <GripVertical className="size-4" />
+                    </span>
+                  )}
+                  <input
+                    type="checkbox"
+                    aria-label={`Select all repos in ${ws}`}
+                    // ticking is the multi-select's, never a pick of the head (the Dock's pick comes after
+                    // the page's own click, so stopping it here keeps the bar where it was)
+                    onClick={(e) => e.stopPropagation()}
+                    disabled={rows.length === 0}
+                    checked={all}
+                    ref={(el) => {
+                      if (el) el.indeterminate = some && !all;
+                    }}
+                    onChange={(e) => toggleSelected(rows.map((r) => r.id), e.target.checked)}
+                  />
+                  {renaming === ws ? (
+                    <input
+                      autoFocus
+                      aria-label={`Rename workspace ${ws}`}
+                      defaultValue={ws}
+                      className="rounded-md border border-border bg-background px-2 py-0.5 text-xs outline-none focus:ring-2 focus:ring-ring"
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") setRenaming(null);
+                        if (e.key !== "Enter") return;
+                        const to = e.currentTarget.value.trim();
+                        if (to && to !== ws) renameWsMut.mutate({ from: ws, to });
+                        else setRenaming(null);
+                      }}
+                      onBlur={() => setRenaming(null)}
+                    />
+                  ) : (
+                    <h2 className="text-xs font-medium case-label tracking-wider text-fg-muted">
+                      {ws}
+                    </h2>
+                  )}
+                  <span className="text-xs text-fg-muted">{rows.length}</span>
                   </div>
-                ))}
-              </div>
-            </section>
-          ))}
+                </div>
+                <div
+                  role="rowgroup"
+                  className={cn(
+                    "flex flex-col divide-y divide-border rounded-lg border border-border",
+                    rows.length === 0 && "border-dashed",
+                  )}
+                >
+                  {rows.length === 0 && (
+                    <div role="row">
+                      <p role="gridcell" className="px-4 py-6 text-center text-xs text-fg-muted">
+                        Empty — drag repos here
+                      </p>
+                    </div>
+                  )}
+                  {rows.map((r) => (
+                    <div
+                      key={r.id}
+                      draggable
+                      onDragStart={(e) => {
+                        // A selected row carries the whole selection, like the note tree.
+                        const ids =
+                          selected.has(r.id) && chosen.length > 1 ? chosen.map((c) => c.id) : [r.id];
+                        e.dataTransfer.setData(REPO_MIME, JSON.stringify(ids));
+                        e.dataTransfer.effectAllowed = "move";
+                      }}
+                      onDragEnd={() => setDropTarget(null)}
+                      role="row"
+                    >
+                      {/* an element of the page's Dock: its functions are the bar's, never icons here.
+                          The row's one gridcell is the element; its checkbox lives in it */}
+                      <div
+                        {...dockRow(`repo:${r.id}`, { shape: "cell" })}
+                        className="flex cursor-grab flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3 active:cursor-grabbing"
+                      >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="checkbox"
+                            aria-label={`Select ${r.name}`}
+                            // ticking is the multi-select's, never a pick of the row
+                            onClick={(e) => e.stopPropagation()}
+                            checked={selected.has(r.id)}
+                            onChange={(e) => toggleSelected([r.id], e.target.checked)}
+                          />
+                          <span className="truncate font-medium">{r.name}</span>
+                          <SourceStatusBadge status={r.status} />
+                          <span className="case-label text-xs text-fg-muted">
+                            {tierLabel(r.tier)}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 flex items-center gap-3 text-xs text-fg-muted">
+                          {r.default_branch && (
+                            <span className="inline-flex items-center gap-1">
+                              <GitBranch className="size-3" />
+                              {r.default_branch}
+                            </span>
+                          )}
+                          {r.last_indexed_sha && (
+                            <span className="font-mono">
+                              {r.last_indexed_sha.slice(0, 8)}
+                            </span>
+                          )}
+                          {r.last_synced_at && (
+                            <span
+                              className={cn(
+                                "inline-flex items-center gap-1",
+                                (ageDays(r.last_synced_at) ?? 0) >= STALE_AFTER_DAYS &&
+                                  "font-medium text-warning",
+                              )}
+                              title={
+                                (ageDays(r.last_synced_at) ?? 0) >= STALE_AFTER_DAYS
+                                  ? `Stale — last synced ${r.last_synced_at} UTC. Answers drawn from this repo may describe old code.`
+                                  : `Last synced ${r.last_synced_at} UTC`
+                              }
+                            >
+                              <RefreshCw className="size-3" />
+                              {formatAge(r.last_synced_at)}
+                              {(ageDays(r.last_synced_at) ?? 0) >= STALE_AFTER_DAYS && " · stale"}
+                            </span>
+                          )}
+                          <RepoChangeSummary change={r.last_change} />
+                          {r.status === "error" && r.error && (
+                            <span className="truncate text-error" title={r.error}>
+                              {r.error}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                </div>
+              </section>
+            );
+          })}
+          {newWorkspace === null ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="gap-2 self-start"
+              onClick={() => setNewWorkspace("")}
+            >
+              <Plus className="size-4" /> New workspace
+            </Button>
+          ) : (
+            <form
+              className="flex items-center gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (newWorkspace.trim()) createWsMut.mutate(newWorkspace.trim());
+              }}
+            >
+              <input
+                autoFocus
+                aria-label="New workspace name"
+                placeholder="Workspace name"
+                value={newWorkspace}
+                onChange={(e) => setNewWorkspace(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") setNewWorkspace(null);
+                }}
+                className="rounded-md border border-border bg-background px-3 py-1.5 text-sm outline-none focus:ring-2 focus:ring-ring"
+              />
+              <Button size="sm" type="submit" disabled={!newWorkspace.trim() || createWsMut.isPending}>
+                Create
+              </Button>
+              <Button size="sm" variant="ghost" type="button" onClick={() => setNewWorkspace(null)}>
+                Cancel
+              </Button>
+            </form>
+          )}
         </div>
       )}
 
       <DiscoverSection
         open={discoverOpen}
         onToggle={() => setDiscoverOpen((o) => !o)}
-        onAdd={(p) => addMut.mutate(p)}
-        adding={addMut.isPending}
       />
 
       <AddRepoDialog
+        workspaces={order}
         open={addOpen}
         onOpenChange={setAddOpen}
         submitting={addMut.isPending}
         onSubmit={(p) => addMut.mutate(p)}
       />
 
+      {/* Keyed on the repo set, so each open seeds the form from what is
+          stored now; the live rows still feed it, so a retry only re-sends
+          what has not landed yet. */}
       <EditRepoDialog
-        repo={editing}
-        onOpenChange={(o) => !o && setEditing(null)}
+        key={editingIds.join(",")}
+        repos={editingRepos}
+        workspaces={order}
+        onOpenChange={(o) => !o && setEditingIds([])}
         submitting={editMut.isPending}
-        result={editMut.data ?? null}
-        onSubmit={(p) => editing && editMut.mutate({ id: editing.id, ...p })}
-      />
-
-      <RemoveRepoDialog
-        repo={removing}
-        onOpenChange={(o) => !o && setRemoving(null)}
-        submitting={removeMut.isPending}
-        onConfirm={(deleteFiles) =>
-          removing && removeMut.mutate({ id: removing.id, deleteFiles })
-        }
+        outcomes={editMut.data ?? null}
+        onSubmit={(items) => editMut.mutate(items)}
       />
 
       <InsightsDialog
         repo={insightsOf}
         onOpenChange={(o) => !o && setInsightsOf(null)}
       />
+
+      {/* THE PAGE'S DOCK — at the picked item only (the page's own tools are the plate's) */}
+              <Dock id="repos" label="Repo functions" containerRef={pageRef} groups={[]}
+          selection={dockSelection} rootRef={dockRoot} />
     </div>
   );
 }
@@ -807,15 +1288,22 @@ function AddRepoDialog({
   onOpenChange,
   submitting,
   onSubmit,
+  workspaces,
 }: {
   open: boolean;
   onOpenChange: (o: boolean) => void;
   submitting: boolean;
   onSubmit: (p: AddPayload) => void;
+  /** Existing workspaces, offered as suggestions; a new name creates one. */
+  workspaces: string[];
 }) {
+  // CO-PRESENCE: the address and Clone & index are steps of okuro's guide. The address is
+  // marked private (a git URL may carry a token); Clone & index is the user's.
+  const { ref: coUrlRef } = useCopresenceTarget("ui:repos.url", "Git URL");
+  const { ref: coCloneRef } = useCopresenceTarget("ui:repos.add-confirm", "Clone & index");
   const [url, setUrl] = useState("");
   const [workspace, setWorkspace] = useState("default");
-  const [tier, setTier] = useState<Tier>("air");
+  const [tier, setTier] = useState<Tier>("graph");
   const [tokenKey, setTokenKey] = useState("");
   const [username, setUsername] = useState("");
   const [prUsername, setPrUsername] = useState("");
@@ -849,6 +1337,8 @@ function AddRepoDialog({
           <label className="flex flex-col gap-1 text-sm">
             <span className="text-fg-muted">Git URL</span>
             <input
+              ref={coUrlRef}
+              data-okuro-private
               className={field}
               placeholder="https://github.com/org/repo"
               value={url}
@@ -862,12 +1352,18 @@ function AddRepoDialog({
               <span className="text-fg-muted">Workspace</span>
               <input
                 className={field}
+                list="repo-workspace-names"
                 value={workspace}
                 onChange={(e) => setWorkspace(e.target.value)}
               />
+              <datalist id="repo-workspace-names">
+                {workspaces.map((w) => (
+                  <option key={w} value={w} />
+                ))}
+              </datalist>
             </label>
             <label className="flex flex-col gap-1 text-sm">
-              <span className="text-fg-muted">Tier</span>
+              <span className="text-fg-muted">Retrieval depth</span>
               <select
                 className={field}
                 value={tier}
@@ -929,7 +1425,7 @@ function AddRepoDialog({
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
             Cancel
           </Button>
-          <Button onClick={submit} disabled={submitting || !url.trim()} className="gap-2">
+          <Button ref={coCloneRef} onClick={submit} disabled={submitting || !url.trim()} className="gap-2">
             {submitting && <Loader2 className="size-4 animate-spin" />}
             Clone & index
           </Button>
@@ -949,16 +1445,14 @@ function AddRepoDialog({
  * missing repo. This lists the forge's answer and offers the gap as one-click
  * adds. Fetched on demand, not on page load: it is N live forge calls.
  */
+/** The forge's repos. Each row is an element of the page's Dock — Add (or Open) is its function
+ *  there; this section only lists. */
 function DiscoverSection({
   open,
   onToggle,
-  onAdd,
-  adding,
 }: {
   open: boolean;
   onToggle: () => void;
-  onAdd: (p: AddPayload) => void;
-  adding: boolean;
 }) {
   const [showManaged, setShowManaged] = useState(false);
   const { data, isFetching, refetch, error } = useQuery({
@@ -1044,8 +1538,10 @@ function DiscoverSection({
       ) : (
         <div className="flex flex-col divide-y divide-border rounded-lg border border-border">
           {rows.map((r) => (
+            // an element of the page's Dock: Add (or Open, once managed) is the bar's
             <div
               key={r.url}
+              {...dockRow(`found:${r.url}`, { shape: "tile" })}
               className="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3"
             >
               <div className="min-w-0 flex-1">
@@ -1080,36 +1576,6 @@ function DiscoverSection({
                   )}
                 </div>
               </div>
-
-              {r.managed ? (
-                <Button asChild variant="ghost" size="sm">
-                  <Link to={`/know/repos/${encodeURIComponent(r.repo_id ?? "")}`}>
-                    Open
-                  </Link>
-                </Button>
-              ) : (
-                <Button
-                  size="sm"
-                  className="gap-2"
-                  disabled={adding}
-                  onClick={() =>
-                    // Send the credential that LISTED this repo. Omitting it does
-                    // NOT make add_repo infer one — it stores null and clones
-                    // anonymously, which fails on every private repo with an
-                    // error about the repo rather than the missing credential.
-                    onAdd({
-                      url: r.url,
-                      workspace: "default",
-                      tier: "air",
-                      token_key: r.token_key ?? undefined,
-                      username: r.username ?? undefined,
-                      pr_username: r.pr_username ?? undefined,
-                    })
-                  }
-                >
-                  <Plus className="size-4" /> Add
-                </Button>
-              )}
             </div>
           ))}
         </div>
@@ -1129,89 +1595,153 @@ function DiscoverSection({
  * 2026-09-03, so the form states which is which and the backend proves both
  * before writing.
  */
+/** Fields the edit dialog writes. url only for one repo — it is per repo. */
+type EditField =
+  | "url"
+  | "display_workspace"
+  | "tier"
+  | "default_branch"
+  | "token_key"
+  | "username"
+  | "pr_username";
+
+const EDIT_FIELDS: EditField[] = [
+  "url",
+  "display_workspace",
+  "tier",
+  "default_branch",
+  "token_key",
+  "username",
+  "pr_username",
+];
+
+const stored = (r: Repo, f: EditField): string | null =>
+  f === "display_workspace" ? shownIn(r) : (r[f] ?? null);
+
 function EditRepoDialog({
-  repo,
+  repos,
+  workspaces,
   onOpenChange,
   submitting,
-  result,
+  outcomes,
   onSubmit,
 }: {
-  repo: Repo | null;
+  /** Empty = closed. One repo edits it; several edit what they share. */
+  repos: Repo[];
+  workspaces: string[];
   onOpenChange: (o: boolean) => void;
   submitting: boolean;
-  result: UpdateResult | null;
-  onSubmit: (p: UpdatePayload) => void;
+  outcomes: EditOutcome[] | null;
+  onSubmit: (items: (UpdatePayload & { id: string })[]) => void;
 }) {
-  const [url, setUrl] = useState("");
-  const [tier, setTier] = useState<Tier>("air");
-  const [branch, setBranch] = useState("");
-  const [tokenKey, setTokenKey] = useState("");
-  const [username, setUsername] = useState("");
-  const [prUsername, setPrUsername] = useState("");
+  const multi = repos.length > 1;
+  // Seeded once per open (the parent keys this dialog on the repo set). A
+  // field the repos disagree on starts blank and is MIXED: left alone, every
+  // repo keeps its own value; typed into, every repo gets the new one.
+  const [seed] = useState(() => {
+    const vals = {} as Record<EditField, string>;
+    const mixed = new Set<EditField>();
+    for (const f of EDIT_FIELDS) {
+      const values = new Set(repos.map((r) => stored(r, f) ?? ""));
+      if (values.size > 1) mixed.add(f);
+      vals[f] = values.size === 1 ? [...values][0]! : "";
+    }
+    return { vals, mixed };
+  });
+  const [vals, setVals] = useState(seed.vals);
+  const [dirty, setDirty] = useState<Set<EditField>>(new Set());
   const [force, setForce] = useState(false);
-
-  // Re-seed whenever a different repo is opened, so the form always shows what
-  // is actually stored rather than the previous repo's values.
-  useEffect(() => {
-    if (!repo) return;
-    setUrl(repo.url);
-    setTier(repo.tier);
-    setBranch(repo.default_branch ?? "");
-    setTokenKey(repo.token_key ?? "");
-    setUsername(repo.username ?? "");
-    setPrUsername(repo.pr_username ?? "");
-    setForce(false);
-  }, [repo]);
+  const change = (f: EditField) => (v: string) => {
+    setVals((prev) => ({ ...prev, [f]: v }));
+    setDirty((prev) => new Set(prev).add(f));
+  };
+  const isMixed = (f: EditField) => seed.mixed.has(f) && !dirty.has(f);
 
   const field =
     "w-full rounded-md border border-border bg-background px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-ring";
+  const MIXED = "Mixed — leave blank to keep each repo's own";
 
-  // Send only what changed — an unchanged field must not bump updated_at, or
-  // the audit trail lies about when the credential last moved.
-  const diff = (): UpdatePayload => {
-    if (!repo) return {};
-    const out: UpdatePayload = {};
-    const norm = (v: string) => (v.trim() === "" ? null : v.trim());
-    if (url.trim() && url.trim() !== repo.url) out.url = url.trim();
-    if (tier !== repo.tier) out.tier = tier;
-    if (norm(branch) !== repo.default_branch) out.default_branch = norm(branch) ?? undefined;
-    if (norm(tokenKey) !== repo.token_key) out.token_key = norm(tokenKey);
-    if (norm(username) !== repo.username) out.username = norm(username);
-    if (norm(prUsername) !== repo.pr_username) out.pr_username = norm(prUsername);
-    return out;
+  // What a touched field writes: undefined = keep. Credentials may be cleared
+  // (null = public / per-host default); url and branch cannot be blanked.
+  const target = (f: EditField): string | null | undefined => {
+    if (!dirty.has(f)) return undefined;
+    const v = vals[f].trim();
+    if (f === "token_key" || f === "username" || f === "pr_username") return v || null;
+    return v || undefined;
   };
 
-  const changes = repo ? diff() : {};
-  const nChanges = Object.keys(changes).length;
-  const refused = result?.refused;
-  const v = result?.verified;
+  // Send each repo only what differs from what IT stores — an unchanged field
+  // must not bump updated_at, or the audit trail lies about when the
+  // credential last moved. Diffed against the live rows, so after a partial
+  // save a retry re-sends only the repos that did not take it.
+  const items = repos
+    .map((r) => {
+      const out: UpdatePayload & { id: string } = { id: r.id };
+      for (const f of EDIT_FIELDS) {
+        if (f === "url" && multi) continue;
+        const t = target(f);
+        if (t === undefined || t === stored(r, f)) continue;
+        (out as Record<string, unknown>)[f] = t;
+      }
+      return out;
+    })
+    .filter((it) => Object.keys(it).length > 1);
+  const nFields = new Set(items.flatMap((it) => Object.keys(it).filter((k) => k !== "id"))).size;
+
+  const bad = (outcomes ?? []).filter((o) => o.error || o.result?.refused);
+  const anyRefused = bad.some((o) => o.result?.refused);
+  const single = !multi ? outcomes?.[0]?.result : undefined;
+  const v = single?.verified;
+  const nameOf = (id: string) => repos.find((r) => r.id === id)?.name ?? id;
 
   return (
-    <Dialog open={!!repo} onOpenChange={onOpenChange}>
+    <Dialog open={repos.length > 0} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-lg">
         <DialogHeader>
-          <DialogTitle>Edit {repo?.name}</DialogTitle>
+          <DialogTitle>
+            {multi ? `Edit ${repos.length} repos` : `Edit ${repos[0]?.name ?? ""}`}
+          </DialogTitle>
           <DialogDescription>
-            Rotate the credential or fix metadata in place — no re-clone, no
-            re-ingest. A credential change is probed against the forge and
-            refused if it fails.
+            {multi
+              ? "A field you change is written to every selected repo; a field left as is keeps each repo's own value. "
+              : "Rotate the credential or fix metadata in place — "}
+            No re-clone, no re-ingest. A credential change is probed against
+            the forge per repo and refused where it fails.
           </DialogDescription>
         </DialogHeader>
 
         <div className="flex flex-col gap-4 py-2">
-          <label className="flex flex-col gap-1 text-sm">
-            <span className="text-fg-muted">Git URL</span>
-            <input className={field} value={url} onChange={(e) => setUrl(e.target.value)} />
-          </label>
+          {!multi && (
+            <label className="flex flex-col gap-1 text-sm">
+              <span className="text-fg-muted">Git URL</span>
+              <input className={field} value={vals.url} onChange={(e) => change("url")(e.target.value)} />
+            </label>
+          )}
 
           <div className="grid grid-cols-2 gap-3">
             <label className="flex flex-col gap-1 text-sm">
-              <span className="text-fg-muted">Tier</span>
+              <span className="text-fg-muted">Workspace</span>
               <select
                 className={field}
-                value={tier}
-                onChange={(e) => setTier(e.target.value as Tier)}
+                value={vals.display_workspace}
+                onChange={(e) => change("display_workspace")(e.target.value)}
               >
+                {isMixed("display_workspace") && <option value="">— mixed (keep) —</option>}
+                {workspaces.map((w) => (
+                  <option key={w} value={w}>
+                    {w}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="flex flex-col gap-1 text-sm">
+              <span className="text-fg-muted">Retrieval depth</span>
+              <select
+                className={field}
+                value={vals.tier}
+                onChange={(e) => change("tier")(e.target.value)}
+              >
+                {isMixed("tier") && <option value="">— mixed (keep) —</option>}
                 {TIERS.map((t) => (
                   <option key={t.value} value={t.value}>
                     {t.label} — {t.hint}
@@ -1219,16 +1749,17 @@ function EditRepoDialog({
                 ))}
               </select>
             </label>
-            <label className="flex flex-col gap-1 text-sm">
-              <span className="text-fg-muted">Default branch</span>
-              <input
-                className={field}
-                placeholder="main"
-                value={branch}
-                onChange={(e) => setBranch(e.target.value)}
-              />
-            </label>
           </div>
+
+          <label className="flex flex-col gap-1 text-sm">
+            <span className="text-fg-muted">Default branch</span>
+            <input
+              className={field}
+              placeholder={isMixed("default_branch") ? MIXED : "main"}
+              value={vals.default_branch}
+              onChange={(e) => change("default_branch")(e.target.value)}
+            />
+          </label>
 
           <label className="flex flex-col gap-1 text-sm">
             <span className="text-fg-muted">
@@ -1237,9 +1768,9 @@ function EditRepoDialog({
             </span>
             <input
               className={field}
-              placeholder="e.g. bitbucket-access-token"
-              value={tokenKey}
-              onChange={(e) => setTokenKey(e.target.value)}
+              placeholder={isMixed("token_key") ? MIXED : "e.g. bitbucket-access-token"}
+              value={vals.token_key}
+              onChange={(e) => change("token_key")(e.target.value)}
             />
           </label>
 
@@ -1251,9 +1782,9 @@ function EditRepoDialog({
               </span>
               <input
                 className={field}
-                placeholder="auto per host"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
+                placeholder={isMixed("username") ? "Mixed — keep" : "auto per host"}
+                value={vals.username}
+                onChange={(e) => change("username")(e.target.value)}
               />
             </label>
             <label className="flex flex-col gap-1 text-sm">
@@ -1263,9 +1794,9 @@ function EditRepoDialog({
               </span>
               <input
                 className={field}
-                placeholder="you@example.com"
-                value={prUsername}
-                onChange={(e) => setPrUsername(e.target.value)}
+                placeholder={isMixed("pr_username") ? "Mixed — keep" : "you@example.com"}
+                value={vals.pr_username}
+                onChange={(e) => change("pr_username")(e.target.value)}
               />
             </label>
           </div>
@@ -1283,7 +1814,25 @@ function EditRepoDialog({
             </div>
           )}
 
-          {refused && (
+          {multi && bad.length > 0 && (
+            <div
+              role="status"
+              className="flex flex-col gap-1 rounded-md border border-border p-3 text-xs"
+            >
+              <span className="font-medium">
+                {(outcomes?.length ?? 0) - bad.length} saved · {bad.length} not saved
+              </span>
+              {bad.map((o) => (
+                <VerifyLine
+                  key={o.id}
+                  label={nameOf(o.id)}
+                  r={{ ok: false, detail: o.result?.refused ?? o.error ?? "update failed" }}
+                />
+              ))}
+            </div>
+          )}
+
+          {anyRefused && (
             <label className="flex items-start gap-2 text-xs text-fg-muted">
               <input
                 type="checkbox"
@@ -1304,16 +1853,16 @@ function EditRepoDialog({
             Cancel
           </Button>
           <Button
-            onClick={() => onSubmit({ ...changes, force })}
-            disabled={submitting || nChanges === 0}
+            onClick={() => onSubmit(items.map((it) => ({ ...it, force })))}
+            disabled={submitting || items.length === 0}
             className="gap-2"
           >
             {submitting && <Loader2 className="size-4 animate-spin" />}
-            {nChanges === 0
+            {items.length === 0
               ? "No changes"
-              : force
-                ? `Force-save ${nChanges}`
-                : `Verify & save ${nChanges}`}
+              : `${force ? "Force-save" : "Verify & save"} ${
+                  multi ? `to ${items.length} ${items.length === 1 ? "repo" : "repos"}` : nFields
+                }`}
           </Button>
         </div>
       </DialogContent>
@@ -1342,59 +1891,5 @@ function VerifyLine({
         )}
       </span>
     </div>
-  );
-}
-
-// ── Remove dialog ────────────────────────────────────────────────────
-
-function RemoveRepoDialog({
-  repo,
-  onOpenChange,
-  submitting,
-  onConfirm,
-}: {
-  repo: Repo | null;
-  onOpenChange: (o: boolean) => void;
-  submitting: boolean;
-  onConfirm: (deleteFiles: boolean) => void;
-}) {
-  const [deleteFiles, setDeleteFiles] = useState(false);
-
-  return (
-    <Dialog open={!!repo} onOpenChange={onOpenChange}>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>Remove {repo?.name}?</DialogTitle>
-          <DialogDescription>
-            Unregisters the repo and deactivates its project. Its code graph stays
-            in the knowledge base unless you also delete the files.
-          </DialogDescription>
-        </DialogHeader>
-
-        <label className="flex items-center gap-2 py-2 text-sm">
-          <input
-            type="checkbox"
-            checked={deleteFiles}
-            onChange={(e) => setDeleteFiles(e.target.checked)}
-          />
-          Also delete the cloned files from disk
-        </label>
-
-        <div className="flex justify-end gap-2">
-          <Button variant="ghost" onClick={() => onOpenChange(false)}>
-            Cancel
-          </Button>
-          <Button
-            variant="destructive"
-            onClick={() => onConfirm(deleteFiles)}
-            disabled={submitting}
-            className="gap-2"
-          >
-            {submitting && <Loader2 className="size-4 animate-spin" />}
-            Remove
-          </Button>
-        </div>
-      </DialogContent>
-    </Dialog>
   );
 }

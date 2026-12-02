@@ -69,6 +69,7 @@ const LOG_LABELS: Record<string, string> = {
   scorer_decision: "quality check scored the work",
   verdict_published: "quality check finished",
   review_complete_event: "quality check finished",
+  review_advisory: "quality check noted issues — kept as caveats, the run goes on",
   phase_blocked_by_review_cap: "quality check ran out of retries — needs your call",
   phase_blocked_review: "waiting on your decision",
   phase_decide_blocked_review: "you decided — continuing",
@@ -78,14 +79,46 @@ const LOG_LABELS: Record<string, string> = {
   node_awaiting_user: "waiting on you",
   await_user_decision: "waiting on your decision",
   await_user_decision_resolved: "you decided — continuing",
+  // O7 — a gate option moved the plan: fix rounds skipped, or the run stopped.
+  gate_effect_applied: "your choice skipped the remaining rounds",
+  task_stopped_by_owner: "you stopped the run here",
   await_user_decision_skipped: "decision skipped — continuing",
   await_user_decision_basis_moved: "what you decide about has changed — re-read it",
+  gate_subject_unbound: "the step this decision is about produced nothing to read",
+  verdict_routed_back: "okuro's test had nothing to show you — back to the agent, then test again",
+  gates_retired: "a waiting question was replaced by a newer one",
   subtask_waiting_approval: "waiting for your go-ahead",
   approval_approved: "you approved it — running",
   approval_rejected: "you rejected it",
   approval_skipped: "you skipped it — continuing",
   approval_batch: "you answered several at once",
   subtasks_blocked_upstream: "held until the step above finishes",
+
+  // S4 — not part of the review/gate cluster the guard enforces, so the
+  // fallback would have rendered "store snapshot", which is words without
+  // being an explanation: it says nothing about WHY the row is there. The
+  // point of the row is that this step is undoable, so the label says that.
+  store_snapshot: "saved a copy of the data this step can change",
+};
+
+/**
+ * Is this park / wait row waiting on the MACHINE (a durable job step runs,
+ * or waits for the GPU / quiet window) rather than on the user? The engine
+ * stamps `waiting_on` (state.waiting_on, the one classifier); rows written
+ * before it existed fall back to the job kind / park reason.
+ */
+export function waitsOnMachine(entry: LogEntry): boolean {
+  const d = entry.data ?? {};
+  if (d.waiting_on === "machine") return true;
+  if (d.waiting_on === "user") return false;
+  return d.kind === "job" || d.reason === "park:job";
+}
+
+/** Wait rows whose label changes when the machine, not the user, is waited on. */
+const MACHINE_WAIT_LABELS: Record<string, string> = {
+  awaiting_user: "okuro is working — background job",
+  engine_parked: "background job running — continues on its own",
+  awaiting_user_cleared: "job finished — continuing",
 };
 
 /**
@@ -94,6 +127,8 @@ const LOG_LABELS: Record<string, string> = {
  * verbatim: "Autopilot chose X for you" (P1.4).
  */
 function labelFor(entry: LogEntry): string {
+  const machine = MACHINE_WAIT_LABELS[entry.type];
+  if (machine && waitsOnMachine(entry)) return machine;
   if (entry.type === "autopilot_decision") {
     const chosen = entry.data.chosen_option as string | undefined;
     return chosen

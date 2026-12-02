@@ -5,7 +5,8 @@
 #   faithfulness (every statement traces to a claim) and ladder coherence (each
 #   rung a superset of the one before) and returns concrete defects. Stage 7 of
 #   the root-doc→deck pipeline. Implements the prism-critic role charter.
-# index: critique_faithfulness | critique_ladder
+# index: critique_faithfulness | critique_ladder | critique_entailment |
+#   critique_entailment_batch
 # AGENT_HEADER_END -->
 """Prism Critic / QA.
 
@@ -25,7 +26,6 @@ Mirrors the ``prism-critic`` charter (the roles table).
 from __future__ import annotations
 
 import logging
-import os
 from typing import Any, Optional
 
 logger = logging.getLogger("okuro.prism.critic")
@@ -78,18 +78,14 @@ _SCENARIO_SYSTEM = (
 
 
 def _judge(system: str, user: str, provider: Optional[str], *, thinking: int = 0) -> dict[str, Any]:
-    from okuro.bridge.invoke import invoke
+    # A verdict is a measurement: none of the owner's harness (CLAUDE.md,
+    # output style, hooks, MCP) may reach the judge. The thinking budget is a
+    # number on this call, never the process environment another thread reads.
+    from okuro.bridge.isolated import invoke_isolated
     from okuro.prism.generate import _extract_json_span, _lenient_json_loads
 
-    _prev = os.environ.get("MAX_THINKING_TOKENS")
-    os.environ["MAX_THINKING_TOKENS"] = str(thinking)
-    try:
-        res = invoke(prompt=user, system_prompt=system, provider=provider, capability="quality", timeout=240)
-    finally:
-        if _prev is None:
-            os.environ.pop("MAX_THINKING_TOKENS", None)
-        else:
-            os.environ["MAX_THINKING_TOKENS"] = _prev
+    res = invoke_isolated(user, system_prompt=system, provider=provider, capability="quality",
+                          timeout=240, thinking_tokens=thinking or None)
     if not (isinstance(res, dict) and res.get("success")):
         raise RuntimeError((res or {}).get("error") if isinstance(res, dict) else "invoke failed")
     try:
@@ -209,19 +205,43 @@ def critique_craft(
     }
 
 
-_ENTAILMENT_SYSTEM = (
+#: The entailment RULES, shared by the one-pair and the batched judge so the two
+#: can never disagree on what counts as an added fact.
+_ENTAILMENT_RULES = (
     "You are okuro·prism's CRITIC on the ADAPTATION-ENTAILMENT gate. Audience adaptation "
     "(re-wording a finished deck for a different recipient / density / jargon / language) MUST "
     "be a NON-DESTRUCTIVE overlay on an immutable truth: it may re-frame, compress, simplify, "
     "reorder, omit, or translate, but it must NOT introduce a fact, figure, number, name, date, "
     "or claim the SOURCE text does not already support, and must not STRENGTHEN a hedged claim "
-    "into a certain one. You are given SOURCE (the trusted, pre-adaptation text) and ADAPTED "
+    "into a certain one. "
+)
+
+_ENTAILMENT_SYSTEM = _ENTAILMENT_RULES + (
+    "You are given SOURCE (the trusted, pre-adaptation text) and ADAPTED "
     "(after re-tailoring, possibly in another language). Find every fact ADAPTED asserts that "
     "SOURCE does not entail. Re-wording, reordering, omission, plain-language substitution, and "
     "translation are NOT defects — only ADDED or ALTERED facts are. Output ONLY a JSON object.\n\n"
     'Return: {"verdict":"pass"|"redo","added":[{"fact":str,"why":str} ...],"note":str}. '
     'verdict is "redo" if ADAPTED asserts any fact/figure/name SOURCE does not support (or '
     "over-states its certainty); else \"pass\". Be strict on invented NUMBERS and NAMES."
+)
+
+_ENTAILMENT_BATCH_SYSTEM = _ENTAILMENT_RULES + (
+    "You are given SOURCE (the trusted text — the document's own words) and a list of "
+    "STATEMENTS, each written from SOURCE for a reader; a statement may name the SOURCE spans "
+    "it CITES. Judge EACH statement ON ITS OWN, against SOURCE only — never against another "
+    "statement, and a cited span does not limit where in SOURCE its support may be. Find every "
+    "fact a statement asserts that SOURCE does not entail. Re-wording, reordering, omission, "
+    "plain-language substitution, framing for the reader, and translation are NOT defects — only "
+    "ADDED or ALTERED facts are. Output ONLY a JSON object.\n\n"
+    'Return: {"statements":[{"id":str,"verdict":"pass"|"redo","added":[{"fact":str,"why":str,'
+    '"status":"unsupported"|"supported"} ...]} ...],"note":str} with EXACTLY one entry per '
+    'statement id you were given. verdict is "redo" if the statement asserts any fact/figure/'
+    "name SOURCE does not support (or over-states its certainty); else \"pass\". Be strict on "
+    'invented NUMBERS and NAMES. Each entry in added carries its own status: "unsupported" '
+    'for a fact SOURCE does not support; if checking a candidate shows SOURCE DOES support it '
+    '(verbatim, by plain arithmetic on its figures, or by naming the same thing), mark it '
+    '"supported" — only "unsupported" entries count against the statement.'
 )
 
 
@@ -248,6 +268,64 @@ def critique_entailment(
         "added": added,
         "note": (data.get("note") or "").strip(),
     }
+
+
+def critique_entailment_batch(
+    source_text: str,
+    statements: list[tuple[str, str, tuple[str, ...]]],
+    *,
+    provider: Optional[str] = None,
+) -> dict[str, dict[str, Any]]:
+    """The entailment judge over several statements that share ONE source —
+    same rules as ``critique_entailment``, one call instead of one per statement.
+
+    ``statements`` = ``[(id, text, cited_spans), ...]``. Returns ``{id: {passed,
+    added[], note}}``; an id the judge did not answer maps to ``{unverified:
+    True}`` — a skipped statement is never a pass. Raises when the judge call
+    itself fails, so the caller can report its statements as unverified.
+    """
+    source_text = (source_text or "").strip()
+    if not statements:
+        return {}
+    if not source_text:
+        return {sid: {"unverified": True, "note": "no source text to check against"}
+                for sid, _t, _c in statements}
+    lines: list[str] = []
+    for sid, text, cites in statements:
+        lines.append(f"[{sid}]\n{(text or '').strip()}")
+        for span in cites or ():
+            lines.append(f"  cites: \"{span.strip()}\"")
+    user = (
+        f"SOURCE (trusted ground truth):\n{source_text}\n\n"
+        f"STATEMENTS ({len(statements)}, judge each on its own):\n" + "\n\n".join(lines)
+        + "\n\nReturn ONLY the JSON object."
+    )
+    data = _judge(_ENTAILMENT_BATCH_SYSTEM, user, provider)
+    by_id: dict[str, dict[str, Any]] = {}
+    for row in data.get("statements") or []:
+        if isinstance(row, dict) and str(row.get("id") or "").strip():
+            by_id[str(row["id"]).strip().strip("[]")] = row
+    out: dict[str, dict[str, Any]] = {}
+    for sid, _t, _c in statements:
+        row = by_id.get(sid)
+        if row is None or row.get("verdict") not in ("pass", "redo"):
+            out[sid] = {"unverified": True,
+                        "note": "the judge returned no verdict for this statement"}
+            continue
+        findings = [a for a in (row.get("added") or []) if isinstance(a, dict)]
+        # A finding counts unless the judge itself marked it supported — an entry
+        # without a status is unsupported (fail closed). Measured on the rack-NAS
+        # deck: the judge listed facts it then called "entailed" in the same entry.
+        added = [a for a in findings if a.get("status") != "supported"]
+        retracted = len(findings) - len(added)
+        # "redo" with nothing named is a verdict the repair cannot act on; it
+        # only passes when every finding it did name was withdrawn.
+        passed = not added and (row.get("verdict") == "pass" or retracted > 0)
+        note = (row.get("note") or "").strip()
+        if retracted:
+            note = (note + f" ({retracted} candidate fact(s) checked and found supported)").strip()
+        out[sid] = {"passed": passed, "added": added, "note": note}
+    return out
 
 
 def sibling_sameness(

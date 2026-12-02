@@ -10,9 +10,18 @@
  * FOUR LIVE LEAVES HAD NO FIGMA HOME and the owner placed them 2026-09-14:
  * PROJECTS under WORK (projects are run work), LESSONS and CORPORA under KNOW
  * (both are knowledge), DESIGN under SYSTEM (system setup). That takes SYSTEM
- * to 8/8 — a SECOND topic at the hard ceiling alongside DELIVER. KNOW sits at
- * 7/8 and WORK at 6/8, so the whole IA now has four free slots, none of them
- * under DELIVER or SYSTEM.
+ * to 8/8 — a SECOND topic at the hard ceiling alongside DELIVER.
+ *
+ * CHAT WAS THE FIFTH, placed by the owner 2026-09-24. `/chat` shipped as a
+ * full-page route declared in `app.tsx` above the splat, with no leaf, because
+ * homing it is an IA ruling rather than a routing detail. That made it
+ * UNREACHABLE IN THE DESKTOP APP, which is a pywebview window (then
+ * WebKitGTK, Qt/Chromium since 2026-10-13) and has no address bar — an unlisted route can only be typed, and there is nowhere to
+ * type it. The owner ruled WORK and accepted the consequence: chat now renders
+ * inside the shell frame rather than full-page.
+ *
+ * KNOW sits at 7/8 and WORK now at 7/8. SYSTEM took its eighth with GPU
+ * (2026-10-03), so the whole IA has three free slots, none under SYSTEM.
  *
  * EACH WAS APPENDED, NOT INSERTED. Order is the direction law and `pathFor`
  * addresses a leaf by INDEX, so inserting would silently repoint every
@@ -21,6 +30,8 @@
  * not ruled on; a different left-to-right order is a deliberate edit here plus
  * a redirect for anything that moved.
  */
+
+import { PREVIEW, SURFACE_MATURITY, surfaceVisible, type Maturity } from "./views/sections";
 
 export type TopicId = "start" | "know" | "work" | "deliver" | "system";
 
@@ -77,7 +88,7 @@ export interface Topic {
   readonly titles: readonly string[];
 }
 
-export const IA: readonly Topic[] = [
+export const FULL_IA: readonly Topic[] = [
   {
     id: "start",
     label: "START",
@@ -89,31 +100,119 @@ export const IA: readonly Topic[] = [
     id: "know",
     label: "KNOW",
     title: "Everything you and your agents know inside okuro",
-    kids: ["REPOS", "CORTEX", "NOTES", "KNOWLEDGE", "BRAIN", "LESSONS", "CORPORA"],
-    titles: ["Repos", "Cortex", "Notes", "Knowledge", "Brain", "Lessons", "Corpora"],
+    // SOURCES APPENDED 2026-10-04 (feat/sources): follow creators / links /
+    // collections. Appended, not inserted, so no existing index moves. KNOW is
+    // now 8/8, the nav-child ceiling.
+    kids: ["REPOS", "CORTEX", "NOTES", "KNOWLEDGE", "BRAIN", "LESSONS", "CORPORA", "SOURCES"],
+    titles: ["Repos", "Cortex", "Notes", "Knowledge", "Brain", "Lessons", "Corpora", "Sources"],
   },
   {
     id: "work",
     label: "WORK",
     title: "Run the work",
-    kids: ["BRIDGE", "WORKFLOWS", "FLOW", "AGENTS", "TASKS", "PROJECTS"],
-    titles: ["Bridge", "Workflows", "Flow", "Agents", "Tasks", "Projects"],
+    kids: ["BRIDGE", "WORKFLOWS", "FLOW", "AGENTS", "TASKS", "PROJECTS", "CHAT"],
+    titles: ["Bridge", "Workflows", "Flow", "Agents", "Tasks", "Projects", "Chat"],
   },
   {
     id: "deliver",
     label: "DELIVER",
     title: "Ship it to the right shape",
-    kids: ["RESONANCE", "ASSETS", "MEDIA", "PODCAST", "STUDIO", "SLIDES", "PEOPLE", "PRISM"],
-    titles: ["Resonance", "Assets", "Media", "Podcast", "Studio", "Slides", "People", "Prism"],
+    // PRODUCE REPLACES STUDIO IN ITS SLOT, AND MEDIA FOLDS INTO PRODUCE'S MADE
+    // (okuro-ai-abilities D4, ruled 2026-09-25): one place for all local AI —
+    // Make · Made · Abilities. DELIVER drops to 7/8, freeing a slot. The
+    // removal shifts the leaves right of MEDIA by one INDEX; their SLUGS (the
+    // addresses people bookmark) do not move, and the old `/deliver/studio` and
+    // `/deliver/media` addresses redirect (`routes.ts` LEGACY).
+    // PEOPLE-NG APPENDED 2026-10-29 (okuro-people-ng PLAN v2 §5): owner hats,
+    // relations and channels beside the old PEOPLE leaf.
+    // PEOPLE RETIRED 2026-11-04 (owner decision N7, contract r2): its reads
+    // went to the agent level with G1, so it could only show blanks. Removing
+    // it shifts PRISM and PEOPLE-NG one INDEX left; their SLUGS do not move,
+    // and `/deliver/people` + `/people` redirect to PEOPLE-NG (`routes.ts`
+    // LEGACY). DELIVER is 7/8.
+    // PEOPLE-NG RENAMED PEOPLE 2026-11-19 (owner, PEOPLE-PORT W5): the old
+    // PEOPLE is fully ported, so the leaf takes its name back. Same INDEX, new
+    // SLUG (`people-ng` -> `people`): `/deliver/people-ng`, `/people-ng` and
+    // `/people` redirect with their tail and whole query (`routes.ts`
+    // LEAF_RENAMES). The leaf's own address lives once, in
+    // `components/people-ng/person/model.ts::PEOPLE_LEAF`.
+    kids: ["RESONANCE", "ASSETS", "PODCAST", "PRODUCE", "SLIDES", "PRISM", "PEOPLE"],
+    titles: ["Resonance", "Assets", "Podcast", "Produce", "Slides", "Prism", "People"],
   },
   {
     id: "system",
     label: "SYSTEM",
     title: "Setup your personal okuro",
-    kids: ["ABOUT", "SETTINGS", "STACKS", "MODELS", "SCHEDULED", "HEALTH", "SERVICES", "DESIGN"],
-    titles: ["About", "Settings", "Stacks", "Models", "Scheduled", "Health", "Services", "Design"],
+    // MODELS RETIRED (okuro-ai-abilities B12, p4): one place for all local AI is
+    // PRODUCE · Abilities; `/system/models` and `/models` redirect there
+    // (`routes.ts` LEGACY_VIEWS). SYSTEM drops to 7/8. Experts keep the CLI
+    // (`okuro models …`) and each ability's folded Details.
+    // GPU APPENDED 2026-10-03 (P6, owner ruling 418c2287): live usage, who
+    // holds each GPU and what allowed it, and the history. SYSTEM is now 8/8,
+    // the nav-child ceiling. It is EDITION-GATED — see `GATED_LEAVES` below —
+    // and it is the LAST leaf on purpose: dropping it on air moves no index.
+    kids: ["ABOUT", "SETTINGS", "STACKS", "SCHEDULED", "HEALTH", "SERVICES", "DESIGN", "GPU"],
+    titles: ["About", "Settings", "Stacks", "Scheduled", "Health", "Services", "Design", "GPU"],
   },
 ] as const;
+
+/**
+ * LEAVES THAT EXIST ONLY ON SOME EDITIONS — `"<topic>/<KID>"` -> the editions
+ * that do NOT have them.
+ *
+ * GPU management is advanced and pro only; an `air` install has no GPU, and the
+ * owner ruled it gets none of it — not shown, not run (418c2287). The server is
+ * the one gate (`ai_models.edition`); it writes the answer into index.html as
+ * `<meta name="okuro-edition">`, read here SYNCHRONOUSLY at module load, so the
+ * leaf is absent from the first frame on and every consumer of `IA` — the rail,
+ * the phone shell, the router, pins — agrees without a check of its own. An
+ * address to a dropped leaf then resolves like any unknown leaf.
+ *
+ * A GATED LEAF MUST BE ITS TOPIC'S LAST: `pathFor` addresses by index and the
+ * glyph table (`icons.tsx`) is parallel to the FULL list, so removing the tail
+ * shifts nothing. `routes.test.ts` holds that.
+ */
+export const GATED_LEAVES: Readonly<Record<string, readonly string[]>> = {
+  "system/GPU": ["air"],
+};
+
+/** The edition the server stamped into index.html; "" outside it (dev, tests). */
+export function pageEdition(): string {
+  if (typeof document === "undefined") return "";
+  return (
+    document.querySelector<HTMLMetaElement>('meta[name="okuro-edition"]')?.content ?? ""
+  ).toLowerCase();
+}
+
+/**
+ * `ia` without the leaves `edition` does not have, and — unless `preview` —
+ * without the leaves `views/sections.ts::SURFACE_MATURITY` marks `dev`. One
+ * filter for both gates, so every consumer of `IA` agrees on both. Pure, for
+ * the tests; `preview` defaults to true so an edition-only call drops nothing
+ * else.
+ */
+export function iaFor(
+  ia: readonly Topic[],
+  edition: string,
+  preview = true,
+  maturity: Readonly<Record<string, Maturity>> = SURFACE_MATURITY,
+): readonly Topic[] {
+  return ia.map((t) => {
+    const drop = t.kids.map(
+      (k) =>
+        (GATED_LEAVES[`${t.id}/${k}`] ?? []).includes(edition) ||
+        !surfaceVisible(`${t.id}/${k.toLowerCase()}`, preview, maturity),
+    );
+    if (!drop.some(Boolean)) return t;
+    return {
+      ...t,
+      kids: t.kids.filter((_, i) => !drop[i]),
+      titles: t.titles.filter((_, i) => !drop[i]),
+    };
+  });
+}
+
+export const IA: readonly Topic[] = iaFor(FULL_IA, pageEdition(), PREVIEW);
 
 /** The `--sh-topics` token must agree with the IA or the content formula is wrong. */
 export const TOPIC_COUNT = IA.length;

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { TONE_DOT, asColorClass } from "@/lib/color-class";
 import { ChevronDown, ChevronRight, ArrowLeft } from "lucide-react";
 import type {
   TaskSnapshot,
@@ -14,6 +15,9 @@ import { ActivityFeed } from "./activity-feed";
 import { ArtifactsViewer } from "./artifacts-viewer";
 import { useTaskReview } from "@/hooks/use-review";
 import { cn } from "@/lib/utils";
+import { hiddenSteps, indexProjection, partNamesOf, toneRole } from "@/lib/projection";
+import { PipelineStatusLine } from "./pipeline-status-line";
+import { PartProgress } from "./part-progress";
 
 /**
  * MobileProcessView — phone information architecture for the task pipeline.
@@ -27,18 +31,8 @@ import { cn } from "@/lib/utils";
  * Desktop never mounts this; it stays behind the task-detail mobile branch.
  */
 
-// color_class tone → dot background. Tokens already exist in the build.
-const DOT: Record<string, string> = {
-  success: "bg-success",
-  warning: "bg-warning",
-  error: "bg-error",
-  danger: "bg-error",
-  accent: "bg-accent",
-  info: "bg-info",
-  tertiary: "bg-tertiary",
-  disabled: "bg-disabled",
-};
-const dot = (cc?: string) => DOT[cc ?? ""] ?? "bg-tertiary";
+// color_class role → dot fill, via the one renderer.
+const dot = (cc?: string) => TONE_DOT[asColorClass(cc)];
 
 // Phases that should start expanded — the ones that need attention now.
 const OPEN_BY_DEFAULT = new Set(["running", "executing", "blocked_review"]);
@@ -59,10 +53,24 @@ export function MobileProcessView({
   artifacts,
 }: MobileProcessViewProps) {
   const phases: PhaseSummary[] = (snapshot?.phases as PhaseSummary[] | undefined) ?? [];
+  // B6 feed — the phone Pipeline speaks the same words as the desktop one
+  // (MR10 / V08); without it, the old labels below stay as they were.
+  const feed = indexProjection(snapshot?.projection);
+  // The plan as it stands, as on the desktop flow (owner 2026-10-12,
+  // fb55aa4a): no plan-change node, replaced steps gone.
+  const hidden = hiddenSteps(feed);
   const { data: reviewData } = useTaskReview(taskId);
 
   const [open, setOpen] = useState<Set<number>>(
-    () => new Set(phases.filter((p) => OPEN_BY_DEFAULT.has(p.state ?? "")).map((p) => p.id)),
+    () =>
+      new Set(
+        phases
+          .filter((p) => {
+            const k = feed.steps.get(p.id)?.state.key;
+            return k ? ["working", "machine", "machine_queued", "needs_you", "failed"].includes(k) : OPEN_BY_DEFAULT.has(p.state ?? "");
+          })
+          .map((p) => p.id),
+      ),
   );
   const [detail, setDetail] = useState<SubtaskSummary | null>(null);
   const [tab, setTab] = useState<DetailTab>("transcript");
@@ -91,63 +99,108 @@ export function MobileProcessView({
 
   return (
     <div className="space-y-2 p-3">
-      {phases.map((phase) => {
+      <PipelineStatusLine projection={snapshot?.projection} compact />
+      {phases.filter((p) => !hidden.has(p.id)).map((phase) => {
         const isOpen = open.has(phase.id);
         const subs = phase.subtasks ?? [];
         const done = subs.filter((s) => s.status === "done").length;
+        const fstep = feed.steps.get(phase.id);
+        const stepTitle = fstep ? `${fstep.label}: ${fstep.name}` : phase.name;
         return (
-          <section
-            key={phase.id}
-            className="overflow-hidden rounded-lg border border-border bg-surface"
-          >
-            <button
-              type="button"
-              onClick={() => togglePhase(phase.id)}
-              aria-expanded={isOpen}
-              className="flex w-full items-center gap-3 px-3 py-3 text-left transition-colors hover:bg-surface-elevated"
+          <div key={phase.id} className="space-y-2">
+            <section
+              className="overflow-hidden rounded-lg border border-border bg-surface"
             >
-              <span className={cn("h-2.5 w-2.5 shrink-0 rounded-full", dot(phase.color_class))} />
-              <div className="min-w-0 flex-1">
-                <div className="truncate text-sm font-medium text-fg">{phase.name}</div>
-                <div className="text-2xs case-label tracking-wider text-tertiary">
-                  {phase.label ?? phase.status} · {done}/{subs.length}
+              <button
+                type="button"
+                onClick={() => togglePhase(phase.id)}
+                aria-expanded={isOpen}
+                // A closed step is named by its parts' ids (pipeline-view.tsx).
+                data-okuro-ids={!isOpen ? subs.map((s) => s.id).join(" ") || undefined : undefined}
+                // Named like the desktop step divider (pipeline-view.tsx): what
+                // the button does and which step — a screen reader hears it,
+                // and okuro reads the steps by it (shell/chat/parts.ts).
+                aria-label={`${isOpen ? "Collapse" : "Expand"} ${stepTitle}`}
+                aria-describedby={`phone-step-state-${phase.id}`}
+                className="flex w-full items-center gap-3 px-3 py-3 text-left transition-colors hover:bg-surface-elevated"
+              >
+                <span className={cn("h-2.5 w-2.5 shrink-0 rounded-full", fstep ? TONE_DOT[toneRole(fstep.state.tone)] : dot(phase.color_class))} />
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-sm font-medium text-fg">
+                    {stepTitle}
+                  </div>
+                  <div id={`phone-step-state-${phase.id}`} className="truncate text-2xs case-label tracking-wider text-tertiary" data-testid={`phone-step-${phase.id}`}>
+                    {fstep
+                      ? `${fstep.state.word}${subs.length > 1 ? ` · ${fstep.parts.filter((pt) => pt.state.key === "done").length} of ${subs.length} done` : ""}`
+                      : `${phase.label ?? phase.status} · ${done}/${subs.length}`}
+                  </div>
                 </div>
-              </div>
-              {isOpen ? (
-                <ChevronDown className="h-4 w-4 shrink-0 text-tertiary" />
-              ) : (
-                <ChevronRight className="h-4 w-4 shrink-0 text-tertiary" />
-              )}
-            </button>
-
-            {isOpen && (
-              <ul className="border-t border-border">
-                {subs.length === 0 ? (
-                  <li className="px-3 py-3 text-2xs text-tertiary">No parts.</li>
+                {isOpen ? (
+                  <ChevronDown className="h-4 w-4 shrink-0 text-tertiary" />
                 ) : (
-                  subs.map((s) => (
-                    <li key={s.id} className="border-b border-border last:border-b-0">
-                      <button
-                        type="button"
-                        onClick={() => openDetail(s)}
-                        className="flex w-full items-center gap-3 px-3 py-2.5 text-left transition-colors hover:bg-surface-elevated"
-                      >
-                        <span className={cn("h-2 w-2 shrink-0 rounded-full", dot(s.color_class))} />
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-baseline gap-2">
-                            <span className="text-2xs font-mono text-tertiary">{s.id}</span>
-                            <span className="truncate text-xs font-medium text-fg">{s.role}</span>
-                          </div>
-                          <div className="truncate text-2xs text-tertiary">{s.label}</div>
-                        </div>
-                        <ChevronRight className="h-4 w-4 shrink-0 text-tertiary" />
-                      </button>
-                    </li>
-                  ))
+                  <ChevronRight className="h-4 w-4 shrink-0 text-tertiary" />
                 )}
-              </ul>
-            )}
-          </section>
+              </button>
+
+              {isOpen && (
+                <ul className="border-t border-border">
+                  {subs.length === 0 ? (
+                    <li className="px-3 py-3 text-2xs text-tertiary">No parts.</li>
+                  ) : (
+                    subs.map((s) => {
+                      const v = feed.parts.get(s.id);
+                      const asked = feed.openByPart.get(s.id);
+                      return (
+                      <li key={s.id} className="border-b border-border last:border-b-0" data-okuro-ids={s.id}>
+                        <button
+                          type="button"
+                          onClick={() => openDetail(s)}
+                          data-part-state={v?.state.key}
+                          data-testid={`phone-part-${s.id}`}
+                          className="flex w-full items-center gap-3 px-3 py-2.5 text-left transition-colors hover:bg-surface-elevated"
+                        >
+                          <span className={cn("h-2 w-2 shrink-0 rounded-full", v ? TONE_DOT[toneRole(v.state.tone)] : dot(s.color_class))} />
+                          <div className="min-w-0 flex-1">
+                            {v ? (
+                              <>
+                                <div className="flex min-w-0 items-baseline gap-2">
+                                  <span className="max-w-[65%] shrink-0 truncate text-xs font-medium text-fg">{v.worker.role.name}</span>
+                                  <span className="min-w-0 truncate text-2xs text-tertiary">
+                                    {v.worker.kind === "ai" ? v.worker.model.display : v.worker.text}
+                                  </span>
+                                </div>
+                                <div className="truncate text-2xs text-tertiary">
+                                  {v.state.word}
+                                  {v.review ? ` · ${v.review.text}` : ""}
+                                  {v.why ? ` · ${v.why}` : ""}
+                                </div>
+                                {v.progress && (
+                                  <PartProgress progress={v.progress} testId="part-progress" className="mt-1" />
+                                )}
+                                {asked && (
+                                  <div className="mt-0.5 text-2xs font-bold text-warning">Question for you</div>
+                                )}
+                              </>
+                            ) : (
+                              <>
+                                <div className="flex items-baseline gap-2">
+                                  <span className="text-2xs font-mono text-tertiary">{s.id}</span>
+                                  <span className="truncate text-xs font-medium text-fg">{s.role}</span>
+                                </div>
+                                <div className="truncate text-2xs text-tertiary">{s.label}</div>
+                              </>
+                            )}
+                          </div>
+                          <ChevronRight className="h-4 w-4 shrink-0 text-tertiary" />
+                        </button>
+                      </li>
+                      );
+                    })
+                  )}
+                </ul>
+              )}
+            </section>
+          </div>
         );
       })}
 
@@ -155,7 +208,7 @@ export function MobileProcessView({
       <Sheet open={!!detail} onOpenChange={(o) => !o && setDetail(null)}>
         <SheetContent side="right" className="w-full max-w-full p-0" showCloseButton={false}>
           <SheetTitle className="sr-only">
-            {detail ? `${detail.id} ${detail.role}` : "Part detail"}
+            {detail ? (feed.parts.get(detail.id)?.worker.role.name ?? `${detail.id} ${detail.role}`) : "Part detail"}
           </SheetTitle>
           <div className="flex items-center gap-2 border-b border-border px-3 py-2.5">
             <button
@@ -167,10 +220,19 @@ export function MobileProcessView({
               <ArrowLeft className="h-4 w-4" />
             </button>
             <div className="min-w-0 flex-1">
-              <div className="flex items-baseline gap-2">
-                <span className="text-2xs font-mono text-tertiary">{detail?.id}</span>
-                <span className="truncate text-sm font-medium text-fg">{detail?.role}</span>
-              </div>
+              {detail && feed.parts.get(detail.id) ? (
+                <div className="flex items-baseline gap-2">
+                  <span className="truncate text-sm font-medium text-fg">
+                    {feed.parts.get(detail.id)!.worker.role.name}
+                  </span>
+                  <span className="shrink-0 text-2xs text-tertiary">{feed.parts.get(detail.id)!.state.word}</span>
+                </div>
+              ) : (
+                <div className="flex items-baseline gap-2">
+                  <span className="text-2xs font-mono text-tertiary">{detail?.id}</span>
+                  <span className="truncate text-sm font-medium text-fg">{detail?.role}</span>
+                </div>
+              )}
             </div>
           </div>
           <div className="px-3 py-2">
@@ -192,6 +254,7 @@ export function MobileProcessView({
                 events={activity}
                 selectedSubtaskId={detail.id}
                 reviewVerdicts={reviewData?.verdicts}
+                partNames={partNamesOf(snapshot?.projection)}
               />
             )}
             {detail && tab === "files" && (

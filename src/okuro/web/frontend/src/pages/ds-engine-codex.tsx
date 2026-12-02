@@ -1,19 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowDown, Check, CircleAlert, Copy, SlidersHorizontal, X } from "lucide-react";
+import { ArrowDown, CircleAlert, Copy, X } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Segmented } from "@/components/ui/segmented";
 import { toast } from "@/components/ui/toast";
 import { engineApi, engineError } from "@/components/design-engine/engine-api";
 import { createKit, deleteKit, saveKit, setActiveKit } from "@/lib/kit-writes";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
+import { downloadKit, kitFileName, parseKitFile } from "@/lib/kit-file";
 import { setViewportRung } from "@/lib/active-kit";
 import { onboardingApi } from "@/lib/api";
 import { useLeaveGuard } from "@/lib/leave-guard";
-import { useSectionTitle } from "@/shell/components/PageTitle";
+import { CONFIG_FAB_MOUNT, useConfigOpener, useFrameOverlayMount, useSectionTitle } from "@/shell/components/PageTitle";
+import { SectionSwitch } from "@/shell/components/SectionSwitch";
+import { Dialog as DialogPrimitive } from "radix-ui";
+import { Sheet, SheetPortal } from "@/components/ui/sheet";
+import { useFrameStamp } from "@/lib/ground-portal";
 import type { BrandJson, ResolvedModel } from "@/components/design-engine/types";
 import { COMPONENT_DOCS, COMPONENT_GROUPS } from "@/components/ds-engine-codex/catalog";
 import { ConfigurationPanel } from "@/components/ds-engine-codex/configuration-panel";
+import { SystemManager } from "@/components/ds-engine-codex/system-manager";
 import { LiveDemo } from "@/components/ds-engine-codex/native-specimens";
 import { ComponentShowcase } from "@/components/design-authoring/component-showcase";
 import { RootPlacementChips, useGuestBrands } from "@/components/design-authoring/grounds";
@@ -38,8 +45,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { LogicAtlas } from "@/components/ds-engine-codex/logic-atlas";
-import { useChrome } from "@/lib/chrome-context";
-import { liveAppearance } from "@/lib/theme";
+import { SHEET_CHANGED_EVENT, liveAppearance } from "@/lib/theme";
 import { CODEX_VOCABULARY } from "@/components/ds-engine-codex/vocabulary";
 import {
   useAcknowledged,
@@ -57,6 +63,7 @@ import { derivationBySlot } from "@/lib/derivations";
    The shared component takes class names from its HOST now — ours are in
    `components/ds-engine-codex/vocabulary.ts`, painted by the file below. */
 import "@/components/ds-engine-codex/ds-engine-codex.css";
+import { LEAF_SCOPES, usePublishViewContext } from "@/shell/chat/view-context";
 
 const SECTION_LINKS = [
   ["systems", "Systems"],
@@ -119,8 +126,15 @@ interface CanvasSelection {
   flag?: string;
 }
 
-export function DsEngineCodexPage() {
-  const { hide, show } = useChrome();
+export function DsEngineCodexPage({
+  view = 0,
+  onSelectView,
+}: { view?: number; onSelectView?: (i: number) => void } = {}) {
+  // CO-PRESENCE: the light / dark switch and the components are steps of okuro's guide.
+  const { ref: coAppearanceRef } = useCopresenceTarget("ui:design.appearance", "Preview appearance");
+  const { ref: coComponentsRef } = useCopresenceTarget("ui:design.components", "The components");
+  // …and the button that opens the configuration (the systems and Save & use live in it) when it is a drawer.
+  const { ref: coConfigRef } = useCopresenceTarget("ui:design.config", "Design system configuration");
   const boot = useQuery({
     queryKey: ["ds-engine-codex", "boot"],
     queryFn: () => engineApi.boot(),
@@ -148,6 +162,10 @@ export function DsEngineCodexPage() {
      answer for its badge, so the refetch is handed in rather than duplicated. */
   const listKits = useCallback(async () => (await kitsQuery.refetch()).data ?? null, [kitsQuery]);
   const [brand, setBrand] = useState<BrandJson | null>(null);
+  // THE CHAT'S VIEW (packet v2): the kit open in the editor.
+  usePublishViewContext(LEAF_SCOPES.design, {
+    design: { section: "kits", ...(brand ? { component: { id: brand.id } } : {}) },
+  });
   const [savedBrand, setSavedBrand] = useState<BrandJson | null>(null);
   const [model, setModel] = useState<ResolvedModel | null>(null);
   const [sheet, setSheet] = useState("");
@@ -214,11 +232,10 @@ export function DsEngineCodexPage() {
   const [creating, setCreating] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [forking, setForking] = useState(false);
-  /* THE SOURCE IS THE KIT AS SAVED, never the draft on screen — the whole point
-     of row 3 is duplicating a system you are only LOOKING at, which must not
-     first replace what you have open. The rail's own `data-duplicate-flow`
-     still copies the draft; that is the other question and it keeps its
-     answer. */
+  /* The id prompt serves two flows: a duplicate, and an import whose id is
+     already taken here. Same dialog, same write; only the wording differs. */
+  const [forkMode, setForkMode] = useState<"fork" | "import">("fork");
+  /* THE SOURCE IS THE DRAFT ON SCREEN — see `duplicateOpened`. */
   const [forkSource, setForkSource] = useState<BrandJson | null>(null);
   const [lifecyclePending, setLifecyclePending] = useState(false);
   /* The id awaiting a SECOND press. One at a time: arming another row disarms
@@ -230,11 +247,6 @@ export function DsEngineCodexPage() {
   const [showStage, setShowStage] = useState<string | null>(null);
   const [settingActive, setSettingActive] = useState(false);
   const pending = useRef<number | null>(null);
-
-  useEffect(() => {
-    hide();
-    return show;
-  }, [hide, show]);
 
   /* THE APP-LEVEL APPEARANCE WRITE IS GONE — Q-L5. It read
      `useEffect(() => applyAppearance(appearance), [appearance])`, which is the
@@ -249,31 +261,49 @@ export function DsEngineCodexPage() {
      therefore follows the app, which is the correct answer now that the preview
      no longer pretends to be the app. */
 
-  /* THE DRAFT SHEET LIVES IN THE PREVIEW DOCUMENT, AND THIS PAGE ANNOUNCES
-     NOTHING.
+  /* SELECTING A SYSTEM PAINTS THE WHOLE UI — the owner, 2026-09-25, replacing
+     ruling D-C for this page: "it should change on select … I could also live,
+     if we switch the full ui on select."
 
-     It used to render `<style data-selected-engine-sheet>{sheet}</style>` inside
-     `<main>` — in the APP document, later in the cascade than the `/engine.css`
-     link at the same `:root` specificity — so merely OPENING a kit re-themed the
-     whole application with a system the reader was only previewing. That is the
-     exact opposite of ruling D-C, where a row previews and only "Set as active"
-     changes what paints okuro. Measured in wave 1 (memory b40a818e): on load the
-     computed `--color-accent` was the draft's `#649d8d` while the served sheet
-     said `#7711cc`.
+     WHY IT HAD STOPPED. W4a (2026-09-13) moved the draft sheet out of the app
+     document and into the preview frames only, so a selection re-themed three
+     iframes — the first of them 1724px down, below the fold — while everything
+     the reader could see stayed on the ACTIVE kit until Save & use. Measured:
+     selecting another kit moved the frame accent and left the page's
+     at #ededed.
 
-     The sheet is now handed to `PreviewFrame`, which writes it into ITS OWN
-     document's `#engine` node. The frame is a real document root, so the sheet
-     gets the `html { font-size: 50% }` it is written against and every rem in
-     the preview is the number the engine meant. The page's own chrome keeps
-     reading `/engine.css`, which is the active kit — D-C made visible rather
-     than asserted.
+     THE MECHANISM IS THE ORIGINAL ONE, placed deliberately this time: one style
+     node directly AFTER the `/engine.css` link, so at equal `:root` specificity
+     the draft wins every token and the shell, rail and page all wear it. The
+     frames still carry their own copy — they are documents of their own.
 
-     AND THERE IS NOTHING LEFT TO ANNOUNCE. `okuro:engine-sheet-changed` exists
-     for readers outside the cascade — the pulse canvas caches `--color-accent`
-     off `:root`. This page no longer moves `:root`, so dispatching would wake
-     those readers for a repaint that did not happen. The one write that DOES
-     move the app's sheet is "Set as active", and `lib/kit-writes.ts` fires the
-     event there, on the link's LOAD. */
+     LEAVING THE PAGE HANDS THE APP BACK to the active kit: the node is removed
+     on unmount, which is also why the leave prompt asks whether to make the
+     system you worked on the live one.
+
+     `okuro:engine-sheet-changed` IS ANNOUNCED on every swap, because readers
+     outside the cascade (the pulse canvas, the shell's measured dividers) cache
+     values off `:root` and this page now really moves it. */
+  useEffect(() => {
+    if (!sheet) return;
+    let node = document.querySelector<HTMLStyleElement>("style[data-selected-engine-sheet]");
+    if (!node) {
+      node = document.createElement("style");
+      node.setAttribute("data-selected-engine-sheet", "");
+      const link = document.querySelector('link[href="/engine.css"], link[href^="/engine.css?"]');
+      if (link) link.after(node);
+      else document.head.appendChild(node);
+    }
+    node.textContent = sheet;
+    window.dispatchEvent(new CustomEvent(SHEET_CHANGED_EVENT));
+  }, [sheet]);
+  useEffect(
+    () => () => {
+      document.querySelector("style[data-selected-engine-sheet]")?.remove();
+      window.dispatchEvent(new CustomEvent(SHEET_CHANGED_EVENT));
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!boot.data) return;
@@ -541,19 +571,43 @@ export function DsEngineCodexPage() {
   /* WHO MAY BE A GUEST on the host ground — the shared query, the same one
      `/design-engine` uses, including the contrasting demo brand a machine
      with one kit falls back to. */
+  /* THE NESTING PROOF ASKS THE SERVER ONLY WHILE IT IS ON SCREEN. Each host
+     edit costs it a ~700 KB emit, and the engine serves one call at a time, so
+     a proof nobody was looking at queued ahead of the canvas that was being
+     edited. Off screen it holds its last scene; scrolled back, it catches up. */
+  const [nestingNode, setNestingNode] = useState<HTMLDivElement | null>(null);
+  const [nestingVisible, setNestingVisible] = useState(false);
+  useEffect(() => {
+    const node = nestingNode;
+    if (!node) return;
+    const observer = new IntersectionObserver(
+      ([entry]) => setNestingVisible(Boolean(entry?.isIntersecting)),
+      { rootMargin: "200px 0px" },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [nestingNode]);
+
   const { guestsOnOffer, guestsAreDemo } = useGuestBrands(
     (kitsQuery.data?.kits ?? boot.data?.kits ?? []).map((kit) => kit.id),
     brand,
   );
 
+  /* ONLY THE LATEST OPEN MAY LAND. Three awaits deep, an earlier row's answer
+     can arrive after a later one's and paint the kit the reader already left —
+     the same stale-answer class `changeBrand` guards against. */
+  const openSeq = useRef(0);
   const openKit = async (id: string) => {
     setError(null);
+    cancelResolve();
+    const seq = ++openSeq.current;
     try {
       const kit = await engineApi.kit(id);
       const [resolved, css] = await Promise.all([
         engineApi.resolve(kit.brand),
         engineApi.sheet(kit.brand),
       ]);
+      if (seq !== openSeq.current) return;
       setBrand(kit.brand);
       setSavedBrand(kit.brand);
       setModel(resolved);
@@ -567,25 +621,44 @@ export function DsEngineCodexPage() {
          had saved an earlier one. */
       setSavedThisSession(false);
     } catch (reason) {
+      if (seq !== openSeq.current) return;
       setError(engineError(reason).message);
     }
+  };
+
+  /* ONE RESOLVE IN FLIGHT, AND ONLY THE LATEST MAY LAND. The debounce alone let
+     a slow answer for an OLDER value arrive after a newer one and paint it, and
+     every superseded request still ran its full emit on a server that serves
+     engine calls one at a time. Aborting it frees the queue for the value the
+     reader is actually holding. */
+  const inflight = useRef<AbortController | null>(null);
+  const cancelResolve = () => {
+    if (pending.current) window.clearTimeout(pending.current);
+    inflight.current?.abort();
+    inflight.current = null;
   };
 
   const changeBrand = (next: BrandJson) => {
     setBrand(next);
     setDirty(true);
     setError(null);
-    if (pending.current) window.clearTimeout(pending.current);
+    cancelResolve();
     pending.current = window.setTimeout(async () => {
+      const controller = new AbortController();
+      inflight.current = controller;
       try {
         const [resolved, css] = await Promise.all([
-          engineApi.resolve(next),
-          engineApi.sheet(next),
+          engineApi.resolve(next, controller.signal),
+          engineApi.sheet(next, controller.signal),
         ]);
+        if (controller.signal.aborted) return;
         setModel(resolved);
         setSheet(css);
       } catch (reason) {
+        if (controller.signal.aborted) return;
         setError(engineError(reason).message);
+      } finally {
+        if (inflight.current === controller) inflight.current = null;
       }
     }, 140);
   };
@@ -596,8 +669,8 @@ export function DsEngineCodexPage() {
      page had been fixed for the same defect on 2026-09-06 and the rule never
      travelled. `lib/kit-writes.ts` performs the write, asks the server who is
      active and reloads the link, so neither page can forget it again. */
-  const saveBrand = async () => {
-    if (!brand) return;
+  const saveBrand = async (): Promise<boolean> => {
+    if (!brand) return false;
     setSaving(true);
     setError(null);
     try {
@@ -608,7 +681,11 @@ export function DsEngineCodexPage() {
          one page over. `repainted` is the SERVER's answer to "did this change
          what /engine.css serves", never a guess made here. */
       const written = await saveKit(brand, { listKits });
-      setSavedBrand(brand);
+      /* THE STORED BRAND, NOT THE SENT ONE: the server shades any pole a
+         canonical edit left unauthored, and the rail must show that shade
+         rather than the 0 % it sent. */
+      setBrand(written.brand);
+      setSavedBrand(written.brand);
       setDirty(false);
       setSavedThisSession(true);
       if (written.repainted) {
@@ -618,26 +695,10 @@ export function DsEngineCodexPage() {
       } else {
         toast.success(`${brand.id} saved`);
       }
+      return true;
     } catch (reason) {
       setError(engineError(reason).message);
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const duplicateBrand = async (id: string) => {
-    if (!brand) return;
-    const next = { ...brand, id: id.trim() };
-    setSaving(true);
-    setError(null);
-    try {
-      await createKit(next, { listKits });
-      setBrand(next);
-      setSavedBrand(next);
-      setDirty(false);
-      setSavedThisSession(true);
-    } catch (reason) {
-      setError(engineError(reason).message);
+      return false;
     } finally {
       setSaving(false);
     }
@@ -679,22 +740,63 @@ export function DsEngineCodexPage() {
     }
   };
 
-  /* DUPLICATE A KIT YOU CAN SEE — row 3, and the PARTIAL this closes. The rail
-     could only copy the OPEN draft, and only when that draft could not be
-     saved. Fetching the kit as saved is what makes "duplicate the row I am
-     looking at" mean what it says. */
-  const forkFromRow = async (id: string) => {
+  /* DUPLICATE — ONE PATH, AND IT COPIES WHAT IS ON SCREEN. Rows no longer
+     carry actions (the system manager acts on the OPENED kit only), so there
+     is no "kit as saved, from a row I have not opened" case left; and the
+     draft, unsaved edits included, is exactly what a protected kit's edits
+     need to survive in. Two duplicate controls with two meanings are gone. */
+  const duplicateOpened = () => {
+    if (!brand) return;
     setError(null);
-    try {
-      const kit = await engineApi.kit(id);
-      setForkSource(kit.brand);
-      setForking(true);
-    } catch (reason) {
-      setError(engineError(reason).message);
-    }
+    setForkMode("fork");
+    setForkSource(brand);
+    setForking(true);
   };
 
-  const createFork = async (next: BrandJson) => {
+  /* ── EXPORT AND IMPORT — the owner, 2026-09-26 ─────────────────────────
+     Export writes the opened system AS ON SCREEN (the source Duplicate uses)
+     as a complete brand — see `lib/kit-file.ts` for why never the store's
+     diff. Import finds the brand in the file and hands it to the same
+     `createKit` every other birth goes through, so the engine's schema is the
+     only validator; an id already here routes to the id prompt instead. */
+  const exportOpened = () => {
+    if (!brand) return;
+    downloadKit(brand);
+    toast.success(`${brand.id} exported`, {
+      description: dirty ? `${kitFileName(brand.id)} — includes your unsaved changes.` : kitFileName(brand.id),
+    });
+  };
+
+  const importKit = async (file: File) => {
+    setError(null);
+    let imported: BrandJson;
+    try {
+      imported = parseKitFile(await file.text());
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+      return;
+    }
+    /* A FONT THIS MACHINE DOES NOT HAVE is not an error — the system still
+       resolves and renders with the fallback — but it is worth saying, because
+       the preview will not look like the machine it came from. `families` is
+       the fonts installed here, system fonts included. */
+    const family = imported.font?.family;
+    if (family && !(boot.data?.families ?? []).some((f) => f.family === family)) {
+      toast.warning(`${family} is not installed here`, {
+        description: "The system imports as is; text renders in the fallback font until the font is installed.",
+      });
+    }
+    const here = kitsQuery.data?.kits ?? boot.data?.kits ?? [];
+    if (here.some((kit) => kit.id === imported.id)) {
+      setForkMode("import");
+      setForkSource(imported);
+      setForking(true);
+      return;
+    }
+    await createFork(imported, "imported");
+  };
+
+  const createFork = async (next: BrandJson, done: "created" | "imported" = "created") => {
     setLifecyclePending(true);
     setError(null);
     try {
@@ -702,6 +804,10 @@ export function DsEngineCodexPage() {
       setForking(false);
       setForkSource(null);
       await openKit(next.id);
+      /* A system just created from your draft is one you worked on — the
+         leave rule should ask whether to use it. */
+      setSavedThisSession(true);
+      toast.success(`${next.id} ${done}`);
     } catch (reason) {
       setError(engineError(reason).message);
     } finally {
@@ -756,6 +862,7 @@ export function DsEngineCodexPage() {
 
   const resetBrand = () => {
     if (!savedBrand) return;
+    cancelResolve();
     setBrand(savedBrand);
     setDirty(false);
     setError(null);
@@ -816,6 +923,19 @@ export function DsEngineCodexPage() {
     }
   }, [brand, kitsQuery]);
 
+  /* SAVE & USE — the owner's activation button, 2026-09-25. Writes the edits
+     when there are any and the kit can take them, then makes it the live one.
+     A failed save stops here: activating a kit whose edits did not land would
+     put the OLD version live under a button that promised the new one. */
+  const saveAndUse = async () => {
+    if (!brand) return;
+    if (dirty) {
+      if (!openedEditable) return;
+      if (!(await saveBrand())) return;
+    }
+    await makeActive();
+  };
+
   /* HIS NEW RULE: leaving the editor with a system you worked on and never made
      live asks the question once. The hook owns the semantics and the dialog;
      this page owns what "save" and "duplicate" mean on it. */
@@ -830,18 +950,8 @@ export function DsEngineCodexPage() {
       if (dirty && openedEditable) await saveBrand();
       await makeActive();
     },
-    onDuplicate: () => {
-      /* THE EXISTING FLOW, REVEALED — never a second fork path. The duplicate
-         affordance is already in the configuration rail (it renders for exactly
-         the kits that cannot be saved); this opens the rail on narrow viewports
-         and puts the control in front of the eye. */
-      setMobileConfigOpen(true);
-      window.requestAnimationFrame(() => {
-        const flow = document.querySelector<HTMLElement>("[data-duplicate-flow]");
-        flow?.scrollIntoView({ block: "center" });
-        flow?.querySelector<HTMLInputElement>("input")?.focus();
-      });
-    },
+    /* THE ONE DUPLICATE PATH — the same dialog the system manager opens. */
+    onDuplicate: duplicateOpened,
   });
 
   /* THE LOCAL NAV MOVES ONTO THE PLATE — R5, the owner 2026-09-17.
@@ -878,6 +988,8 @@ export function DsEngineCodexPage() {
   const header = useMemo(
     () => ({
       actions: (
+        <>
+        <SectionSwitch topic="system" leaf="design" view={view} onSelectView={onSelectView} ariaLabel="Design" />
         <div className="dsc-local-nav ds-n7 ds-leads" aria-label="Design engine sections">
           <a className="dsc-wordmark ds-n7 ds-leads" href="#systems" aria-label="Okuro design engine home">
             <span>OKURO</span><i />ENGINE
@@ -889,11 +1001,55 @@ export function DsEngineCodexPage() {
           </nav>
           <span className="dsc-release ds-n8 ds-leads"><span />LIVE MODEL</span>
         </div>
+        </>
       ),
     }),
-    [activeSection],
+    [activeSection, view, onSelectView],
   );
   useSectionTitle(header);
+
+  /* THE RAIL NEEDS AN OPENER ONLY WHILE IT IS A DRAWER — the `pane` container
+     query in ds-engine-codex.css says when the rail is a drawer, and publishes
+     it as `--dsc-config-mode: drawer` on the page. Read off that rather than a
+     second copy of the breakpoint, so the stylesheet stays the one authority.
+     (It used to read the rail's computed `position`; the drawer is portalled out
+     of the pane now, where the container query cannot reach it.) The
+     button itself is the frame's (`ConfigFab`): the owner's general opener,
+     2026-09-26, which replaced this page's own "Configure" pill — that one was
+     fixed inside a size-container pane and sat under the phone footer. */
+  const [pageNode, setPageNode] = useState<HTMLElement | null>(null);
+  const [railIsDrawer, setRailIsDrawer] = useState(false);
+  useEffect(() => {
+    if (!pageNode) return;
+    const read = () => {
+      const drawer = getComputedStyle(pageNode).getPropertyValue("--dsc-config-mode").trim() === "drawer";
+      setRailIsDrawer(drawer);
+      if (!drawer) setMobileConfigOpen(false);
+    };
+    read();
+    const observer = new ResizeObserver(read);
+    observer.observe(pageNode);
+    return () => observer.disconnect();
+  }, [pageNode]);
+  const configOpener = useMemo(
+    () =>
+      railIsDrawer
+        ? {
+            label: "design system configuration",
+            open: mobileConfigOpen,
+            onToggle: () => setMobileConfigOpen((open) => !open),
+            buttonRef: coConfigRef,
+          }
+        : null,
+    [railIsDrawer, mobileConfigOpen, coConfigRef],
+  );
+  useConfigOpener(configOpener);
+  /* THE DRAWER LEAVES THE LEAF — portalled into the frame's overlay layer, so
+     the leaf scroller's transform cannot capture its `position: fixed` (see
+     ds-engine-codex.css, `[data-dsc-drawer]`). The frame stamp carries the
+     page's ground and rung across the portal, as every Radix overlay does. */
+  const overlayMount = useFrameOverlayMount();
+  const { probe: drawerProbe, frameProps: drawerFrame } = useFrameStamp();
 
   if (boot.isLoading) return <EngineLoading />;
   if (boot.isError || !boot.data || !brand || !model) {
@@ -927,8 +1083,75 @@ export function DsEngineCodexPage() {
     : null;
 
 
+  /* ONE RAIL, TWO HOMES: in the pane's grid as a sticky column, or — while the
+     container query says drawer — portalled into the frame (below). */
+  const railBody = (
+    <>
+          <div className="dsc-config-head"><div><span className="ds-n8 ds-leads">CONFIGURATION</span><strong className="ds-n6 ds-headings">{brand.id}</strong></div>{/* THE COUNT IS GONE FROM HERE — wave 3. `2 findings` in this head and the
+              same number again in the System logic section were two readings of a
+              set, neither of which said anything about it; the verdict band
+              directly below is the judgement now. What stays is the dot, and it
+              wears the verdict's own tone instead of being green whatever the
+              engine found. Read from `lib/flags.ts::verdictOf`, the same
+              function the band states its sentence from, so the two cannot
+              disagree.
+
+              `data-health-verdict`, NOT `data-verdict`: the second is the
+              band's published identity, and two elements answering to it would
+              make "the verdict" ambiguous to anything that reads the page —
+              which is the same reading-in-two-places defect the band exists to
+              end. */}
+              <div className="dsc-health ds-n8 ds-paragraphs" data-health-verdict={verdictOf(model.flags)}><i /><button type="button" onClick={() => setMobileConfigOpen(false)} aria-label="Close configuration"><X /></button></div></div>
+          {/* THE SYSTEM MANAGER — the owner's ruling A, 2026-09-25: pick, make,
+              duplicate, delete, save and put live, all in one place, directly
+              above the controls that edit what it has open. Ruling D-C still
+              holds: a row only PREVIEWS; Save & use is the one control that
+              writes the profile. */}
+          <SystemManager
+            kits={kitRows}
+            opened={brand.id}
+            active={activeKit}
+            editable={openedEditable}
+            dirty={dirty}
+            busy={saving || settingActive || lifecyclePending}
+            armedDelete={armedDelete}
+            onOpen={(id) => void openKit(id)}
+            onCreate={() => setCreating(true)}
+            onScan={() => setScanning(true)}
+            onDuplicate={duplicateOpened}
+            onExport={exportOpened}
+            onImport={(file) => void importKit(file)}
+            onArmDelete={setArmedDelete}
+            onDelete={(id) => void removeKit(id)}
+            onRevert={resetBrand}
+            onSave={() => void saveBrand()}
+            onSaveAndUse={() => void saveAndUse()}
+          />
+          {error && <div className="dsc-error"><CircleAlert />{error}</div>}
+          <ConfigurationPanel
+            brand={brand}
+            model={model}
+            flags={flags}
+            onAcknowledge={acknowledge}
+            onShow={showScene}
+            scenes={REACHABLE_SCENES}
+            families={payload.families}
+            appearance={appearance}
+            rung={rung}
+            viewportRungs={viewportRungs}
+            mobileMaxPx={payload.viewport?.mobile_max_px ?? null}
+            onViewportRung={(viewport, value) => void applyViewportRung(viewport, value)}
+            scaled={scaled}
+            onAppearance={setAppearance}
+            onRung={setRung}
+            onScaled={setScaled}
+            onChange={changeBrand}
+          />
+    </>
+  );
+
   return (
-    <main className="dsc-page ds-surface ds-n5 ds-paragraphs" data-page="ds-engine-codex">
+    <main className="dsc-page ds-surface ds-n5 ds-paragraphs" data-page="ds-engine-codex" ref={setPageNode}>
       <div className="dsc-layout">
         <div className="dsc-flow">
           <section id="systems" className="dsc-section dsc-hero">
@@ -957,105 +1180,13 @@ export function DsEngineCodexPage() {
             </div>
           </section>
 
-          <section className="dsc-section dsc-systems" aria-labelledby="systems-title">
-            <div className="dsc-section-heading">
-              <div>
-                <span className="ds-n8 ds-leads">AVAILABLE SYSTEMS</span>
-                <h2 id="systems-title" className="ds-h3 ds-headings">Choose the identity. The logic stays.</h2>
-                {/* ── THE TWO WAYS A SYSTEM IS BORN — matrix rows 2 and 4 ──
-                    Beside the library they land in, because both of them WRITE
-                    a row into this table. A scan IS a duplication — it forks
-                    okuro-ds with what a website shows — which is why its home
-                    is beside the other one rather than on Settings. */}
-                <div className="dsc-header-actions">
-                  <Button size="sm" type="button" data-action="create" disabled={lifecyclePending} onClick={() => setCreating(true)}>New system</Button>
-                  <Button size="sm" variant="outline" type="button" data-action="scan" disabled={lifecyclePending} onClick={() => setScanning(true)}>Duplicate from a website</Button>
-                </div>
-              </div>
-              <p className="ds-n5 ds-paragraphs">Every row is a real engine kit. Shipped systems are protected; user systems remain editable.</p>
-            </div>
-            <div className="dsc-system-table" role="list">
-              {kitRows.map((kit, index) => {
-                const selected = kit.id === brand.id;
-                const armed = armedDelete === kit.id;
-                /* THE ROW PUBLISHES WHICH KIT IT IS (`data-kit-row`). Without
-                   it the only way to reach one row is its class name or its
-                   text, and a gate that sniffs either is testing the
-                   implementation. The old page publishes the same thing as
-                   `data-system-row`. */
-                return (
-                  /* A ROW IS NO LONGER ONE BUTTON — wave 5. Duplicate and
-                     Delete live in the row and a button cannot contain a
-                     button. `data-kit-row` and `data-selected` stay on the OPEN
-                     control, unmoved, because that is what every existing gate
-                     clicks and reads; the wrapper publishes `data-system-row`,
-                     the same name the old page's library uses for the same
-                     thing. */
-                  <div className="dsc-system-row" key={kit.id} role="listitem" data-system-row={kit.id} data-origin={kit.origin}>
-                  <button className="ds-n6 ds-paragraphs" type="button" onClick={() => void openKit(kit.id)} data-kit-row={kit.id} data-selected={selected || undefined}>
-                    <span className="dsc-system-index ds-n8 ds-paragraphs">{String(index + 1).padStart(2, "0")}</span>
-                    <span className="dsc-system-swatch" style={{ background: kit.colour ?? "var(--color-background-subtle)" }} />
-                    <span className="dsc-system-name"><strong className="ds-n5 ds-headings">{kit.id}</strong><small className="ds-n7 ds-paragraphs">{kit.font ?? "Typeface unavailable"}</small></span>
-                    {/* READ, NEVER COMPUTED. `active` is the kit /engine.css is
-                        painting the app with and `opened` is the one this page
-                        is showing; both arrive on the boot payload and the page
-                        read neither, so a row gave no way to tell a preview from
-                        the live system. Deriving either from `brand.id` plus an
-                        assumption is the shape the charter calls a projection
-                        that computes, i.e. a second authority. */}
-                    <span className="dsc-system-origin ds-n7 ds-paragraphs">
-                      {kit.id === activeKit ? "Painting the app" : kit.id === brand.id ? "Opened" : kit.editable ? "Editable" : "Protected"}
-                    </span>
-                    <span className="dsc-system-state ds-n7 ds-leads">{selected ? <><Check /> Open</> : "Inspect"}</span>
-                  </button>
-                  <div className="dsc-system-actions">
-                    {/* DUPLICATE ON EVERY ROW — matrix row 3. Including the
-                        shipped one: forking okuro-ds is the SANCTIONED path,
-                        the sentence its "Protected" badge is the first half
-                        of. */}
-                    <button type="button" className="dsc-quiet ds-n8 ds-leads" data-action="fork" data-kit={kit.id} disabled={lifecyclePending || Boolean(kit.unreadable)} onClick={() => void forkFromRow(kit.id)}>Duplicate</button>
-                    {/* DELETE EXISTS ONLY WHERE IT CAN SUCCEED — matrix row 5.
-                        `store.save` refuses a shipped id with a 409, and a
-                        button whose only outcome is an error teaches that the
-                        refusal is a malfunction. The badge already says why it
-                        is absent. TWO PRESSES on the same control; the label
-                        changes with the colour, so colour is never the only
-                        channel. */}
-                    {kit.editable && (
-                      <button
-                        type="button"
-                        className="dsc-quiet ds-n8 ds-leads"
-                        data-action={armed ? "delete-confirm" : "delete"}
-                        data-kit={kit.id}
-                        disabled={lifecyclePending}
-                        aria-label={armed ? `Confirm deleting ${kit.id}` : `Delete ${kit.id}`}
-                        onClick={() => {
-                          if (armed) {
-                            setArmedDelete(null);
-                            void removeKit(kit.id);
-                          } else {
-                            setArmedDelete(kit.id);
-                          }
-                        }}
-                        onBlur={() => setArmedDelete((prev) => (prev === kit.id ? null : prev))}
-                      >
-                        {armed ? "Really?" : "Delete"}
-                      </button>
-                    )}
-                  </div>
-                  </div>
-                );
-              })}
-            </div>
-          </section>
-
           <section id="demo" className="dsc-section dsc-demo" aria-labelledby="demo-title">
             <div className="dsc-section-heading">
               <div><span className="ds-n8 ds-leads">LIVE SYSTEM / 02</span><h2 id="demo-title" className="ds-h3 ds-headings">A real product surface, wearing {brand.id}.</h2></div>
               <p className="ds-n5 ds-paragraphs">The entire page consumes the engine’s emitted CSS. Change the view or authored system and every surface re-resolves together.</p>
             </div>
             <div className="dsc-demo-toolbar">
-              <Segmented ariaLabel="Preview appearance" value={appearance} onChange={setAppearance} options={[{ value: "light" as const, label: "Light" }, { value: "dark" as const, label: "Dark" }]} />
+              <Segmented rootRef={coAppearanceRef} ariaLabel="Preview appearance" value={appearance} onChange={setAppearance} options={[{ value: "light" as const, label: "Light" }, { value: "dark" as const, label: "Dark" }]} />
               {/* ── THE OTHER FIVE GROUNDS ────────────────────────────────
                   Seven roots resolve from a system; this page printed the
                   number and rendered none of them (matrix row 40). Light and
@@ -1176,8 +1307,9 @@ export function DsEngineCodexPage() {
                 look reaches here. See `components/ds-engine-codex/vocabulary.ts`
                 and the note beside the import at the top of this file. */}
             {guestsOnOffer.length > 0 && (
-              <div className="dsc-nesting" data-stage="guests" data-show-target={showStage === "guests" ? "" : undefined}>
+              <div className="dsc-nesting" ref={setNestingNode} data-stage="guests" data-show-target={showStage === "guests" ? "" : undefined}>
                 <NestingSection
+                  enabled={nestingVisible}
                   host={brand}
                   available={guestsOnOffer}
                   demo={guestsAreDemo}
@@ -1188,7 +1320,7 @@ export function DsEngineCodexPage() {
             <LogicAtlas model={model} rules={payload.rules} stages={payload.stages} />
           </section>
 
-          <section id="components" className="dsc-section dsc-components" aria-labelledby="components-title">
+          <section ref={coComponentsRef} id="components" className="dsc-section dsc-components" aria-labelledby="components-title">
             <div className="dsc-section-heading">
               <div><span className="ds-n8 ds-leads">COMPONENTS / 03</span><h2 id="components-title" className="ds-h3 ds-headings">Behavior stays local. Appearance inherits.</h2></div>
               <p className="ds-n5 ds-paragraphs">Every vendored primitive is indexed. Select one to inspect its purpose, contract, configuration and live states.</p>
@@ -1269,69 +1401,34 @@ export function DsEngineCodexPage() {
           </section>
         </div>
 
-        <aside className="dsc-config" aria-label="Design system configuration" data-mobile-open={mobileConfigOpen || undefined}>
-          <div className="dsc-config-head"><div><span className="ds-n8 ds-leads">CONFIGURATION</span><strong className="ds-n6 ds-headings">{brand.id}</strong></div>{/* THE COUNT IS GONE FROM HERE — wave 3. `2 findings` in this head and the
-              same number again in the System logic section were two readings of a
-              set, neither of which said anything about it; the verdict band
-              directly below is the judgement now. What stays is the dot, and it
-              wears the verdict's own tone instead of being green whatever the
-              engine found. Read from `lib/flags.ts::verdictOf`, the same
-              function the band states its sentence from, so the two cannot
-              disagree.
-
-              `data-health-verdict`, NOT `data-verdict`: the second is the
-              band's published identity, and two elements answering to it would
-              make "the verdict" ambiguous to anything that reads the page —
-              which is the same reading-in-two-places defect the band exists to
-              end. */}
-              <div className="dsc-health ds-n8 ds-paragraphs" data-health-verdict={verdictOf(model.flags)}><i /><button type="button" onClick={() => setMobileConfigOpen(false)} aria-label="Close configuration"><X /></button></div></div>
-          {/* SET AS ACTIVE — his ruling D-C, 2026-09-12. A row PREVIEWS; this
-              is the only control on the page that writes the profile, and it
-              says which kit it is about. It goes QUIET rather than away when
-              the opened kit already paints the app: a control that vanishes
-              teaches nobody where it went, and the sentence beside it is the
-              honest answer to "why can I not press this". */}
-          <div className="dsc-config-active" data-set-active-row>
-            {brand.id === activeKit ? (
-              <span className="ds-n8 ds-paragraphs"><Check /> This system paints okuro</span>
-            ) : (
-              <>
-                <span className="ds-n8 ds-paragraphs">Previewing. okuro is painted with <strong>{activeKit ?? "its own system"}</strong>.</span>
-                <Button size="sm" type="button" disabled={settingActive} onClick={() => void makeActive()} data-set-active>
-                  {settingActive ? "Setting…" : "Set as active"}
-                </Button>
-              </>
-            )}
-          </div>
-          {error && <div className="dsc-error"><CircleAlert />{error}</div>}
-          <ConfigurationPanel
-            brand={brand}
-            model={model}
-            flags={flags}
-            onAcknowledge={acknowledge}
-            onShow={showScene}
-            scenes={REACHABLE_SCENES}
-            families={payload.families}
-            appearance={appearance}
-            rung={rung}
-            viewportRungs={viewportRungs}
-            mobileMaxPx={payload.viewport?.mobile_max_px ?? null}
-            onViewportRung={(viewport, value) => void applyViewportRung(viewport, value)}
-            scaled={scaled}
-            editable={payload.kits.find((kit) => kit.id === brand.id)?.editable ?? false}
-            dirty={dirty}
-            saving={saving}
-            onAppearance={setAppearance}
-            onRung={setRung}
-            onScaled={setScaled}
-            onChange={changeBrand}
-            onReset={resetBrand}
-            onSave={() => void saveBrand()}
-            onDuplicate={(id) => void duplicateBrand(id)}
-          />
-        </aside>
+        {!railIsDrawer && <aside className="dsc-config" aria-label="Design system configuration">{railBody}</aside>}
       </div>
-      <button className="dsc-config-mobile-trigger ds-n7 ds-leads" type="button" onClick={() => setMobileConfigOpen(true)} aria-expanded={mobileConfigOpen}><SlidersHorizontal /> Configure <span className="ds-n8 ds-leads">{model.flags.length}</span></button>
+      <span {...drawerProbe} />
+      {/* NON-MODAL, AS IT ALWAYS WAS: the page stays live behind it, so a click
+          outside never closes it (the opener and the close button do). Radix
+          gives it focus on open and Escape. On close, focus goes back to the
+          opener, which Radix cannot know about (no Dialog.Trigger). */}
+      {railIsDrawer && (
+        <Sheet open={mobileConfigOpen} onOpenChange={setMobileConfigOpen} modal={false}>
+          <SheetPortal container={overlayMount ?? undefined}>
+            <DialogPrimitive.Content
+              asChild
+              {...drawerFrame}
+              aria-describedby={undefined}
+              onInteractOutside={(event) => event.preventDefault()}
+              onCloseAutoFocus={(event) => {
+                event.preventDefault();
+                document.getElementById(CONFIG_FAB_MOUNT)?.querySelector("button")?.focus();
+              }}
+            >
+              <aside className="dsc-config ds-n5 ds-paragraphs" data-dsc-drawer="" data-mobile-open={mobileConfigOpen || undefined}>
+                <DialogPrimitive.Title className="sr-only">Design system configuration</DialogPrimitive.Title>
+                {railBody}
+              </aside>
+            </DialogPrimitive.Content>
+          </SheetPortal>
+        </Sheet>
+      )}
       {leaveDialog}
       {/* ══ THE KIT LIFECYCLE SHEETS — matrix rows 2, 3 and 4 ═══════════════
           Three sheets, one code path each, and each is the SAME file
@@ -1364,13 +1461,11 @@ export function DsEngineCodexPage() {
             if (!open) setForkSource(null);
           }}
           source={forkSource}
-          /* AS SAVED, not as displayed — this is a row the reader is looking
-             at, and the dialog says which of the two it is rather than making
-             a promise that is false here. */
-          fromScreen={false}
+          fromScreen
+          mode={forkMode}
           taken={kitRows.map((kit) => kit.id)}
           pending={lifecyclePending}
-          onCreate={(next) => void createFork(next)}
+          onCreate={(next) => void createFork(next, forkMode === "import" ? "imported" : "created")}
         />
       )}
 

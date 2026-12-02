@@ -90,9 +90,15 @@ def _parse_objections(output: str) -> list[dict[str, Any]]:
 
 
 def _available_adversaries(max_panel: int) -> list[str]:
+    """Available providers that can run ISOLATED (no owner context: no
+    CLAUDE.md, output style, hooks or MCP). One that cannot is skipped, never
+    run with the owner's harness — invoke_isolated would refuse it anyway, and
+    skipping it here keeps its panel seat for a provider that can answer."""
     try:
+        from okuro.bridge import params
         from okuro.bridge.providers import list_providers
-        avail = [p["id"] for p in list_providers() if p.get("available")]
+        avail = [p["id"] for p in list_providers() if p.get("available")
+                 and params.honours(p["id"], tool=True, system_prompt=_SYSTEM)]
     except Exception as exc:  # noqa: BLE001
         log.warning("adversary panel: provider listing failed: %s", exc)
         return []
@@ -116,7 +122,7 @@ def red_team(
     ranked high→med→low. Returns a block with an empty ``challenges`` list when
     no provider is reachable (the caller then skips attaching it).
     """
-    from okuro.bridge.invoke import invoke
+    from okuro.bridge.isolated import invoke_isolated
 
     panel = providers or _available_adversaries(max_panel)
     challenges: list[dict[str, Any]] = []
@@ -125,11 +131,9 @@ def red_team(
 
     for pid in panel:
         try:
-            res = invoke(
-                prompt=_adversary_prompt(content, audience_hint),
-                system_prompt=_SYSTEM, provider=pid, tool=True,
-                timeout=provider_timeout,
-            )
+            res = invoke_isolated(_adversary_prompt(content, audience_hint),
+                                  system_prompt=_SYSTEM, provider=pid,
+                                  timeout=provider_timeout)
         except Exception as exc:  # noqa: BLE001 — a dead adversary must not sink the panel
             log.warning("adversary %s failed: %s", pid, exc)
             continue

@@ -23,8 +23,11 @@ kind-specific code — per DP10 SYSTEMATIC-NOT-SPECIFIC.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Literal, Optional
+
+logger = logging.getLogger("okuro.orchestrator.capability_gap")
 
 Kind = Literal["missing_role", "missing_tool", "missing_data", "missing_migration"]
 
@@ -107,16 +110,18 @@ PANEL_QUALITY_FLOOR = 0.62
 # capability gap → the role-research/create card appears. Embedding handles
 # recall; the judge handles precision.
 #
-# The judge routes through the bridge's capability routing (best available
-# provider — claude / gpt / … — NOT pinned to local inference, which may be
-# offline). Degrades to score-only when no provider is reachable or the reply
-# is unparseable — never blocks task launch.
+# The judge is the bridge's DECIDE mode: one yes/no per candidate role, all in
+# one request — on okuro's local decision model when one is installed (one
+# prefill per role, calibrated, no subscription spend), else one cloud call
+# that answers every candidate at once. Degrades to score-only when nothing
+# answers — never blocks task launch.
 ROLE_MATCH_LLM_GATE_ENV = "OKURO_ROLE_MATCH_LLM_GATE"
-# Capability tier for the judge. "fast-draft" routes to a cheap, fast model
-# (claude haiku per default routing) — sufficient for a role-fit classification
-# and DP01 money-efficient. Falls back across detected providers if the primary
-# is unavailable.
-_LLM_GATE_CAPABILITY = "fast-draft"
+# Cloud fallback tier: FAST. The gate is infrastructure that runs on every
+# orchestrator panel proposal, it is a binary fit check, and it can only
+# DEMOTE a role the embedding already matched — a cheaper model being wrong
+# costs one missed role card, not a wrong action. (the owner, 2026-10-01: infra
+# calls pick their tier deliberately and stay cost-efficient.)
+from okuro.bridge.decide import FAST_FALLBACK_CAPABILITY as _LLM_GATE_CAPABILITY  # noqa: E402
 _LLM_GATE_TIMEOUT_SECONDS = 90
 
 
@@ -129,6 +134,17 @@ def _gate_disabled() -> bool:
     }
 
 
+FIT_SCHEMA: dict = {
+    "type": "object", "required": ["fit"],
+    "properties": {"fit": {"type": "array", "items": {"type": "string"}}},
+}
+
+
+def _fit_ids_from(data: dict, *, valid_ids: set[str]) -> set[str]:
+    """Confirmed ids, intersected with ``valid_ids`` — the judge cannot invent roles."""
+    return {str(x).strip() for x in (data.get("fit") or []) if str(x).strip() in valid_ids}
+
+
 def _parse_fit_ids(raw: str, *, valid_ids: set[str]) -> Optional[set[str]]:
     """Extract confirmed role ids from the judge's JSON reply.
 
@@ -139,20 +155,12 @@ def _parse_fit_ids(raw: str, *, valid_ids: set[str]) -> Optional[set[str]]:
     reply returns ``None`` (judge unavailable → keep the score decision), so
     a malformed response never silently nukes a good panel.
     """
-    import json
+    from okuro.bridge.structured import extract_json, validate
 
-    start = raw.find("{")
-    end = raw.rfind("}")
-    if start == -1 or end == -1 or end <= start:
+    found, data = extract_json(raw)
+    if not found or validate(data, FIT_SCHEMA) is not None:
         return None
-    try:
-        obj = json.loads(raw[start : end + 1])
-    except (ValueError, json.JSONDecodeError):
-        return None
-    fit = obj.get("fit")
-    if not isinstance(fit, list):
-        return None
-    return {str(x).strip() for x in fit if str(x).strip() in valid_ids}
+    return _fit_ids_from(data, valid_ids=valid_ids)
 
 
 def _llm_confirm_fit(
@@ -161,7 +169,7 @@ def _llm_confirm_fit(
     *,
     timeout: int = _LLM_GATE_TIMEOUT_SECONDS,
 ) -> Optional[set[str]]:
-    """Ask a local LLM which candidate roles genuinely fit the task.
+    """Ask the bridge's decide mode which candidate roles genuinely fit the task.
 
     ``candidates`` are the score-qualified panel items (each carries
     ``role_id``/``id``, ``domain``, ``description``). Returns the set of role
@@ -171,8 +179,9 @@ def _llm_confirm_fit(
     timeout, or unparseable output. NEVER raises; role matching must not break
     on a flaky judge.
 
-    Routes via the bridge's capability routing (:data:`_LLM_GATE_CAPABILITY`)
-    to the best available provider — not pinned to local inference.
+    One :func:`okuro.bridge.decide.decide` request, one yes/no per candidate
+    (P(fit) >= 0.5 keeps it): the local decision model when installed, else
+    the default provider at the FAST tier (:data:`_LLM_GATE_CAPABILITY`).
     """
     if _gate_disabled():
         return None
@@ -185,49 +194,35 @@ def _llm_confirm_fit(
     if not valid_ids:
         return None
 
-    lines: list[str] = []
+    questions: dict = {}
     for c in candidates:
         rid = (c.get("role_id") or c.get("id") or "").strip()
-        if not rid:
+        if not rid or rid in questions:
             continue
         domain = c.get("domain", "")
-        desc = (c.get("description") or c.get("why") or "").strip().replace("\n", " ")
-        lines.append(f"- {rid} (domain: {domain}): {desc[:240]}")
-    roster = "\n".join(lines)
-
-    system_prompt = (
-        "You are a strict role-matching judge for a multi-agent system. "
-        "Given a TASK and candidate expert ROLES, return only the roles whose "
-        "core expertise genuinely covers the actual work the task requires. "
-        "Shared vocabulary or topical overlap is NOT a fit — a role must be "
-        "able to lead or substantively contribute to THIS task. If no candidate "
-        "genuinely fits, return an empty list. Reply with JSON only."
-    )
-    prompt = (
-        f"TASK:\n{task_description[:1500]}\n\n"
-        f"CANDIDATE ROLES:\n{roster}\n\n"
-        'Respond with JSON exactly: {"fit": ["role-id", ...]}. '
-        "Include a role id only when its expertise genuinely fits the task."
-    )
+        desc = " ".join((c.get("description") or c.get("why") or "").split())[:240]
+        questions[rid] = {
+            "type": "noul",
+            "instructions": (
+                f"The expert role '{rid}' (domain: {domain}; {desc}) can lead or "
+                "substantively contribute to the actual work this task requires. "
+                "Shared vocabulary or topical overlap alone is not a fit."),
+        }
 
     try:
-        from okuro.bridge.invoke import invoke
+        from okuro.bridge.decide import decide
 
-        result = invoke(
-            prompt,
-            capability=_LLM_GATE_CAPABILITY,
-            system_prompt=system_prompt,
-            timeout=timeout,
-        )
+        res = decide(task_description[:1500], questions, capability=_LLM_GATE_CAPABILITY,
+                     timeout=timeout)
     except Exception:
         return None
-
-    if not result or not result.get("success"):
+    if not res.get("ok"):
+        # Judge unavailable → keep the score-based decision (policy).
+        logger.info("role-fit judge gave no judgement: %s", res.get("error"))
         return None
-    raw = (result.get("output") or "").strip()
-    if not raw:
-        return None
-    return _parse_fit_ids(raw, valid_ids=valid_ids)
+    answers = res.get("answers") or {}
+    fit = {rid for rid, a in answers.items() if float(a.get("noul", 0.0)) >= 0.5}
+    return fit & valid_ids
 
 
 def detect_capability_gap_from_panel(
@@ -368,20 +363,16 @@ def _build_named_role_prompt(description: str, role_index_text: str) -> str:
     )
 
 
-def _parse_named_roles(raw: str) -> list[dict]:
-    import json
-    import re
+NAMED_ROLES_SCHEMA: dict = {
+    "type": "object", "required": ["missing_roles"],
+    "properties": {"missing_roles": {"type": "array", "items": {
+        "type": "object", "required": ["name"],
+        "properties": {k: {"type": "string"} for k in ("name", "why", "domain", "tier")},
+    }}},
+}
 
-    text = (raw or "").strip()
-    if not text:
-        return []
-    match = re.search(r"\{.*\}", text, re.DOTALL)
-    if not match:
-        return []
-    try:
-        data = json.loads(match.group(0))
-    except (ValueError, json.JSONDecodeError):
-        return []
+
+def _named_roles_from(data: dict) -> list[dict]:
     out: list[dict] = []
     for r in (data.get("missing_roles") or []):
         if isinstance(r, dict) and str(r.get("name", "")).strip():
@@ -392,6 +383,13 @@ def _parse_named_roles(raw: str) -> list[dict]:
                 "tier": str(r.get("tier", "")).strip(),
             })
     return out
+
+
+def _parse_named_roles(raw: str) -> list[dict]:
+    from okuro.bridge.structured import extract_json
+
+    found, data = extract_json(raw)
+    return _named_roles_from(data) if found and isinstance(data, dict) else []
 
 
 def detect_named_role_gaps(
@@ -418,17 +416,22 @@ def detect_named_role_gaps(
         return None
     prompt = _build_named_role_prompt(desc, role_index_text)
     try:
-        from okuro.bridge.invoke import invoke as bridge_invoke
-        result = bridge_invoke(
-            prompt=prompt,
-            capability=capability,
+        from okuro.bridge.structured import invoke_structured
+        res = invoke_structured(
+            prompt, NAMED_ROLES_SCHEMA, allowed_tools=[], reasks=1,
+            transport_retries=0, capability=capability,
             timeout=_NAMED_ROLE_TIMEOUT_SECONDS,
         )
     except Exception:
         return None
-    if not isinstance(result, dict) or not result.get("success"):
+    if not res.ok:
+        # R2 — re-asked once above; a judge that still gives no judgement is
+        # an availability failure, and the fail-open policy applies. It used
+        # to read a prose reply as "nothing missing" with no re-ask at all.
+        logger.warning("named-role judge gave no judgement (%s): %s",
+                       res.failure, res.error)
         return None
-    missing = _parse_named_roles(result.get("output") or "")
+    missing = _named_roles_from(res.data)
     if not missing:
         return None
     names = [m["name"] for m in missing]

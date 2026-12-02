@@ -2,15 +2,13 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: okuro-cortex MCP server — codebase navigation, search, routing.
-# index: imports | def _py_grep | def _text
+# index: imports | def _text
 # AGENT_HEADER_END -->
 """okuro-cortex MCP server — codebase navigation, search, routing."""
 
 import json
 import logging
 import os
-import re as _re
-import shutil
 from pathlib import Path
 
 from mcp.server import Server
@@ -22,66 +20,13 @@ server = Server("okuro-cortex")
 
 _root: Path = Path(".")
 
-# Detect ripgrep at import time. Falls back to a Python walker when missing.
-_HAS_RG = shutil.which("rg") is not None
+# Literal search: cortex/literal.py — the same exclusion rules as the index.
+from .literal import HAS_RG as _HAS_RG, search as _literal_search  # noqa: E402
 if not _HAS_RG:
     logger.warning(
         "ripgrep (rg) not found on PATH — cortex_search_code will use a Python fallback "
         "(slower, smaller result cap). Install ripgrep for full performance."
     )
-
-_FALLBACK_SKIP_DIRS = {
-    ".git", "node_modules", "__pycache__", ".venv", "venv",
-    "dist", ".next", ".turbo", ".pnpm", "build",
-}
-_FALLBACK_MAX_FILE_BYTES = 1_000_000  # 1 MB — skip large files in Python walker
-
-
-def _py_grep(query: str, root: Path, max_matches: int) -> list[dict]:
-    """Python fallback for `rg --json`.
-
-    Walks files under `root`, greps each line with a compiled regex, and
-    returns up to `max_matches` results in the same shape as the rg branch.
-    Not as fast as ripgrep — sized to still be useful for small codebases.
-    """
-    try:
-        pattern = _re.compile(query)
-    except _re.error:
-        pattern = _re.compile(_re.escape(query))
-
-    matches: list[dict] = []
-
-    def _iter_files(base: Path):
-        if base.is_file():
-            yield base
-            return
-        for p in base.rglob("*"):
-            if any(part in _FALLBACK_SKIP_DIRS for part in p.parts):
-                continue
-            if p.is_file():
-                yield p
-
-    for fp in _iter_files(root):
-        if len(matches) >= max_matches:
-            break
-        try:
-            if fp.stat().st_size > _FALLBACK_MAX_FILE_BYTES:
-                continue
-            with open(fp, "r", errors="ignore") as f:
-                for i, line in enumerate(f, 1):
-                    if pattern.search(line):
-                        matches.append({
-                            "path": str(fp),
-                            "line": i,
-                            "text": line.rstrip("\n"),
-                        })
-                        if len(matches) >= max_matches:
-                            break
-        except (OSError, UnicodeDecodeError):
-            continue
-
-    return matches
-
 
 def _text(data) -> list[TextContent]:
     if isinstance(data, str):
@@ -192,7 +137,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             results = vs.search(arguments["query"], n_results=5)
             return _text({
                 "query": arguments["query"],
-                "results": [{"path": str(r.file_path), "score": r.relevance, "snippet": r.snippet} for r in results],
+                "results": [{"path": str(r.file_path), "score": r.relevance, "score_scale": r.score_scale, "snippet": r.snippet} for r in results],
             })
 
         if name == "cortex_search":
@@ -203,7 +148,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 n_results=arguments.get("n", 5),
             )
             return _text({
-                "results": [{"path": str(r.file_path), "score": r.relevance, "snippet": r.snippet} for r in results],
+                "results": [{"path": str(r.file_path), "score": r.relevance, "score_scale": r.score_scale, "snippet": r.snippet} for r in results],
             })
 
         if name == "cortex_read_header":
@@ -251,27 +196,11 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             query = arguments["query"]
             base = _root / arguments["path"] if arguments.get("path") else _root
 
-            if _HAS_RG:
-                import subprocess
-                cmd = ["rg", "--json", "-m", str(n), query, str(base)]
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-                matches = []
-                for line in proc.stdout.splitlines():
-                    try:
-                        obj = json.loads(line)
-                        if obj.get("type") == "match":
-                            d = obj["data"]
-                            matches.append({
-                                "path": d["path"]["text"],
-                                "line": d["line_number"],
-                                "text": d["lines"]["text"].strip(),
-                            })
-                    except (json.JSONDecodeError, KeyError):
-                        pass
-                return _text({"matches": matches})
-
-            # Fallback: Python walker (slower, but works without ripgrep)
-            return _text({"matches": _py_grep(query, base, n), "backend": "python"})
+            matches = [
+                {**m, "text": m["text"].strip()}
+                for m in _literal_search(query, base, n, anchor=_root)
+            ]
+            return _text({"matches": matches, "backend": "rg" if _HAS_RG else "python"})
 
         if name == "cortex_context":
             from okuro.cortex.core import parse_header

@@ -53,6 +53,9 @@ import { Segmented } from "@/components/ui/segmented";
 import { sectionSlugs } from "@/shell/views/sections";
 import type { LeafViewProps } from "@/shell/views/registry";
 import { useSectionTitle } from "@/shell/components/PageTitle";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
+import { Dock, DOCK_LIST, dockRow, useDockToast, type DockItem, type DockSelection } from "@/components/ui/dock";
+import { DOCK_SURFACE, InSurface, useListSelection } from "@/components/ui/dock-surface";
 
 /**
  * /stack — tech stack registry UI.
@@ -144,7 +147,8 @@ export function StackPage({
   useSectionTitle(header);
 
   return (
-    <div className="page-shell space-y-8">
+    // the Dock surface of the page's lists (a proposal; components/ui/dock-surface)
+    <div className="page-shell relative space-y-8" {...DOCK_SURFACE}>
       {/* R1 (86b8f1f0) — THE LEAF TITLE IS THE SHELL'S. `TopicBar` renders
           `<h1 class="c-title">Stacks</h1>` above this pane, so the page's own
           PageHeader h1 is gone. New-brand sat in the header's `right` slot and
@@ -763,6 +767,7 @@ function ProfileDetail({ name }: { name: string }) {
 // ---------------------------------------------------------------------------
 
 function ReviewTab() {
+  const qc = useQueryClient();
   const validation = useQuery({
     queryKey: ["stack", "validate"],
     queryFn: () => getJSON<StackValidation>("/api/stack/validate"),
@@ -776,8 +781,39 @@ function ReviewTab() {
     staleTime: 10_000,
   });
 
+  /* TRIAGE IN THE DOCK (owner 2026-11-27, Q1 A): a proposal carries no buttons; its answers are
+     its Dock line — Reject · Accept (the main answer, rightmost). A click or right-click picks it;
+     j / k (↓ / ↑) walk the proposals, the bar following. */
+  const decide = useMutation({
+    mutationFn: (v: { proposal: StackProposal; outcome: "accepted" | "rejected" }) =>
+      postJSON(`/api/stack/proposals/${v.proposal.id}/decide`, {
+        outcome: v.outcome,
+        decided_by: "web-ui",
+      }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["stack"] });
+    },
+  });
+  const { ref: coProposalActions } = useCopresenceTarget("ui:stacks.proposal-actions", "Proposal answers");
+  const ownRef = useRef<HTMLDivElement | null>(null);
+  const { surface, sel } = useListSelection(ownRef);
+  const list = proposals.data?.proposals ?? [];
+  const pickedId = sel.selected?.key.startsWith("proposal:") ? sel.selected.key.slice("proposal:".length) : null;
+  const picked = pickedId ? list.find((p) => p.id === pickedId) : undefined;
+  const items: DockItem[] = picked ? [
+    { id: "el:reject", icon: Ban, label: "Reject the proposal", member: "ui:stacks.proposal-actions",
+      busy: decide.isPending && decide.variables?.outcome === "rejected",
+      onSelect: () => decide.mutate({ proposal: picked, outcome: "rejected" }) },
+    { id: "el:accept", icon: Check, label: "Accept the proposal", primary: true, member: "ui:stacks.proposal-actions",
+      busy: decide.isPending && decide.variables?.outcome === "accepted",
+      onSelect: () => decide.mutate({ proposal: picked, outcome: "accepted" }) },
+  ] : [];
+  const dockSelection: DockSelection | null = sel.selected && picked
+    ? { key: sel.selected.key, element: sel.selected.element, items, onClear: (how) => sel.clear(how) }
+    : null;
+
   return (
-    <div className="space-y-6">
+    <div ref={ownRef} className="space-y-6">
       <section>
         <SectionLabel className="px-0">Registry validation</SectionLabel>
         {validation.data && (
@@ -824,53 +860,34 @@ function ReviewTab() {
             Nothing waiting.
           </div>
         )}
-        <ul className="mt-2 space-y-2">
-          {(proposals.data?.proposals ?? []).map((p) => (
+        <ul {...DOCK_LIST("Proposals")} className="mt-2 space-y-2">
+          {list.map((p) => (
             <ProposalRow key={p.id} proposal={p} />
           ))}
         </ul>
       </section>
+      <InSurface surface={surface}>
+          <Dock id="stack-proposals" label="Proposal answers" containerRef={surface} groups={[]}
+            selection={dockSelection} rootRef={coProposalActions} />
+        </InSurface>
     </div>
   );
 }
 
+/** One proposal: a Dock element (`proposal:<id>`) — its answers are the Dock's line. */
 function ProposalRow({ proposal }: { proposal: StackProposal }) {
-  const qc = useQueryClient();
-  const decide = useMutation({
-    mutationFn: (outcome: "accepted" | "rejected") =>
-      postJSON(`/api/stack/proposals/${proposal.id}/decide`, {
-        outcome,
-        decided_by: "web-ui",
-      }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["stack"] });
-    },
-  });
-
   return (
-    <li className="rounded border border-border bg-surface p-3">
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2 text-sm">
-            <span className="font-mono">{proposal.entry_id}</span>
-            <Badge variant="outline">{proposal.kind}</Badge>
-          </div>
-          <p className="mt-1 text-xs text-tertiary">{proposal.rationale}</p>
-          <div className="mt-1 flex items-center gap-2 text-2xs text-tertiary">
-            <span>by {proposal.proposed_by ?? "unknown"}</span>
-            <span>·</span>
-            <span>{proposal.created_at}</span>
-          </div>
+    <li {...dockRow(`proposal:${proposal.id}`, { shape: "option" })} className="cursor-pointer rounded border border-border bg-surface p-3">
+      <div className="min-w-0">
+        <div className="flex items-center gap-2 text-sm">
+          <span className="font-mono">{proposal.entry_id}</span>
+          <Badge variant="outline">{proposal.kind}</Badge>
         </div>
-        <div className="flex shrink-0 gap-1">
-          <Button size="sm" onClick={() => decide.mutate("accepted")} disabled={decide.isPending}>
-            <Check className="mr-1 h-3 w-3" />
-            Accept
-          </Button>
-          <Button size="sm" variant="outline" onClick={() => decide.mutate("rejected")} disabled={decide.isPending}>
-            <Ban className="mr-1 h-3 w-3" />
-            Reject
-          </Button>
+        <p className="mt-1 text-xs text-tertiary">{proposal.rationale}</p>
+        <div className="mt-1 flex items-center gap-2 text-2xs text-tertiary">
+          <span>by {proposal.proposed_by ?? "unknown"}</span>
+          <span>·</span>
+          <span>{proposal.created_at}</span>
         </div>
       </div>
     </li>
@@ -1069,6 +1086,7 @@ function BrandEditor({
 }) {
   const qc = useQueryClient();
   const isNew = !brandId;
+  const bodyRef = useRef<HTMLDivElement | null>(null);
 
   const existing = useQuery({
     queryKey: ["stack", "brand", brandId],
@@ -1146,7 +1164,9 @@ function BrandEditor({
 
   return (
     <Dialog open onOpenChange={onClose}>
-      <DialogContent className="max-w-2xl sm:max-w-3xl">
+      <DialogContent
+        className="max-w-2xl sm:max-w-3xl"
+      >
         <DialogHeader>
           <DialogTitle>
             {isNew ? "New brand" : existing.data?.name ?? brandId}
@@ -1157,7 +1177,8 @@ function BrandEditor({
           </DialogDescription>
         </DialogHeader>
 
-        <div className="space-y-4 text-sm">
+        {/* the Dock surface of the logo tiles (a dialog hosts its own Dock; components/ui/dock-surface) */}
+        <div ref={bodyRef} className="relative space-y-4 text-sm" {...DOCK_SURFACE}>
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-1">
               <div className="text-2xs case-label tracking-wider text-tertiary">ID</div>
@@ -1396,29 +1417,48 @@ function BrandLogos({ brandId }: { brandId: string }) {
     },
   });
 
-  /**
-   * R5 — REMOVE-LOGO ARMS TOO, and the p3 spec's sharpest observation is why:
-   * this deleted an asset on ONE click two lines of UI away from a delete that
-   * asked. Q-S4 ruled the arm for recoverable acts; a logo can be re-uploaded
-   * from the file it came from, so it is the arm and not the modal.
-   *
-   * KEYED PER ASSET, not a single flag — the same reason the inbox row and
-   * SERVICES are keyed: with one flag, arming logo A turns the next click on
-   * logo B into a deletion (`tasks.tsx:188`).
-   */
-  const [armedLogo, setArmedLogo] = useState<string | null>(null);
+  /* ELEMENT MODE (owner 2026-11-27): a logo tile carries no × of its own; a click (or right-click /
+     long-press) picks it and the Dock comes to it with Remove. Remove is HELD BACK with an Undo, not
+     armed: the tile leaves at once and DELETE goes when the toast ends (useDockToast onGone). Before:
+     R5's two-click arm, keyed per asset, on a hover-only ×. */
+  const [gone, setGone] = useState<ReadonlySet<string>>(new Set());
+  const hide = (id: string, on: boolean) => setGone((g) => {
+    const next = new Set(g);
+    if (on) next.add(id); else next.delete(id);
+    return next;
+  });
   const del = useMutation({
     mutationFn: (id: string) => brandAssetsApi.remove(id),
     onSuccess: () => {
-      setArmedLogo(null);
       qc.invalidateQueries({ queryKey: ["brand-logos", brandId] });
     },
+    onError: (_e, id) => hide(id, false),
   });
+  const dockToast = useDockToast();
+  const { ref: coLogoActions } = useCopresenceTarget("ui:stacks.logo-actions", "Logo functions");
+  const ownRef = useRef<HTMLDivElement | null>(null);
+  const { surface, sel } = useListSelection(ownRef);
 
-  const items: BrandAsset[] = logos.data?.assets ?? [];
+  const items: BrandAsset[] = (logos.data?.assets ?? []).filter((a) => !gone.has(a.id));
+  const pickedId = sel.selected?.key.startsWith("logo:") ? sel.selected.key.slice("logo:".length) : null;
+  const picked = pickedId ? items.find((a) => a.id === pickedId) : undefined;
+  const dockItems: DockItem[] = picked ? [
+    { id: "el:remove", icon: Trash2, label: "Remove the logo — Undo in the toast", member: "ui:stacks.logo-actions",
+      onSelect: () => {
+        sel.clear("Remove");
+        hide(picked.id, true);
+        dockToast(`Removed logo “${picked.name}”`, {
+          action: { label: "Undo", onClick: () => hide(picked.id, false) },
+          onGone: (how) => { if (how === "ended") del.mutate(picked.id); },
+        });
+      } },
+  ] : [];
+  const dockSelection: DockSelection | null = sel.selected && picked
+    ? { key: sel.selected.key, element: sel.selected.element, items: dockItems, onClear: (how) => sel.clear(how) }
+    : null;
 
   return (
-    <div className="rounded border border-border bg-surface p-2">
+    <div ref={ownRef} className="rounded border border-border bg-surface p-2">
       <div className="flex flex-wrap items-center gap-2">
         <Select value={bgTarget} onValueChange={(v) => setBgTarget(v as BgTarget)}>
           <SelectTrigger className="w-32">
@@ -1465,7 +1505,7 @@ function BrandLogos({ brandId }: { brandId: string }) {
       ) : (
         <div className="mt-2 grid grid-cols-3 gap-2 sm:grid-cols-4">
           {items.map((a) => (
-            <div key={a.id} className="group relative">
+            <div key={a.id} {...dockRow(`logo:${a.id}`, { shape: "tile" })} className="cursor-pointer rounded">
               <div
                 className="flex h-16 w-full items-center justify-center overflow-hidden rounded border border-border"
                 style={logoTileStyle(a.bg_target)}
@@ -1477,32 +1517,6 @@ function BrandLogos({ brandId }: { brandId: string }) {
                   className="max-h-[80%] max-w-[80%] object-contain"
                 />
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  if (armedLogo !== a.id) {
-                    setArmedLogo(a.id);
-                    return;
-                  }
-                  del.mutate(a.id);
-                }}
-                aria-label={
-                  armedLogo === a.id
-                    ? `Confirm remove logo ${a.name}`
-                    : `Remove logo ${a.name}`
-                }
-                title={armedLogo === a.id ? "Click again to remove" : "Remove"}
-                className={cn(
-                  "absolute -right-1 -top-1 h-4 items-center justify-center rounded-full bg-error text-3xs text-destructive-foreground",
-                  // The armed one stays VISIBLE without a hover, or the second
-                  // click would depend on the pointer never leaving the tile.
-                  armedLogo === a.id
-                    ? "flex w-auto px-1"
-                    : "hidden w-4 group-hover:flex",
-                )}
-              >
-                {armedLogo === a.id ? "remove?" : "×"}
-              </button>
               <span className="mt-0.5 block text-center text-3xs case-label tracking-wider text-tertiary">
                 {a.bg_target}
               </span>
@@ -1510,6 +1524,10 @@ function BrandLogos({ brandId }: { brandId: string }) {
           ))}
         </div>
       )}
+      <InSurface surface={surface}>
+          <Dock id="brand-logos" label="Logo functions" containerRef={surface} groups={[]}
+            selection={dockSelection} rootRef={coLogoActions} />
+        </InSurface>
     </div>
   );
 }

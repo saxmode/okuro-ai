@@ -1,4 +1,4 @@
-// @ts-nocheck
+// @ts-nocheck  — born untyped (see its creating commit); typing it is tracked debt, not a silence anyone chose here. Measured 2026-10-01: the five files carrying this line produce 951 tsc errors between them, almost all implicit-any. Remove this line only together with that work.
 // <!-- AGENT_HEADER
 // role: code
 // purpose: okuro-flow — node/group/edge React components + inline editors,
@@ -16,45 +16,32 @@ import { MGIN, MGOUT, PATHFN, POS, SIDES, portDir, portSide, portsOf } from "./g
 // from, its ports and its badges. ONE component, three views — the differences
 // arrive as data, never as branches in here.
 import { NODE_VIEW_FLOW, NodeViewContext, canEdit, slot, useNodeView } from "./node-view";
+// node.data.icon / node.data.images — the icon decorator and the screenshot
+// thumbnail every view gets from the same data (node-media.tsx).
+import { NodeIcon, NodeShots } from "./node-media";
+import { nodeIcon, nodeImages } from "./node-media-refs";
+import { inkOf, paintOf } from "@/lib/palette";
 
 // default highlight for every standard element; per-node data.color overrides it
 const ACCENT = "var(--color-accent)";
 
-// Pick the body ink for a node whose GROUND is `col`, which is either a
-// concrete author-picked #hex or the accent var (the only non-hex ground a
-// node can carry — `col = cfg.colorOf(data) || ACCENT`).
-//
-// THE COMMENT THIS REPLACES SAID "accent is a bright colour on every theme"
-// AND RETURNED A FIXED DARK. That is false: the active kit `standard` resolves
-// `--color-accent` to #9c9c9c in dark and #080808 in LIGHT, so every node on
-// the default colour rendered near-black ink on a near-black ground.
-// Measured on /work/flow?id=bootstrap-packet-hook-wiring, kit `standard`:
-//
-//   .fd-mdnote-hd   dark   ink rgb(6,6,10) on rgb(156,156,156)   7.37:1
-//   .fd-mdnote-hd   light  ink rgb(6,6,10) on rgb(8,8,8)         1.01:1
-//
-// A hex ground is theme-STABLE, so its partner is a fixed value measured by
-// relative luminance (WCAG-ish). The accent INVERTS, and the engine already
-// names its contrast partner: `--color-fg-inverse` is #131313 against the
-// dark accent and #ffffff against the light one. So the var case returns the
-// var — no DOM read, no second authority for a question the sheet answers.
+// The ink for text on a node whose GROUND is `col`. `col` is always a var()
+// now: a palette slot (`var(--category-3)`, lib/palette) or a view's role
+// colour (the accent). The ENGINE computes the ink for both — a slot's
+// `--<slot>-foreground`, the accent's `--color-fg-inverse` — so there is no
+// luminance maths here and nothing to go stale on a kit switch (owner ruling
+// 2026-10-05: every colour comes from the design engine).
 function contrastText(color) {
-  if (!color || color[0] !== "#") return "var(--color-fg-inverse)";
-  let h = color.slice(1);
-  if (h.length === 3) h = h.split("").map((c) => c + c).join("");
-  const v = (i) => parseInt(h.slice(i, i + 2), 16) / 255;
-  const lin = (c) => (c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
-  const L = 0.2126 * lin(v(0)) + 0.7152 * lin(v(2)) + 0.0722 * lin(v(4));
-  return L > 0.5 ? "var(--fd-on-hue)" : "var(--fd-on-scrim)";
+  return inkOf(color);
 }
 
-// The ink a coloured GROUND needs, handed to CSS as a custom property so one
-// declaration covers a header, its chip, its title and its close button
-// without any of them re-deriving it. Spread it wherever `background: col` is
-// set inline; the sheet reads `var(--fd-ink, var(--fd-on-hue))`, so a surface
-// that forgets it keeps the old stable value instead of losing its ink.
+// The ink a coloured GROUND needs, plus the ground itself, handed to CSS as
+// custom properties so one declaration covers a header, its chip, its title and
+// its close button. A chip ON the ground inverts the pair (ink background, hue
+// text), which is the engine's own contrast pair by construction. Spread it
+// wherever `background: col` is set inline.
 export function inkFor(col) {
-  return { "--fd-ink": contrastText(col) };
+  return { "--fd-ink": contrastText(col), "--fd-hue": col || ACCENT };
 }
 
 // data.style: "tinted" (default — elevated bg + coloured border), "solid"
@@ -63,12 +50,15 @@ export function inkFor(col) {
 // node colour so they live inline, CSS only handles what inline can't.
 function variantStyles(variant, col, color) {
   const card = { borderColor: col };
-  let chip = { background: col };
+  // The chip is a coloured GROUND like every header: it carries the engine's
+  // ink for that ground. It used to carry none and borrow a fixed dark from the
+  // sheet's fallback, which is a colour no kit set.
+  let chip = { background: col, ...inkFor(col) };
   if (variant === "solid") {
     const txt = contrastText(color);
     card.background = col;
     card.color = txt;
-    chip = { background: "var(--fd-scrim-hue)", color: txt };
+    chip = { background: txt, color: col };
   } else if (variant === "outline") {
     card.background = "transparent";
   }
@@ -146,6 +136,9 @@ export const NOOP_BRIDGE = {
   // long-press a port → select it so the toolbar can re-place it.
   // (nodeId, portId)
   PORT_SELECT: (_nodeId, _portId) => {},
+  // a port the view made a keyboard target (NodeViewConfig.portOpen) was
+  // opened: Enter, Space or a click on its label. (nodeId, portId)
+  PORT_OPEN: (_nodeId, _portId) => {},
 };
 
 export const BridgeContext = React.createContext(NOOP_BRIDGE);
@@ -161,6 +154,9 @@ export const PortSelContext = React.createContext(null);
 //   long-press        → select the port for re-placement (bridge.PORT_SELECT)
 //   drag              → start a connection (React Flow's own handling)
 // A move past the threshold cancels the long-press/tap so drags stay drags.
+// The click that ENDS a long press is swallowed here: it would reach the node,
+// and a node click drops the picked port again (/flow onNodeClick) — the Dock's
+// Port side was gone the moment the finger lifted (Dock M3 review, K1).
 const LONG_MS = 450;
 const MOVE_PX = 8;
 function PortHandle({ nodeId, portId, dir, side, style, label, open }) {
@@ -168,7 +164,10 @@ function PortHandle({ nodeId, portId, dir, side, style, label, open }) {
   const sel = React.useContext(PortSelContext);
   const selected = sel && sel.nodeId === nodeId && sel.portId === portId;
   const g = React.useRef(null);
+  const swallow = React.useRef(false);
   const onPointerDown = (e) => {
+    // a long press no click followed (a touch's may not) never eats the next real click
+    swallow.current = false;
     const timer = setTimeout(() => {
       if (g.current) {
         g.current.long = true;
@@ -190,7 +189,15 @@ function PortHandle({ nodeId, portId, dir, side, style, label, open }) {
     if (!s) return;
     clearTimeout(s.timer);
     if (!s.moved && !s.long && open) bridge.PORT_ADD(nodeId, portId, dir, side);
+    swallow.current = s.long;
     g.current = null;
+  };
+  // the long press's own click: stopped before the node (or a click-connect) hears it
+  const onClickCapture = (e) => {
+    if (!swallow.current) return;
+    swallow.current = false;
+    e.stopPropagation();
+    e.preventDefault();
   };
   const cls = ["nodrag"];
   if (open) cls.push("fd-port-open", "nopan");
@@ -207,6 +214,7 @@ function PortHandle({ nodeId, portId, dir, side, style, label, open }) {
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerUp}
+      onClickCapture={onClickCapture}
     />
   );
 }
@@ -239,6 +247,20 @@ function useIsResized(id) {
   });
 }
 
+// The colour a node is PAINTED in, for the edges that meet it. Asked through
+// the view's colorOf — the same function FlowNode uses — so an edge can never
+// disagree with its node: /flow's picked slot, /workflows' risk colour, the
+// run view's status. A store subscription, not rf.getNode(): a node recoloured
+// without moving must repaint its edges too. Returns a string, so the edge
+// re-renders only when the colour itself changes.
+function useNodePaint(id) {
+  const cfg = useNodeView();
+  return useStore((s) => {
+    const n = s.nodeLookup.get(id);
+    return (n && cfg.colorOf(n.data)) || ACCENT;
+  });
+}
+
 // double-click a node/group name to rename it inline.
 // `editable` comes from the view config: false renders the same span with no
 // double-click handler and no hint, which is how the run view stays read-only
@@ -260,7 +282,9 @@ function EditableTitle({ id, value, cls, editable = true, empty = "—" }) {
         onChange={(e) => setV(e.target.value)}
         onBlur={() => {
           setEd(false);
-          bridge.RENAME(id, v);
+          // Leaving the box without changing it is not an edit: no write, no
+          // save, no undo step (same rule EditableSub already follows).
+          if (v !== value) bridge.RENAME(id, v);
         }}
         onKeyDown={(e) => {
           if (e.key === "Enter") {
@@ -314,7 +338,7 @@ function EditableChip({ id, value, editable = true }) {
         onChange={(e) => setV(e.target.value)}
         onBlur={() => {
           setEd(false);
-          bridge.SETTAG(id, v);
+          if (v !== value) bridge.SETTAG(id, v);
         }}
         onKeyDown={(e) => {
           if (e.key === "Enter") e.currentTarget.blur();
@@ -456,6 +480,12 @@ function simplifyOrtho(v) {
   return out;
 }
 
+// How an edge looks with nothing selected — owned HERE, by the one edge
+// component, so every editor draws the same line. A view's own style (/flow's
+// focus mode dims and thickens) overrides it per edge.
+export const EDGE_WIDTH = 1.7;
+export const EDGE_OPACITY = 0.92;
+
 // custom edge: path-style switch (data.pstyle) + editable chip label. The
 // "manual" style is an orthogonal elbow whose segments are draggable
 // (data.waypoints), with handles shown only while that edge is selected.
@@ -470,12 +500,12 @@ export function LabeledEdge({ id, source, target, sourceX, sourceY, targetX, tar
   const col = (style && style.stroke) || "var(--color-accent)";
   // gradient from source node colour → target node colour, oriented along the
   // real endpoints (userSpaceOnUse). Falls back to accent when a node has no
-  // explicit colour. gid is sanitised for use in a url(#…) stroke reference.
-  const sCol = (rf.getNode(source)?.data?.color) || "var(--color-accent)";
-  const tCol = (rf.getNode(target)?.data?.color) || "var(--color-accent)";
+  // colour. gid is sanitised for use in a url(#…) stroke reference.
+  const sCol = useNodePaint(source);
+  const tCol = useNodePaint(target);
   const gid = "fdg-" + String(id).replace(/[^a-zA-Z0-9_-]/g, "");
   const mid = gid + "-arrow";
-  const edgeStyle = { ...style, stroke: `url(#${gid})` };
+  const edgeStyle = { strokeWidth: EDGE_WIDTH, opacity: EDGE_OPACITY, ...style, stroke: `url(#${gid})` };
   // pull the target endpoint back along the handle's outward normal so the
   // arrowhead stops ~4px short of the target connector circle. targetX/Y is the
   // connector CENTRE, so the offset is measured from there — no radius term
@@ -638,13 +668,46 @@ export function LabeledEdge({ id, source, target, sourceX, sourceY, targetX, tar
   );
 }
 
+// A port's label as a KEYBOARD TARGET — only for a port the view's
+// `portOpen` answers (NodeViewConfig). A drag handle is not focusable, so this
+// button is the port's one keyboard path: Tab reaches it by its name, Enter,
+// Space or a click calls the bridge's PORT_OPEN. Every other label stays the
+// span it always was, so /flow's and /workflows' DOM does not change.
+function PortLabel({ nodeId, port, open, className, style }) {
+  const bridge = useBridge();
+  return (
+    <button
+      type="button"
+      className={className + " fd-pbtn nodrag nopan"}
+      style={style}
+      title={open.name}
+      aria-label={open.name}
+      aria-expanded={open.expanded === undefined ? undefined : !!open.expanded}
+      data-port={port.id}
+      data-port-node={nodeId}
+      onClick={(e) => {
+        e.stopPropagation();
+        bridge.PORT_OPEN(nodeId, port.id);
+      }}
+      // Enter / Space belong to the button: the node around it must not take
+      // them as "select me" (React Flow's node keyboard handling).
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+      }}
+      onDoubleClick={(e) => e.stopPropagation()}
+    >
+      {port.label}
+    </button>
+  );
+}
+
 // render handles + labels distributed across the 4 sides.
 // `col` = the node's effective colour (accent, or its data.color override).
 //
 // Handles on a side are spaced at (i+1)/(n+1) by their index in LIST ORDER —
 // left/right read top→bottom, top/bottom read left→right, and direction never
 // reorders them. Reordering data.ports[] is how an author aims a connector.
-function renderPorts(ports, orient, hide, col, nodeId, connSet) {
+function renderPorts(ports, orient, hide, col, nodeId, connSet, opener) {
   const byside = { left: [], right: [], top: [], bottom: [] };
   (ports || []).forEach((p) => byside[portSide(p, orient)].push(p));
   const out = [];
@@ -688,6 +751,14 @@ function renderPorts(ports, orient, hide, col, nodeId, connSet) {
         ls.left = f * 100 + "%";
         ls.transform = "translateX(-50%)";
       }
+      const o = opener && opener(p);
+      if (o) {
+        out.push(
+          <PortLabel key={"l_" + side + "_" + p.id} nodeId={nodeId} port={p} open={o}
+            className={"fd-plab" + (hide ? " ghide" : "")} style={ls} />,
+        );
+        return;
+      }
       out.push(
         <span key={"l_" + side + "_" + p.id} className={"fd-plab" + (hide ? " ghide" : "")} style={ls} title={p.label}>
           {p.label}
@@ -701,7 +772,7 @@ function renderPorts(ports, orient, hide, col, nodeId, connSet) {
 // classic left/right ports (mode 'lr') — inputs left / outputs right.
 // Two columns by direction, each still in list order; `side` and `orient` do
 // not apply in this mode, which is the whole point of the classic layout.
-function renderLR(ports, hide, col, nodeId, connSet) {
+function renderLR(ports, hide, col, nodeId, connSet, opener) {
   const lc = "fd-plabel" + (hide ? " ghide" : "");
   const bg = col || "var(--color-accent)";
   const isOpen = (p) => connSet && nodeId && !connSet.has(p.id);
@@ -722,11 +793,13 @@ function renderLR(ports, hide, col, nodeId, connSet) {
                 label={p.label}
                 open={isOpen(p)}
               />
-              {p.label && (
+              {p.label && (opener && opener(p) ? (
+                <PortLabel nodeId={nodeId} port={p} open={opener(p)} className={lc} />
+              ) : (
                 <span className={lc} title={p.label}>
                   {p.label}
                 </span>
-              )}
+              ))}
             </div>
           ))}
       </div>
@@ -735,11 +808,13 @@ function renderLR(ports, hide, col, nodeId, connSet) {
           .filter((p) => portDir(p) === "out")
           .map((p) => (
             <div className="fd-prow" key={p.id}>
-              {p.label && (
+              {p.label && (opener && opener(p) ? (
+                <PortLabel nodeId={nodeId} port={p} open={opener(p)} className={lc} />
+              ) : (
                 <span className={lc} title={p.label}>
                   {p.label}
                 </span>
-              )}
+              ))}
               <PortHandle
                 nodeId={nodeId}
                 portId={p.id}
@@ -794,8 +869,13 @@ function renderPortPolicy(cfg, data, id, portCol, connSet, mode) {
   if (cfg.ports === "stack-lr") return <StackPorts vertical={false} col={portCol} />;
   // "data" — /flow's own: any side, typed, tap-to-add, long-press-to-move.
   const ports = portsOf(data);
-  if (mode === "lr") return renderLR(ports, false, portCol, id, connSet);
-  return renderPorts(ports, data.orient, false, portCol, id, connSet);
+  // A view whose empty ports add nothing does not offer the "+" (portAdd
+  // false); one that made ports keyboard targets names them (portOpen). Both
+  // absent = /flow's behaviour, unchanged.
+  const adds = cfg.portAdd === false ? null : connSet;
+  const opener = cfg.portOpen ? (p) => cfg.portOpen(data, p) : null;
+  if (mode === "lr") return renderLR(ports, false, portCol, id, adds, opener);
+  return renderPorts(ports, data.orient, false, portCol, id, adds, opener);
 }
 
 // The badge row under the body. Purely declarative: the view returns a list,
@@ -824,6 +904,18 @@ function mergedHandles(col, hasIn = true, hasOut = true) {
   return out;
 }
 
+// The chip with the icon decorator in front of it. Without an icon this is the
+// chip itself — /flow's exact markup, so its CSS keeps matching.
+function withIcon(iconId, color, chip) {
+  if (!iconId) return chip;
+  return (
+    <span className="fd-ndhead">
+      <NodeIcon id={iconId} color={color} />
+      {chip}
+    </span>
+  );
+}
+
 export function FlowNode({ id, data, selected, mode }) {
   // The view's config: what this node may edit, where its colour comes from,
   // which slots map to which data keys, its ports, its badges. Defaults to
@@ -845,22 +937,27 @@ export function FlowNode({ id, data, selected, mode }) {
   // A resized node shows as much of its body as it now has room for — otherwise
   // dragging a node taller would change nothing visible and read as broken.
   const subClamp = sized ? null : cfg.subClamp;
-  // An empty slot may be hidden until the node is selected, so an unnamed node
-  // stays clean on a busy canvas but is never un-editable.
-  const showEmpty = (spec) => !!spec && (!spec.onlyWhenSelected || selected);
-  const titleEmpty = showEmpty(cfg.emptyTitle) ? cfg.emptyTitle.text : "";
-  const subEmpty = showEmpty(cfg.emptySub) ? cfg.emptySub.text : "";
+  // Empty-slot placeholders never depend on selection (see EmptySlot).
+  const titleEmpty = cfg.emptyTitle ? cfg.emptyTitle.text : "";
+  const subSpec = typeof cfg.emptySub === "function" ? cfg.emptySub(data) : cfg.emptySub;
+  const subEmpty = subSpec ? subSpec.text : "";
   const showSub = !data.hideSub && (subVal || subEmpty);
   // ports without an edge get a clickable "+" (spawn a connected node).
   const connSet = useConnectedPorts(id);
   // style variant — applies to the standard box + lr cards (title/mdnote opt out).
   const { cls: vcls, card: cardStyle, chip: chipStyle, port: portCol } = variantStyles(data.style || "tinted", col, cfg.colorOf(data));
+  // Icon decorator + screenshots. Absent fields draw nothing and change no
+  // markup, so a node without them renders exactly as before.
+  const iconId = nodeIcon(data);
+  const shots = nodeImages(data);
+  // On a card the icon wears the node's hue; on a solid card, the card's ink.
+  const iconCol = cardStyle.color || col;
 
   // Standalone heading: large bold text, no box chrome, no ports.
   // Honors data.color (defaults to foreground-bright for headings).
   if (data.cat === "title") {
     return (
-      <div className={"fd-title" + (selected ? " selected" : "")} style={{ color: data.color || undefined }}>
+      <div className={"fd-title" + (selected ? " selected" : "")} style={{ color: paintOf(data.color) }}>
         {!data.hideTitle && <EditableTitle id={id} value={data.title} cls="fd-title-txt" editable={edTitle} />}
         {!data.hideSub && data.sub && <div className="fd-title-sub">{data.sub}</div>}
       </div>
@@ -875,6 +972,7 @@ export function FlowNode({ id, data, selected, mode }) {
       <div className={"fd-mdnote" + (selected ? " selected" : "")} style={{ borderColor: col }}>
         <Resizer color={col} minW={240} minH={120} visible={selected} />
         <div className="fd-mdnote-hd" style={{ background: col, ...inkFor(col) }}>
+          {iconId && <NodeIcon id={iconId} color="var(--fd-ink)" />}
           {!data.hideChip && (
             <span className="fd-ndtag" style={{ background: "transparent" }}>
               <EditableChip id={id} value={data.tag} editable={edChip} />
@@ -899,6 +997,7 @@ export function FlowNode({ id, data, selected, mode }) {
       <div className={"fd-nd lr" + vcls + (selected ? " selected" : "")} style={{ ...cardStyle, ...capStyle }} data-testid={"fd-node-" + id}>
         <Resizer color={col} minW={Math.max(cfg.minW, 244)} minH={cfg.minH} visible={selected} />
         <div className="fd-hd" style={{ background: col, ...inkFor(col) }}>
+          {iconId && <NodeIcon id={iconId} color="var(--fd-ink)" />}
           {!data.hideChip && (
             <span className="fd-tag">
               <EditableChip id={id} value={chipVal} editable={edChip} />
@@ -911,6 +1010,11 @@ export function FlowNode({ id, data, selected, mode }) {
         </div>
         {showSub && (
           <EditableSub id={id} value={subVal} cls="fd-nsub" editable={edSub} clamp={subClamp} empty={subEmpty} />
+        )}
+        {shots.length > 0 && (
+          <div className="fd-shots-wrap">
+            <NodeShots images={shots} />
+          </div>
         )}
         <BadgeRow badges={badges} />
         {renderPortPolicy(cfg, data, id, portCol, connSet, mode)}
@@ -926,25 +1030,34 @@ export function FlowNode({ id, data, selected, mode }) {
             untouched and its CSS keeps matching. */}
         {headRight ? (
           <span className="fd-ndrow">
-            {!data.hideChip && chipVal !== null && (
-              <span className="fd-ndtag" style={chipStyle}>
-                <EditableChip id={id} value={chipVal} editable={edChip} />
-              </span>
+            {withIcon(
+              iconId,
+              iconCol,
+              !data.hideChip && chipVal !== null && (
+                <span className="fd-ndtag" style={chipStyle}>
+                  <EditableChip id={id} value={chipVal} editable={edChip} />
+                </span>
+              ),
             )}
             {headRight}
           </span>
         ) : (
-          !data.hideChip &&
-          chipVal !== null && (
-            <span className="fd-ndtag" style={chipStyle}>
-              <EditableChip id={id} value={chipVal} editable={edChip} />
-            </span>
+          withIcon(
+            iconId,
+            iconCol,
+            !data.hideChip &&
+              chipVal !== null && (
+                <span className="fd-ndtag" style={chipStyle}>
+                  <EditableChip id={id} value={chipVal} editable={edChip} />
+                </span>
+              ),
           )
         )}
         {!data.hideTitle && <EditableTitle id={id} value={titleVal} editable={edTitle} empty={titleEmpty} />}
         {showSub && (
           <EditableSub id={id} value={subVal} cls="fd-ndsub" editable={edSub} clamp={subClamp} empty={subEmpty} />
         )}
+        {shots.length > 0 && <NodeShots images={shots} />}
         <BadgeRow badges={badges} />
       </div>
       {renderPortPolicy(cfg, data, id, portCol, connSet, mode)}

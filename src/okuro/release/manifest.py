@@ -7,6 +7,7 @@
 #   MANIFEST_DIRS / MANIFEST_FILES / SCRIPTS_FILES
 #   EXCLUDE_GLOBS
 #   BINARY_ALLOWLIST / REQUIRED_FILES
+#   ONBOARDING_DIR / ONBOARDING_SCRIPT / ONBOARDING_AUDIO_DIR / ONBOARDING_AUDIO_MAX_* / AUDIO_SUFFIXES
 #   OWNER_BASELINE
 #   README_BANNER
 #   def exclusion_spec
@@ -68,38 +69,78 @@ MANIFEST_FILES: tuple[str, ...] = (
     ".gitignore", "LICENSE", "NOTICE", "README.md", "SECURITY.md",
     "bootstrap.ps1", "bootstrap.sh", "hatch_build.py",
     "install.ps1", "install.sh", "o-kuro.svg", "pyproject.toml",
-    "requirements-lock.txt",
 )
 
 #: File-level allowlist inside scripts/ — exactly what the install chain
-#: execs (install.sh:80,88,745 routes to update.sh and build-frontend.sh).
-#: Nothing else in scripts/ is load-bearing post-clone; the directory also
-#: holds the historically worst token-carrying file, so it stays file-level.
+#: runs (install.sh routes to update.sh and build-frontend.sh; install.sh and
+#: update.sh ask the terms through terms-gate.sh and install okuro's extras
+#: through venv-converge.sh). Nothing else in scripts/ is
+#: load-bearing post-clone; the directory also holds the historically worst
+#: token-carrying file, so it stays file-level. tests/release/test_manifest.py
+#: pins BOTH directions: every entry is used, every scripts/ file the shipped
+#: shell and PowerShell entry points name is an entry.
 SCRIPTS_FILES: tuple[str, ...] = (
     "scripts/update.sh",
     "scripts/build-frontend.sh",
+    "scripts/terms-gate.sh",
+    "scripts/venv-converge.sh",
 )
 
 #: Gitwildmatch exclusions applied INSIDE the shipped directories.
 EXCLUDE_GLOBS: tuple[str, ...] = (
     # zero test files in the export — asserted again by a gate
-    "**/*.test.ts",
-    "**/*.test.tsx",
+    # every JS/TS module flavour the gate's patterns name (.[cm]?[jt]sx?) —
+    # a node:test .test.mjs shipped in the 3.3.0 export before these
+    "**/*.test.ts", "**/*.test.tsx", "**/*.test.mts", "**/*.test.cts",
+    "**/*.test.js", "**/*.test.jsx", "**/*.test.mjs", "**/*.test.cjs",
+    "**/*.spec.ts", "**/*.spec.tsx", "**/*.spec.mts", "**/*.spec.cts",
+    "**/*.spec.js", "**/*.spec.jsx", "**/*.spec.mjs", "**/*.spec.cjs",
     "**/__tests__/**",
-    # the prism kit's proof/calibration harness — dev tooling that happens
-    # to live in-package; nothing imports it at runtime (one comment ref)
-    "src/okuro/prism/kit/tests/**",
+    # any tests/ folder inside a shipped directory is dev tooling that happens
+    # to live in-package — the prism kit's proof harness, the frontend shell's
+    # co-presence gate helpers and fixtures. The zero-tests gate flags every
+    # file under such a folder, so the selection must drop the same set; a
+    # shipped file importing from one is refused by tests/release.
+    "**/tests/**",
     # the owner-residue ratchet — a dev-side measurement of the export,
     # meaningless (and mildly revealing: it names files) in the export
     "src/okuro/release/owner_baseline.json",
+    # the coding bench (okuro.bench + `okuro bench`): a dev measurement over
+    # local models, red track included (owner decision 2026-11-29). The CLI
+    # registers `bench` only when its module is present (cli/main.py).
+    "src/okuro/bench/**",
+    "src/okuro/cli/cmd_bench.py",
 )
 
 #: Every binary in an export must be one of these, byte-sniffed at gate
 #: time. Enumerated, not globbed: a NEW binary is exactly the event the
 #: gate exists to surface (binaries defeat text scans — proven twice).
 BINARY_ALLOWLIST: tuple[str, ...] = (
+    "assets/okuro-header.png",
     "src/okuro/web/frontend/public/icons/icon-192.png",
     "src/okuro/web/frontend/public/icons/icon-512.png",
+)
+
+#: THE GUIDED TOUR'S AUDIO (owner decision 2026-11-17: the mp3s ship in an
+#: onboarding/audio folder). The one place binaries ship beyond
+#: BINARY_ALLOWLIST — and still ENUMERATED, by the exported script instead of
+#: by hand: a file under ONBOARDING_AUDIO_DIR passes the binaries gate only as
+#: an .mp3 that ONBOARDING_SCRIPT names (a step's `audio`, the `-air.mp3`
+#: variant of a step that has an `air_text`, or the script's top-level `bed`,
+#: the drone looped under the tour), at most
+#: ONBOARDING_AUDIO_MAX_FILE_BYTES each and ONBOARDING_AUDIO_MAX_TOTAL_BYTES
+#: for the folder. An unnamed mp3, another file type, a file over a cap, or
+#: audio anywhere else is a finding (gates.gate_binaries).
+ONBOARDING_DIR = "src/okuro/web/onboarding"
+ONBOARDING_SCRIPT = f"{ONBOARDING_DIR}/tours.json"
+ONBOARDING_AUDIO_DIR = f"{ONBOARDING_DIR}/audio"
+#: 1 MB per file and 25 MB for the folder — decimal megabytes (the stricter reading).
+ONBOARDING_AUDIO_MAX_FILE_BYTES = 1_000_000
+ONBOARDING_AUDIO_MAX_TOTAL_BYTES = 25_000_000
+#: Audio by name: outside ONBOARDING_AUDIO_DIR a file with one of these
+#: suffixes is a finding even where the NUL sniff would miss it.
+AUDIO_SUFFIXES: tuple[str, ...] = (
+    ".mp3", ".wav", ".ogg", ".oga", ".opus", ".m4a", ".aac", ".flac", ".weba",
 )
 
 #: Presence-asserted by a gate; absence blocks the release.

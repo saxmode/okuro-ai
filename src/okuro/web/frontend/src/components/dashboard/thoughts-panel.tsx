@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { ProvenanceBadge } from "@/components/provenance/provenance-badge";
 import { Rocket } from "lucide-react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { thoughtsApi } from "@/lib/api";
@@ -27,6 +28,10 @@ interface Thought {
   status: string;
   project: string;
   created_at: string;
+  /** Whether the owner endorsed it (okuro.sense.provenance, migration 290). */
+  authority?: string | null;
+  owner_quote?: string | null;
+  quote_status?: string | null;
 }
 
 type ThoughtStatus = "open" | "in_progress" | "resolved" | "dismissed";
@@ -141,6 +146,7 @@ export function ThoughtsPanel({
                         {t.status.replace(/_/g, " ")}
                       </TimelineBadge>
                       {t.project && <TimelineBadge tone="muted">{t.project}</TimelineBadge>}
+                      <ProvenanceBadge authority={t.authority} ownerQuote={t.owner_quote} quoteStatus={t.quote_status} />
                     </TimelineBadges>
                     <TimelineTitle>{t.content.split("\n")[0]}</TimelineTitle>
                     {t.content.includes("\n") && (
@@ -184,8 +190,12 @@ export function ThoughtsPanel({
                 <span className="flex-1 truncate text-fg-muted">
                   {t.content.split("\n")[0]}
                 </span>
+                <ProvenanceBadge authority={t.authority} ownerQuote={t.owner_quote} quoteStatus={t.quote_status} />
+                {/* The project yields, not the age (as in the memory panel): a
+                    long slug beside "You endorsed (unchecked)" pushed the age
+                    past a 360 px phone (2026-12-01). */}
                 {t.project && (
-                  <span className="shrink-0 text-tertiary">{t.project}</span>
+                  <span className="min-w-0 truncate text-tertiary" title={t.project}>{t.project}</span>
                 )}
                 <span className="shrink-0 text-tertiary">
                   {formatAge(t.created_at)}
@@ -216,6 +226,12 @@ export function ThoughtsPanel({
                 </DetailField>
                 {active.project && (
                   <DetailField label="Project">{active.project}</DetailField>
+                )}
+                {active.authority && (
+                  <DetailField label="Whose word">
+                    <ProvenanceBadge authority={active.authority} quoteStatus={active.quote_status} />
+                    {active.owner_quote ? ` ${active.owner_quote}` : ""}
+                  </DetailField>
                 )}
                 <DetailField label="Created">
                   {parseApiDate(active.created_at).toLocaleString()}

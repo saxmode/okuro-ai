@@ -5,26 +5,35 @@
 //   altitudes (SPINE → CLUSTERS → FULL) + an analytical layer (reference-parity,
 //   Phase C.1): click a node for a detail panel (kind/summary/tags/edges),
 //   neighborhood highlight, live search, and group filters — non-matches fade.
-//   Lazy-loaded by BlockView.
-// index: types | atAltitude | layout | GraphBlock
+//   Lazy-loaded by BlockView. THE DOCK (component.dock, owner K2B + D10) on the block's
+//   own canvas, home bottom-centre, holds every control the block has: find = Search
+//   (a field in the line) · Filter by group (values with counts, several at once) with
+//   Reset beside it while either is set; view = Spine | Clusters | Full (the icon is the
+//   altitude) · Zoom. No header controls, no corner zoom; the head keeps "N of TOTAL
+//   match". The first fit frames the graph inside the part the Dock leaves free.
+// index: types | atAltitude | layout | GraphBlock | GraphBlockDock
 // AGENT_HEADER_END -->
 import * as dagre from "@dagrejs/dagre";
-import { Background, BackgroundVariant, Controls, ReactFlow, ReactFlowProvider, type Edge, type Node } from "@xyflow/react";
-import { useMemo, useState } from "react";
+import { Background, BackgroundVariant, ReactFlow, ReactFlowProvider, type Edge, type Node } from "@xyflow/react";
+import { Boxes, Filter, Network, Search, Waypoints, type LucideIcon } from "lucide-react";
+import { useMemo, useRef, useState, type RefObject } from "react";
 import "@xyflow/react/dist/style.css";
 
+import { useCanvasZoom, useFirstFitInsideChrome } from "@/components/graph/canvas";
+import { Dock, dockZoomItem, type DockGroup, type DockReset } from "@/components/ui/dock";
 import type { Block } from "@/lib/prism-api";
 import { useGraphColorMode } from "@/lib/graph-theme";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
 
 type GraphData = Extract<Block, { type: "graph" }>;
 type GNode = GraphData["nodes"][number];
 type GEdge = GraphData["edges"][number];
 
 type Altitude = "spine" | "clusters" | "full";
-const ALTITUDES: { key: Altitude; label: string }[] = [
-  { key: "spine", label: "Spine" },
-  { key: "clusters", label: "Clusters" },
-  { key: "full", label: "Full" },
+const ALTITUDES: { key: Altitude; label: string; icon: LucideIcon }[] = [
+  { key: "spine", label: "Spine", icon: Waypoints },
+  { key: "clusters", label: "Clusters", icon: Boxes },
+  { key: "full", label: "Full", icon: Network },
 ];
 
 const NODE_W = 150;
@@ -102,6 +111,7 @@ export default function GraphBlock({ data, accent = "var(--color-accent)" }: { d
   // inline in JSX sits one refactor away from a conditional-hook violation,
   // which is the trap the p4 DELIVER pane-gate adoption hit out loud.
   const graphColorMode = useGraphColorMode();
+  const surfaceRef = useRef<HTMLDivElement | null>(null);
   const hasClusters = useMemo(() => (data.nodes ?? []).some((n) => n.group), [data.nodes]);
   const groups = useMemo(() => [...new Set((data.nodes ?? []).map((n) => n.group).filter(Boolean))] as string[], [data.nodes]);
   const [alt, setAlt] = useState<Altitude>("full");
@@ -175,38 +185,54 @@ export default function GraphBlock({ data, accent = "var(--color-accent)" }: { d
     ? { out: reduced.edges.filter((e) => e.from === selected), in: reduced.edges.filter((e) => e.to === selected) }
     : { out: [], in: [] };
 
-  const chip = (on: boolean) => `rounded px-2 py-0.5 text-[11px] transition-colors ${on ? "bg-accent/15 text-accent" : "opacity-60 hover:opacity-100"}`;
+  // ---- THE DOCK's lines (component.dock): every control of the block, configured here
+  // the toggle uses `if`, not a ternary evaluated for its side effects: `Set#delete` and
+  // `Set#add` are called for what they do (pages/assets.tsx carried the same shape)
+  const toggleGroup = (g: string) => setGroupFilter((s) => { const n = new Set(s); if (n.has(g)) n.delete(g); else n.add(g); return n; });
+  // a group's count: its nodes at this altitude that the search keeps
+  const inGroup = (g: string) => reduced.nodes.filter((n) => n.group === g
+    && (!q || `${n.label} ${n.summary ?? ""} ${(n.tags ?? []).join(" ")}`.toLowerCase().includes(q))).length;
+  const now = shown.find((a) => a.key === alt) ?? shown[shown.length - 1]!;
+  const lines: GraphBlockLines = {
+    find: [
+      { id: "search", icon: Search, active: !!q, label: q ? `Search — “${query.trim()}”` : "Search the graph",
+        open: () => ({ kind: "search", value: query, placeholder: "Search the graph", label: "Search the graph", onChange: setQuery }) },
+      ...(groups.length ? [{
+        id: "filter", icon: Filter, active: groupFilter.size > 0, badge: groupFilter.size || null,
+        label: groupFilter.size ? `Filter — ${[...groupFilter].join(" · ")}` : "Filter by group",
+        open: () => ({ kind: "values" as const, values: groups.map((g) => ({ id: g, label: g, count: inGroup(g), selected: groupFilter.has(g) })),
+          onPick: toggleGroup }),
+      }] : []),
+    ],
+    view: shown.length > 1 ? [{
+      id: "altitude", icon: now.icon, label: `Spine | Clusters | Full — ${now.label}`,
+      open: () => ({ kind: "values" as const, closeOnAnswer: true,
+        values: shown.map((a) => ({ id: a.key, label: a.label, selected: a.key === alt })), onPick: (k: string) => setAlt(k as Altitude) }),
+    }] : [],
+    reset: { active: !!q || groupFilter.size > 0, label: "Reset — clear the search and the groups", after: groups.length ? "filter" : "search",
+      onReset: () => { setQuery(""); setGroupFilter(new Set()); } },
+  };
 
   return (
     <figure className="rounded-lg border border-current/10">
-      <div className="flex flex-wrap items-center gap-1 border-b border-current/10 px-2 py-1">
-        {shown.map((a) => (
-          <button key={a.key} onClick={() => setAlt(a.key)} className={chip(alt === a.key)}>{a.label}</button>
-        ))}
-        <input
-          value={query} onChange={(e) => setQuery(e.target.value)} placeholder="search…"
-          className="ml-1 w-28 rounded border border-current/15 bg-transparent px-2 py-0.5 text-[11px] outline-none focus:border-accent/50"
-        />
-        {groups.length > 0 && groups.map((g) => (
-          <button key={g} onClick={() => setGroupFilter((s) => { const n = new Set(s); n.has(g) ? n.delete(g) : n.add(g); return n; })}
-            className={chip(groupFilter.has(g))}>{g}</button>
-        ))}
-        <span className="ml-auto text-[11px] opacity-40">{matched.size}/{reduced.nodes.length}</span>
+      <div className="flex items-center justify-end border-b border-current/10 px-2 py-1">
+        <span className="text-[11px] opacity-40" data-testid="prism-graph-count">{matched.size} of {reduced.nodes.length} match</span>
       </div>
 
       <div className="flex" style={{ height: 340 }}>
-        <div className="min-w-0 flex-1">
+        <div ref={surfaceRef} className="relative min-w-0 flex-1">
           <ReactFlowProvider>
             <ReactFlow
               colorMode={graphColorMode}
-              nodes={nodes} edges={edges} fitView fitViewOptions={{ padding: 0.2 }}
+              // no fitView here: the first fit is the Dock's useFirstFitInsideChrome, inside the chrome
+              nodes={nodes} edges={edges}
               nodesConnectable={false} edgesFocusable={false} proOptions={{ hideAttribution: true }} minZoom={0.2}
               onNodeClick={(_, n) => setSelected((cur) => cur === n.id ? null : n.id)}
               onPaneClick={() => setSelected(null)}
             >
               <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="currentColor" style={{ opacity: 0.12 }} />
-              <Controls showInteractive={false} />
             </ReactFlow>
+            <GraphBlockDock surfaceRef={surfaceRef} lines={lines} />
           </ReactFlowProvider>
         </div>
 
@@ -236,6 +262,32 @@ export default function GraphBlock({ data, accent = "var(--color-accent)" }: { d
       </div>
       {data.caption && <figcaption className="px-3 py-2 text-xs opacity-60">{data.caption}</figcaption>}
     </figure>
+  );
+}
+
+/** What the block puts in its Dock: find (Search, Filter by group), view (the altitude), Reset. */
+interface GraphBlockLines { find: DockGroup["items"]; view: DockGroup["items"]; reset: DockReset }
+
+/** The block's Dock: inside the provider (the zoom is this canvas's), beside React Flow's
+ *  element in the block's canvas box, so its home slot is the inset every Fit keeps clear.
+ *  View folds into ⋯ Tools on a narrow block (A3A). */
+function GraphBlockDock({ surfaceRef, lines }: { surfaceRef: RefObject<HTMLDivElement | null>; lines: GraphBlockLines }) {
+  const zoom = useCanvasZoom();
+  useFirstFitInsideChrome(0.2);
+  const { ref: coDock } = useCopresenceTarget("ui:prism.graph-dock", "Graph tools");
+  const { ref: coSearch } = useCopresenceTarget("ui:prism.graph-search", "Search the graph");
+  const { ref: coFilter } = useCopresenceTarget("ui:prism.graph-filter", "Filter by group");
+  const { ref: coAltitude } = useCopresenceTarget("ui:prism.graph-altitude", "Spine, Clusters or Full");
+  const { ref: coZoom } = useCopresenceTarget("ui:prism.graph-zoom", "Zoom");
+  const co: Record<string, typeof coSearch> = { search: coSearch, filter: coFilter, altitude: coAltitude };
+  const withCo = (items: DockGroup["items"]) => items.map((it) => ({ ...it, memberRef: co[it.id] }));
+  return (
+    <Dock id="prism-graph" label="Graph tools" containerRef={surfaceRef} rootRef={coDock} canvasOverlay
+      reset={lines.reset}
+      groups={[
+        { id: "find", items: withCo(lines.find) },
+        { id: "view", fold: true, items: [...withCo(lines.view), dockZoomItem({ ...zoom, memberRef: coZoom })] },
+      ]} />
   );
 }
 

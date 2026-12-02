@@ -6,7 +6,6 @@
 # index:
 #   imports
 #   def _brand_design
-#   def _recipient_identity
 #   def resolve_depth_default
 #   def _doc_system / _doc_user
 #   def _extract_json_span / _lenient_json_loads / _parse_doc
@@ -18,7 +17,8 @@
 
 Given a topic (+ optional recipient person + brand), assemble:
   - brand design tokens  (resolve_brand → design_profile: colours, type)
-  - recipient lens        (person_lens → cognitive profile, PII-firewalled)
+  - reader guidance       (peer.profile_v2.reader_ops — v2 registry text only;
+                            the reader's name only on mention_audience_members)
   - grounded facts        (gather_context over okuro's brain)
 …then ask the LLM to emit a NESTED outline (title/kind/rungs/children per
 node) — safer for the model than authoring flat parent_id/children pointers
@@ -152,27 +152,6 @@ def _brand_health(brand_id: str) -> list[str]:
         return []
 
 
-def _recipient_identity(person_id: str) -> str:
-    """Public identity for the doc (name · role · org). Deliberately scoped to
-    this user-owned, user-intended prism use — separate from person_lens's PII
-    firewall (which anonymizes the cognitive projection for arbitrary prompts)."""
-    try:
-        from okuro.db import get_db
-
-        row = get_db().fetchone(
-            "SELECT display_name, role, organization FROM persons "
-            "WHERE (id = ? OR LOWER(display_name) LIKE ?) AND active = 1 LIMIT 1",
-            (person_id, f"%{person_id.lower()}%"),
-        )
-        if not row:
-            return ""
-        tail = " · ".join([b for b in (row.get("role"), row.get("organization")) if b])
-        name = row.get("display_name") or person_id
-        return f"{name}{f' ({tail})' if tail else ''}"
-    except Exception:
-        return ""
-
-
 def resolve_depth_default(person_id: Optional[str]) -> str:
     """Resolve the entry rung for ``person_id`` from the density+jargon sliders
     (joint 5-row heuristic locked in the 3.1 contract §4 — reads BOTH axes,
@@ -182,7 +161,12 @@ def resolve_depth_default(person_id: Optional[str]) -> str:
 
     Sliders are 1-5 ints (``cognitive_profile_for_llm``): density 1=sparse..
     5=dense, jargon 1=layman..5=expert. Bucketed 1-2=low, 3=mid, 4-5=high.
-    No person_id / no profile → "L2" (safe default)."""
+    No person_id / no profile → "L2" (safe default).
+
+    No renderer calls this any more (generate_doc and retailor_facets read the
+    reader only through peer.profile_v2.reader_ops). It stays as the sealed
+    original engine B's port is pinned against (tests/prism/test_entry_rung.py)
+    and for the /api/prism rung endpoint, which sends nothing to a model."""
     if not person_id:
         return "L2"
     try:
@@ -460,13 +444,7 @@ def _doc_system(design: dict[str, Any], voice: str = "", diversity: str = "") ->
 def _doc_user(topic: str, lens: str, context: str) -> str:
     parts = [f"TOPIC for the doc:\n{topic}\n"]
     if lens.strip():
-        parts.append(
-            "RECIPIENT LENS — bias which facets exist and how deep they go "
-            "toward what THIS person cares about (their cognitive style, "
-            "flight level, risk vs. opportunity framing):\n"
-            + lens.strip()[:2500]
-            + "\n"
-        )
+        parts.append(lens.strip()[:2500] + "\n")
     if context.strip():
         parts.append(
             "GROUNDED FACTS from okuro's brain (use these; do not invent "
@@ -664,22 +642,14 @@ def _invoke(
     prompt: str, system: str, *, thinking: int, provider: Optional[str],
     timeout: int = 150, capability: str = "standard",
 ) -> str:
-    """invoke() with an explicit thinking budget (env, restored after).
+    """invoke_isolated() with an explicit thinking budget — a number on the call,
+    never the process environment.
     ``capability`` selects the model tier (fast/standard/quality) when no
     explicit provider pins the model — see ``_tier_capability``."""
-    import os as _os
+    from okuro.bridge.isolated import invoke_isolated
 
-    from okuro.bridge.invoke import invoke
-
-    prev = _os.environ.get("MAX_THINKING_TOKENS")
-    _os.environ["MAX_THINKING_TOKENS"] = str(thinking)
-    try:
-        res = invoke(prompt=prompt, system_prompt=system, provider=provider, capability=capability, timeout=timeout)
-    finally:
-        if prev is None:
-            _os.environ.pop("MAX_THINKING_TOKENS", None)
-        else:
-            _os.environ["MAX_THINKING_TOKENS"] = prev
+    res = invoke_isolated(prompt, system_prompt=system, provider=provider, capability=capability,
+                          timeout=timeout, thinking_tokens=thinking)
     if not (isinstance(res, dict) and res.get("success")):
         raise RuntimeError((res or {}).get("error") if isinstance(res, dict) else "invoke failed")
     return res.get("output") or ""
@@ -805,6 +775,7 @@ def generate_doc(
     topic: str,
     *,
     person_id: Optional[str] = None,
+    mention_audience_members: bool = False,
     brand_id: str = _DEFAULT_BRAND,
     provider: Optional[str] = None,
     tier: Optional[str] = None,
@@ -813,13 +784,26 @@ def generate_doc(
     valid_source_refs: Optional[set[str]] = None,
     enrich_blocks: bool = True,
 ) -> dict[str, Any]:
-    """Generate a NEW brand-styled facet tree from a topic. Entry rung resolved
-    per ``resolve_depth_default``. Renders live at /prism on save.
+    """Generate a NEW brand-styled facet tree from a topic. Renders live at
+    /prism on save; the doc enters at L2.
+
+    The reader reaches BOTH passes only as peer.profile_v2.reader_ops guidance
+    (v2 registry text). Their name, role and brand go along only with
+    ``mention_audience_members`` — the owner's per-deck choice, default off
+    (D-P1). The v1-slider levers this used to compute (module palette,
+    narrative, framing, numeracy, layout, entry rung) are gone: prism holds no
+    person logic (owner ruling 2026-09-22).
 
     ``tier`` (fast/mid/top) picks the model via ``_tier_capability``;
     ``diversity`` (1-3) steers layout/module variety via ``_diversity_clause``.
     ``progress`` is an optional phase callback ("analyzing"/"writing"/
-    "designing") for the job registry — never allowed to break generation."""
+    "designing") for the job registry — never allowed to break generation.
+
+    SEALED under ``prism.strict`` at the function, not only at its doors — see
+    :func:`okuro.prism.config.seal_engine_a_build`."""
+    from okuro.prism.config import seal_engine_a_build
+
+    seal_engine_a_build("okuro.prism.generate.generate_doc")
     topic = (topic or "").strip()
     if not topic:
         raise ValueError("topic required")
@@ -844,52 +828,17 @@ def generate_doc(
             brand_id, "; ".join(brand_warnings),
         )
 
-    ident, lens = "", ""
-    policy_clause = ""
-    narrative = ""
-    framing = ""
-    quant = ""
-    audience_layout: dict[str, Any] = {}
+    recipient = ""
     if person_id:
-        ident = _recipient_identity(person_id)
-        try:
-            from okuro.peer.persons import person_lens
+        from okuro.peer.profile_v2.reader_ops import reader_block
 
-            lens = person_lens(person_id, context=topic) or ""
-        except Exception as exc:
-            logger.info("person_lens failed for %s: %s", person_id, exc)
-        # Leapfrog #1 — audience-driven MODULE SELECTION: derive a prefer/avoid
-        # module palette from the recipient's cognition (PII-firewalled) and
-        # steer BOTH generation passes toward it. Neutral/absent profile → "".
-        # Phase B — audience-aware LAYOUT: the same cognition also picks the
-        # arrangement knobs (KPI-band-led for a board, narrative order for an
-        # engineer), persisted on the doc for the layout engine at save.
-        try:
-            from okuro.peer.cognitive_profile import cognitive_profile_for_llm
-            from okuro.prism.audience import (
-                framing_clause,
-                layout_profile,
-                module_policy,
-                narrative_clause,
-                policy_prompt_clause,
-                quant_render_clause,
-                quant_render_policy,
-            )
-
-            _cog = cognitive_profile_for_llm(person_id)
-            policy = module_policy(_cog)
-            policy_clause = policy_prompt_clause(policy)
-            narrative = narrative_clause(_cog)
-            framing = framing_clause(_cog)
-            quant = quant_render_clause(quant_render_policy(_cog))
-            audience_layout = layout_profile(_cog)
-            if policy_clause:
-                logger.info(
-                    "prism module policy for %s — prefer=%s avoid=%s layout=%s",
-                    person_id, policy.get("prefer"), policy.get("avoid"), audience_layout,
-                )
-        except Exception as exc:  # noqa: BLE001 — module policy never blocks gen
-            logger.info("module policy failed for %s: %s", person_id, exc)
+        # Raises one of reader_ops.REFUSALS (an unhonourable constraint or an
+        # unreadable record) — fail closed, before any model call.
+        # Both passes choose modules (pass 1 leads each rung with a structural
+        # module, pass 2 enriches blocks): they draw, so presentation applies.
+        recipient = reader_block(person_id, can_draw=True,
+                                 mention_audience_members=mention_audience_members,
+                                 surface="prism generate")
 
     try:
         from okuro.sense.grounding import gather_context
@@ -897,11 +846,6 @@ def generate_doc(
         context, _src = gather_context(topic, budget=6000)
     except Exception:
         context = ""
-
-    recipient = f"RECIPIENT (address them where natural): {ident}\n{lens}".strip() if (ident or lens) else ""
-    for clause in (narrative, framing, policy_clause, quant):
-        if clause:
-            recipient = f"{recipient}\n\n{clause}".strip() if recipient else clause
 
     # A facet tree's output is structurally heavier than a slides deck (every
     # facet carries 4 rungs, not one) — a longer timeout than the 150s slides
@@ -963,7 +907,7 @@ def generate_doc(
         try:
             n = _enrich_blocks(
                 doc, topic, provider=provider,
-                policy_clause="\n\n".join(c for c in (policy_clause, quant) if c),
+                policy_clause=recipient,
                 voice=voice, diversity=diversity_clause, capability=capability,
             )
             if n:
@@ -974,10 +918,7 @@ def generate_doc(
         _validate_provenance(doc, valid_source_refs)
     if brand_id:
         doc["brand_id"] = brand_id
-    if audience_layout:
-        doc["audience_layout"] = audience_layout
-
-    entry_rung = resolve_depth_default(person_id)
+    entry_rung = "L2"
     doc["entry_rung"] = entry_rung
 
     from okuro.prism import save_doc
@@ -1013,12 +954,37 @@ _EDIT_SYSTEM = (
 )
 
 
+#: Doc keys that can name or profile the reader — never model input. ``id`` is
+#: a slug of the title; ``audience_layout`` is the v1-derived layout a doc
+#: generated before the people seam still carries.
+_OWNER_ONLY_KEYS = frozenset({"id", "audience_layout"})
+#: How a retailor variant's title is built: "<source title> — <suffix>".
+VARIANT_SEP = " — "
+
+
+def model_title(title: str, *, variant: bool) -> str:
+    """A doc title as a model may see it: a variant's suffix — which named the
+    reader before the people seam, and still does on the owner's opt-in — is
+    dropped."""
+    return (title or "").split(VARIANT_SEP)[0] if variant else (title or "")
+
+
+def model_view(doc: dict[str, Any], *, variant: bool) -> dict[str, Any]:
+    """The doc as the edit model sees it: no reader marks. The stored doc is
+    untouched; only this copy loses them."""
+    shown = {k: v for k, v in doc.items() if k not in _OWNER_ONLY_KEYS}
+    if isinstance(shown.get("title"), str):
+        shown["title"] = model_title(shown["title"], variant=variant)
+    return shown
+
+
 def run_ops_instruction(
     doc: dict[str, Any],
     instruction: str,
     *,
     provider: Optional[str] = None,
     facet_id: Optional[str] = None,
+    variant: bool = False,
 ) -> tuple[dict[str, Any], list[str], int]:
     """Shared NL-edit core: translate ``instruction`` into structured ops against
     ``doc`` (via ``_EDIT_SYSTEM``, thinking off) and apply them. Returns
@@ -1029,7 +995,10 @@ def run_ops_instruction(
     When ``facet_id`` is given the edit is SCOPED to that one facet: the prompt is
     told to touch only it, and the resulting ops are filtered to ``set_rung`` ops
     on that id — so a contextual "edit this slide" can never disturb the rest of
-    the deck."""
+    the deck.
+
+    ``variant`` (the doc is a retailor variant) drops the title's variant
+    suffix from what the model sees — see :func:`model_view`."""
     instruction = (instruction or "").strip()
     if not instruction:
         raise ValueError("instruction required")
@@ -1045,25 +1014,16 @@ def run_ops_instruction(
         )
 
     user = (
-        f"Current facet tree (JSON):\n{json.dumps(doc, separators=(',', ':'))[:9000]}\n\n"
+        f"Current facet tree (JSON):\n"
+        f"{json.dumps(model_view(doc, variant=variant), separators=(',', ':'))[:9000]}\n\n"
         f"{scope}"
         f"Edit request:\n{instruction}\n\n"
         "Return ONLY the JSON array of ops."
     )
 
-    import os as _os
+    from okuro.bridge.isolated import invoke_isolated
 
-    from okuro.bridge.invoke import invoke
-
-    _prev = _os.environ.get("MAX_THINKING_TOKENS")
-    _os.environ["MAX_THINKING_TOKENS"] = "0"
-    try:
-        res = invoke(prompt=user, system_prompt=_EDIT_SYSTEM, provider=provider, capability="standard", timeout=120)
-    finally:
-        if _prev is None:
-            _os.environ.pop("MAX_THINKING_TOKENS", None)
-        else:
-            _os.environ["MAX_THINKING_TOKENS"] = _prev
+    res = invoke_isolated(user, system_prompt=_EDIT_SYSTEM, provider=provider, capability="standard", timeout=120)
 
     if not (isinstance(res, dict) and res.get("success")):
         raise RuntimeError((res or {}).get("error") if isinstance(res, dict) else "invoke failed")
@@ -1199,7 +1159,8 @@ def edit_doc(
         raise ValueError(f"doc '{doc_id}' not found")
 
     new_doc, op_errors, ops_applied = run_ops_instruction(
-        existing.doc, instruction, provider=provider, facet_id=facet_id
+        existing.doc, instruction, provider=provider, facet_id=facet_id,
+        variant=bool(existing.variant_of),
     )
 
     saved = save_doc(

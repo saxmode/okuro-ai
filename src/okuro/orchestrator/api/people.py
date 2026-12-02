@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # <!-- AGENT_HEADER
 # role: code
-# purpose: People API — list/get/add/update/delete/match/lens/translate/graph + graph layout + role-preset catalog.
+# purpose: People API — list/get/add/update/delete/match/lens/translate + graph layout + role-preset catalog.
 # index:
 #   imports
 #   router
@@ -9,6 +9,7 @@
 #   def _require_localhost_pe
 #   def _row_to_dict
 #   def _fetch_person
+#   SSE_FIELDS | def sse_frame | def people_events
 #   def list_people
 #   def get_person
 #   def create_person
@@ -18,12 +19,11 @@
 #   def person_lens_endpoint
 #   def translate_for_person
 #   def list_role_presets
-#   def people_graph
 #   def _layout_saved_at
 #   def get_people_graph_layout
 #   def put_people_graph_layout
 # AGENT_HEADER_END -->
-"""People API — thin HTTP wrapper over okuro.peer.persons + translate + graph.
+"""People API — thin HTTP wrapper over okuro.peer.persons + translate + the MAP layout.
 
 Gives the web UI a surface that mirrors the MCP person tools:
 
@@ -36,7 +36,6 @@ Gives the web UI a surface that mirrors the MCP person tools:
 - POST /api/people/{id}/lens      body {context?}      → {markdown: str}
 - POST /api/people/{id}/translate body {source, context?, provider?} → translation result + log_id
 - GET  /api/people/presets        list of role-based starter presets from the roles table
-- GET  /api/people/graph          {me, nodes, edges} for the user-center graph view
 - GET  /api/people/layout         {positions, groups, settings, saved_at} — stored arrangement
 - PUT  /api/people/layout         replace the whole arrangement (localhost-only)
 
@@ -45,8 +44,12 @@ The on-disk schema uses JSON-text columns for ``communication``, ``cognitive``,
 on write, so the frontend never has to stringify them itself.
 
 Mutating endpoints (POST/PUT/DELETE/translate) are localhost-only, matching the
-pattern used by ``/api/keyring``, ``/api/cortex`` and ``/api/services``. Read
-endpoints are unauthed — same data is already visible to any MCP agent.
+pattern used by ``/api/keyring``, ``/api/cortex`` and ``/api/services``.
+
+LEVELS (PEOPLE-NG G1). Every route declares one in
+``people_owner.ROUTE_LEVELS`` and the router-wide ``level_gate`` enforces it:
+reads are AGENT level (peer.agent_view) or OWNER level (403 without the owner
+session); every write needs the owner session (N3).
 """
 
 from __future__ import annotations
@@ -57,13 +60,15 @@ import logging
 import re
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, File, HTTPException, Request, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
+
+from okuro.orchestrator.api.people_owner import level_gate, require_owner
 
 logger = logging.getLogger("okuro.orchestrator.api.people")
 
-router = APIRouter(prefix="/api/people", tags=["people"])
+router = APIRouter(prefix="/api/people", tags=["people"], dependencies=[Depends(level_gate)])
 
 
 # ── Helpers ──────────────────────────────────────────────────────────
@@ -150,16 +155,6 @@ class TranslateRequest(BaseModel):
     provider: Optional[str] = None
 
 
-class ApplyPresetRequest(BaseModel):
-    role_query: str = Field(..., min_length=1, max_length=120)
-
-
-class IngestTextRequest(BaseModel):
-    text: str = Field(..., min_length=1)
-    source_type: str = Field(default="notes")
-    source_ref: Optional[str] = None
-
-
 class RemoveSourceRequest(BaseModel):
     source_type: str = Field(..., min_length=1)
     source_ref: Optional[str] = None
@@ -178,6 +173,9 @@ class QuestionnaireMintRequest(BaseModel):
     # Send in a translation nobody has reviewed, knowingly. Explicit and
     # per-call so it appears in the request next to the person it affects.
     allow_unreviewed: bool = False
+    # Who the privacy notice names as asking and responsible for the
+    # answers. Per survey; None means the owner (profile identity.name).
+    sender: Optional[str] = None
 
 
 class SlidersIn(BaseModel):
@@ -200,10 +198,12 @@ class SlidersIn(BaseModel):
 
 # ── Graph layout models ──────────────────────────────────────────────
 #
-# These mirror the client types in
-# web/frontend/src/components/people/graph-storage.ts FIELD FOR FIELD,
-# camelCase included. The client PUTs exactly the object it holds and
-# reads back exactly what it stores, so no mapping layer can drift.
+# These mirror the client type `PeopleLayout` in
+# web/frontend/src/lib/people-ng-owner-api.ts (MAP's People view, PEOPLE-PORT
+# W4; the v1 graph-storage.ts it was written for is retired) FIELD FOR FIELD,
+# camelCase included. The client PUTs exactly the object it holds and reads
+# back exactly what it stores, so no mapping layer can drift. Position keys are
+# BARE person ids — the v1 page's keys — so an arrangement stored by v1 returns.
 
 
 class GraphPoint(BaseModel):
@@ -240,42 +240,58 @@ class GraphLayoutIn(BaseModel):
     """Whole-arrangement replacement payload.
 
     Every field is a COMPLETE collection, never a delta: the client only
-    ever holds and writes full maps (PeopleGraph.tsx rebuilds the entire
-    positions record on each drag-stop and spring-rest tick), so a partial
-    merge would have no well-defined meaning.
+    ever holds and writes the whole arrangement (MAP's People view sends it
+    after a drag-stop or a circle change), so a partial merge would have no
+    well-defined meaning.
     """
 
     positions: dict[str, GraphPoint] = Field(default_factory=dict)
     groups: list[GraphGroupIn] = Field(default_factory=list)
     settings: GraphSettingsIn = Field(default_factory=GraphSettingsIn)
+    # The `revision` of the stored arrangement this document was edited from
+    # (GET returns it). When the store moved since — an erase, a merge, an
+    # agent's member add, another tab — the PUT is refused with 409
+    # stale_layout instead of overwriting the newer state (W4 review B1/M2).
+    # REQUIRED once a layout was saved (428 revision_required, W4 delta R1):
+    # an optional precondition is a guard any old tab or script can skip.
+    # Only a first-ever save, with nothing to be stale against, may omit it.
+    baseRevision: Optional[str] = Field(default=None, max_length=64)
 
 
 # ── Endpoints ────────────────────────────────────────────────────────
 #
 # NOTE on declaration order: FastAPI matches in file order. Static paths
-# (`/graph`, `/presets`, `/match`) MUST appear before the `/{person_id}`
+# (`/layout`, `/presets`, `/match`) MUST appear before the `/{person_id}`
 # parameterised routes so the static words don't get captured as an id.
 
 
 @router.get("")
 def list_people(include_inactive: bool = False) -> dict:
-    """List every person (id + summary columns).
+    """Every person at the AGENT level (G1): {level, people: AgentPerson[]}.
 
-    Parsed ``tags`` returned as a list. Full record is available via ``/{id}``.
+    The bearer is not an owner proof, so this read carries no owner-level
+    field; the owner's list is GET /api/people-ng/owner/persons.
     """
-    from okuro.db import get_db
+    from okuro.peer.agent_view import agent_people
 
-    db = get_db()
-    sql = (
-        "SELECT id, display_name, organization, role, relation_to_user, "
-        "relation_type, tags, active, updated_at FROM persons"
-    )
-    if not include_inactive:
-        sql += " WHERE active = 1"
-    sql += " ORDER BY display_name COLLATE NOCASE"
-    rows = db.fetchall(sql)
-    people = [_row_to_dict(r) for r in rows]
-    return {"people": people}
+    return {"level": "agent", "people": agent_people(include_inactive=include_inactive)}
+
+
+#: What one change-feed frame carries — the agent level (the route is
+#: "agent" in ROUTE_LEVELS). Pinned by test_people_http_levels.py.
+SSE_FIELDS: tuple[str, ...] = ("seq", "person_id", "kind", "origin", "ts")
+
+
+def sse_frame(row: Any) -> str:
+    """One persons_events row as an SSE frame, projected to SSE_FIELDS. The
+    stored origin is a writer label (``claude-code:<session>``); the frame
+    carries its CLASS (store.origin_of: owner · agent · self · … · unknown),
+    never a session id (review n-6)."""
+    from okuro.peer.profile_v2.store import origin_of
+
+    data = {k: row[k] for k in SSE_FIELDS}
+    data["origin"] = origin_of(None, row["origin"])
+    return f"event: {row['kind']}\ndata: {json.dumps(data)}\n\n"
 
 
 @router.get("/events")
@@ -301,7 +317,7 @@ async def people_events(request: Request, since: int | None = None):
             rows = await asyncio.to_thread(persons_events_since, cursor)
             for r in rows:
                 cursor = r["seq"]
-                yield f"event: {r['kind']}\ndata: {json.dumps(r)}\n\n"
+                yield sse_frame(r)
             ticks += 1
             if ticks % 20 == 0:  # heartbeat ~ every 15s (20 * 0.75s)
                 yield ": ping\n\n"
@@ -318,74 +334,6 @@ async def people_events(request: Request, since: int | None = None):
     )
 
 
-@router.get("/graph")
-def people_graph() -> dict:
-    """Return the user-center graph: {me, nodes, edges}.
-
-    - me.profile: communication + cognitive shape from user_profile
-    - nodes: all active persons with compact profile fields
-    - edges: one per person, stats aggregated from translation_log
-    """
-    from okuro.db import get_db
-    from okuro.peer.translate import translation_stats, translation_intent
-
-    db = get_db()
-
-    try:
-        from okuro.yu.profile import get_profile_raw
-
-        profile = get_profile_raw() or {}
-    except Exception:
-        profile = {}
-    identity = profile.get("identity") or {}
-    me = {
-        "id": "me",
-        "display_name": identity.get("name") or "You",
-        "role": identity.get("role") or identity.get("profession") or "",
-        "communication": profile.get("communication") or {},
-        "cognitive": profile.get("cognitive_style") or {},
-    }
-
-    rows = db.fetchall(
-        "SELECT id, display_name, organization, role, relation_to_user, relation_type, "
-        "communication, cognitive, tags FROM persons WHERE active = 1 "
-        "ORDER BY display_name COLLATE NOCASE"
-    )
-    nodes: list[dict] = []
-    for r in rows:
-        node = _row_to_dict(r)
-        nodes.append(
-            {
-                "id": node["id"],
-                "display_name": node["display_name"],
-                "organization": node.get("organization"),
-                "role": node.get("role"),
-                "relation_to_user": node.get("relation_to_user"),
-                "relation_type": node.get("relation_type"),
-                "communication": node.get("communication") or {},
-                "cognitive": node.get("cognitive") or {},
-                "tags": node.get("tags") or [],
-            }
-        )
-
-    stats = translation_stats()
-    # Intent is computed from the raw user_profile (includes communication +
-    # cognitive_style), not the compacted `me` above — the diff needs all the
-    # sender fields to see the deltas clearly.
-    edges = [
-        {
-            "source": "me",
-            "target": n["id"],
-            "translation_count": stats.get(n["id"], {}).get("count", 0),
-            "last_translated_at": stats.get(n["id"], {}).get("last_at"),
-            "intent": translation_intent(profile, n),
-        }
-        for n in nodes
-    ]
-
-    return {"me": me, "nodes": nodes, "edges": edges}
-
-
 # ── Graph layout ─────────────────────────────────────────────────────
 #
 # The People-graph arrangement used to live only in browser localStorage,
@@ -399,19 +347,53 @@ def people_graph() -> dict:
 # GEOMETRY is graph-private, in people_graph_group_geometry; a target group is
 # on the canvas exactly when it has a row there. Contract:
 #
-#   GET  /api/people/layout  -> {positions, groups, settings, saved_at}
-#   PUT  /api/people/layout  <- the same shape (minus saved_at)
+#   GET  /api/people/layout  -> {positions, groups, settings, saved_at, revision}
+#   PUT  /api/people/layout  <- {positions, groups, settings, baseRevision}
+#                               (baseRevision may be omitted only on a first-ever save)
 #
 # `saved_at` is the hydration discriminator and the reason this is not a
-# bare GET-returns-empty-dict. NULL means the server has NEVER been
-# written, which the client answers by seeding the server from whatever is
-# in its localStorage. Non-NULL means the server wins, even if a
-# collection inside is empty — otherwise "user deleted their last group on
-# laptop A" would read identically to "server never written" and laptop B
-# would resurrect its stale local groups. It is derived from MAX(updated_at)
-# rather than a sentinel row because every PUT writes at least one settings
-# row (the client's connectionStyle always has a value, defaulted to
-# "bezier" by readSettings), so the derivation can never be spuriously NULL.
+# bare GET-returns-empty-dict. NULL means the server has NEVER been written.
+# Non-NULL means the server's arrangement is the arrangement, even if a
+# collection inside is empty — otherwise "the owner removed their last
+# circle" would read identically to "never written". It is MAX(updated_at)
+# over the three tables, and EVERY PUT stamps the `saved_at` settings row
+# (SAVED_STAMP_KEY), so the derivation can never be spuriously NULL whatever
+# the client sends (PEOPLE-PORT W4: it used to rely on the client always
+# sending a connectionStyle, which MAP's People view does not).
+
+
+#: The settings key every PUT stamps; never echoed back as a setting.
+SAVED_STAMP_KEY = "saved_at"
+
+#: The provenance mark of a circle the MAP made: written into
+#: target_groups.notes when a PUT creates the audience (and by migration 110 for
+#: the v1 graph's groups), never by any other writer. "Remove from the map"
+#: deletes an audience only when it carries it (W4 review M1): an audience an
+#: agent made, or a standard one, only loses its geometry. A mark edited away
+#: errs on the safe side — the audience is kept.
+MAP_CREATED_NOTE = "Drawn on the People graph"
+
+
+def _members_derived(row: Any) -> bool:
+    """THE map's rule for whose members it may write: an audience defined by
+    a company or a role class takes its members from affiliations, so the map
+    never writes them (the PUT skips them; GET flags them `membersDerived`,
+    and the page refuses a membership drop on them — W4 review M3)."""
+    return bool(row and (row["company_id"] or row["role_class"]))
+
+
+class _ConnReader:
+    """fetchall/fetchone over the raw connection a write transaction yields,
+    so the stored document can be read inside the same transaction."""
+
+    def __init__(self, conn: Any) -> None:
+        self.conn = conn
+
+    def fetchall(self, sql: str, params: tuple = ()) -> list:
+        return self.conn.execute(sql, params).fetchall()
+
+    def fetchone(self, sql: str, params: tuple = ()) -> Any:
+        return self.conn.execute(sql, params).fetchone()
 
 
 def _layout_saved_at(db: Any) -> str | None:
@@ -423,19 +405,13 @@ def _layout_saved_at(db: Any) -> str | None:
         "  UNION ALL SELECT MAX(updated_at) FROM people_graph_settings"
         ")"
     )
-    return (row or {}).get("saved_at")
+    return row["saved_at"] if row else None  # a dict or a sqlite3.Row (_ConnReader)
 
 
-@router.get("/layout")
-def get_people_graph_layout() -> dict:
-    """Return the stored graph arrangement.
-
-    Unauthed like the other read routes — same data any MCP agent can see,
-    and it is UI geometry, not profile content.
-    """
-    from okuro.db import get_db
-
-    db = get_db()
+def _layout_doc(db: Any) -> dict:
+    """The stored arrangement: {positions, groups, settings}. ``db`` is the
+    database or a _ConnReader inside a write."""
+    from okuro.peer.target_groups import _member_ids
 
     positions = {
         r["node_id"]: {"x": r["x"], "y": r["y"]}
@@ -446,8 +422,6 @@ def get_people_graph_layout() -> dict:
     # templates (board, engineers, …) and any MCP-created audience are real
     # target_groups but have no place on the canvas, and must not appear here
     # as bubbles the user never drew.
-    from okuro.peer.target_groups import _member_ids
-
     groups: list[dict] = []
     for r in db.fetchall(
         "SELECT g.id, g.name, g.company_id, g.role_class, "
@@ -478,19 +452,45 @@ def get_people_graph_layout() -> dict:
             group["radius"] = r["radius"]
         if r["geom_version"] is not None:
             group["geomVersion"] = r["geom_version"]
+        if _members_derived(r):
+            group["membersDerived"] = True
         groups.append(group)
 
     settings: dict[str, Any] = {}
     for r in db.fetchall("SELECT key, value FROM people_graph_settings"):
         if r["key"] == "connection_style":
             settings["connectionStyle"] = r["value"]
+    return {"positions": positions, "groups": groups, "settings": settings}
 
-    return {
-        "positions": positions,
-        "groups": groups,
-        "settings": settings,
-        "saved_at": _layout_saved_at(db),
+
+def _layout_revision(doc: dict) -> str:
+    """The identity of a stored arrangement: a hash of its positions and its
+    circles (resolved members as a set). Computed from the STORE, so every
+    writer moves it — an erase, a merge, an agent's member add — with no
+    writer having to remember to bump a stamp (saved_at alone misses an MCP
+    member add: no layout table is written)."""
+    import hashlib
+
+    canon = {
+        "positions": doc["positions"],
+        "groups": [{**g, "memberIds": sorted(g["memberIds"])} for g in doc["groups"]],
     }
+    return hashlib.sha256(json.dumps(canon, sort_keys=True).encode()).hexdigest()[:16]
+
+
+@router.get("/layout")
+def get_people_graph_layout() -> dict:
+    """Return the stored arrangement of MAP's People view, its ``revision``
+    (send it back as ``baseRevision``) and ``saved_at``.
+
+    OWNER level (people_owner.ROUTE_LEVELS): the circles are the owner's own
+    grouping of people, so the locked view never reads it.
+    """
+    from okuro.db import get_db
+
+    db = get_db()
+    doc = _layout_doc(db)
+    return {**doc, "saved_at": _layout_saved_at(db), "revision": _layout_revision(doc)}
 
 
 @router.put("/layout")
@@ -504,12 +504,18 @@ def put_people_graph_layout(payload: GraphLayoutIn, request: Request) -> dict:
     guard sees the proxy's address, not the browser's). Hitting the
     backend port directly from a LAN address still 403s.
 
-    One transaction. Positions and settings are a straight whole-collection
-    replace — the payload is authoritative, so anything absent was removed by
-    the user. Groups are NOT, because they are target_groups shared with the
-    prism generator and the handover picker: the replace is scoped to groups
-    the graph owns (those with a geometry row), and removal degrades to
-    "leaves the canvas" for any group carrying real audience semantics.
+    One transaction. A STALE document never overwrites newer state (W4
+    review B1/M2): ``baseRevision`` is required once a layout was saved (428
+    revision_required) and refused when the store moved since (409
+    stale_layout); the returned revision is read inside the same transaction
+    (W4 delta R1/R2). Whatever is sent, a position is kept only for
+    an ACTIVE person or a circle in the payload, so an erased or merged
+    person's key cannot come back. Positions and settings are otherwise a
+    straight whole-collection replace. Groups are NOT, because they are
+    target_groups shared with the prism generator and the handover picker:
+    the replace is scoped to groups the graph owns (those with a geometry
+    row), and removal deletes the audience only when the map made it
+    (MAP_CREATED_NOTE); any other leaves the canvas only.
     """
     _require_localhost_pe(request)
 
@@ -521,11 +527,28 @@ def put_people_graph_layout(payload: GraphLayoutIn, request: Request) -> dict:
     # SQLiteDB.executemany opens its own `BEGIN IMMEDIATE` via write(), which
     # inside this block raises "cannot start a transaction within a transaction".
     with db.transaction() as conn:
+        reader = _ConnReader(conn)
+        current = _layout_revision(_layout_doc(reader))
+        if payload.baseRevision is None:
+            if _layout_saved_at(reader) is not None:
+                raise HTTPException(428, {
+                    "code": "revision_required", "revision": current,
+                    "message": "Send the revision this map was read at (baseRevision).",
+                })
+        elif current != payload.baseRevision:
+            raise HTTPException(409, {
+                "code": "stale_layout", "revision": current,
+                "message": "The map changed elsewhere since this page read it.",
+            })
+
+        active = {r["id"] for r in conn.execute("SELECT id FROM persons WHERE active = 1").fetchall()}
+        circles = {g.id for g in payload.groups}
+        kept = {k: p for k, p in payload.positions.items() if k in active or k in circles}
         conn.execute("DELETE FROM people_graph_positions")
-        if payload.positions:
+        if kept:
             conn.executemany(
                 "INSERT INTO people_graph_positions (node_id, x, y) VALUES (?, ?, ?)",
-                [(k, p.x, p.y) for k, p in payload.positions.items()],
+                [(k, p.x, p.y) for k, p in kept.items()],
             )
 
         # Groups are target_groups now, so "replace the collection" must be
@@ -541,35 +564,33 @@ def put_people_graph_layout(payload: GraphLayoutIn, request: Request) -> dict:
             ).fetchall()
         }
         for gone in graph_owned - incoming:
-            # Removing a bubble always takes it off the canvas, but it only
-            # deletes the AUDIENCE when that audience is nothing more than the
-            # bubble: kind='custom' with no company and no role_class, i.e. a
-            # set of hand-picked people. A group carrying semantics (a company
-            # audience, a role_class template) survives as a target_group and
-            # merely leaves the graph — "I dragged this off my canvas" must
-            # never silently destroy a lens the prism generator depends on.
+            # Removing a bubble always takes it off the canvas, but it deletes
+            # the AUDIENCE only when the map made it (MAP_CREATED_NOTE) and it
+            # is still nothing more than the bubble: kind='custom', no company,
+            # no role_class. An agent's audience, a standard template or a
+            # company audience survives with its members and merely leaves the
+            # graph (W4 review M1).
             conn.execute(
                 "DELETE FROM people_graph_group_geometry WHERE group_id = ?", (gone,)
             )
             conn.execute(
                 "DELETE FROM target_groups WHERE id = ? AND kind = 'custom' "
-                "  AND company_id IS NULL AND role_class IS NULL",
-                (gone,),
+                "  AND company_id IS NULL AND role_class IS NULL AND notes = ?",
+                (gone, MAP_CREATED_NOTE),
             )
 
         for i, g in enumerate(payload.groups):
-            # kind='custom' with company_id/role_class NULL is the shape
-            # peer/target_groups.py::_member_ids resolves as "explicit members
-            # only" — exactly the people dropped into the circle. Name is the
-            # only field the graph owns; COALESCE leaves role_class, company_id
-            # and notes alone so placing an existing audience on the canvas
-            # cannot strip its semantics.
+            # A new id is an audience the MAP makes: kind='custom' with
+            # company_id/role_class NULL (peer/target_groups.py::_member_ids
+            # resolves that as "explicit members only") and the provenance mark.
+            # Name is the only field the graph owns on an existing audience, so
+            # placing one on the canvas cannot strip its semantics or its mark.
             conn.execute(
                 "INSERT INTO target_groups (id, name, kind, notes) "
-                "VALUES (?, ?, 'custom', 'Drawn on the People graph') "
+                "VALUES (?, ?, 'custom', ?) "
                 "ON CONFLICT(id) DO UPDATE SET "
                 "  name = excluded.name, updated_at = datetime('now')",
-                (g.id, g.name),
+                (g.id, g.name, MAP_CREATED_NOTE),
             )
 
             # Membership is a full replace per group — but ONLY for a group the
@@ -584,11 +605,8 @@ def put_people_graph_layout(payload: GraphLayoutIn, request: Request) -> dict:
                 "SELECT company_id, role_class FROM target_groups WHERE id = ?",
                 (g.id,),
             ).fetchone()
-            derives_members = bool(
-                owned and (owned["company_id"] or owned["role_class"])
-            )
 
-            if not derives_members:
+            if not _members_derived(owned):
                 # Filtered against persons because target_group_members.person_id
                 # is a FK — a stale id from a browser that has not seen a
                 # deletion yet must not 500 the whole save.
@@ -622,6 +640,16 @@ def put_people_graph_layout(payload: GraphLayoutIn, request: Request) -> dict:
                 ),
             )
 
+        # The write's own stamp, on EVERY PUT: saved_at never depends on what
+        # the client sends (an emptied arrangement without a style still
+        # reads as written).
+        conn.execute(
+            "INSERT INTO people_graph_settings (key, value) VALUES (?, datetime('now')) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value, "
+            "updated_at = datetime('now')",
+            (SAVED_STAMP_KEY,),
+        )
+
         # Upsert rather than replace: unknown keys written by a NEWER
         # frontend must survive a save from an OLDER one still running in
         # another tab, which would otherwise silently drop them.
@@ -633,11 +661,18 @@ def put_people_graph_layout(payload: GraphLayoutIn, request: Request) -> dict:
                 ("connection_style", payload.settings.connectionStyle),
             )
 
+        # Read back INSIDE the transaction (W4 delta R2): a writer landing
+        # after the commit must not be folded into the revision the page then
+        # trusts as its base.
+        saved_at = _layout_saved_at(reader)
+        revision = _layout_revision(_layout_doc(reader))
+
     return {
         "ok": True,
-        "positions": len(payload.positions),
+        "positions": len(kept),
         "groups": len(payload.groups),
-        "saved_at": _layout_saved_at(db),
+        "saved_at": saved_at,
+        "revision": revision,
     }
 
 
@@ -666,6 +701,9 @@ def get_slider_meta() -> dict:
     Body shape: {sliders: [{key, left_label, right_label}, ...]} in the
     canonical order. Frontend reads this once and renders the panel
     deterministically — no labels hardcoded in TS.
+
+    Includes the prohibited axes on purpose: the panel is a write path
+    (cognitive_profile.PROHIBITED_AXIS_WRITE_PATHS), never a reader.
     """
     from okuro.peer.cognitive_profile import SLIDER_NAMES, SLIDER_LABELS
 
@@ -695,10 +733,15 @@ def update_person_sliders(person_id: str, payload: SlidersIn, request: Request) 
     from okuro.peer.persons import person_update_sliders
 
     # Delegate to the single source of truth so the HTTP path stamps per-axis
-    # provenance (source=user, confidence=1.0) exactly like the MCP path —
-    # otherwise UI slider clicks would never confirm a role-seeded prior.
+    # provenance (source=user, confidence=1.0) — the owner's statement;
+    # otherwise UI slider clicks would never confirm a role-seeded prior. The
+    # MCP path differs on purpose: an agent's value is stamped at the T0 cap
+    # (source=agent) and never replaces a stronger statement.
     incoming = payload.model_dump(exclude_none=True)
-    result = person_update_sliders(person_id, **incoming)
+    # PA3.3: name the surface, so a People-page click and an agent write are
+    # told apart in the ledger.
+    # The owner session's writer: only it writes an owner statement (D-B1-1).
+    result = person_update_sliders(person_id, writer=require_owner(request).writer, **incoming)
     if isinstance(result, str) and result.startswith("Person not found"):
         raise HTTPException(404, f"Person not found: {person_id}")
 
@@ -733,7 +776,6 @@ def list_role_presets() -> dict:
 def get_role_preset(role_id: str) -> dict:
     """Full preset body for a role_id (communication + cognitive + hints)."""
     from okuro.peer.presets import resolve_preset
-    from okuro.peer.survey_guard import UnreviewedLanguage, require_deliverable_language
 
     hit = resolve_preset(role_id)
     if not hit:
@@ -743,8 +785,14 @@ def get_role_preset(role_id: str) -> dict:
 
 @router.get("/{person_id}")
 def get_person(person_id: str) -> dict:
-    """Full record for one person (parsed JSON columns)."""
-    return _fetch_person(person_id)
+    """One person at the AGENT level (G1); the owner's record is
+    GET /api/people-ng/owner/persons/{id}."""
+    from okuro.peer.agent_view import agent_person
+
+    person = agent_person(person_id)
+    if person is None:
+        raise HTTPException(404, f"Person not found: {person_id}")
+    return person
 
 
 @router.post("", status_code=201)
@@ -754,32 +802,34 @@ def create_person(payload: PersonIn, request: Request) -> dict:
     if not payload.display_name or not payload.display_name.strip():
         raise HTTPException(400, "display_name is required")
 
-    from okuro.peer.persons import person_add
+    from okuro.peer.persons import PersonExists, person_add
 
-    # person_add handles upsert — for explicit create we check for collisions first.
-    from okuro.db import get_db
-
-    db = get_db()
     pid = _slugify(payload.display_name)
-    existing = db.fetchone("SELECT id FROM persons WHERE id = ?", (pid,))
-    if existing:
+    # person_add is insert-only: its INSERT refuses a taken id, so there is
+    # no read-then-write window here.
+    try:
+        person_add(
+            display_name=payload.display_name,
+            organization=payload.organization,
+            role=payload.role,
+            relation_to_user=payload.relation_to_user,
+            relation_type=payload.relation_type or "professional",
+            communication=payload.communication or {},
+            cognitive=payload.cognitive or {},
+            contact=payload.contact or {},
+            notes=payload.notes,
+            tags=payload.tags or [],
+            person_id=pid,
+            origin=require_owner(request).writer,
+        )
+    except PersonExists as exc:
         raise HTTPException(
             409, f"A person with id '{pid}' already exists — use PUT to update."
-        )
-
-    person_add(
-        display_name=payload.display_name,
-        organization=payload.organization,
-        role=payload.role,
-        relation_to_user=payload.relation_to_user,
-        relation_type=payload.relation_type or "professional",
-        communication=payload.communication or {},
-        cognitive=payload.cognitive or {},
-        contact=payload.contact or {},
-        notes=payload.notes,
-        tags=payload.tags or [],
-        origin="web",
-    )
+            if exc.active else
+            f"A person with id '{pid}' exists but is inactive (removed or merged)."
+        ) from None
+    except ValueError as exc:     # a value outside its closed set (review n-5)
+        raise HTTPException(400, str(exc)) from None
     return _fetch_person(pid)
 
 
@@ -788,85 +838,32 @@ def update_person(person_id: str, payload: PersonIn, request: Request) -> dict:
     """Full update — replaces all provided fields. Omitted fields are preserved."""
     _require_localhost_pe(request)
 
-    from okuro.db import get_db
+    from okuro.peer.persons import person_set_fields
 
-    db = get_db()
-    row = db.fetchone("SELECT * FROM persons WHERE id = ?", (person_id,))
-    if not row:
-        raise HTTPException(404, f"Person not found: {person_id}")
-    current = _row_to_dict(row)
-
-    def pick(new, old):
-        return new if new is not None else old
-
-    comm = payload.communication if payload.communication is not None else current.get("communication") or {}
-    cog = payload.cognitive if payload.cognitive is not None else current.get("cognitive") or {}
-    cont = payload.contact if payload.contact is not None else current.get("contact") or {}
-    tags = payload.tags if payload.tags is not None else current.get("tags") or []
-
-    display_name = pick(payload.display_name, current.get("display_name"))
-    organization = pick(payload.organization, current.get("organization"))
-    role = pick(payload.role, current.get("role"))
-    relation_to_user = pick(payload.relation_to_user, current.get("relation_to_user"))
-    relation_type = pick(payload.relation_type, current.get("relation_type")) or "professional"
-    notes = pick(payload.notes, current.get("notes"))
-    active = 1
-    if payload.active is not None:
-        active = 1 if payload.active else 0
-    elif current.get("active") is not None:
-        active = int(current["active"])
-
-    db.execute(
-        """UPDATE persons SET
-               display_name = ?,
-               organization = ?,
-               role = ?,
-               relation_to_user = ?,
-               relation_type = ?,
-               communication = ?,
-               cognitive = ?,
-               contact = ?,
-               notes = ?,
-               tags = ?,
-               active = ?,
-               updated_at = datetime('now')
-           WHERE id = ?""",
-        (
-            display_name,
-            organization,
-            role,
-            relation_to_user,
-            relation_type,
-            json.dumps(comm),
-            json.dumps(cog),
-            json.dumps(cont),
-            notes,
-            json.dumps(tags),
-            active,
-            person_id,
-        ),
-    )
-    from okuro.peer.persons import emit_person_event
-
-    emit_person_event(db, person_id, "updated", "web")
-    db.conn.commit()
-
-    # Re-embed (best effort — matches person_add behaviour).
+    # The data layer writes the row (class fix): one transaction with the
+    # owner-field rule, a history row per changed column and the event.
+    fields = {k: v for k, v in payload.model_dump().items()
+              if k in ("display_name", "organization", "role", "relation_to_user",
+                       "relation_type", "notes", "communication", "cognitive", "contact",
+                       "tags", "active") and v is not None}
+    if "active" in fields:
+        fields["active"] = 1 if fields["active"] else 0
     try:
-        from okuro.peer.persons import _embed_person
-
-        _embed_person(
-            person_id, display_name, organization, role, notes, tags if isinstance(tags, list) else []
-        )
-    except Exception:
-        pass
-
+        person_set_fields(person_id, fields, origin=require_owner(request).writer)
+    except LookupError:
+        raise HTTPException(404, f"Person not found: {person_id}") from None
+    except ValueError as exc:
+        raise HTTPException(getattr(exc, "status_code", 400),
+                            getattr(exc, "detail", None) or str(exc)) from None
     return _fetch_person(person_id)
 
 
 @router.delete("/{person_id}", status_code=204, response_model=None)
-def delete_person(person_id: str, request: Request, hard: bool = False) -> None:
-    """Delete a person. Default is soft-delete (active=0); ``?hard=true`` removes the row."""
+def delete_person(person_id: str, request: Request, hard: bool = False) -> JSONResponse | None:
+    """Delete a person. Default is soft-delete (active=0, 204); ``?hard=true``
+    erases the person and every row about them (peer.persons.person_erase) and
+    answers 200 with the receipt the owner's Erase shows — no name, only
+    whether the erased name could be blocked (review fe879606 m5)."""
     _require_localhost_pe(request)
 
     from okuro.db import get_db
@@ -877,72 +874,29 @@ def delete_person(person_id: str, request: Request, hard: bool = False) -> None:
         raise HTTPException(404, f"Person not found: {person_id}")
 
     if hard:
-        db.execute("DELETE FROM persons WHERE id = ?", (person_id,))
-        try:
-            db.execute("DELETE FROM vec_persons WHERE id = ?", (person_id,))
-        except Exception:
-            pass
-    else:
-        db.execute(
-            "UPDATE persons SET active = 0, updated_at = datetime('now') WHERE id = ?",
-            (person_id,),
-        )
-    from okuro.peer.persons import emit_person_event
+        # Complete erasure: every row about the person in every table, not
+        # just the persons row (see peer.persons.person_erase).
+        from okuro.peer.persons import person_erase
 
-    emit_person_event(db, person_id, "deleted", "web")
-    db.conn.commit()
+        counts = person_erase(person_id)
+        return JSONResponse({"erased": True,
+                             "name_block_skipped": bool(counts.get("name_block_skipped"))})
+    from okuro.peer.persons import person_set_fields
+
+    person_set_fields(person_id, {"active": 0}, origin=require_owner(request).writer, event="deleted")
     return None
 
 
 @router.post("/match")
 def match_people(req: MatchRequest) -> dict:
-    """Fuzzy/semantic match — falls back to LIKE search if embeddings unavailable."""
-    from okuro.db import get_db
+    """Match by name, active hat role or company — the agent level (G1).
+    Same rule as MCP person_match (agent_view.match_people): never over
+    notes, persona prose, tags or organization."""
+    from okuro.peer.agent_view import match_people as _match
 
-    db = get_db()
-
-    # Prefer vector search; mirror okuro.peer.persons.person_match but return JSON.
-    results: list[dict] = []
-    try:
-        from okuro.embed.client import embed_query, to_bytes  # type: ignore
-
-        vec = embed_query(req.query)
-        vec_bytes = to_bytes(vec)
-        matches = db.vec_search("vec_persons", vec_bytes, limit=req.limit)
-        if matches:
-            ids = [m["id"] for m in matches]
-            distances = {m["id"]: m["distance"] for m in matches}
-            placeholders = ", ".join("?" * len(ids))
-            rows = db.fetchall(
-                f"SELECT id, display_name, organization, role, relation_type, tags "
-                f"FROM persons WHERE id IN ({placeholders}) AND active = 1",
-                tuple(ids),
-            )
-            for r in rows:
-                person = _row_to_dict(r)
-                person["similarity"] = 1.0 - float(distances.get(r["id"], 1.0))
-                results.append(person)
-            results.sort(key=lambda p: p.get("similarity", 0.0), reverse=True)
-    except Exception as exc:
-        logger.debug("Vector match unavailable, falling back to LIKE: %s", exc)
-
-    if not results:
-        pattern = f"%{req.query.lower()}%"
-        rows = db.fetchall(
-            """SELECT id, display_name, organization, role, relation_type, tags
-               FROM persons
-               WHERE active = 1 AND (
-                   LOWER(display_name) LIKE ? OR
-                   LOWER(COALESCE(organization, '')) LIKE ? OR
-                   LOWER(COALESCE(role, '')) LIKE ? OR
-                   LOWER(COALESCE(notes, '')) LIKE ?
-               )
-               LIMIT ?""",
-            (pattern, pattern, pattern, pattern, req.limit),
-        )
-        results = [_row_to_dict(r) for r in rows]
-
-    return {"matches": results}
+    return {"level": "agent",
+            "matches": [{**p, "similarity": score} for p, score in _match(req.query,
+                                                                         limit=req.limit)]}
 
 
 @router.post("/{person_id}/lens", response_model=LensResponse)
@@ -953,8 +907,12 @@ def person_lens_endpoint(person_id: str, req: LensRequest) -> LensResponse:
     fragment. No LLM call, so ``bridge_invoke`` brokenness does not affect us.
     """
     from okuro.peer.persons import person_lens
+    from okuro.peer.profile_v2.reader_ops import ReaderRefused
 
-    markdown = person_lens(person_id, context=req.context)
+    try:
+        markdown = person_lens(person_id, context=req.context)
+    except ReaderRefused as exc:  # a name that matches more than one person
+        raise HTTPException(409, {"code": "ambiguous_person", "message": str(exc)}) from exc
     if markdown.startswith("Person not found"):
         raise HTTPException(404, markdown)
     return LensResponse(person_id=person_id, markdown=markdown)
@@ -990,100 +948,13 @@ def translate_for_person(
     return result
 
 
-# ── Profile enrichment — preset, file drop, provenance ─────────────
-
-
-@router.post("/{person_id}/apply-preset")
-def apply_person_preset(
-    person_id: str, payload: ApplyPresetRequest, request: Request
-) -> dict:
-    """Resolve a role-catalog preset and write it as a source on this person.
-
-    Localhost-only. Idempotent-ish: re-applying the same preset writes new
-    person_sources rows (newest wins) so the user can intentionally refresh
-    a stale preset after catalog edits.
-    """
-    _require_localhost_pe(request)
-    _fetch_person(person_id)  # 404 if missing
-
-    from okuro.peer.sources import apply_preset
-
-    result = apply_preset(person_id, payload.role_query)
-    return result
-
-
-@router.post("/{person_id}/sources")
-async def ingest_person_source(
-    person_id: str,
-    request: Request,
-    file: Optional[UploadFile] = File(default=None),
-) -> dict:
-    """Ingest a source — file upload OR JSON {text, source_type, source_ref}.
-
-    Localhost-only. Routes the content through the extractor, then writes
-    the delta via apply_profile_delta. The caller receives a summary of
-    what fields changed and which provenance rows were written.
-    """
-    _require_localhost_pe(request)
-    person = _fetch_person(person_id)
-
-    from okuro.peer.extract import (
-        extract_profile_delta_from_text,
-        extract_text_from_bytes,
-    )
-    from okuro.peer.sources import apply_profile_delta
-
-    source_type: str
-    source_ref: str | None
-    text: str
-
-    if file is not None:
-        if not file.filename:
-            raise HTTPException(400, "filename required")
-        data = await file.read()
-        if len(data) > 10_000_000:
-            raise HTTPException(400, "file too large (10MB max)")
-        text, source_type = extract_text_from_bytes(file.filename, data)
-        source_ref = file.filename
-        if not text.strip():
-            raise HTTPException(422, "no extractable text in file")
-    else:
-        try:
-            body = await request.json()
-        except Exception:
-            raise HTTPException(400, "expected JSON body or multipart file")
-        try:
-            payload = IngestTextRequest(**(body or {}))
-        except Exception as exc:
-            raise HTTPException(400, f"invalid body: {exc}")
-        text = payload.text
-        source_type = payload.source_type
-        source_ref = payload.source_ref
-
-    delta = extract_profile_delta_from_text(text, person)
-    if not delta:
-        return {
-            "sources_written": 0,
-            "fields_changed": [],
-            "apply": False,
-            "note": "extractor returned no signal",
-            "source_type": source_type,
-            "source_ref": source_ref,
-        }
-
-    evidence = delta.pop("_evidence", None)
-    result = apply_profile_delta(
-        person_id,
-        source_type=source_type,
-        source_ref=source_ref,
-        delta=delta,
-        confidence=0.6,
-    )
-    if evidence:
-        result["evidence"] = evidence
-    result["source_type"] = source_type
-    result["source_ref"] = source_ref
-    return result
+# ── Profile enrichment — provenance ─────────────────────────────────
+# POST /{person_id}/sources (the v1 file drop) is RETIRED (PEOPLE-PORT W2b,
+# owner decision 87f6c559): it wrote a cloud model's reading straight into the
+# v1 columns under the owner's name, past the render hold-out, with a
+# caller-chosen source type (R2 D1-D4). A first-person import is
+# POST /api/people-ng/owner/persons/{id}/imports — local model, proposals only.
+# GET and DELETE stay: the owner's per-person source list and its remove.
 
 
 @router.get("/{person_id}/sources")
@@ -1115,16 +986,40 @@ def remove_person_source(
 
     Deletes every row for (source_type, source_ref) and rebuilds each affected
     field from the remaining applied sources (latest wins; orphaned fields are
-    cleared). Localhost-only, mirroring the ingest route.
+    cleared). Owner session (the change is recorded under its writer).
     """
     _require_localhost_pe(request)
     _fetch_person(person_id)
-    from okuro.peer.sources import remove_source
+    from okuro.peer.sources import ImportPurged, remove_source
 
-    result = remove_source(person_id, payload.source_type, payload.source_ref)
-    if result["removed_rows"] == 0:
+    try:
+        result = remove_source(person_id, payload.source_type, payload.source_ref,
+                               writer=require_owner(request).writer)
+    except ImportPurged as exc:
+        raise HTTPException(410, exc.detail) from exc
+    if (result["removed_rows"] == 0 and not result.get("values_cleared")
+            and not result.get("values_restored")):
         raise HTTPException(404, "No matching source to remove")
     return result
+
+
+@router.post("/{person_id}/sources/{source_id}/apply")
+def apply_person_source_proposal(person_id: str, source_id: str, request: Request) -> dict:
+    """The owner applies one PROPOSED source row (an agent's person_source_add).
+
+    Localhost-only, like every owner write here. The gates re-run
+    (peer.sources.apply_source_proposal); there is no agent path to this.
+    """
+    _require_localhost_pe(request)
+    _fetch_person(person_id)
+    from okuro.peer.sources import apply_source_proposal
+
+    try:
+        return apply_source_proposal(person_id, source_id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(getattr(exc, "status_code", 400), str(exc)) from None
 
 
 # ── Questionnaires — mint only here; public consume lives in api/questionnaires.py ─
@@ -1155,6 +1050,17 @@ def _legacy_freetext_questions(hints: list[str]) -> list[dict]:
     return questions
 
 
+def _require_notice_sendable(person_id: str | None) -> None:
+    """The v1 survey's notice waits for the lawyer like the self-form's
+    (lead ruling D-B2-2): no link or file for a real person (409)."""
+    from okuro.peer.notices import NoticePaused, require_sendable
+
+    try:
+        require_sendable("survey_v1", person_id)
+    except NoticePaused as exc:
+        raise HTTPException(409, exc.detail) from None
+
+
 @router.post("/{person_id}/questionnaires")
 def mint_questionnaire(
     person_id: str, payload: QuestionnaireMintRequest, request: Request
@@ -1168,12 +1074,16 @@ def mint_questionnaire(
     """
     _require_localhost_pe(request)
     person = _fetch_person(person_id)
+    _require_notice_sendable(person_id)
 
     import secrets
     import uuid
     from datetime import datetime, timedelta
     from okuro.db import get_db
     from okuro.peer.presets import resolve_preset
+    # Imported HERE: since ad86afc66 this line sat in get_role_preset, so
+    # every mint raised NameError before a link could exist.
+    from okuro.peer.survey_guard import UnreviewedLanguage, require_deliverable_language
 
     role_q = (payload.role_hint or person.get("role") or "").strip()
     hit = resolve_preset(role_q) if role_q else None
@@ -1207,15 +1117,23 @@ def mint_questionnaire(
         )
     except UnreviewedLanguage as exc:
         raise HTTPException(409, str(exc)) from None
+    # The notice must say who is asking, so a survey without a sender is
+    # refused here, before the link exists.
+    from okuro.peer.survey_intake import resolve_sender
+
+    try:
+        sender = resolve_sender(payload.sender)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
 
     db = get_db()
     db.execute(
         """INSERT INTO person_questionnaires (
                id, person_id, token, preset_key, questions, status,
-               expires_at, lang
-           ) VALUES (?, ?, ?, ?, ?, 'sent', ?, ?)""",
+               expires_at, lang, sender
+           ) VALUES (?, ?, ?, ?, ?, 'sent', ?, ?, ?)""",
         (qid, person_id, token, preset_key, json.dumps(questions), expires_at,
-         lang),
+         lang, sender),
     )
     db.conn.commit()
 
@@ -1252,7 +1170,10 @@ def list_questionnaires(person_id: str, request: Request) -> dict:
         {k: v for k, v in r.items() if k != "token"}
         for r in questionnaire_timings(person_id)
     ]
-    measured = [r["completion_seconds"] for r in rows if r["completion_seconds"]]
+    # P3.1's numbers are about the v1 survey: a self-form fill is listed
+    # (``instrument``) but never counted as the slowest survey.
+    measured = [r["completion_seconds"] for r in rows
+                if r["completion_seconds"] and r.get("instrument") == "survey"]
     return {
         "person_id": person_id,
         "questionnaires": rows,
@@ -1270,6 +1191,7 @@ def download_offline_survey(
     request: Request,
     lang: str = "en",
     allow_unreviewed: bool = False,
+    sender: Optional[str] = None,
 ):
     """Localhost-only: download a self-contained offline survey HTML.
 
@@ -1286,6 +1208,7 @@ def download_offline_survey(
 
     _require_localhost_pe(request)
     person = _fetch_person(person_id)
+    _require_notice_sendable(person_id)
     # Refuse at CREATION, never at consumption: a link already in someone's
     # inbox must not break because of a decision the sender made.
     try:
@@ -1301,6 +1224,7 @@ def download_offline_survey(
             "display_name": person.get("display_name") or person_id,
             "role": person.get("role"),
         },
+        sender=_survey_sender(sender),
     )
     return HTMLResponse(
         content=html,
@@ -1310,8 +1234,34 @@ def download_offline_survey(
     )
 
 
+def _survey_sender(sender: Optional[str]) -> str:
+    """The notice's sender for a survey being generated, or a 400."""
+    from okuro.peer.survey_intake import resolve_sender
+
+    try:
+        return resolve_sender(sender)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+def _survey_consent(raw: Any) -> dict:
+    """The file's consent record, or a 400 — no agreement, no import."""
+    from okuro.peer.survey_i18n import KNOWN_NOTICE_VERSIONS
+    from okuro.peer.survey_intake import ConsentMissing, require_consent
+
+    try:
+        return require_consent(raw, known=KNOWN_NOTICE_VERSIONS)
+    except ConsentMissing as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
 class SurveyImportRequest(BaseModel):
     survey: dict[str, Any] = Field(default_factory=dict)
+    # Agreement to the privacy notice, and the respondent's own start and
+    # finish stamps (ISO 8601). See peer.survey_intake.
+    consent: Optional[dict[str, Any]] = None
+    started_at: Optional[str] = None
+    answered_at: Optional[str] = None
 
 
 @router.post("/{person_id}/survey-import")
@@ -1323,20 +1273,167 @@ def import_offline_survey(
     Mirrors the online structured path (POST /api/q/{token}) but for the file
     the recipient sent back. ``person_id`` comes from the URL — the user picks
     who; any person_id embedded in the file is ignored (trust the chooser).
+    Refused without the respondent's consent record.
     """
     from okuro.orchestrator.api.questionnaires import _apply_survey, _sanitize_survey
+    from okuro.peer.survey_intake import fill_times, record_offline_intake
 
     _require_localhost_pe(request)
     _fetch_person(person_id)  # 404 if missing
+    consent = _survey_consent(payload.consent)
     survey = _sanitize_survey(payload.survey)
     if not survey:
         raise HTTPException(400, "empty survey payload")
+    started_at, answered_at = fill_times(payload.started_at, payload.answered_at)
+    # The consent record lands before the profile does, never after it.
+    record_offline_intake(
+        person_id, consent=consent, started_at=started_at,
+        answered_at=answered_at, survey=survey,
+    )
     applied = _apply_survey(person_id, "offline-import", survey)
     return {
         "ok": True,
         "fields_updated": applied.get("fields_changed") or [],
         "measured_axes": applied.get("measured_axes") or [],
         "over_claim_flags": applied.get("over_claim_flags", 0),
+    }
+
+
+# ── Offline blind check (P3.4 / A2.1) — same transport as the survey ────
+
+
+class BlindCheckGenerateRequest(BaseModel):
+    # Real messages to rewrite, one pair each: n x testable axes are needed.
+    messages: list[str] = Field(default_factory=list)
+    sender: Optional[str] = None
+    lang: str = "en"
+    allow_unreviewed: bool = False
+    seed: Optional[int] = None
+    provider: Optional[str] = None
+
+
+def _blind_check_protocol():
+    """The pinned pre-registration as the owner ratified it, or a 409."""
+    from okuro.measure.proofs import _protocol
+
+    try:
+        return _protocol()
+    except (LookupError, ValueError) as exc:  # ProtocolNotRatified is a ValueError
+        raise HTTPException(409, str(exc)) from None
+
+
+@router.post("/{person_id}/blind-check.html")
+def download_blind_check(
+    person_id: str, payload: BlindCheckGenerateRequest, request: Request
+):
+    """Localhost-only: generate a blind-check run and download it as one HTML file.
+
+    Builds the pairs through the bridge (two rewrites per pair), stores the
+    run with its answer key, and returns a self-contained page that shows
+    the survey's privacy notice and then one unlabelled pair per screen. The
+    respondent's returned JSON is imported via POST /blind-check/import.
+    Refused for anyone the owner has not approved, unless tagged synthetic.
+    """
+    from fastapi.responses import HTMLResponse
+    from okuro.peer.blind_check_i18n import blind_check_copy, require_blind_check_language
+    from okuro.peer.blind_check_offline import (
+        BlindCheckRefused,
+        GenerationFailed,
+        SubjectNotApproved,
+        build_blind_check_html,
+        generate_run,
+    )
+    from okuro.peer.cognitive_profile import UnsupportedConstraintError
+    from okuro.peer.survey_guard import UnreviewedLanguage
+
+    _require_localhost_pe(request)
+    person = _fetch_person(person_id)
+    try:
+        lang = require_blind_check_language(payload.lang, allow_unreviewed=payload.allow_unreviewed)
+    except UnreviewedLanguage as exc:
+        raise HTTPException(409, str(exc)) from None
+    sender = _survey_sender(payload.sender)
+    protocol = _blind_check_protocol()
+    try:
+        run = generate_run(person_id, payload.messages, protocol, sender=sender, lang=lang,
+                           seed=payload.seed, provider=payload.provider)
+    except SubjectNotApproved as exc:
+        raise HTTPException(403, str(exc)) from None
+    except UnsupportedConstraintError as exc:
+        raise HTTPException(409, str(exc)) from None
+    except BlindCheckRefused as exc:
+        raise HTTPException(400, str(exc)) from None
+    except GenerationFailed as exc:
+        raise HTTPException(502, str(exc)) from None
+    html = build_blind_check_html(
+        run, blind_check_copy(lang), sender=sender,
+        display_name=person.get("display_name") or person_id,
+    )
+    return HTMLResponse(
+        content=html,
+        headers={
+            "Content-Disposition": f'attachment; filename="okuro-blind-check-{run["id"]}-{lang}.html"',
+            "X-Blind-Check-Run": run["id"],
+        },
+    )
+
+
+class BlindCheckImportRequest(BaseModel):
+    run_id: str = ""
+    choices: dict[str, Any] = Field(default_factory=dict)
+    consent: Optional[dict[str, Any]] = None
+    started_at: Optional[str] = None
+    answered_at: Optional[str] = None
+
+
+@router.post("/blind-check/import")
+def import_blind_check(payload: BlindCheckImportRequest, request: Request) -> dict:
+    """Localhost-only: import a returned blind-check file — once.
+
+    The person comes from the stored run, never from the file. Refused
+    without consent (400), for an unknown run (404), a second import (409),
+    choices that do not match the run's pairs one to one or a count other
+    than n per axis (400), a profile that moved since generation (409), or
+    a subject no longer approved (403).
+    """
+    from okuro.peer.blind_check import ProtocolNotRatified
+    from okuro.peer.blind_check_offline import (
+        BlindCheckRefused,
+        ChoicesRefused,
+        ProfileChanged,
+        RunClosed,
+        SubjectNotApproved,
+        UnknownRun,
+        import_run,
+    )
+    from okuro.peer.survey_intake import ConsentMissing
+
+    _require_localhost_pe(request)
+    protocol = _blind_check_protocol()
+    try:
+        res = import_run(payload.model_dump(), protocol)
+    except ConsentMissing as exc:
+        raise HTTPException(400, str(exc)) from None
+    except UnknownRun as exc:
+        raise HTTPException(404, str(exc)) from None
+    except SubjectNotApproved as exc:
+        raise HTTPException(403, str(exc)) from None
+    except ChoicesRefused as exc:
+        raise HTTPException(400, str(exc)) from None
+    except (RunClosed, ProfileChanged, ProtocolNotRatified, BlindCheckRefused) as exc:
+        raise HTTPException(409, str(exc)) from None
+    return {
+        "ok": True,
+        "run_id": res["run_id"],
+        "person_id": res["person_id"],
+        "subject": res["subject"],
+        "outcomes": {
+            axis: {"agreed": o["agreed"], "tier": o["tier"], "confidence": o["confidence"],
+                   "value": o["value"], "agreements": o["verdict"]["agreements"],
+                   "n": o["verdict"]["n"]}
+            for axis, o in res["outcomes"].items()
+        },
+        "untestable": res["untestable"],
     }
 
 
@@ -1358,7 +1455,8 @@ def list_survey_languages(request: Request) -> dict:
 
 @router.get("/offline/blank.html")
 def download_blank_offline_survey(
-    request: Request, lang: str = "en", allow_unreviewed: bool = False
+    request: Request, lang: str = "en", allow_unreviewed: bool = False,
+    sender: Optional[str] = None,
 ):
     """Localhost-only: download a BLANK self-identifying offline survey.
 
@@ -1378,13 +1476,16 @@ def download_blank_offline_survey(
     from okuro.peer.survey_guard import UnreviewedLanguage, require_deliverable_language
 
     _require_localhost_pe(request)
+    _require_notice_sendable(None)          # a blank file has no dry-run person
     try:
         lang = require_deliverable_language(
             lang, allow_unreviewed=allow_unreviewed, context="offline_blank",
         )
     except UnreviewedLanguage as exc:
         raise HTTPException(409, str(exc)) from None
-    html = build_offline_survey_html(survey_form(lang), person=None)
+    html = build_offline_survey_html(
+        survey_form(lang), person=None, sender=_survey_sender(sender),
+    )
     return HTMLResponse(
         content=html,
         headers={
@@ -1396,24 +1497,41 @@ def download_blank_offline_survey(
 class OfflineImportRequest(BaseModel):
     identity: dict[str, Any] = Field(default_factory=dict)
     survey: dict[str, Any] = Field(default_factory=dict)
+    consent: Optional[dict[str, Any]] = None
+    started_at: Optional[str] = None
+    answered_at: Optional[str] = None
 
 
 @router.post("/offline/import")
 def import_self_identified_survey(
     payload: OfflineImportRequest, request: Request
 ) -> dict:
-    """Localhost-only: create-or-update a person from a self-identified survey.
+    """Localhost-only: create or re-profile a person from a self-identified survey.
 
-    Recipient-entered identity drives the person; the deterministic scorer
-    applies the profile. Existing person (same name slug) is updated, not
-    duplicated, and their non-survey data is preserved. Same-name distinct
-    people collide on the slug — known v1 limitation (mitigate via email later).
+    Identity is resolved WITHOUT ever overwriting someone by name:
+
+    * an email that matches an active person's contact email re-profiles
+      that person — the only proof of identity a blank form can carry;
+    * anything else creates a NEW person. When the name's id is already
+      taken (two people with the same name), the new person gets the next free
+      suffixed id, the tag ``possible-duplicate`` and a note naming the
+      existing id, for review — person_merge if it is the same person.
+
+    The rule is peer.survey_intake.resolve_blank_identity, shared with the
+    self-form's blank import. Refused without the respondent's consent record.
     """
     from okuro.db import get_db
     from okuro.orchestrator.api.questionnaires import _apply_survey, _sanitize_survey
-    from okuro.peer.persons import person_add
+    from okuro.peer.survey_intake import (
+        BlankIdentityTaken,
+        create_blank_person,
+        fill_times,
+        record_offline_intake,
+        resolve_blank_identity,
+    )
 
     _require_localhost_pe(request)
+    consent = _survey_consent(payload.consent)
     identity = payload.identity or {}
     name = str(identity.get("display_name") or "").strip()
     if not name:
@@ -1421,24 +1539,37 @@ def import_self_identified_survey(
     survey = _sanitize_survey(payload.survey)
     if not survey:
         raise HTTPException(400, "empty survey payload")
+    email = str(identity.get("email") or "").strip()[:200]
+    started_at, answered_at = fill_times(payload.started_at, payload.answered_at)
 
-    pid = _slugify(name)
-    existed = get_db().fetchone("SELECT 1 FROM persons WHERE id = ?", (pid,)) is not None
-    if not existed:
+    who = resolve_blank_identity(get_db(), name, email)
+    pid = who["person_id"]
+    matched_by = "email" if who["match"] == "email" else None
+    duplicate_of: str | None = who["duplicate_of"]
+    if not matched_by:
         # v2 identity uses profession/function (no separate "role"); contact optional.
         role = (str(identity.get("profession") or "").strip()
                 or str(identity.get("function") or "").strip() or None)
         contact: dict[str, str] = {}
         for key in ("email", "linkedin"):
             if str(identity.get(key) or "").strip():
-                contact[key] = str(identity[key]).strip()
-        person_add(name, role=role, person_id=pid, contact=contact or None)
+                contact[key] = str(identity[key]).strip()[:200]
+        try:
+            create_blank_person(who, name, source="a blank survey", role=role, contact=contact)
+        except BlankIdentityTaken as exc:
+            raise HTTPException(409, str(exc)) from None
+    record_offline_intake(
+        pid, consent=consent, started_at=started_at,
+        answered_at=answered_at, survey=survey,
+    )
     applied = _apply_survey(pid, "offline-import", survey)
     return {
         "ok": True,
         "person_id": pid,
         "display_name": name,
-        "created": not existed,
+        "created": matched_by is None,
+        "matched_by": matched_by,
+        "possible_duplicate_of": duplicate_of,
         "fields_updated": applied.get("fields_changed") or [],
         "measured_axes": applied.get("measured_axes") or [],
         "over_claim_flags": applied.get("over_claim_flags", 0),

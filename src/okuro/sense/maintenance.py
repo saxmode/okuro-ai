@@ -28,8 +28,12 @@ from okuro.db.engine import okuro_home
 _OKURO_ROOT = Path.home() / "okuro"
 
 
-def run_hygiene() -> str:
-    """Run all hygiene tasks. Returns summary string."""
+def run_hygiene(failures: list | None = None) -> str:
+    """Run all hygiene tasks. Returns summary string.
+
+    A step that raised is reported in the text and, when ``failures`` is
+    given, appended to it as ``"<step>: <error>"`` (improvement.maintenance_task).
+    """
     results = []
 
     # NOTE: _doc_indexing was removed — it bulk-imported tm-dev/*/docs/*.md
@@ -53,6 +57,8 @@ def run_hygiene() -> str:
             results.append(func())
         except Exception as e:
             results.append(f"{name}: FAILED ({e})")
+            if failures is not None:
+                failures.append(f"{name}: {e}")
 
     return "## Maintenance Report\n\n" + "\n".join(f"- {r}" for r in results)
 
@@ -63,14 +69,17 @@ def _memory_hygiene() -> str:
     db = get_db()
     ninety_ago = (datetime.now(timezone.utc) - timedelta(days=90)).isoformat()
 
+    from okuro.sense.provenance import NOT_OWNER_ENDORSED
+
+    # Never what the owner endorsed: only his words retire it (okuro.sense.provenance).
     cur = db.execute(
         """UPDATE agent_memory SET confidence = MAX(confidence - 0.1, 0.0)
-           WHERE last_accessed < ? AND confidence > 0.1""",
+           WHERE last_accessed < ? AND confidence > 0.1 AND """ + NOT_OWNER_ENDORSED,
         (ninety_ago,),
     )
     decayed = cur.rowcount
 
-    cur = db.execute("DELETE FROM agent_memory WHERE confidence <= 0.05")
+    cur = db.execute("DELETE FROM agent_memory WHERE confidence <= 0.05 AND " + NOT_OWNER_ENDORSED)
     archived = cur.rowcount
 
     row = db.fetchone("SELECT COUNT(*) AS cnt FROM agent_memory")
@@ -138,11 +147,15 @@ def _thought_management() -> str:
     # surfaced stay open forever — the system hasn't earned the right to
     # dismiss a thought the user was never shown. See audit 2026-04-21.
     thirty_ago = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+    from okuro.sense.provenance import NOT_OWNER_ENDORSED
+
+    # Never what the owner endorsed: only his words retire it (okuro.sense.provenance).
     cur = db.execute(
         """UPDATE thoughts SET status = 'dismissed'
            WHERE status = 'open'
              AND last_surfaced IS NOT NULL
-             AND last_surfaced < ?""",
+             AND last_surfaced < ?
+             AND """ + NOT_OWNER_ENDORSED,
         (thirty_ago,),
     )
     dismissed_unengaged = cur.rowcount

@@ -12,7 +12,10 @@
 #   class _ReviewQueue
 #   def get_queue / reset_for_tests
 #   def publish_review
+#   def announce_stopping / stopping (the process is about to restart)
+#   BLOCKED verdict (lesson 71): def blocked_finding | REVIEW_WAIT_BOUND_S
 #   async def await_review
+#   def prompt_rule (the await_review protocol in every subagent brief)
 #   def purge_expired
 # AGENT_HEADER_END -->
 """Daemon-side review-queue primitive.
@@ -86,6 +89,85 @@ _DEFAULT_TIMEOUT_S = 1800.0
 # 1.10s worst observed, well under the 2s acceptance threshold).
 _DB_POLL_INTERVAL_S = 1.0
 
+#: Set when THIS process begins to stop (SIGTERM, i.e. a deploy restart). From then on every await_review answers at
+#: once with status 'restarting' instead of holding its request: a wait cut by the process dying left the client on a
+#: dead stream (measured 2026-11-23 on a throwaway /mcp/v1 server: the waiting client had still not noticed 60 s after
+#: the server stopped), while an answer given now is delivered before the server's graceful stop ends. The verdict is
+#: in SQLite, so the agent's next await_review — after the restart — returns it at once.
+_STOPPING = threading.Event()
+#: What a 'restarting' answer tells the caller to wait before calling again.
+RESTART_RETRY_AFTER_S = 20.0
+
+# ---------------------------------------------------------------------------
+# BLOCKED — a review that cannot reach a verdict (lesson 71)
+# ---------------------------------------------------------------------------
+#
+# Two causes, ONE answer shape, so the agent waiting on a review can always
+# close out instead of polling until it is abandoned:
+#
+# * ``reviewer_down`` — the engine ran the review and a stage could not judge
+#   (critic / scorer infra error). The engine publishes NEEDS_USER (its own
+#   routing to the owner is unchanged; the table's CHECK holds four verdicts)
+#   with a ``blocked`` finding naming the stage and the checks that passed;
+#   the answer to the agent reads it back as BLOCKED.
+# * ``no_verdict`` — nothing was published for this (subtask, artifact) within
+#   REVIEW_WAIT_BOUND_S of the agent's FIRST poll, counted across calls. Each
+#   call's own ``timeout_s`` restarts per call, so polling alone never ended
+#   (memories 9cc3fbd7, 232a302a: 40+ polls, 32+ min, never a verdict).
+BLOCKED = "BLOCKED"
+BLOCKED_SEVERITY = "blocked"
+#: Wall-clock bound on waiting for one verdict, from the first poll, across
+#: calls. A wall-clock bound, not a call count: the caller picks its own
+#: keep-alive, so a count would mean 90 s for one agent and 45 min for another.
+REVIEW_WAIT_BOUND_S = 2700.0
+#: The role-handover outcome a blocked review closes out with — one of
+#: okuro.sense.role_handover.HANDOVER_OUTCOMES, which has no "blocked".
+BLOCKED_OUTCOME = "partial"
+_BLOCKED_NOTE = ("The review cannot reach a verdict ({cause}). Do not poll again. Close out as "
+                 f"blocked: write_role_handover(outcome='{BLOCKED_OUTCOME}', open_questions naming what is "
+                 "blocked) + session_report, then end — the engine surfaces it to the owner.")
+
+
+def blocked_finding(*, cause: str, blocked_on: str, checks_passed: list[str]) -> dict:
+    """The finding that marks a review as BLOCKED, and the one place its words
+    are written: the engine stamps it on a reviewer-down verdict, and
+    :func:`await_review` builds its no-verdict answer from the same fields."""
+    passed = [str(c) for c in (checks_passed or [])]
+    return {
+        "severity": BLOCKED_SEVERITY,
+        "cause": cause,
+        "blocked_on": blocked_on,
+        "checks_passed": passed,
+        "summary": (f"BLOCKED — {blocked_on}. Checks that passed: "
+                    f"{', '.join(passed) if passed else 'none'}."),
+    }
+
+
+def _blocked_answer(base: dict, finding: dict, **extra) -> dict:
+    out = dict(base)
+    out.update({
+        "status": "verdict",
+        "verdict": BLOCKED,
+        "cause": finding.get("cause"),
+        "blocked_on": finding.get("blocked_on"),
+        "checks_passed": list(finding.get("checks_passed") or []),
+        "note": _BLOCKED_NOTE.format(cause=finding.get("cause")),
+    })
+    out.update(extra)
+    return out
+
+
+def _checks_passed_before_review(artifact_id: str) -> list[str]:
+    """What okuro itself verified while no verdict came: the artifact is
+    stored. Read-only, never raises."""
+    try:
+        from okuro.db import get_db
+
+        row = get_db().fetchone("SELECT id FROM artifacts WHERE id = ?", (artifact_id,))
+    except Exception:  # noqa: BLE001 — a diagnostic must not fail the answer
+        return []
+    return [f"artifact {artifact_id} is stored"] if row else []
+
 
 # ---------------------------------------------------------------------------
 # Waiter — one per await_review call, list keyed by (subtask_id, artifact_id)
@@ -122,6 +204,28 @@ class _ReviewQueue:
     def __init__(self) -> None:
         self._waiters: dict[tuple[str, str], list[_Waiter]] = {}
         self._lock = threading.Lock()
+        # Lesson 71 — per key: [monotonic of the FIRST poll, polls answered
+        # without a verdict]. Process-local on purpose: the awaiting agent's
+        # MCP process lives as long as the agent; a restart starts the bound
+        # again, it never removes it.
+        self._polls: dict[tuple[str, str], list[float]] = {}
+
+    # ----- bounded wait (lesson 71) ----------------------------------------
+
+    def _note_poll(self, key: tuple[str, str]) -> tuple[float, int]:
+        """Count one verdict-less answer; return (seconds since first poll, polls)."""
+        now = time.monotonic()
+        with self._lock:
+            for k in [k for k, (t0, _) in self._polls.items()
+                      if now - t0 > 4 * REVIEW_WAIT_BOUND_S]:
+                self._polls.pop(k, None)
+            entry = self._polls.setdefault(key, [now, 0])
+            entry[1] += 1
+            return now - entry[0], int(entry[1])
+
+    def _forget_polls(self, key: tuple[str, str]) -> None:
+        with self._lock:
+            self._polls.pop(key, None)
 
     # ----- waiter registry --------------------------------------------------
 
@@ -262,6 +366,7 @@ class _ReviewQueue:
         )
         if row is None:
             return None
+        self._forget_polls((subtask_id, artifact_id))
         return _row_to_response(row)
 
 
@@ -289,6 +394,80 @@ def reset_for_tests() -> None:
     global _QUEUE
     with _QUEUE_LOCK:
         _QUEUE = None
+    _STOPPING.clear()
+
+
+def stopping() -> bool:
+    """True once this process announced it is stopping."""
+    return _STOPPING.is_set()
+
+
+def announce_stopping() -> int:
+    """This process is about to stop: wake every waiting await_review so each answers 'restarting' now.
+
+    Cross-loop safe, like a publish. Returns how many waiters were woken. Idempotent.
+    """
+    _STOPPING.set()
+    queue = get_queue()
+    with queue._lock:
+        keys = list(queue._waiters)
+    n = 0
+    for key in keys:
+        with queue._lock:
+            n += len(queue._waiters.get(key, ()))
+        queue._wake_all(key)
+    if n:
+        logger.info("review_queue: process stopping, %d await_review call(s) answered 'restarting'", n)
+    return n
+
+
+def install_stop_hook() -> bool:
+    """Chain SIGTERM and SIGINT so this process announces it is stopping BEFORE its server's graceful stop.
+
+    Call from the serving loop during startup (the orchestrator lifespan). uvicorn has installed its own handlers by
+    then; they are kept and called after the announcement, so the shutdown itself is unchanged. The announcement is
+    scheduled with ``call_soon_threadsafe`` — the one loop call that is safe inside a signal handler. Returns False
+    when it cannot install (not the main thread, no running loop).
+    """
+    import os
+    import signal
+
+    if threading.current_thread() is not threading.main_thread():
+        return False
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+
+    def chained(prev):
+        def handler(signum, frame):
+            try:
+                loop.call_soon_threadsafe(announce_stopping)
+            except RuntimeError:  # loop already closed
+                pass
+            if callable(prev):
+                prev(signum, frame)
+            elif prev == signal.SIG_DFL:
+                signal.signal(signum, signal.SIG_DFL)
+                os.kill(os.getpid(), signum)
+        return handler
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, chained(signal.getsignal(sig)))
+    return True
+
+
+def _restarting(subtask_id: str, artifact_id: str, elapsed_s: float) -> dict:
+    return {
+        "status": "restarting",
+        "subtask_id": subtask_id,
+        "artifact_id": artifact_id,
+        "elapsed_s": elapsed_s,
+        "retry_after_s": RESTART_RETRY_AFTER_S,
+        "note": ("okuro is restarting. Call await_review again with the same ids in about "
+                 f"{int(RESTART_RETRY_AFTER_S)} s (retry if the call cannot connect yet): the verdict is stored and "
+                 "is returned at once when it is there. Do not end your session."),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -367,6 +546,8 @@ async def await_review(
     cached = queue.fetch_cached(subtask_id, artifact_id)
     if cached is not None:
         return cached
+    if _STOPPING.is_set():
+        return _restarting(subtask_id, artifact_id, 0.0)
 
     # Register a waiter BEFORE re-checking the cache so a publish that
     # races between the fast-path miss and the register cannot escape
@@ -410,42 +591,140 @@ async def await_review(
                 cached = queue.fetch_cached(subtask_id, artifact_id)
                 if cached is not None:
                     return cached
+                if _STOPPING.is_set():          # a wake that was missed is caught within one poll tick
+                    return _restarting(subtask_id, artifact_id, elapsed)
                 if elapsed >= timeout_s:
-                    return {
+                    return _no_verdict(queue, key, {
                         "status": "timeout",
                         "subtask_id": subtask_id,
                         "artifact_id": artifact_id,
                         "elapsed_s": elapsed,
-                    }
+                    })
                 if elapsed >= keep_alive_interval_s:
                     # Keep-alive contract unchanged: the caller still hears
                     # back within keep_alive_interval_s so a live review is
-                    # never mistaken for a hang.
-                    return {
+                    # never mistaken for a hang — until the bound across
+                    # calls is spent (lesson 71).
+                    return _no_verdict(queue, key, {
                         "status": "still_reviewing",
                         "subtask_id": subtask_id,
                         "artifact_id": artifact_id,
                         "elapsed_s": elapsed,
-                    }
+                    })
                 continue
 
             # Woken — pull the persisted verdict. If somehow absent
             # (woke spuriously / row expired in the meantime), reset
-            # the event and keep waiting.
+            # the event and keep waiting — unless the wake was the process
+            # announcing it stops.
             cached = queue.fetch_cached(subtask_id, artifact_id)
             if cached is not None:
                 return cached
+            if _STOPPING.is_set():
+                return _restarting(subtask_id, artifact_id, time.monotonic() - started)
             waiter.event.clear()
             elapsed = time.monotonic() - started
 
-        return {
+        return _no_verdict(queue, key, {
             "status": "timeout",
             "subtask_id": subtask_id,
             "artifact_id": artifact_id,
             "elapsed_s": time.monotonic() - started,
-        }
+        })
     finally:
         queue._unregister(key, waiter)
+
+
+def _no_verdict(queue: _ReviewQueue, key: tuple[str, str], answer: dict) -> dict:
+    """A verdict-less answer, unless the wait across calls is spent: then the
+    explicit BLOCKED verdict naming what it waited on (lesson 71)."""
+    since_first, polls = queue._note_poll(key)
+    answer["polls"] = polls
+    if since_first < REVIEW_WAIT_BOUND_S:
+        return answer
+    subtask_id, artifact_id = key
+    finding = blocked_finding(
+        cause="no_verdict",
+        blocked_on=(f"the orchestrator reviewer: no verdict for subtask {subtask_id} / "
+                    f"artifact {artifact_id} after {polls} poll(s) over {int(since_first)} s "
+                    f"(bound {int(REVIEW_WAIT_BOUND_S)} s)"),
+        checks_passed=_checks_passed_before_review(artifact_id),
+    )
+    logger.warning("review_queue: BLOCKED %s/%s — no verdict after %d polls, %.0fs",
+                   subtask_id, artifact_id, polls, since_first)
+    return _blocked_answer(answer, finding, elapsed_s=answer.get("elapsed_s"),
+                           waited_s=round(since_first, 1))
+
+
+# ---------------------------------------------------------------------------
+# The brief — the await_review protocol, rendered from the answers above
+# ---------------------------------------------------------------------------
+
+#: What the agent does on each stored verdict. Keyed by _ALLOWED_VERDICTS, so a
+#: verdict the queue can hold and the brief does not handle fails the census
+#: (tests/sense/test_review_queue_prompt_rule.py).
+_VERDICT_RULES = {
+    "PASS": ("`{verdict: \"PASS\", ...}` — your work was accepted. Now call "
+             "`write_role_handover` (Stream A) + `session_report` and exit."),
+    "FAIL": ("`{verdict: \"FAIL\", findings: [...], implicated_acs: [...]}` — "
+             "apply each finding to the artifact body you just wrote. Patch in "
+             "place, preserve structure the reviewer accepted, then call:\n"
+             "  ```python\n"
+             "  artifact_write(supersedes=\"<prior_id>\", body=<patched body>, ...)\n"
+             "  ```\n"
+             "  Immediately call `await_review` again with the NEW artifact_id. Loop."),
+    "CAP": ("`{verdict: \"CAP\", ...}` — retries cap hit. Capture state via "
+            "`write_role_handover` + `session_report` and exit; engine will "
+            "surface `blocked_review` to the user."),
+    "NEEDS_USER": ("`{verdict: \"NEEDS_USER\", ...}` — surface a clear summary, call "
+                   "`session_report`, exit. Engine will route to user."),
+}
+
+
+def prompt_rule(subtask_id: str) -> list[str]:
+    """The await_review protocol every dispatched subagent reads.
+
+    Rendered HERE, from the answers :func:`await_review` gives, so the rule
+    and the mechanism cannot drift. The dispatcher's hand-written copy had
+    drifted twice: it never named the BLOCKED verdict (lesson 71) or the
+    'restarting' answer, and it escalated a timeout with
+    ``outcome="blocked"``, which no role-handover accepts.
+    """
+    bound_min = int(REVIEW_WAIT_BOUND_S // 60)
+    lines = [
+        "You are running inside a long-lived session. After EVERY "
+        "`artifact_write` you MUST immediately call:\n",
+        "```python",
+        f"mcp__okuro__await_review(subtask_id=\"{subtask_id}\", "
+        "artifact_id=\"<id-just-written>\")",
+        "```",
+        "",
+        "Do NOT exit. Do NOT call `session_report` yet. Wait for the verdict.\n",
+        "The tool will return one of:\n",
+    ]
+    lines += [f"- {_VERDICT_RULES[v]}" for v in _ALLOWED_VERDICTS]
+    lines += [
+        f"- `{{verdict: \"{BLOCKED}\", cause, blocked_on, checks_passed, note}}` — "
+        + _BLOCKED_NOTE.format(cause="reviewer_down or no_verdict"),
+        "- `{status: \"still_reviewing\", elapsed_s: N}` — NORMAL, not a "
+        "failure; the reviewer runs on the same slow CLI you do and can take "
+        "SEVERAL MINUTES. Immediately re-call `await_review` with the SAME "
+        "args + `keep_alive_interval_s: 60`, writing nothing in between. Keep "
+        f"polling — a repeat is not blocked; only a `{BLOCKED}` verdict is. Never "
+        "close the session before a verdict.",
+        f"- `{{status: \"restarting\", retry_after_s: {int(RESTART_RETRY_AFTER_S)}}}` — "
+        "okuro is restarting. Call `await_review` again with the same ids after "
+        "that wait (retry if it cannot connect yet); the verdict is stored.",
+        "- `{status: \"timeout\"}` — one call's window ended with no verdict. "
+        "Re-call `await_review` with the same ids: a review that cannot reach a "
+        f"verdict answers `{BLOCKED}` by itself within {bound_min} min of your "
+        "first poll, and its note says how to close out.",
+        "",
+        "**Critical:** NEVER finish (`session_report`) immediately after "
+        "`artifact_write` without first awaiting a verdict. The engine "
+        "deadlocks if you skip `await_review`.\n",
+    ]
+    return lines
 
 
 # ---------------------------------------------------------------------------
@@ -493,7 +772,7 @@ def _row_to_response(row: dict) -> dict:
             implicated = json.loads(implicated)
         except (TypeError, ValueError):
             implicated = []
-    return {
+    out = {
         "status": "verdict",
         "subtask_id": row["subtask_id"],
         "artifact_id": row["artifact_id"],
@@ -505,9 +784,19 @@ def _row_to_response(row: dict) -> dict:
         "created_at": row.get("created_at"),
         "expires_at": row.get("expires_at"),
     }
+    # Lesson 71 — a reviewer-down verdict is stored as NEEDS_USER (the
+    # engine's routing) with a blocked finding; the agent is told BLOCKED.
+    blocked = next((f for f in findings if isinstance(f, dict)
+                    and f.get("severity") == BLOCKED_SEVERITY), None)
+    if blocked is not None and row["verdict"] == "NEEDS_USER":
+        return _blocked_answer(out, blocked, routed_as="NEEDS_USER")
+    return out
 
 
 __all__ = [
+    "BLOCKED",
+    "REVIEW_WAIT_BOUND_S",
+    "blocked_finding",
     "publish_review",
     "await_review",
     "purge_expired",

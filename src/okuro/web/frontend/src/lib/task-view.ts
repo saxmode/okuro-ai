@@ -30,8 +30,25 @@ export interface TaskView {
   isTerminal: boolean;
   /** Engine actively working → expose Stop. */
   isWorking: boolean;
+  /**
+   * Parked on a human: the run has not finished, but no engine is alive
+   * (park = engineless). `isTerminal` is true for these because the ENGINE
+   * has settled — which is a different question from whether the RUN is
+   * over, and conflating the two is what hid Stop on the one class of task
+   * a person is most likely to want to abandon.
+   */
+  isParked: boolean;
+  /**
+   * Show the Stop control. Working OR parked — a parked task can now be
+   * halted (POST /cancel writes status=halted and skips its pending gates),
+   * so hiding the button left the only route to it an API call.
+   */
+  canStop: boolean;
   isFailed: boolean;
 }
+
+/** Lifecycle states that mean "parked on a human, engine gone". */
+const PARKED_LIFECYCLE_STATES = new Set(["waiting_user", "awaiting_decision", "blocked"]);
 
 type DurationPhase = { subtasks: Array<{ duration: number }> };
 
@@ -46,6 +63,8 @@ export function deriveTaskView(
     .flatMap((p) => p.subtasks)
     .reduce((sum, s) => sum + (s.duration || 0), 0);
   const isTerminal = isTerminalLifecycle(lifecycleState);
+  const isParked = PARKED_LIFECYCLE_STATES.has(lifecycleState);
+  const isWorking = !isTerminal && lifecycleState !== "pending";
 
   return {
     lifecycleState,
@@ -57,7 +76,9 @@ export function deriveTaskView(
     totalPhases: snapshot?.phases_total ?? state.phases.length,
     totalDuration,
     isTerminal,
-    isWorking: !isTerminal && lifecycleState !== "pending",
+    isWorking,
+    isParked,
+    canStop: isWorking || isParked,
     isFailed: lifecycleState === "failed",
   };
 }

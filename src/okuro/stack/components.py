@@ -3,7 +3,8 @@
 # role: code
 # purpose: stack.components — read an installed stack's component manifest
 #   from disk so any role can learn what a stack actually ships.
-# index: imports | def stacks_root | def read_manifest | def list_installed
+# index: imports | def stacks_root | def read_manifest | def list_installed |
+#   def list_builtin | def read_builtin | def stack_components
 # AGENT_HEADER_END -->
 """Installed-stack component inventory.
 
@@ -34,6 +35,14 @@ from okuro.db.engine import okuro_home
 
 STACKS_DIRNAME = "stacks"
 MANIFEST_NAME = "stack.manifest.json"
+
+#: Stacks okuro SHIPS rather than installs — its own web UI first. Until
+#: 2026-11-20 `stack_components()` could only answer `nextjs-shadcn`, so an
+#: agent asking what okuro's own UI is built from got a generic shadcn answer
+#: for a codebase with its own shell, hooks and design engine. A user tree of
+#: the same name still wins: installed is the owner's, built-in the default.
+BUILTIN_DIR = Path(__file__).parent / "data" / "builtin"
+BUILTIN_SUFFIX = ".manifest.json"
 
 
 def stacks_root() -> Path:
@@ -74,6 +83,44 @@ def list_installed() -> list[str]:
     )
 
 
+def list_builtin() -> list[str]:
+    """Stacks shipped inside the okuro package."""
+    if not BUILTIN_DIR.is_dir():
+        return []
+    return sorted(f.name[: -len(BUILTIN_SUFFIX)] for f in BUILTIN_DIR.glob(f"*{BUILTIN_SUFFIX}"))
+
+
+def read_builtin(profile_name: str) -> dict[str, Any] | None:
+    """A shipped stack's manifest, marked as built in. None when not shipped."""
+    path = BUILTIN_DIR / f"{profile_name}{BUILTIN_SUFFIX}"
+    if not path.is_file():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["installed_at"] = None
+    data["built_in"] = True
+    if profile_name == "okuro-web":
+        _merge_rulebook_guidance(data)
+    return data
+
+
+def _merge_rulebook_guidance(data: dict[str, Any]) -> None:
+    """when / never / tune live in the owner's design rulebook, not here.
+
+    One source: a component's guidance is a design RULE he can change, so it is
+    read from `okuro.design_engine.rulebook` on every call and merged by name.
+    A component the rulebook does not mention says so instead of guessing.
+    """
+    from okuro.design_engine import rulebook
+
+    by_name = {r.get("name"): r for r in rulebook.tables()["component"]}
+    for comp in data.get("components", []):
+        rule = by_name.get(comp["name"])
+        if rule:
+            comp.update(when=rule["when"], never=rule["never"], tune=rule["tune"])
+        else:
+            comp["when"] = "no rule in the design rulebook yet — ask the owner"
+
+
 def stack_components(profile_name: str | None = None) -> dict[str, Any]:
     """What a stack ships — or what stacks are installed.
 
@@ -85,17 +132,19 @@ def stack_components(profile_name: str | None = None) -> dict[str, Any]:
     and an agent must not confuse them.
     """
     installed = list_installed()
+    built_in = list_builtin()
     if profile_name is None:
-        return {"installed": installed}
+        return {"installed": installed, "built_in": built_in}
 
-    manifest = read_manifest(profile_name)
+    manifest = read_manifest(profile_name) or read_builtin(profile_name)
     if manifest is None:
         return {
             "profile": profile_name,
             "installed": False,
             "hint": (
-                f"{profile_name!r} has no installed tree under {stacks_root()}. "
-                f"Installed: {installed or 'none'}."
+                f"{profile_name!r} has no installed tree under {stacks_root()} "
+                f"and is not built in. Installed: {installed or 'none'}. "
+                f"Built in: {built_in or 'none'}."
             ),
         }
     return manifest

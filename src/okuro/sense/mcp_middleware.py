@@ -14,7 +14,10 @@
 #   def _build_project_half_reject_message
 #   def _build_role_fetch_reject_message
 #   def _log
-#   def pre_tool_call
+#   def rehydrate_gate_state (rebuild an inline agent's gate flags after a restart)
+#   def session_start_prompt_rules (gate order rendered for subagent prompts)
+#   def pre_tool_call (adopts the caller, starts a follow-on session after a report)
+#   def _gate_call (the gates and nudges themselves)
 #   def post_tool_call
 #   (nudges + rule prefix -> nudges.py; handover validators -> handover_validators.py)
 # AGENT_HEADER_END -->
@@ -157,6 +160,7 @@ _PRE_PROJECT_HALF_ALLOWLIST = {
     "bootstrap",
     "bootstrap_project",
     "session_report",
+    "session_closeout",
     "get_profile",
     "list_projects",
     "get_project",
@@ -223,7 +227,7 @@ _PRE_ROLE_FETCH_ALLOWLIST = {
     "bootstrap_project",
     "roles_get", "roles_list", "roles_match",
     "roles_domains", "roles_knowledge", "roles_maintenance",
-    "session_report", "session_score",
+    "session_report", "session_closeout", "session_score",
     "get_profile", "get_principles",
 }
 
@@ -240,6 +244,8 @@ _STALE_CODE_ALLOWLIST = {
     # every other tool stays refused either way.
     "bootstrap_project",
     "session_report",
+    # its ordered entrypoint; every write it runs meets this gate again on its own
+    "session_closeout",
     # Environment/diagnostic reads: output is host state (GPU, disk, docker,
     # ports, systemd, transport health) produced by thin wrappers around
     # nvidia-smi/psutil/systemctl — it does NOT depend on okuro's frozen logic,
@@ -308,6 +314,9 @@ _STALE_CODE_ALLOWLIST = {
     "artifact_write",
     "emit_task_event",
     "await_review",
+    # Reporting a wait, same rationale: refusing it turns a parked subtask
+    # back into "never wrote an artifact" (orchestrator/job_park.py).
+    "subtask_wait_for_job",
     "log_progress",
     "write_memory",
 }
@@ -381,8 +390,12 @@ def _is_non_interactive_session() -> bool:
     longer carries across agents, and every gate message is written to be
     actionable by a reader who must relay upward rather than to a user.
     """
+    # The CALLER's environment: os.environ under stdio, the shim's forwarded
+    # headers under the relay (okuro.sense.work_identity.caller_env).
+    from okuro.sense.work_identity import caller_env as _caller_env
+
     for name, expected in _NONINTERACTIVE_ENV:
-        raw = os.environ.get(name, "").strip()
+        raw = (_caller_env(name) or "").strip()
         if not raw:
             continue
         if expected is not None:
@@ -395,7 +408,8 @@ def _is_non_interactive_session() -> bool:
     # Second signal, and the one that actually covers okuro's own subagents.
     #
     # The env contract above can only be read from the process that OWNS the
-    # env — true for a stdio MCP server spawned as a child of the subagent.
+    # env — true for a stdio MCP server spawned as a child of the subagent, and
+    # for a relay call, whose shim forwards it (work_identity.caller_env).
     # It is structurally blind on the streaming path, which is how every
     # orchestrator subagent now runs: bridge/streaming/registry.py:create()
     # takes no env at all and wires the subagent to the SHARED daemon over
@@ -424,12 +438,171 @@ def _is_non_interactive_session() -> bool:
     return False
 
 
+#: The workaround ban and the sanctioned fallback, shared by the in-process and
+#: the relay refusal: the elements the 2026-07-26 A/B earned must read the same
+#: on both transports, so they exist once.
+_STALE_NO_WORKAROUND = (
+    ">> Do NOT work around this. No direct Python imports of okuro, no\n"
+    "   reading the DB yourself. A workaround defeats the gate and yields\n"
+    "   results computed by code that is no longer on disk.\n\n"
+    # "no grep instead of cortex" was REMOVED from the line above, because
+    # it stopped being true and a refusal that lies is a refusal agents
+    # learn to argue with. While this gate is up cortex cannot answer at
+    # all, so grep is not a way around the gate — it is the only remaining
+    # way to read code, and the grep hook now releases it for exactly this
+    # case. The bans that remain are the ones that still bypass the gate:
+    # importing okuro's Python API or reading okuro.db both produce answers
+    # from the stale process, which is the harm. Reading a FILE does not.
+    ">> Locating code: cortex is refused while this is up, so grep and rg\n"
+    "   are available to you here. That is the documented fallback, not a\n"
+    "   workaround — but what you find is source text, not okuro's answer.\n\n"
+)
+
+#: The upward relay for a reader with no human on its side; shared likewise.
+_STALE_RELAY_UPWARD = (
+    ">> No human is reading you? Relay the same words to whoever spawned\n"
+    "   you, AS YOUR FINAL PLAIN-TEXT REPLY. A nested agent still has an\n"
+    "   actor upstream; going silent, or ending on a tool call, reaches\n"
+    "   nobody and the ask dies with you.\n\n"
+)
+
+
+def _build_relay_stale_code_reject_message(
+    name: str, drift: dict, causes: list[str], tally: str
+) -> str:
+    """The stale refusal for a RELAY session, where the stale process is the service.
+
+    Under the thin relay a session's okuro code runs in okuro-daemon, so the
+    gate means the DAEMON's loaded code differs from its source tree. The
+    in-process remedy (`/mcp reconnect okuro`) cannot help: the shim
+    reconnects to the same service. The refusal therefore tells the two causes
+    apart FIRST (code_version.stale_service_cause), because their remedies are
+    opposite:
+
+    * ``deploy`` — committed changes the service has not loaded: finish the
+      deploy, or restart the service. Wins over edits (a deploy restarts the
+      service whatever this text says); a tracked edit in the tree is then
+      named inside the ask, so the user decides with it in view.
+    * ``edits`` — nothing committed waits, and TRACKED files in the MAIN tree
+      are modified (measured 2026-10-18: a session edited sense/mcp_tools.py
+      in place). With the editable install a restart loads those half-edits
+      into the live service for every session, so the remedy is a worktree and
+      a restart is forbidden by name.
+    * ``unknown`` — git could not say: look first, worktree before restart.
+
+    Untracked source files are a note under the evidence, never the cause; an
+    untracked directory is not mentioned (measured 2026-10-19: the refusal
+    named ``src/okuro/web/node_modules/`` as the edits while a deploy was in
+    flight).
+
+    Everything else keeps the A/B-tested shape of the in-process text: the
+    actor, the verbatim words, the workaround ban, the upward relay.
+    """
+    from okuro.system.code_version import (
+        drift_reverted,
+        stale_service_cause,
+        stale_service_edits,
+        stale_service_untracked,
+    )
+
+    cause = stale_service_cause(drift)
+    root = drift.get("root") or "okuro's source tree"
+    shown = stale_service_edits(drift)
+    reverted = drift_reverted(drift)
+    if cause == "deploy" and not shown and reverted and set(reverted) == set(drift.get("dirty") or []):
+        # Nothing committed waits: HEAD is the boot commit and git calls every
+        # drifted file clean. "A deploy did not finish" would be false here
+        # (todo 64eb78e3); the restart is still the remedy, and a safe one.
+        named = ", ".join(reverted[:3]) + (f" +{len(reverted) - 3} more" if len(reverted) > 3 else "")
+        remedy = (
+            ">> CAUSE: the service runs a version of a file that is no longer on\n"
+            "   disk — edited and reverted while it ran. Every tracked file is\n"
+            "   committed and HEAD is the commit it booted on, so a restart loads\n"
+            "   exactly HEAD.\n\n"
+            ">> ASK THE USER NOW. Say exactly:\n"
+            f'   "okuro\'s service is running a version of {named} that is no longer '
+            "on disk (edited and reverted) — please run `okuro service restart "
+            "okuro-daemon`, and I'll have memory and cortex for this.\"\n\n"
+        )
+    elif cause == "edits":
+        after = (
+            ">> Once the main tree matches what the service loaded, this gate\n"
+            "   lifts by itself within seconds. No restart.\n\n"
+        )
+        remedy = (
+            f">> CAUSE: uncommitted edits in okuro's MAIN source tree ({root}):\n"
+            f"   {shown}. The service runs that tree, so its loaded code no\n"
+            "   longer matches the files.\n\n"
+            ">> If YOU made these edits: move them into a worktree\n"
+            "   (`okuro wt add <topic>`) and restore the main tree.\n"
+            "   Otherwise ASK THE USER NOW. Say exactly:\n"
+            f'   "okuro\'s main source tree has uncommitted edits ({shown}). They '
+            "belong in a worktree (`okuro wt add <topic>`): please move them "
+            'there, and do NOT restart the okuro service onto them."\n\n'
+            ">> Do NOT restart the okuro service, and do not ask for a restart:\n"
+            "   it would load these half-finished edits into the live service\n"
+            "   for EVERY session.\n\n"
+            + after
+        )
+    elif cause == "deploy" and shown:
+        remedy = (
+            ">> CAUSE: committed changes the service has not loaded: a deploy is\n"
+            "   still running, did not finish, or did not restart the service.\n\n"
+            ">> ASK THE USER NOW. Say exactly:\n"
+            '   "okuro\'s service is running stale code — please finish the '
+            "deploy, or run `okuro service restart okuro-daemon`, and I'll have "
+            f"memory and cortex for this. Note: the main tree ({root}) also has "
+            f"uncommitted edits ({shown}); the restart loads them too, so if they "
+            'are not ready, move them into a worktree (`okuro wt add <topic>`) first."\n\n'
+        )
+    elif cause == "deploy":
+        remedy = (
+            ">> CAUSE: the service's loaded code differs from its source tree,\n"
+            "   and every tracked file in that tree is committed: a deploy is\n"
+            "   still running, did not finish, or did not restart the service.\n\n"
+            ">> ASK THE USER NOW. Say exactly:\n"
+            '   "okuro\'s service is running stale code — please finish the '
+            "deploy, or run `okuro service restart okuro-daemon`, and I'll have "
+            'memory and cortex for this."\n\n'
+        )
+    else:
+        remedy = (
+            ">> CAUSE UNKNOWN: the service's loaded code differs from its source\n"
+            f"   tree, and okuro could not read `git status` in {root} to tell\n"
+            "   an unfinished deploy from uncommitted edits.\n\n"
+            ">> ASK THE USER NOW. Say exactly:\n"
+            f'   "okuro\'s service is running stale code. Please check `git -C '
+            f"{root} status` first: uncommitted edits there belong in a worktree "
+            "(`okuro wt add <topic>`), never in a restart. If the tree is clean, "
+            'finish the deploy or run `okuro service restart okuro-daemon`."\n\n'
+        )
+    return (
+        f"REJECTED: `{name}` — the okuro service is running STALE CODE.{tally}\n\n"
+        + remedy
+        + ">> Reconnecting okuro in your client does NOT help: this session\n"
+        "   reaches okuro through the relay, and a reconnect lands on the same\n"
+        "   service.\n\n"
+        + _STALE_NO_WORKAROUND
+        + _STALE_RELAY_UPWARD
+        + "\n".join(f"  - {c}" for c in causes)
+        + f"\n  - service booted {drift.get('booted')}; Python imports once at startup\n"
+        + (f"  - untracked, not counted as the cause: {untracked}\n"
+           if (untracked := stale_service_untracked(drift)) else "")
+        + "\n"
+        "Read-only tools are gated too: cortex_search and roles_match run the\n"
+        "service's ranking and formatting code, so their output can be wrong\n"
+        "even though they only read."
+    )
+
+
 def _build_stale_code_reject_message(name: str, drift: dict) -> str:
     """Rejection when this server is running code older than the disk.
 
-    The remedy needs the USER — only they can reconnect or restart the
-    client this server is a child of. So the message has to read as a
-    handover, not as an explanation.
+    The remedy needs the USER — for an in-process server only they can
+    reconnect or restart the client it is a child of. So the message has to
+    read as a handover, not as an explanation. A RELAY call's stale process is
+    okuro-daemon, not a child of the client: it gets
+    :func:`_build_relay_stale_code_reject_message` instead (relay P5).
 
     Measured 2026-07-26, A/B over 5 models (n=10). The previous wording
     led with why-this-exists prose and buried `/mcp reconnect okuro` in a
@@ -443,8 +616,11 @@ def _build_stale_code_reject_message(name: str, drift: dict) -> str:
     relay, and banning the workaround outright (two runs cited that line
     unprompted). The refusal counter did NOT — see session_state.
     """
+    from okuro.system.code_version import drift_reverted
+
     behind = drift.get("behind", 0)
-    dirty = drift.get("dirty") or []
+    reverted = drift_reverted(drift)
+    dirty = [p for p in drift.get("dirty") or [] if p not in reverted]
 
     causes = []
     if behind:
@@ -459,6 +635,19 @@ def _build_stale_code_reject_message(name: str, drift: dict) -> str:
             f"{len(dirty)} file{'s' if len(dirty) != 1 else ''} changed since "
             f"this process loaded them: {shown}{more}"
         )
+    if reverted:
+        # The git-clean case gets its own words: "changed since this process
+        # loaded them" reads as a claim about the DISK, `git status` disagrees,
+        # and a correct refusal looks broken (todo 64eb78e3, 2026-07-29).
+        n_rev = len(reverted)
+        shown = ", ".join(reverted[:3]) + (f" +{n_rev - 3} more" if n_rev > 3 else "")
+        causes.append(
+            f"{n_rev} file{'s' if n_rev != 1 else ''} running in a version that is "
+            f"no longer on disk: {shown}. Git calls {'them' if n_rev != 1 else 'it'} "
+            f"clean and HEAD is still `{drift.get('head')}`, the commit this process "
+            "booted on: edited and reverted while it ran (or it started mid-edit). "
+            "Disk matches HEAD; the running code does not"
+        )
 
     state = get_session_state()
     state["stale_refusals"] = state.get("stale_refusals", 0) + 1
@@ -467,32 +656,23 @@ def _build_stale_code_reject_message(name: str, drift: dict) -> str:
     if n > 1:
         tally += f" You have been told {n - 1} time{'s' if n > 2 else ''} already."
 
+    # A RELAY session's stale process is okuro-daemon, not a child of the
+    # client, so every remedy below the A/B-tested ask is wrong for it.
+    from okuro.sense.session_state import relay_base_session
+
+    if relay_base_session.get() is not None:
+        return _build_relay_stale_code_reject_message(name, drift, causes, tally)
+
     return (
         f"REJECTED: `{name}` — this okuro MCP server is running STALE CODE."
         f"{tally}\n\n"
         ">> ASK THE USER NOW. Say exactly:\n"
         '   "okuro\'s tools are gated on stale code — run `/mcp reconnect okuro` '
         "and I'll have memory and cortex for this.\"\n\n"
-        ">> Do NOT work around this. No direct Python imports of okuro, no\n"
-        "   reading the DB yourself. A workaround defeats the gate and yields\n"
-        "   results computed by code that is no longer on disk.\n\n"
-        # "no grep instead of cortex" was REMOVED from the line above, because
-        # it stopped being true and a refusal that lies is a refusal agents
-        # learn to argue with. While this gate is up cortex cannot answer at
-        # all, so grep is not a way around the gate — it is the only remaining
-        # way to read code, and the grep hook now releases it for exactly this
-        # case. The bans that remain are the ones that still bypass the gate:
-        # importing okuro's Python API or reading okuro.db both produce answers
-        # from the stale process, which is the harm. Reading a FILE does not.
-        ">> Locating code: cortex is refused while this is up, so grep and rg\n"
-        "   are available to you here. That is the documented fallback, not a\n"
-        "   workaround — but what you find is source text, not okuro's answer.\n\n"
-        ">> You cannot fix this yourself: this server is a child of your client,\n"
+        + _STALE_NO_WORKAROUND
+        + ">> You cannot fix this yourself: this server is a child of your client,\n"
         "   not of systemd, so restarting the okuro daemon does nothing.\n\n"
-        ">> No human is reading you? Relay the same words to whoever spawned\n"
-        "   you, AS YOUR FINAL PLAIN-TEXT REPLY. A nested agent still has an\n"
-        "   actor upstream; going silent, or ending on a tool call, reaches\n"
-        "   nobody and the ask dies with you.\n\n"
+        + _STALE_RELAY_UPWARD
         + "\n".join(f"  - {c}" for c in causes)
         + f"\n  - booted {drift.get('booted')}; Python imports once at startup\n\n"
         # DELETED, three maintainer-addressed lines that made this refusal
@@ -687,7 +867,6 @@ def _log(tool_name: str, arguments: dict, latency_ms: int | None = None, ok: boo
 # handover contract is enforced while the ~400 lines of it live next door.
 from okuro.sense.handover_validators import (  # noqa: F401  (re-export)
     _has_fenced_code,
-    _produced_files_for,
     _validate_role_handover,
 )
 
@@ -735,6 +914,287 @@ _GATE_REJECTORS = (
     None,
 )
 
+#: The okuro call that clears each gate, in `_GATE_ORDER` order. None = the
+#: agent cannot clear it by calling something: a stale server is the owner's to
+#: restart, and a malformed handover is fixed by fixing its arguments.
+_GATE_CLEARED_BY = (
+    "bootstrap",
+    None,
+    "bootstrap_project",
+    "roles_get",
+    "read_memory",
+    None,
+)
+
+#: How a RECORDED successful call of each `_GATE_CLEARED_BY` tool re-applies
+#: its effect when `rehydrate_gate_state` rebuilds a lost dict. Keys must equal
+#: the non-None entries of `_GATE_CLEARED_BY` — tests/sense/
+#: test_gate_rehydrate.py pins that, so a new clearing call cannot ship without
+#: saying how it survives a restart. Each effect mirrors the live setter named
+#: beside it; it is not a second rule table, only the replay of the first.
+#:   bootstrap         -> session_state.mark_bootstrapped (handler)
+#:   bootstrap_project -> session_state.mark_project_half_fetched (handler)
+#:   roles_get         -> post_tool_call, only for the ASSIGNED role id
+#:   read_memory       -> post_tool_call
+def _replay_bootstrap(state: dict, args: dict, result: str, ctx: dict) -> None:
+    import re as _re
+
+    # The packet header names the slug the handler armed the project-half gate
+    # with ("Project: <slug>[ | Role: …]"); no line = no project resolved.
+    m = _re.search(r"^Project: ([^\s|]+)", result or "", _re.M)
+    project = m.group(1) if m else None
+    state.update({
+        "bootstrapped": True,
+        "task_hint": args.get("task_hint", ""),
+        "provider": ctx.get("provider") or args.get("provider") or "unknown",
+        "project": project,
+        "project_half_pending": project,
+    })
+
+
+def _replay_project_half(state: dict, args: dict, result: str, ctx: dict) -> None:
+    state["project_half_pending"] = None
+
+
+def _replay_roles_get(state: dict, args: dict, result: str, ctx: dict) -> None:
+    assigned = ctx.get("assigned_role") or ""
+    if assigned and args.get("role_id") == assigned:
+        state["assigned_role_fetched"] = True
+
+
+def _replay_read_memory(state: dict, args: dict, result: str, ctx: dict) -> None:
+    state["memory_consulted"] = True
+
+
+_GATE_REPLAY = {
+    "bootstrap": _replay_bootstrap,
+    "bootstrap_project": _replay_project_half,
+    "roles_get": _replay_roles_get,
+    "read_memory": _replay_read_memory,
+}
+
+#: The first bytes of a core packet the bootstrap handler marked as delivered.
+#: Matching SUCCESS positively, not "BOOTSTRAP INCOMPLETE" negatively, so a
+#: wording change upstream fails CLOSED (the agent re-bootstraps, as before)
+#: instead of open. The handler returns its INCOMPLETE refusal as a normal
+#: result with no error column, so `error IS NULL` alone cannot tell them apart.
+_CORE_PACKET_HEAD = "# Agent Context — Okuro · CORE"
+
+
+def rehydrate_gate_state(state: dict, inline_session_id: str) -> int:
+    """Rebuild one inline agent's gate flags from its own recorded calls.
+
+    Called by `session_state.get_session_state` on a cache miss for an
+    ``inline:`` key — once per key per process, since the result is the dict
+    that then stays registered. Reads ONLY that session's ``tool_invocations``
+    rows for the `_GATE_CLEARED_BY` tools, completed (``executed_at`` set) and
+    not raised (``error`` NULL) — the same ``ok`` the live `post_tool_call`
+    keys on. A refused call never reaches the ledger (the row is written after
+    `pre_tool_call`), so every row is a call the gates allowed at the time.
+
+    No recorded successful bootstrap -> nothing is set, A8 refuses as before.
+
+    Returns the number of rows replayed from the last bootstrap on (0 = none).
+    """
+    clearing = tuple(c for c in _GATE_CLEARED_BY if c)
+    from okuro.db import get_db
+
+    marks = ",".join("?" * len(clearing))
+    rows = get_db().fetchall(
+        f"""
+        SELECT tool_name, args, result
+          FROM tool_invocations
+         WHERE session_id = ?
+           AND tool_name IN ({marks})
+           AND executed_at IS NOT NULL
+           AND error IS NULL
+         ORDER BY executed_at, rowid
+        """,
+        (inline_session_id, *clearing),
+    )
+    calls = []
+    for r in rows or []:
+        get = r.get if hasattr(r, "get") else (lambda k, _r=r: _r[k])
+        try:
+            args = json.loads(get("args") or "{}")
+        except (TypeError, ValueError):
+            args = {}
+        calls.append((get("tool_name"), args, get("result") or ""))
+
+    last_boot = max(
+        (i for i, (n, _a, res) in enumerate(calls)
+         if n == "bootstrap" and res.startswith(_CORE_PACKET_HEAD)),
+        default=None,
+    )
+    if last_boot is None:
+        return 0
+
+    from okuro.sense.work_identity import identity_for_session
+
+    ident = identity_for_session(inline_session_id)
+    ctx = {
+        "assigned_role": ((ident.subtask_role if ident else None) or "").strip(),
+        "provider": ident.agent_provider if ident else None,
+    }
+    # Replay starts AT the last delivered bootstrap: a re-bootstrap mints a new
+    # telemetry id and `_rotate_for_new_agent` clears the dict, so nothing
+    # before it survives on the live path either. A later bootstrap row is an
+    # INCOMPLETE one the handler never marked, and is skipped the same way.
+    replayed = [calls[last_boot]] + [
+        c for c in calls[last_boot + 1:] if c[0] != "bootstrap"
+    ]
+    for name, args, res in replayed:
+        _GATE_REPLAY[name](state, args, res, ctx)
+    state["rehydrated_calls"] = len(replayed)
+    return len(replayed)
+
+
+
+
+def apply_chat_gate_preset(state: dict, inline_session_id: str) -> bool:
+    """A chat-page / side-panel conversation owes no setup call: satisfy A8 for it.
+
+    Called by ``session_state.get_session_state`` when it builds the state of an
+    ``inline:`` key, AFTER the rehydrate. It marks ``bootstrapped`` (and nothing
+    else) so ``pre_tool_call`` lets the conversation's own tools run at once.
+
+    WHY. Measured on the deployed app 2026-11-08 (haiku): every NEW panel chat
+    spent 2-4 calls and ~6 s on the protocol — ToolSearch, ``bootstrap`` (6.3 s,
+    ~13k tokens back), ``bootstrap_project`` — before its first useful call,
+    because this gate refused every other okuro tool until they landed. A panel
+    chat does not need the packet to answer "where do I add a person?": what it
+    needs (the owner's reply contract and the chat prompt) travels in its system
+    prompt (``chat_sessions.chat_system_prompt``).
+
+    WHO. A CONVERSATION, decided from the row the server wrote at create and the
+    agent cannot edit: ``session_type`` chat|panel AND not agentic AND no
+    ``task_id`` (the predicate ``chat_sessions`` lists conversations by). A
+    dispatched subagent, a Solve session, ``bridge_stream_start``, stdio and the
+    daemon's unauthenticated transport do not match and are gated exactly as
+    before — tests/sense/test_chat_gate_preset.py pins each.
+
+    WHAT STAYS. ``bootstrap`` / ``bootstrap_project`` are still callable on demand
+    (a question that needs project memory); the project-half gate then arms as for
+    any agent. A bootstrap the rehydrate replayed wins: this only fills in
+    ``bootstrapped`` when no recorded call already did, and never touches
+    ``project_half_pending``. The consult-before-claim gate is not touched either.
+
+    Returns True when the preset was applied. Never raises into the gate: a
+    lookup failure leaves the dict un-bootstrapped — today's behaviour.
+    """
+    if state.get("bootstrapped"):
+        return False
+    try:
+        from okuro.db import get_db
+        from okuro.sense.tool_tiers import is_chat_session_type
+
+        row = get_db().fetchone(
+            "SELECT session_type, provider FROM sessions_inline "
+            "WHERE id = ? AND COALESCE(is_agentic, 0) = 0 AND task_id IS NULL",
+            (inline_session_id,),
+        )
+    except Exception as exc:  # noqa: BLE001 — a lookup is never a reason to refuse
+        _guard_failed("chat_gate_preset", exc)
+        return False
+    if not row or not is_chat_session_type(row["session_type"]):
+        return False
+
+    from okuro.sense.providers._instruction_ledger import ADAPTER_TO_PROVIDER
+    from okuro.sense.work_identity import known_agent_provider
+
+    # ``sessions_inline.provider`` is the adapter name; the label is the one the
+    # chat prompt tells the agent to pass to bootstrap (chat_sessions reads the
+    # same map). Todo b1c6f922: a private copy here said "antigravity-cli".
+    provider = str(row["provider"] or "")
+    label = ADAPTER_TO_PROVIDER.get(provider, provider)
+    state["bootstrapped"] = True
+    state["provider"] = label if known_agent_provider(label) else "unknown"
+    return True
+
+
+#: Read-only tools subagents reached for before roles_get and were refused
+#: (artifact 238d50b1: 11 role-gate rejections). Named in the prompt as
+#: examples only when the role gate really refuses them — see below.
+_ROLE_GATE_EXAMPLES = ("read_memory", "artifact_get", "read_role_handover",
+                       "cortex_search_code")
+
+
+def _tools(names) -> str:
+    """Backticked, sorted; 3+ names sharing a prefix fold to `pre_{a,b,c}`."""
+    groups: dict[str, list[str]] = {}
+    for n in sorted(names):
+        groups.setdefault(n.split("_", 1)[0], []).append(n)
+    out: list[str] = []
+    for prefix, members in groups.items():
+        if len(members) >= 3 and all("_" in m for m in members):
+            tails = ",".join(m.split("_", 1)[1] for m in members)
+            out.append(f"`{prefix}_{{{tails}}}`")
+        else:
+            out.extend(f"`{m}`" for m in members)
+    return ", ".join(out)
+
+
+def session_start_prompt_rules(role_id: str | None) -> list[str]:
+    """The call order a dispatched subagent must follow, rendered FROM the gates.
+
+    THE PROMPT USED TO STATE THIS BY HAND, and the copy drifted from the gates:
+    it said call roles_get "BEFORE acting on this assignment" while the gate
+    refuses EVERY other okuro call, read-only ones included; it never named
+    bootstrap_project, whose gate refuses roles_get; and it never mentioned the
+    consult gate on artifact_write. 16 of 31 rejections across seven spawns
+    (artifact 238d50b1). Rendering from `_GATE_ORDER`, `_GATE_CLEARED_BY` and
+    the allowlists means a gate added, reordered or widened here changes the
+    prompt in the same commit. tests/orchestrator/test_prompt_gate_rules.py
+    pins the pairing.
+
+    ``role_id`` falsy (legacy role injection, no assigned role) drops the
+    role step, matching the gate, which is unarmed in that case.
+    """
+    refused_before_role = [
+        t for t in _ROLE_GATE_EXAMPLES if t not in _PRE_ROLE_FETCH_ALLOWLIST
+    ]
+    # "BEFORE ANY OTHER okuro tool call" is only true while the role gate's
+    # allowlist holds nothing but session plumbing. Widen it with a work tool
+    # and this sentence changes instead of silently lying.
+    _plumbing = {"bootstrap", "bootstrap_project", "session_report",
+                 "session_closeout", "session_score", "get_profile",
+                 "get_principles"}
+    _role_allow_is_plumbing = all(
+        t in _plumbing or t.startswith("roles_") for t in _PRE_ROLE_FETCH_ALLOWLIST
+    )
+    role_scope = (
+        "BEFORE ANY OTHER okuro tool call" if _role_allow_is_plumbing
+        else "before any tool except " + _tools(_PRE_ROLE_FETCH_ALLOWLIST)
+    )
+    step_text = {
+        "bootstrap": "`bootstrap(task_hint=..., provider=...)`.",
+        "bootstrap_project": (
+            "`bootstrap_project(slug=<the slug bootstrap names>)` — REQUIRED "
+            "when the packet names a project"
+            + ("; `roles_get` is refused until then."
+               if "roles_get" not in _PRE_PROJECT_HALF_ALLOWLIST else ".")
+        ),
+        "roles_get": (
+            f"`roles_get('{role_id}')` — this exact id, {role_scope}."
+            + (" Read-only ones too: " + _tools(refused_before_role)
+               if refused_before_role else "")
+            + (", incl. the packet's `read_memory(memory_id=…)` pointers."
+               if "read_memory" in refused_before_role else "")
+        ),
+        "read_memory": (
+            "`read_memory(query, project=...)` once — "
+            + _tools(_CONSULT_BEFORE_CLAIM) + " are refused until then."
+        ),
+    }
+    lines: list[str] = []
+    for clearing_call in _GATE_CLEARED_BY:
+        if clearing_call is None:
+            continue
+        if clearing_call == "roles_get" and not role_id:
+            continue
+        lines.append(f"{len(lines) + 1}. {step_text[clearing_call]}")
+    return lines
+
 
 def pre_tool_call(name: str, arguments: dict) -> tuple[bool, str | None]:
     """Runs before every tool dispatch.
@@ -751,6 +1211,11 @@ def pre_tool_call(name: str, arguments: dict) -> tuple[bool, str | None]:
 
     Compliance flags are NOT set here — see `post_tool_call`. This prevents
     silent "success" readings when handlers raise.
+
+    A FOLLOW-ON BEFORE ANYTHING IS RECORDED. When this session already ended
+    (session_report ran), `closeout.start_follow_on` mints its linked follow-on
+    session first, so this call and everything after it are filed under the
+    follow-on. Its one-time notice leads this call's message, refusal or not.
     """
     # FIRST — decide WHOSE state this call belongs to, before anything reads
     # it. Under stdio the parent and every nested agent share one transport;
@@ -764,8 +1229,32 @@ def pre_tool_call(name: str, arguments: dict) -> tuple[bool, str | None]:
     except Exception as exc:  # noqa: BLE001 — identity is an optimisation,
         _guard_failed("adopt_caller_identity", exc)         # never a gate
 
+    notice = None
+    try:
+        from okuro.sense.closeout import start_follow_on
+
+        notice = start_follow_on(name)
+    except Exception as exc:  # noqa: BLE001 — a failed mint leaves the ended
+        _guard_failed("start_follow_on", exc)  # session as it was (closeout says so)
+
+    # Counted after the follow-on switch, so this call is the follow-on's first.
     get_session_state()["tool_calls"] += 1
 
+    from okuro.sense.closeout import CLOSING_TOOLS, closeout_running
+    from okuro.sense.nudges import session_end_suppressed
+
+    quiet = session_end_suppressed.set(name in CLOSING_TOOLS or closeout_running.get())
+    try:
+        allow, message = _gate_call(name, arguments)
+    finally:
+        session_end_suppressed.reset(quiet)
+    if notice:
+        message = f"{notice}\n\n{message}" if message else notice
+    return allow, message
+
+
+def _gate_call(name: str, arguments: dict) -> tuple[bool, str | None]:
+    """The gates and nudges of `pre_tool_call`, after the caller's state is chosen and the call counted."""
     # A8 hard gate — reject anything not on the allow-list until bootstrapped.
     if not get_session_state()["bootstrapped"] and name not in _PRE_BOOTSTRAP_ALLOWLIST:
         return False, _build_bootstrap_reject_message(name)
@@ -848,10 +1337,11 @@ def pre_tool_call(name: str, arguments: dict) -> tuple[bool, str | None]:
     # indistinguishable from a gate with nothing to catch. The stdio tests kept
     # passing because stdio is the one transport where the environment IS the
     # caller's. Bound per request from the sessions_inline row (migration 128).
+    from okuro.sense.work_identity import caller_env as _caller_env
     from okuro.sense.work_identity import resolve_subtask_role as _rsr
 
     _assigned = (_rsr() or "").strip()
-    _legacy_roles = os.environ.get("OKURO_LEGACY_ROLE_INJECTION", "").lower() in (
+    _legacy_roles = (_caller_env("OKURO_LEGACY_ROLE_INJECTION") or "").lower() in (
         "1", "true", "yes"
     )
     if (
@@ -875,7 +1365,7 @@ def pre_tool_call(name: str, arguments: dict) -> tuple[bool, str | None]:
     if (
         name in _CONSULT_BEFORE_CLAIM
         and not get_session_state().get("memory_consulted")
-        and os.environ.get("OKURO_ALLOW_UNCONSULTED_WRITE", "").lower()
+        and (_caller_env("OKURO_ALLOW_UNCONSULTED_WRITE") or "").lower()
         not in ("1", "true", "yes")
     ):
         return False, _build_unconsulted_claim_message(name)
@@ -895,6 +1385,14 @@ def pre_tool_call(name: str, arguments: dict) -> tuple[bool, str | None]:
     if name == "bootstrap":
         return True, None
 
+    # The design brief — once per session, on the first call that names a
+    # web-UI page file or the okuro-web stack (sense/design_brief.py). The
+    # provider-agnostic seam for "guidance reaches whoever edits a page"
+    # (owner, 2026-11-21). Advisory: it rides on the message, never refuses.
+    from okuro.sense.design_brief import brief_for_call
+
+    brief = brief_for_call(name, arguments)
+
     # Per-turn rule prefix (compact, profile-driven). Throttled: emits on
     # the first _RULE_PREFIX_ANCHOR_TURNS non-bootstrap calls (anchors
     # rules at session start), then only when an episodic nudge also
@@ -910,11 +1408,8 @@ def pre_tool_call(name: str, arguments: dict) -> tuple[bool, str | None]:
         else:
             prefix = None
 
-    if prefix and nudge:
-        return True, f"{prefix}\n\n{nudge}"
-    if prefix:
-        return True, prefix
-    return True, nudge
+    parts = [p for p in (prefix, nudge, brief) if p]
+    return True, "\n\n".join(parts) if parts else None
 
 
 def post_tool_call(name: str, arguments: dict, latency_ms: int, ok: bool):
@@ -956,6 +1451,7 @@ def post_tool_call(name: str, arguments: dict, latency_ms: int, ok: bool):
         _guard_failed("agent_heartbeat", exc)
 
     if not ok:
+        _persist_relay_state()
         return
 
     if name == "read_memory":
@@ -997,3 +1493,21 @@ def post_tool_call(name: str, arguments: dict, latency_ms: int, ok: bool):
         from okuro.sense.session_state import mark_cortex_used
 
         mark_cortex_used()
+
+    _persist_relay_state()
+
+
+def _persist_relay_state() -> None:
+    """Write a relay session's durable gate state through, when it changed.
+
+    Runs at the end of EVERY call, refused ones included (they land here with
+    ``ok=False``), so ``last_seen_at`` follows the session. No-op for stdio,
+    ``/mcp`` and inline keys; the write rules are in
+    ``session_state.persist_relay_state``.
+    """
+    try:
+        from okuro.sense.session_state import persist_relay_state
+
+        persist_relay_state()
+    except Exception as exc:  # noqa: BLE001 — never break a tool call
+        _guard_failed("relay_state_persist", exc)

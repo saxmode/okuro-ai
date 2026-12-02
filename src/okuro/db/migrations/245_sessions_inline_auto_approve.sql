@@ -1,0 +1,27 @@
+-- <!-- AGENT_HEADER
+-- role: code
+-- purpose: 245 — a conversation the owner switched to AUTO-APPROVE runs every
+--   call that would ask without a card (chat side panel setting).
+-- index: content
+-- AGENT_HEADER_END -->
+-- Migration 245 — sessions_inline.auto_approve
+--
+-- WHAT IT IS. The chat side panel's "Auto-approve" switch (owner 2026-11-04).
+-- 1 = every call the matrix would ASK about (ask-once / ask-every) runs at
+-- once, for THIS session only. ``deny`` stays ``deny``: a refused tool is not
+-- an approval question, so no switch here can reach it.
+--
+-- WHY NOT approval_overrides. That column is handed in by CALLERS
+-- (``local_agent_run``, an MCP client) and its ``@ask`` fallback may only
+-- TIGHTEN — by design no row there can turn a gated session into an ungated
+-- one. This flag is the opposite on purpose: it is written only by the owner's
+-- own chat route (PUT /api/chat/sessions/{id}/auto-approve) and read by the
+-- approval gate itself, so the doctrine of that column stays intact.
+--
+-- MUTABLE, read per gated call (never cached): the switch takes effect on the
+-- next call, no re-attach.
+--
+-- ADD COLUMN with a default, so every existing row reads as "off".
+-- Idempotent via the _migrations ledger. No machine paths.
+
+ALTER TABLE sessions_inline ADD COLUMN auto_approve INTEGER NOT NULL DEFAULT 0;

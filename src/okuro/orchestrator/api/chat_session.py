@@ -70,7 +70,9 @@ class ChatSession:
         ]
         if self._system:
             cmd += ["--system-prompt", self._system]
-        env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")}
+        from okuro.bridge.child_env import without_provider_credentials
+
+        env = {k: v for k, v in without_provider_credentials(os.environ).items() if not k.startswith("CLAUDE")}
         self._proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdin=asyncio.subprocess.PIPE,
@@ -154,20 +156,28 @@ def has(conversation_id: str) -> bool:
 
 
 def turns_in_flight() -> int:
-    """Sessions streaming a turn RIGHT NOW.
+    """Chat turns streaming RIGHT NOW in this process — every kind.
 
-    Read by the restart guard. Deliberately not len(_SESSIONS): these processes
+    Read by the restart guard and the deploy drain (/api/health
+    ``chat_turns_in_flight``). Deliberately not len(_SESSIONS): these processes
     are plain create_subprocess_exec children (no systemd-run --scope, unlike
     engines), so they die with the orchestrator — but a merely *idle* session
     dying is harmless, it respawns on the next turn at a ~3-8s cold start, and
     _IDLE_TTL keeps it around 10 minutes after the last message. Refusing on
     existence would block restarts for 10 minutes after anyone typed anything.
 
-    send() holds the per-session lock for the whole turn, so a locked session is
-    exactly "a reply is streaming and would die mid-sentence" — the only part
-    worth blocking on.
+    TWO SOURCES, ONE COUNT (todo ad3116a6). It used to count only sessions of
+    THIS module whose lock was held — /api/chat's persistent claude path —
+    and missed /api/chat's spawn-per-turn pool and every chat-panel session
+    (okuro.bridge.streaming), whose agents are children of this process too:
+    * /api/chat, both paths: okuro.system.inflight.CHAT_TURNS, entered for the
+      whole streamed answer;
+    * chat-panel sessions mid-turn: StreamRegistry.open_turns().
     """
-    return sum(1 for sess in _SESSIONS.values() if sess._lock.locked())
+    from okuro.bridge.streaming.registry import open_turn_count
+    from okuro.system.inflight import CHAT_TURNS
+
+    return CHAT_TURNS.count() + open_turn_count()
 
 
 async def get_session(conversation_id: str, *, binary: str, model: str, system: str) -> ChatSession:

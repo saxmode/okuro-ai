@@ -23,9 +23,17 @@ from typing import Optional, Callable
 
 from okuro.db import get_db
 from okuro.embed import embed, embed_one
-from okuro.embed.client import to_bytes
+from okuro.embed.client import EmbeddingsUnavailable, to_bytes
 from okuro.embed.config import TIERS, TierSpec, load as load_embed_config
 from .core import AgentHeader, FileRole, parse_header, IndexEntry
+from .score_scale import (  # noqa: F401 — cosine_distance_to_unit_score re-exported
+    DEFAULT_TERM_COVERAGE_FLOOR,
+    RANK,
+    UNIT_COSINE,
+    cosine_distance_to_unit_score,
+    query_terms,
+    term_coverage,
+)
 from .exclusions import build_matcher
 
 
@@ -47,14 +55,29 @@ def _active_tier_spec() -> TierSpec:
     return TIERS["high"]
 
 
-# Conservative default floor on the hybrid score. Low enough that genuine
-# weak-but-relevant hits survive; high enough to drop the near-orthogonal
-# noise the exhaustive KNN always returns. Tunable per install.
-DEFAULT_SCORE_FLOOR = 0.15
+# Default floor on the DENSE relevance, which is the unit cosine score
+# (1 + cos)/2 — see cosine_distance_to_unit_score. 0.72 is cos 0.44.
+#
+# MEASURED 2026-11-28 on the live index (Qwen3-Embedding-0.6B), not guessed —
+# scripts/cortex_eval/floor_sweep.py; report "Score scale — what the floors
+# really filter (W5 class 7)". Queries the store picks: okuro gold set (18),
+# module-docstring round-trips on okuro and a second corpus (2 seeds each, 540),
+# memory_eval's 8 off-domain junk probes.
+#   real matches : lowest 0.738 (cos 0.48) in a top 50, 0.746 in a top 10
+#   junk, scoped : top hit 0.657 - 0.757
+#   old 0.15     : cos -0.7 — removed 0 of 37,061 served rows (min served 0.635)
+#   0.72         : recall@10 and MRR unchanged on every set; junk rejection
+#                  0.000 -> 0.750 scoped, 0.000 -> 0.500 unscoped
+# Rule: the highest floor with zero recall loss on every set (0.74), less a
+# 0.02 margin. The distributions OVERLAP (junk reaches 0.757): this trades the
+# last junk probes for recall, it does not separate them. Retune by re-running
+# the sweep, never by copying a cosine floor from memory/thoughts (another
+# scale). OKURO_CORTEX_SCORE_FLOOR overrides per install.
+DEFAULT_SCORE_FLOOR = 0.72
 
 
 def _env_score_floor() -> float:
-    """Resolve the cortex score floor — env var > default. 0.0 disables it."""
+    """Resolve the cortex dense floor (unit score) — env > default. 0.0 disables it."""
     raw = os.environ.get("OKURO_CORTEX_SCORE_FLOOR", "").strip()
     if raw:
         try:
@@ -64,6 +87,19 @@ def _env_score_floor() -> float:
         except ValueError:
             pass
     return DEFAULT_SCORE_FLOOR
+
+
+def _env_term_coverage_floor() -> float:
+    """Resolve the lexical-only term-coverage floor — env > default. 0.0 disables it."""
+    raw = os.environ.get("OKURO_CORTEX_TERM_COVERAGE_FLOOR", "").strip()
+    if raw:
+        try:
+            v = float(raw)
+            if 0.0 <= v <= 1.0:
+                return v
+        except ValueError:
+            pass
+    return DEFAULT_TERM_COVERAGE_FLOOR
 
 
 def _env_int(name: str, default: int) -> int:
@@ -151,6 +187,16 @@ BINARY_EXTENSIONS = frozenset({
 })
 
 
+def is_indexable_name(name: str) -> bool:
+    """:func:`is_indexable_file` on a bare file name (no Path object — the
+    stat-index pass asks it for every candidate)."""
+    low = name.lower()
+    suffix = os.path.splitext(low)[1]
+    if suffix in BINARY_EXTENSIONS:
+        return False
+    return suffix in INDEXABLE_EXTENSIONS or low in SUPPORTED_FILENAMES
+
+
 def is_indexable_file(path: Path) -> bool:
     """Extension-level verdict, shared by the walk and the overlay indexer.
 
@@ -161,6 +207,89 @@ def is_indexable_file(path: Path) -> bool:
     if suffix in BINARY_EXTENSIONS:
         return False
     return suffix in INDEXABLE_EXTENSIONS or path.name.lower() in SUPPORTED_FILENAMES
+
+
+def iter_indexable_files(root: Path, extensions: Optional[set[str]] = None,
+                         exclude_patterns: Optional[list[str]] = None):
+    """Every file VectorStore.index_directory indexes under ``root``, in walk
+    order — the one definition of the index walk, shared with measurements
+    that must see exactly what the indexer sees."""
+    if extensions is None:
+        extensions = INDEXABLE_EXTENSIONS
+
+    # Exclusion logic delegates to okuro.cortex.exclusions so scanner and
+    # vectorstore agree on what to skip. The old fnmatch implementation
+    # silently leaked root-level node_modules / .git / dist because
+    # fnmatch does not honour ``**`` at path boundaries.
+    matcher = build_matcher(root, extra_deny=exclude_patterns or [])
+
+    binary_extensions = BINARY_EXTENSIONS
+
+    from .exclusions import DATA_EXHAUST_EXTENSIONS, is_data_exhaust
+
+    # A registered root nested inside this one owns its own files
+    # (project_for_path is longest-match). Walking into it here would tag
+    # those files with THIS root's slug, and its own pass would tag them
+    # back on the next cycle — each re-tag forcing a full re-embed, because
+    # a project change cannot UPDATE a vector in place (see index_file).
+    # That ping-pong never converges: a workspace repo and its 19 nested roots
+    # burned ~2082 re-embeds per cycle, indefinitely. Prune them.
+    nested_roots: set[Path] = set()
+    try:
+        from .roots import registered_roots
+
+        root_resolved = root.resolve()
+        for r in registered_roots():
+            try:
+                rp = r.path.resolve()
+            except (OSError, ValueError):
+                continue
+            if rp != root_resolved and rp.is_relative_to(root_resolved):
+                nested_roots.add(rp)
+    except Exception:
+        nested_roots = set()
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=lambda _e: None):
+        dirnames[:] = matcher.prune_dirs(dirpath, dirnames)
+        if nested_roots:
+            dirnames[:] = [
+                d for d in dirnames
+                if Path(dirpath, d).resolve() not in nested_roots
+            ]
+
+        # Per-directory same-extension census for the data-exhaust
+        # heuristic (F3): a directory holding hundreds of same-extension
+        # JSON blobs looks machine-generated. Counted once per dir, not
+        # per file, so it stays O(files).
+        data_ext_counts: dict[str, int] = {}
+        for fn in filenames:
+            e = Path(fn).suffix.lower()
+            if e in DATA_EXHAUST_EXTENSIONS:
+                data_ext_counts[e] = data_ext_counts.get(e, 0) + 1
+
+        for fname in filenames:
+            file_path = Path(dirpath) / fname
+            ext = file_path.suffix.lower()
+            filename = file_path.name.lower()
+
+            if ext in binary_extensions:
+                continue
+            if ext not in extensions and filename not in SUPPORTED_FILENAMES:
+                continue
+            try:
+                rel = file_path.relative_to(root)
+            except ValueError:
+                continue
+            if matcher.is_excluded(rel):
+                continue
+            # F3 — skip generated data-exhaust (large/minified/data-lake
+            # JSON) while keeping hand-written configs (package.json, …).
+            if is_data_exhaust(
+                file_path,
+                sibling_same_ext_count=data_ext_counts.get(ext),
+            ):
+                continue
+            yield file_path
 
 
 @dataclass
@@ -240,14 +369,22 @@ class VectorConfig:
     hybrid: bool = field(
         default_factory=lambda: _env_bool("OKURO_CORTEX_HYBRID", False)
     )
-    # Minimum relevance a result must clear to be returned (F29).
-    # Drops low-similarity noise. Conservative default; override via
-    # OKURO_CORTEX_SCORE_FLOOR (env) — 0.0 disables the floor entirely.
-    # NOTE: RRF scores are small (≈ sum of 1/(k0+rank)); the floor is applied
-    # on a normalized fused score (max-scaled to [0,1]) so this stays a
-    # meaningful, scale-stable cutoff.
+    # Minimum DENSE relevance a result must clear to be returned (F29), on the
+    # unit cosine scale (1 + cos)/2 — see DEFAULT_SCORE_FLOOR for what the
+    # default removes. Override via OKURO_CORTEX_SCORE_FLOOR (env), same
+    # scale; 0.0 disables it. It does not apply to the fused / BM25-only
+    # path: that score is rank-derived, not a relevance (see _search_impl).
     score_floor: float = field(
         default_factory=lambda: _env_score_floor()
+    )
+    # Minimum TERM COVERAGE (share of the query's content words a result
+    # contains, score_scale.term_coverage) on the LEXICAL-ONLY path — the one
+    # whose score is a rank with no relevance in it (todo 6aadf64c: junk got a
+    # full list topped by 1.0). Measured by
+    # scripts/cortex_eval/lexical_floor_sweep.py; 0.0 disables it. Override via
+    # OKURO_CORTEX_TERM_COVERAGE_FLOOR.
+    term_coverage_floor: float = field(
+        default_factory=lambda: _env_term_coverage_floor()
     )
     # RRF rank-fusion constant. score(doc) = Σ 1/(rrf_k0 + rank_i). k0≈60 is
     # the canonical value (Cormack et al.) — large enough that top ranks don't
@@ -278,6 +415,13 @@ class SearchResult:
     snippet: Optional[str] = None
     keyword_score: float = 0.0
     project: Optional[str] = None
+    # THE SCALE ``relevance`` is on (score_scale): UNIT_COSINE on the dense
+    # path, RANK on the fused / lexical-only path. A list a search returns is
+    # on one scale; two scales are merged by rank, never by value.
+    score_scale: str = UNIT_COSINE
+    # Lexical-only path: the share of the query's content words this result
+    # contains (the floor's quantity). None on the other paths.
+    term_coverage: Optional[float] = None
 
 
 # Static (non-vector) cortex schema. Kept in sync with migrations
@@ -345,7 +489,8 @@ def _vec_schema(dim: int) -> str:
     recall to 0-1/k because the index is ~90% one project). Declares
     ``distance_metric=cosine`` so ``distance`` is true cosine distance in
     [0, 2] (vectors are unit-normalized by the embed model), making the
-    ``similarity = 1 - distance/2`` mapping correct and non-negative (F23).
+    unit score ``1 - distance/2`` = ``(1 + cos) / 2`` correct and
+    non-negative (F23; see cosine_distance_to_unit_score).
     Verified on sqlite-vec v0.1.9.
     """
     return (
@@ -356,20 +501,53 @@ def _vec_schema(dim: int) -> str:
     )
 
 
-def cosine_distance_to_similarity(distance: float) -> float:
-    """Map sqlite-vec cosine *distance* (∈ [0, 2]) to a similarity (∈ [0, 1]).
+def realign_vec_cortex(db, dim: int, tier: Optional[str] = None) -> int:
+    """Rebuild vec_cortex at ``dim`` and queue every file for re-embedding.
 
-    cosine distance = 1 - cosine_similarity, range [0, 2] (0 identical, 1
-    orthogonal, 2 opposite). The old code used ``1 - distance`` which goes
-    negative past orthogonal. Correct mapping is ``1 - distance/2``. Clamped
-    to [0, 1] for defensiveness against tiny float overshoot.
+    The realign step for cortex's vectors, called by ``okuro.embed.repair``
+    (the ONE owner of vec_* dims) — never on a mere ``VectorStore()`` open,
+    which runs in every process, including ones whose environment pins
+    another tier. Returns how many vectors were dropped.
+
+    A vec0 column's dimension is fixed at CREATE: vectors of another
+    dimension can be neither queried nor extended ("Dimension mismatch …
+    Expected 1024 dimensions but received 768", probe L2 2026-11-30), so
+    dropping them loses nothing usable. ``cortex_docs`` is KEPT — keyword
+    search keeps answering while the vectors come back. The index consumer's
+    stat rows go, so the next refresh re-checks every file; ``index_file``
+    sees a document whose vector is missing and re-embeds it.
     """
-    sim = 1.0 - (distance / 2.0)
-    if sim < 0.0:
-        return 0.0
-    if sim > 1.0:
-        return 1.0
-    return sim
+    present = db.fetchone(
+        "SELECT 1 AS p FROM sqlite_master WHERE type='table' AND name='vec_cortex'"
+    )
+    dropped = 0
+    if present:
+        row = db.fetchone("SELECT COUNT(*) AS n FROM vec_cortex")
+        dropped = int(row["n"]) if row else 0
+    has_stat = db.fetchone(
+        "SELECT 1 AS p FROM sqlite_master WHERE type='table' AND name='cortex_file_stat'"
+    )
+    meta = [("embedding_dim", str(dim)), (_VEC_SCHEMA_META_KEY, VEC_CORTEX_SCHEMA_VERSION)]
+    if tier:
+        meta.append(("embedding_tier", tier))
+    with db.write():
+        db.execute("DROP TABLE IF EXISTS vec_cortex")
+        db.execute(_vec_schema(dim))
+        if has_stat:
+            db.execute("DELETE FROM cortex_file_stat WHERE consumer = 'index'")
+        for key, value in meta:
+            db.execute(
+                "INSERT INTO cortex_meta (key, value, updated_at) "
+                "VALUES (?, ?, datetime('now')) "
+                "ON CONFLICT(key) DO UPDATE SET "
+                "value = excluded.value, updated_at = excluded.updated_at",
+                (key, value),
+            )
+    return dropped
+
+
+# cosine_distance_to_unit_score lives in score_scale (imported above and
+# re-exported here): the ONE home of the unit cosine score.
 
 
 def cortex_meta_get(db, key: str) -> Optional[str]:
@@ -390,10 +568,72 @@ def cortex_meta_upsert(db, key: str, value: str) -> None:
         )
 
 
+# Doc ids are <md5(file path)>_<suffix>. They were the first 8 hex digits — 32
+# bits for ~28k files, where a birthday collision is a coin flip — and ids are
+# PRIMARY KEYs inserted with a plain INSERT, so the second file of a colliding
+# pair could never be indexed: every tick embedded it, hit UNIQUE, rolled back.
+# The full digest makes a collision a non-event. Legacy rows are re-keyed in
+# place (reclaim.rekey_file / rekey_legacy_ids) — the vectors are reused.
+DOC_ID_HEX = 32
+LEGACY_DOC_ID_HEX = 8
+
+
+def doc_id(file_path, suffix: str = "") -> str:
+    """The cortex doc id for one document of ``file_path``."""
+    path_hash = hashlib.md5(str(file_path).encode()).hexdigest()
+    return f"{path_hash}_{suffix}" if suffix else path_hash
+
+
+def is_legacy_doc_id(value: str) -> bool:
+    """True for an id minted under the 32-bit scheme (8 hex digits + suffix)."""
+    head = value.split("_", 1)[0]
+    return len(head) == LEGACY_DOC_ID_HEX
+
+
 _QWEN_INSTRUCT = (
     "Given a code or documentation search query, retrieve the most "
     "relevant source files, configuration entries, or notes."
 )
+
+
+# --- stat-index helpers (okuro.cortex.changes) --------------------------------
+
+#: Bump when index_file starts deriving documents differently from the same
+#: bytes + header, so every remembered "done" is re-checked once.
+INDEX_RULES_VERSION = 1
+_AUX_SEP = "\x1f"
+
+
+def index_generation(config: "VectorConfig") -> str:
+    """What every recorded "indexed at this stat" depends on besides the file:
+    embedding model/dim and the chunking knobs. A change drops the index
+    consumer's stat rows, so the next pass re-checks every file."""
+    from dataclasses import asdict
+
+    blob = repr(sorted(asdict(config).items())) + f"|{INDEX_RULES_VERSION}"
+    return hashlib.sha1(blob.encode()).hexdigest()[:16]
+
+
+def _entry_fp(entry) -> str:
+    """Fingerprint of the sidecar entry a file would be indexed under."""
+    if entry is None:
+        return ""
+    blob = "\x1e".join([entry.purpose or "", entry.role or "", *(entry.index or [])])
+    return hashlib.sha1(blob.encode()).hexdigest()[:12]
+
+
+def _aux(project: Optional[str], entry) -> str:
+    return f"{project or ''}{_AUX_SEP}{_entry_fp(entry)}"
+
+
+def _aux_matches(aux: Optional[str], project: Optional[str], entry) -> bool:
+    """A recorded aux still describes this file: same sidecar entry, and the
+    same project when the caller names one (a caller passing none lets
+    index_file resolve it per file, so the project part is not compared)."""
+    rp, _, rf = (aux or "").partition(_AUX_SEP)
+    if project is not None and rp != project:
+        return False
+    return rf == _entry_fp(entry)
 
 
 def _format_query_for_model(query: str, model_name: str) -> str:
@@ -420,15 +660,35 @@ class VectorStore:
         self.config = config or VectorConfig()
         self._db = get_db()
         self._ensure_schema()
+        # Files whose content is unchanged but whose INDEXED header (purpose,
+        # role, sections) changed — a sidecar purpose derived or enriched after
+        # the file was embedded. None = unbounded; a daemon tick sets a number
+        # so a mass purpose change drains over ticks instead of starving the
+        # rest of the run. ``header_reindex_deferred`` counts what waited.
+        self.header_reindex_budget: Optional[int] = None
+        self.header_reindex_deferred = 0
+        # Files index_directory did not start because its ``deadline`` passed.
+        self.deadline_deferred = 0
+        # What the last index_file call concluded (indexed | unchanged |
+        # no_header | deferred | embed_failed | missing) — the stat index
+        # records a file as handled only for the conclusive ones.
+        self.last_outcome: Optional[str] = None
+        # Per-pass counters of the stat-index path (okuro.cortex.changes).
+        self.change_stats: dict = {}
+        # {directory: (sidecar mtime, entries)} — one YAML parse per directory
+        # per instance, not one per file (a 3k-file sidecar parsed 3k times).
+        self._sidecar_cache: dict = {}
 
     def _ensure_schema(self):
         """Create cortex tables if they don't exist.
 
         The vec_cortex column dimension is fixed at CREATE time, so the
         active-tier dim is baked in here. If a vec table from a different
-        tier already exists the dim won't match — the API switch-tier
-        handler is responsible for dropping it before calling
-        _ensure_schema again.
+        tier already exists the dim won't match — and it is deliberately
+        NOT dropped here: every process opens a VectorStore, some with an
+        environment that pins another tier. The realign belongs to
+        ``okuro.embed.repair`` (``realign_vec_cortex``), which every tier
+        change runs and ``okuro doctor`` checks.
 
         cortex_meta is seeded with the current tier label + dim on first
         init so future tier switches can compare.
@@ -506,34 +766,20 @@ class VectorStore:
             )
 
     def _make_id(self, file_path: Path, suffix: str = "") -> str:
-        path_hash = hashlib.md5(str(file_path).encode()).hexdigest()[:8]
-        return f"{path_hash}_{suffix}" if suffix else path_hash
+        return doc_id(file_path, suffix)
 
     @staticmethod
     def _extract_purpose(content: str, file_path: Path) -> str:
         """Extract a purpose string from a file without AGENT_HEADER.
 
-        Tries module docstring first, then falls back to filename-derived text.
+        What the file states about itself (purpose.derive_purpose — the one
+        rule the scanner and enricher share), then filename-derived text.
         """
-        # Python module docstring
-        if file_path.suffix == ".py":
-            match = re.match(r'^(?:#[^\n]*\n)*\s*(?:\'\'\'|""")(.*?)(?:\'\'\'|""")', content, re.DOTALL)
-            if match:
-                doc = match.group(1).strip().split("\n")[0].strip()
-                if doc and len(doc) > 10:
-                    return doc
+        from .purpose import derive_purpose
 
-        # Markdown title
-        if file_path.suffix == ".md":
-            match = re.match(r"^#\s+(.+)", content)
-            if match:
-                return match.group(1).strip()
-
-        # YAML description field
-        if file_path.suffix in (".yaml", ".yml"):
-            match = re.search(r"^description:\s*['\"]?(.+?)['\"]?\s*$", content, re.MULTILINE)
-            if match:
-                return match.group(1).strip()
+        stated = derive_purpose(file_path, content)
+        if stated:
+            return stated
 
         # Fallback: filename with path context
         parts = file_path.parts
@@ -562,6 +808,56 @@ class VectorStore:
             return FileRole.TEMPLATE
         return FileRole.CODE
 
+    def _sidecar_entries(self, directory: Path) -> dict:
+        from . import sidecar as sidecar_mod
+
+        try:
+            mtime = (directory / sidecar_mod.SIDECAR_FILENAME).stat().st_mtime
+        except OSError:
+            mtime = None
+        cached = self._sidecar_cache.get(directory)
+        if cached and cached[0] == mtime:
+            return cached[1]
+        entries = sidecar_mod.load(directory) if mtime is not None else {}
+        self._sidecar_cache[directory] = (mtime, entries)
+        return entries
+
+    def _resolve_header(self, content: str, file_path: Path) -> Optional[AgentHeader]:
+        """The header a file is indexed under: inline AGENT_HEADER → sidecar
+        entry → what the file states about itself / its filename. None = the
+        file has no purpose to index."""
+        header = parse_header(content)
+        if header is not None:
+            return header
+        from . import sidecar as sidecar_mod
+
+        entry = self._sidecar_entries(file_path.parent).get(file_path.name)
+        if entry and entry.purpose:
+            return sidecar_mod.entry_to_header(entry)
+        purpose = self._extract_purpose(content, file_path)
+        if not purpose:
+            return None
+        return AgentHeader(role=self._guess_role(file_path), purpose=purpose, index=[])
+
+    def _indexed_header_matches(self, file_path: Path, header: AgentHeader,
+                                existing: dict) -> bool:
+        """Whether the stored rows were built from exactly this header — the
+        header row's purpose/role and every section row, in order, with none
+        left over. Rows are keyed by deterministic ids, so this is one
+        primary-key lookup."""
+        if existing["purpose"] != header.purpose or existing["role"] != header.role.value:
+            return False
+        n = len(header.index)
+        ids = [self._make_id(file_path, f"section_{i}") for i in range(n + 1)]
+        rows = self._db.fetchall(
+            f"SELECT id, section FROM cortex_docs WHERE id IN ({','.join('?' * len(ids))})",
+            tuple(ids),
+        )
+        stored = {r["id"]: r["section"] for r in rows}
+        if ids[n] in stored:
+            return False
+        return all(stored.get(ids[i]) == e.description for i, e in enumerate(header.index))
+
     def index_file(
         self,
         file_path: Path,
@@ -576,6 +872,7 @@ class VectorStore:
         okuro.cortex.roots.project_for_path so callers using absolute paths
         still get correct attribution.
         """
+        self.last_outcome = "missing"
         if not file_path.exists():
             return False
 
@@ -587,7 +884,7 @@ class VectorStore:
             except Exception:
                 project = None
 
-        # Tier gate: air-tier repos (or a host that can't run a model) index
+        # Depth gate: graph-depth repos (or a host that can't run a model) index
         # into cortex_docs + FTS only — no neural embeddings, no vec_cortex row.
         from .tier_policy import should_embed
 
@@ -598,8 +895,22 @@ class VectorStore:
 
         base_id = self._make_id(file_path, "header")
         existing = self._db.fetchone(
-            "SELECT file_hash, project FROM cortex_docs WHERE id = ?", (base_id,)
+            "SELECT file_hash, project, purpose, role, deleted_at FROM cortex_docs WHERE id = ?",
+            (base_id,),
         )
+        if existing is None and self._rekey_legacy(file_path):
+            # Indexed under a 32-bit id: re-keyed in place, nothing re-embedded.
+            existing = self._db.fetchone(
+                "SELECT file_hash, project, purpose, role, deleted_at FROM cortex_docs "
+                "WHERE id = ?",
+                (base_id,),
+            )
+        if existing is not None and existing["deleted_at"] is not None:
+            # A tombstone (the file vanished once, or was pruned) is not an
+            # index of this file: a file that is back is indexed afresh. On
+            # the embedding tiers the purged vector already forced that; on
+            # the air tier the tombstone short-circuited forever.
+            existing = None
         # Content-hash is not the whole index state: a file's PROJECT can change
         # with its content unchanged (a root re-registration flips
         # project_for_path). Skipping re-index then leaves cortex_docs.project
@@ -610,6 +921,18 @@ class VectorStore:
         # through and self-heals the drift. (This is the G11 root: 449
         # vectors stranded when an in-tree clone was retagged to the workspace root.)
         project_unchanged = bool(existing) and existing["project"] == project
+        # The file hash is not the whole index state either: the HEADER it is
+        # indexed under can change with the file untouched — a sidecar purpose
+        # derived or enriched after the file was embedded (2026-10-05: 3,319
+        # sources-library purposes moved to their H1 and search kept serving
+        # "<stem> module"). So the short-circuit also requires the stored
+        # header to be the one this file resolves to now.
+        header = self._resolve_header(content, file_path)
+        if header is None:
+            self.last_outcome = "no_header"
+            return False
+        header_unchanged = bool(existing) and self._indexed_header_matches(
+            file_path, header, existing)
         # Why this file is not short-circuiting. Set here (where the state is
         # known) and reported at the write below under
         # OKURO_CORTEX_DEBUG_REINDEX — a file re-indexed on EVERY cycle at a
@@ -622,14 +945,23 @@ class VectorStore:
             reindex_reason = "hash_changed"
         elif not project_unchanged:
             reindex_reason = f"project_changed:{existing['project']}->{project}"
+        elif not header_unchanged:
+            reindex_reason = "header_changed"
         else:
             reindex_reason = "missing_vector"
+        if reindex_reason == "header_changed" and self.header_reindex_budget is not None:
+            if self.header_reindex_budget <= 0:
+                self.header_reindex_deferred += 1
+                self.last_outcome = "deferred"
+                return False
+            self.header_reindex_budget -= 1
         if existing and not force and existing["file_hash"] == file_hash \
-                and project_unchanged:
+                and project_unchanged and header_unchanged:
             # Hash unchanged. When embedding, only short-circuit if the vector is
             # present (migration 059 dropped vec_cortex; a post-migration reindex
             # must repopulate). When NOT embedding (air), the doc row alone is the
             # complete index state — short-circuit unconditionally.
+            self.last_outcome = "unchanged"
             if not do_embed:
                 return False
             has_vec = self._db.fetchone(
@@ -637,28 +969,6 @@ class VectorStore:
             )
             if has_vec:
                 return False
-
-        header = parse_header(content)
-
-        # Priority chain: inline header → sidecar → docstring → skip
-        if header is None:
-            # Try sidecar entry
-            from . import sidecar as sidecar_mod
-
-            sidecar_entries = sidecar_mod.load(file_path.parent)
-            sidecar_entry = sidecar_entries.get(file_path.name)
-            if sidecar_entry and sidecar_entry.purpose:
-                header = sidecar_mod.entry_to_header(sidecar_entry)
-            else:
-                # Docstring / filename fallback
-                purpose = self._extract_purpose(content, file_path)
-                if not purpose:
-                    return False
-                header = AgentHeader(
-                    role=self._guess_role(file_path),
-                    purpose=purpose,
-                    index=[],
-                )
 
         if root and file_path.is_relative_to(root):
             display_path = str(file_path.relative_to(root))
@@ -792,7 +1102,19 @@ class VectorStore:
         # HTTP call; holding the writer across it blocks every other
         # session's write_memory / log_progress. Skipped entirely on the air
         # tier / model-less host — the doc rows still power FTS/BM25 search.
-        embeddings = embed(documents) if (documents and do_embed) else []
+        try:
+            embeddings = embed(documents) if (documents and do_embed) else []
+        except EmbeddingsUnavailable as exc:
+            # Busy or unavailable is an outcome, not a crash: the stat-index
+            # pass records it and retries after EMBED_RETRY_S, not every tick.
+            import logging
+
+            logging.getLogger("okuro.cortex.vectorstore").warning(
+                "embed unavailable for %s (%d documents): %s",
+                file_path, len(documents), exc,
+            )
+            self.last_outcome = "embed_failed"
+            return False
 
         # An embedding tier that produced no (or too few) vectors must NOT
         # half-write. The insert below only writes a vec_cortex row `if
@@ -813,6 +1135,7 @@ class VectorStore:
                 len(documents),
                 file_path,
             )
+            self.last_outcome = "embed_failed"
             return False
 
         if os.environ.get("OKURO_CORTEX_DEBUG_REINDEX", "").strip() not in ("", "0"):
@@ -870,6 +1193,7 @@ class VectorStore:
                         "VALUES (?, ?, ?)",
                         (doc_id, vec_project, to_bytes(embeddings[i])),
                     )
+        self.last_outcome = "indexed"
         return True
 
     @staticmethod
@@ -998,6 +1322,19 @@ class VectorStore:
             )
             return chunks[:cap]
         return chunks
+
+    def _rekey_legacy(self, file_path: Path) -> bool:
+        """Re-key this file's legacy-id rows, if it has any. One indexed probe
+        for a file with no current-scheme header row; True if rows moved."""
+        row = self._db.fetchone(
+            "SELECT id FROM cortex_docs WHERE file_path = ? LIMIT 1",
+            (str(file_path),),
+        )
+        if row is None or not is_legacy_doc_id(row["id"]):
+            return False
+        from .reclaim import rekey_file
+
+        return rekey_file(self._db, str(file_path)) > 0
 
     def _remove_file(self, file_path: Path):
         """Remove all entries for a file."""
@@ -1212,12 +1549,43 @@ class VectorStore:
                             for h in overlay_hits)
             if rel is not None
         }
-        merged = list(overlay_hits) + [
+        base_kept = [
             h for h in base_hits
             if relative_to(h.file_path, ctx.base) not in shadowed
         ]
-        merged.sort(key=lambda h: h.relevance, reverse=True)
-        return merged[:n_results]
+        return self._merge_by_scale(overlay_hits, base_kept, n_results)
+
+    def _merge_by_scale(
+        self, first: list[SearchResult], second: list[SearchResult], n_results: int
+    ) -> list[SearchResult]:
+        """Merge two ranked lists into ONE list on ONE scale (plan class A13).
+
+        Same scale on both sides: by relevance, as one search would rank them.
+        Different scales — an overlay not yet embedded (lexical-only, RANK)
+        beside its embedded base (UNIT_COSINE) — are not comparable: sorting
+        them by value put every lexical row above every dense one by
+        construction (todo 44fdae35). They are fused by RANK instead, and
+        every relevance is re-expressed on the RANK scale, so the list says
+        what it is.
+        """
+        merged = list(first) + list(second)
+        if len({getattr(h, "score_scale", UNIT_COSINE) for h in merged}) <= 1:
+            merged.sort(key=lambda h: h.relevance, reverse=True)
+            return merged[:n_results]
+        k0 = self.config.rrf_k0
+        keyed = {id(h): h for h in merged}
+        fused = reciprocal_rank_fusion(
+            [[id(h) for h in first], [id(h) for h in second]], k0=k0
+        )
+        order = sorted(fused, key=lambda k: fused[k], reverse=True)
+        top = max(fused.values())
+        out = []
+        for key in order[:n_results]:
+            h = keyed[key]
+            h.relevance = fused[key] / top
+            h.score_scale = RANK
+            out.append(h)
+        return out
 
     def _search_impl(
         self,
@@ -1240,14 +1608,14 @@ class VectorStore:
         ``project`` (if set) scopes retrieval via the vec_cortex partition key
         (F20/F21), and the BM25 arm via its FTS project filter when hybrid.
 
-        THE AIR FLOOR IS READ HERE, NOT ONLY WRITTEN. ``index()`` gates
-        embedding behind ``tier_policy.should_embed`` (line ~594), so an
-        air-tier managed repo — or any host with no embedding backend — has
+        THE FTS FLOOR IS READ HERE, NOT ONLY WRITTEN. ``index()`` gates
+        embedding behind ``tier_policy.should_embed`` (line ~594), so a
+        graph-depth managed repo — or any host with no embedding backend — has
         documents in ``cortex_docs`` and ZERO rows in ``vec_cortex``. Until
         2026-09-06 this method asked no such question: it ran the dense arm
         unconditionally, so those corpora returned an empty list on a pro box
         and raised ``EmbeddingsUnavailable`` on an air one. Measured then: 10
-        managed repos on tier 'air', ~1969 docs, 0 vectors, 0 results. The FTS5
+        managed repos at depth 'air' (now 'graph'), ~1969 docs, 0 vectors, 0 results. The FTS5
         table, the BM25 arm and RRF fusion already existed and worked — the
         searcher simply never consulted the gate the indexer obeys.
 
@@ -1307,17 +1675,28 @@ class VectorStore:
 
         if dense_rank and not self.config.hybrid:
             # --- Pure dense path (default, measured best) ---
-            # cosine distance ∈ [0,2] → similarity ∈ [0,1] via 1 - d/2 (F23).
-            sims = {
-                vr["id"]: cosine_distance_to_similarity(vr["distance"])
+            # cosine distance ∈ [0,2] → unit score (1 + cos)/2 ∈ [0,1] (F23).
+            units = {
+                vr["id"]: cosine_distance_to_unit_score(vr["distance"])
                 for vr in vec_results
             }
             ordered_ids = dense_rank  # already distance-sorted (best first)
-            score_of = sims
+            score_of = units
             kw_of = {}
+            # The relevance floor is defined on the unit score, so it applies
+            # here and only here.
+            floor = self.config.score_floor
+            scale = UNIT_COSINE
         else:
-            # Fusion when both arms ran; a single-list RRF when only one did,
-            # which keeps scores on one comparable [0,1] scale either way.
+            # Fusion when both arms ran; a single-list RRF when only one did.
+            # The max-scaled score is RANK-derived (Σ 1/(k0+rank)): it says
+            # where a doc ranked, not how relevant it is, and it is not on the
+            # dense unit scale. No relevance floor applies to it. The old
+            # shared floor (0.15) removed nothing here at the defaults: a
+            # single arm's lowest score is k0/(k0+rank) = 60/209 = 0.287 at
+            # n=50 (pool 150); measured live on a BM25-only repo, min 0.451.
+            floor = 0.0
+            scale = RANK
             ranked_lists = [r for r in (dense_rank, bm25_rank) if r]
             fused = (
                 reciprocal_rank_fusion(ranked_lists, k0=self.config.rrf_k0)
@@ -1330,6 +1709,15 @@ class VectorStore:
             max_score = max(fused.values()) or 1.0
             score_of = {d: fused[d] / max_score for d in ordered_ids}
             kw_of = bm25_score
+
+        # LEXICAL-ONLY (no dense arm: a graph-depth repo, a corpus not yet
+        # embedded): its score is a rank, so junk came back as a full list
+        # topped by 1.0 (todo 6aadf64c). The relevance signal here is TERM
+        # COVERAGE — the share of the query's content words the result
+        # contains — with its own measured floor (score_scale).
+        lexical_only = bool(bm25_rank) and not dense_rank
+        terms = query_terms(query) if lexical_only else []
+        coverage_floor = self.config.term_coverage_floor if lexical_only else 0.0
 
         # --- Build results (shared; dedup by file) ---
         seen_files: set[str] = set()
@@ -1367,6 +1755,7 @@ class VectorStore:
             seen_files.add(file_path_str)
 
             file_path = Path(file_path_str)
+            content = ""
             if file_path.exists():
                 try:
                     content = file_path.read_text()
@@ -1380,8 +1769,16 @@ class VectorStore:
                 purpose = meta.get("purpose", "")
 
             relevance = score_of.get(doc_id, 0.0)
-            if relevance < self.config.score_floor:
+            if relevance < floor:
                 continue
+            coverage = None
+            if lexical_only:
+                coverage = term_coverage(terms, (
+                    file_path_str, purpose or "", meta.get("purpose") or "",
+                    meta.get("section") or "", content or meta.get("document") or "",
+                ))
+                if coverage < coverage_floor:
+                    continue
 
             search_results.append(
                 SearchResult(
@@ -1393,6 +1790,8 @@ class VectorStore:
                     snippet=self._synthesize_snippet(meta, purpose),
                     keyword_score=kw_of.get(doc_id, 0.0),
                     project=meta.get("project"),
+                    score_scale=scale,
+                    term_coverage=coverage,
                 )
             )
             if len(search_results) >= pool:
@@ -1464,108 +1863,264 @@ class VectorStore:
         progress_callback: Optional[Callable[[Path], None]] = None,
         project: Optional[str] = None,
         force: bool = False,
+        deadline: Optional[float] = None,
+        changes=None,
     ) -> tuple[int, int]:
         """Index all files in directory.
+
+        ``deadline`` (a time.monotonic() value): once passed, no further file
+        is started; the walk still counts the eligible files it did not
+        reach into ``self.deadline_deferred`` so the caller can report them.
+        Every file indexed before that is committed (one write per file).
 
         `project` tags every indexed row with this slug. If omitted, it's
         resolved per-file via okuro.cortex.roots.project_for_path so nested
         repos get correctly attributed. `force=True` re-indexes every file even
         when its content hash is unchanged — needed when the chunking/embedding
         config changes (the hash only tracks file content, not chunk params).
+
+        ``changes`` (okuro.cortex.changes.RootChanges) is what this pass knows
+        changed under ``root``; without it the root is walked through the
+        directory cache. Either way a file whose stat the index recorded is
+        skipped without being opened. A custom ``extensions`` /
+        ``exclude_patterns`` set, or ``OKURO_CORTEX_CHANGE_DETECTION=legacy``,
+        takes the old walk that opens every file.
         """
-        if extensions is None:
-            extensions = INDEXABLE_EXTENSIONS
+        from . import changes as ch_mod
 
-        supported_filenames = SUPPORTED_FILENAMES
-
-        # Exclusion logic delegates to okuro.cortex.exclusions so scanner and
-        # vectorstore agree on what to skip. The old fnmatch implementation
-        # silently leaked root-level node_modules / .git / dist because
-        # fnmatch does not honour ``**`` at path boundaries.
-        matcher = build_matcher(root, extra_deny=exclude_patterns or [])
-
-        binary_extensions = BINARY_EXTENSIONS
-
+        if (extensions is None and not exclude_patterns
+                and not ch_mod.legacy_mode()):
+            return self._index_changes(
+                Path(root), project=project, force=force, deadline=deadline,
+                changes=changes, progress_callback=progress_callback,
+            )
         total = 0
         indexed = 0
+        for file_path in iter_indexable_files(root, extensions, exclude_patterns):
+            total += 1
+            if deadline is not None and time.monotonic() >= deadline:
+                self.deadline_deferred += 1
+                continue
+            if progress_callback:
+                progress_callback(file_path)
 
-        from .exclusions import DATA_EXHAUST_EXTENSIONS, is_data_exhaust
-
-        # A registered root nested inside this one owns its own files
-        # (project_for_path is longest-match). Walking into it here would tag
-        # those files with THIS root's slug, and its own pass would tag them
-        # back on the next cycle — each re-tag forcing a full re-embed, because
-        # a project change cannot UPDATE a vector in place (see index_file).
-        # That ping-pong never converges: a workspace repo and its 19 nested roots
-        # burned ~2082 re-embeds per cycle, indefinitely. Prune them.
-        nested_roots: set[Path] = set()
-        try:
-            from .roots import registered_roots
-
-            root_resolved = root.resolve()
-            for r in registered_roots():
-                try:
-                    rp = r.path.resolve()
-                except (OSError, ValueError):
-                    continue
-                if rp != root_resolved and rp.is_relative_to(root_resolved):
-                    nested_roots.add(rp)
-        except Exception:
-            nested_roots = set()
-
-        for dirpath, dirnames, filenames in os.walk(root, onerror=lambda _e: None):
-            dirnames[:] = [d for d in dirnames if not matcher.is_pruned_dir(d)]
-            if nested_roots:
-                dirnames[:] = [
-                    d for d in dirnames
-                    if Path(dirpath, d).resolve() not in nested_roots
-                ]
-
-            # Per-directory same-extension census for the data-exhaust
-            # heuristic (F3): a directory holding hundreds of same-extension
-            # JSON blobs looks machine-generated. Counted once per dir, not
-            # per file, so it stays O(files).
-            data_ext_counts: dict[str, int] = {}
-            for fn in filenames:
-                e = Path(fn).suffix.lower()
-                if e in DATA_EXHAUST_EXTENSIONS:
-                    data_ext_counts[e] = data_ext_counts.get(e, 0) + 1
-
-            for fname in filenames:
-                file_path = Path(dirpath) / fname
-                ext = file_path.suffix.lower()
-                filename = file_path.name.lower()
-
-                if ext in binary_extensions:
-                    continue
-                if ext not in extensions and filename not in supported_filenames:
-                    continue
-                try:
-                    rel = file_path.relative_to(root)
-                except ValueError:
-                    continue
-                if matcher.is_excluded(rel):
-                    continue
-                # F3 — skip generated data-exhaust (large/minified/data-lake
-                # JSON) while keeping hand-written configs (package.json, …).
-                if is_data_exhaust(
-                    file_path,
-                    sibling_same_ext_count=data_ext_counts.get(ext),
+            try:
+                if self.index_file(
+                    file_path, root=root, project=project, force=force
                 ):
+                    indexed += 1
+            except Exception as e:
+                print(f"Error indexing {file_path}: {e}")
+
+        return total, indexed
+
+    # Index rows done longer ago than this have their documents re-checked
+    # (pruned / reclaimed / cleared since) even on a dirty-queue pass.
+    CONSISTENCY_INTERVAL_S = 900
+    # A file whose embedding failed (service busy or unavailable) waits this
+    # long before the next attempt, unless it changes first.
+    EMBED_RETRY_S = 3600
+
+    def _index_changes(
+        self,
+        root: Path,
+        *,
+        project: Optional[str],
+        force: bool,
+        deadline: Optional[float],
+        changes,
+        progress_callback: Optional[Callable[[Path], None]],
+    ) -> tuple[int, int]:
+        """index_directory over the stat index: only files whose stat (or
+        sidecar entry, or project) changed reach :meth:`index_file`; a changed
+        stat with unchanged bytes is a touch and costs one hash."""
+        from . import changes as chm
+        from .exclusions import is_data_exhaust
+        from .sidecar import SIDECAR_FILENAME
+
+        ch = changes if changes is not None else chm.detect(root)
+        if ch is None:  # unreachable root: never read as "everything deleted"
+            return 0, 0
+        idx = chm.StatIndex(chm.CONSUMER_INDEX, self._db)
+        idx.check_generation(index_generation(self.config))
+        root_s = str(root)
+        now = time.time()
+        st_counts = {"candidates": 0, "stale": 0, "touched": 0, "indexed": 0,
+                     "skipped": 0, "dropped": 0, "sidecars_changed": 0,
+                     "missing_docs": 0, "missing_vectors": 0, "embed_failed": 0}
+        self.change_stats = st_counts
+
+        if ch.complete:
+            rows = idx.rows_for_root(root_s)
+        else:
+            want = list(ch.candidates) + list(ch.gone)
+            want += [os.path.join(d, SIDECAR_FILENAME) for d in ch.sidecars]
+            rows = idx.rows_for_paths(want)
+            rows.update(idx.pending_for_root(root_s, now))
+
+        eligible = {p: st for p, st in ch.candidates.items()
+                    if is_indexable_name(os.path.basename(p))}
+        st_counts["candidates"] = len(eligible)
+        todo: dict[str, chm.FileStat] = {}
+        for p, st in eligible.items():
+            if force or chm.stale(rows.get(p), st, now=now):
+                todo[p] = st
+        if not ch.complete:
+            # A racy row (recorded too close to an edit) is re-checked even
+            # when no event names it again.
+            for p, r in rows.items():
+                if (r.state != chm.STATE_META and p not in todo and p not in ch.gone
+                        and r.recheck_after and r.recheck_after <= now):
+                    st = chm.FileStat.at(p)
+                    if st is not None:
+                        todo[p] = st
+        if ch.complete and project is not None:
+            # A root re-registered under another slug: its files must move to
+            # the new partition (index_file re-embeds on a project change).
+            for p, r in rows.items():
+                if (p in eligible and p not in todo and r.state != chm.STATE_META
+                        and (r.aux or "").partition(_AUX_SEP)[0] != project):
+                    todo[p] = eligible[p]
+
+        # A sidecar that changed can change the header a file is indexed
+        # under with the file untouched: compare each file's entry.
+        by_dir: Optional[dict] = None
+        sidecar_seen: dict[str, Optional[chm.FileStat]] = {}
+        for d, sst in ch.sidecars.items():
+            sp = os.path.join(d, SIDECAR_FILENAME)
+            srow = rows.get(sp)
+            if srow is not None and srow.matches(sst):
+                continue
+            if srow is None and sst is None:
+                continue
+            st_counts["sidecars_changed"] += 1
+            sidecar_seen[d] = sst
+            entries = self._sidecar_entries(Path(d)) if sst is not None else {}
+            if ch.complete:
+                if by_dir is None:
+                    by_dir = {}
+                    for p, r in rows.items():
+                        if r.state != chm.STATE_META:
+                            by_dir.setdefault(os.path.dirname(p), []).append((p, r))
+                in_dir = by_dir.get(d, [])
+            else:
+                in_dir = [(p, r) for p, r in idx.rows_under(d).items()
+                          if r.state != chm.STATE_META and os.path.dirname(p) == d]
+            for p, r in in_dir:
+                if p in todo:
                     continue
+                if not _aux_matches(r.aux, project, entries.get(os.path.basename(p))):
+                    st = eligible.get(p) if ch.complete else chm.FileStat.at(p)
+                    if st is not None:
+                        todo[p] = st
 
-                total += 1
-                if progress_callback:
-                    progress_callback(file_path)
+        # Documents removed behind the index's back (prune, reclaim, clear).
+        must_index: set[str] = set()
+        state = chm.root_state(root, self._db)
+        last_check = (state or {}).get("last_consistency") or 0
+        if ch.mode == "full" or now - last_check >= self.CONSISTENCY_INTERVAL_S:
+            lost = idx.missing_docs(root_s)
+            if ch.mode == "full":
+                from .tier_policy import should_embed
 
-                try:
-                    if self.index_file(
-                        file_path, root=root, project=project, force=force
-                    ):
-                        indexed += 1
-                except Exception as e:
-                    print(f"Error indexing {file_path}: {e}")
+                if should_embed(project, self._db):
+                    lost += idx.missing_vectors(root_s)
+            for p in lost:
+                st = eligible.get(p) if ch.complete else chm.FileStat.at(p)
+                if st is not None:
+                    todo[p] = st
+                    must_index.add(p)   # unchanged bytes, but the documents are gone
+                    st_counts["missing_docs"] += 1
+            chm.note_consistency(root, self._db)
 
+        # Gone: vanished, newly excluded, or now under a nested root.
+        gone = chm.gone_paths(ch, rows, idx)
+        if gone:
+            drop, forget = chm.split_gone(ch, gone)
+            if drop:
+                from .reclaim import tombstone_and_purge_batched
+
+                tombstone_and_purge_batched(self._db, drop)
+            idx.forget(drop + forget)
+            st_counts["dropped"] = len(drop)
+
+        st_counts["stale"] = len(todo)
+        total = len(eligible) if ch.complete else len(todo)
+        indexed = 0
+        unsettled_dirs: set[str] = set()
+        order = sorted(todo)
+        for i, p in enumerate(order):
+            if deadline is not None and time.monotonic() >= deadline:
+                self.deadline_deferred += len(order) - i
+                unsettled_dirs.update(os.path.dirname(q) for q in order[i:])
+                break
+            st = todo[p]
+            fp = Path(p)
+            if progress_callback:
+                progress_callback(fp)
+            d = os.path.dirname(p)
+            row = rows.get(p)
+            entry = self._sidecar_entries(fp.parent).get(fp.name)
+            aux = _aux(project, entry)
+            if is_data_exhaust(fp, sibling_same_ext_count=ch.ext_count(d, fp.suffix.lower())):
+                idx.record(p, root_s, st, state=chm.STATE_SKIPPED, aux=aux)
+                st_counts["skipped"] += 1
+                continue
+            # Hash BEFORE indexing: if the file changes while it is read, the
+            # recorded hash is the older one and the next pass redoes it.
+            h = chm.hash_file(p)
+            if (not force and p not in must_index and row is not None and h is not None
+                    and row.content_hash == h
+                    and row.state in (chm.STATE_DONE, chm.STATE_SKIPPED)
+                    and _aux_matches(row.aux, project, entry)):
+                idx.record(p, root_s, st, state=row.state, content_hash=h, aux=aux,
+                           doc_id=row.doc_id)
+                st_counts["touched"] += 1
+                continue
+            try:
+                if self.index_file(fp, force=force, root=root, project=project):
+                    indexed += 1
+            except (OSError, UnicodeDecodeError) as e:
+                # Unreadable as text: recorded, so it is not re-read every
+                # pass (the old walk printed this error every 5 minutes).
+                print(f"Error indexing {fp}: {e}")
+                idx.record(p, root_s, st, state=chm.STATE_SKIPPED, content_hash=h, aux=aux)
+                st_counts["skipped"] += 1
+                continue
+            except Exception as e:  # noqa: BLE001 — one file must not end the pass
+                print(f"Error indexing {fp}: {e}")
+                unsettled_dirs.add(d)
+                continue
+            outcome = self.last_outcome
+            if outcome in ("indexed", "unchanged"):
+                idx.record(p, root_s, st, state=chm.STATE_DONE, content_hash=h, aux=aux,
+                           doc_id=self._make_id(fp, "header"))
+                st_counts["indexed" if outcome == "indexed" else "touched"] += 1
+            elif outcome == "no_header":
+                idx.record(p, root_s, st, state=chm.STATE_SKIPPED, content_hash=h, aux=aux)
+                st_counts["skipped"] += 1
+            elif outcome == "missing":
+                idx.forget([p])
+            elif outcome == "embed_failed":
+                # Retried after EMBED_RETRY_S — or at once if the file changes.
+                # Retrying every pass is how a file the embedder cannot finish
+                # in time became a 12-day CPU loop on a GPU-less host (2026-11).
+                idx.record(p, root_s, st, state=chm.STATE_PENDING, content_hash=h,
+                           aux=aux, recheck_after=time.time() + self.EMBED_RETRY_S)
+                st_counts["embed_failed"] += 1
+                unsettled_dirs.add(d)
+            else:  # deferred (header budget): try again next pass
+                unsettled_dirs.add(d)
+
+        for d, sst in sidecar_seen.items():
+            if d in unsettled_dirs:
+                continue
+            sp = os.path.join(d, SIDECAR_FILENAME)
+            if sst is None:
+                idx.forget([sp])
+            else:
+                idx.record(sp, root_s, sst, state=chm.STATE_META)
+        idx.flush()
         return total, indexed
 
     def get_stats(self) -> dict:

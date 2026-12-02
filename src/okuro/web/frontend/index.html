@@ -11,7 +11,7 @@
 <html lang="en" data-appearance="dark" style="color-scheme: dark;">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="color-scheme" content="dark" />
     <meta name="theme-color" content="#0a0a0a" />
     <meta name="mobile-web-app-capable" content="yes" />
@@ -53,8 +53,10 @@
     <!-- DOES THIS ENGINE ACTUALLY PAINT `backdrop-filter`? `@supports` CANNOT
          ANSWER THAT, AND THAT IS MEASURED, NOT ASSUMED.
          ==================================================================
-         The desktop app is pywebview on WebKitGTK. Probed there 2026-09-17
-         (WebKit2 4.1, offscreen window, this machine):
+         Written when the desktop app's Linux window was WebKitGTK; since
+         2026-10-13 every okuro window is Chromium, and this sniff only catches
+         a WebKitGTK BROWSER (GNOME Web) opened as the fallback. Probed
+         2026-09-17 (WebKit2 4.1, offscreen window, this machine):
 
            CSS.supports('backdrop-filter','blur(10px)')      -> true
            CSS.supports('-webkit-backdrop-filter', …)        -> true

@@ -12,6 +12,7 @@
 #   def update_credential
 #   def probe_credentials
 #   def remove_repo
+#   def _drop_vectors
 #   def list_repos
 #   def get_repo
 #   def _clone
@@ -94,10 +95,14 @@ def _auth_url(url: str, token_key: str | None, username: str | None = None) -> s
     """
     if not token_key or not url.startswith("https://"):
         return url
-    try:
-        from okuro.keyring.storage import KeyringStorage
+    from okuro.keyring.refs import SecretRefError, resolve_for
 
-        token = KeyringStorage().get_key(token_key)
+    try:
+        # resolve_for: the token goes only to a host it belongs to (keyring
+        # scope) — a caller-chosen url can not pull any secret out by name.
+        token = resolve_for(token_key, url)
+    except SecretRefError as exc:
+        raise RuntimeError(f"token_key '{token_key}' refused: {exc.reason}") from None
     except Exception as exc:
         # Surface the real cause. Falling back to a credential-less url here just
         # defers the failure to git as the misleading "could not read Username".
@@ -119,6 +124,7 @@ def _row_to_dict(r) -> dict:
         "id": r["id"],
         "url": r["url"],
         "workspace": r["workspace"],
+        "display_workspace": r["display_workspace"] or r["workspace"],
         "name": r["name"],
         "path": r["path"],
         "tier": r["tier"],
@@ -265,12 +271,12 @@ def _detect_stack(path: Path) -> list[str]:
 
 
 def _index_cortex(path: Path, slug: str) -> None:
-    """Index the repo into cortex (docs → FTS, + vectors on advanced/pro tiers).
+    """Index the repo into cortex (docs → FTS, + vectors at semantic depth).
 
     Best-effort: the code graph is the guaranteed layer, so a cortex failure
     (e.g. embed service down) must not fail the whole add — it just means
-    semantic search lags until the daemon's next refresh. Tier gating
-    (air = no vectors) is handled inside VectorStore via tier_policy.
+    semantic search lags until the daemon's next refresh. Depth gating
+    (graph = no vectors) is handled inside VectorStore via tier_policy.
     """
     try:
         from okuro.cortex.vectorstore import VectorStore
@@ -357,7 +363,7 @@ def inherit_credential(url: str) -> dict:
 def add_repo(
     url: str,
     workspace: str = "default",
-    tier: str = "air",
+    tier: str = "graph",
     name: str | None = None,
     token_key: str | None = None,
     username: str | None = None,
@@ -368,8 +374,12 @@ def add_repo(
 
     Args:
         url:        git clone url (https or ssh).
-        workspace:  grouping bucket (dir under repos/). Default 'default'.
-        tier:       air | advanced | pro (retrieval depth; air = tree-sitter graph).
+        workspace:  grouping bucket. Its slug is the dir under repos/ and part of
+                    the id; the name as given becomes the display workspace
+                    (created if new). Default 'default'.
+        tier:       retrieval depth, graph | semantic (graph = tree-sitter code
+                    graph + BM25; semantic adds embeddings). Legacy air/advanced/
+                    pro are accepted (cortex.tier_policy.LEGACY_DEPTHS).
         name:       override repo dir name (defaults to the url tail).
         token_key:  keyring entry name holding a git token (https urls only).
         username:   GIT Basic-auth username paired with the token. For a Bitbucket
@@ -387,8 +397,9 @@ def add_repo(
     """
     from okuro.db import get_db
 
-    if tier not in ("air", "advanced", "pro"):
-        raise ValueError(f"invalid tier '{tier}' (air|advanced|pro)")
+    from okuro.cortex.tier_policy import normalize_depth
+
+    tier = normalize_depth(tier)
 
     # An explicit token_key always wins; inheritance only fills a blank.
     if inherit and not token_key:
@@ -414,13 +425,24 @@ def add_repo(
     if dest.exists():
         raise ValueError(f"clone target already exists: {dest}")
 
-    db.execute(
-        "INSERT INTO managed_repos "
-        "(id, url, workspace, name, path, tier, status, project_id, token_key, username, pr_username) "
-        "VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
-        (slug, url, ws, name, str(dest), tier, slug, token_key, username, pr_username),
-    )
-    db.conn.commit()
+    # The storage workspace is the slug; the display group keeps the name as
+    # typed ("Northwind Platform"), so the two only differ in spelling at add time.
+    from okuro.repos.workspaces import ensure_workspace, validate_name
+
+    try:
+        display = validate_name(workspace)
+    except ValueError:
+        display = ws
+    with db.write():
+        ensure_workspace(db, display)
+        db.execute(
+            "INSERT INTO managed_repos "
+            "(id, url, workspace, display_workspace, name, path, tier, status, project_id, "
+            "token_key, username, pr_username) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
+            (slug, url, ws, display, name, str(dest), tier, slug, token_key, username,
+             pr_username),
+        )
 
     try:
         _set_status(db, slug, "cloning")
@@ -467,8 +489,13 @@ def sync_repo(repo_id_or_slug: str, token_key: str | None = None,
     rec = _row_to_dict(row)
     root = Path(rec["path"])
     if not root.exists():
-        _set_status(db, rec["id"], "error", "clone dir missing on disk")
-        raise RuntimeError(f"clone dir missing: {root}")
+        # A managed repo whose clone is missing was never cloned (or its first
+        # clone failed — e.g. added without a credential, 2026-09-03). add_repo
+        # refuses an existing id, so without this nothing could ever repair it
+        # and every sync failed with "clone dir missing" (3 private repos, daily
+        # morning-update FAIL, measured 2026-09-30). Sync performs the missing
+        # first clone with the stored credential instead.
+        return _first_clone(db, rec, token_key, username)
 
     try:
         _set_status(db, rec["id"], "indexing")
@@ -501,6 +528,36 @@ def sync_repo(repo_id_or_slug: str, token_key: str | None = None,
         _set_status(db, rec["id"], "error", _scrub(str(exc))[:2000])
         raise
 
+    return get_repo(rec["id"])
+
+
+def _first_clone(db, rec: dict, token_key: str | None,
+                 username: str | None) -> dict:
+    """Clone + register + full ingest for a registered repo with no clone."""
+    root = Path(rec["path"])
+    tk = token_key or rec.get("token_key")
+    un = username or rec.get("username")
+    try:
+        _set_status(db, rec["id"], "cloning")
+        _clone(rec["url"], root, tk, un)
+        branch = _default_branch(root)
+        sha = _head_sha(root)
+        _set_status(db, rec["id"], "indexing")
+        _register_project(db, rec["id"], rec["name"], root, rec["url"])
+        _ingest(root, rec["id"], full=True)
+        _index_cortex(root, rec["id"])
+        change = json.dumps(_change_delta(root, None, sha))
+        db.execute(
+            "UPDATE managed_repos SET status = 'ready', default_branch = ?, "
+            "last_indexed_sha = ?, last_synced_at = datetime('now'), last_change = ?, "
+            "error = NULL, updated_at = datetime('now') WHERE id = ?",
+            (branch, sha, change, rec["id"]),
+        )
+        db.conn.commit()
+        _rebuild_cross_repo()
+    except Exception as exc:
+        _set_status(db, rec["id"], "error", _scrub(str(exc))[:2000])
+        raise
     return get_repo(rec["id"])
 
 
@@ -688,9 +745,12 @@ def _open_pull_request(url: str, token_key: str | None, pr_username: str | None,
     if not pr_username:
         raise RuntimeError("no PR author configured — Bitbucket REST needs your Atlassian account email (pr_username)")
 
-    from okuro.keyring.storage import KeyringStorage
+    from okuro.keyring.refs import SecretRefError, resolve_for
 
-    token = KeyringStorage().get_key(token_key)
+    try:
+        token = resolve_for(token_key, "https://api.bitbucket.org/")
+    except SecretRefError as exc:
+        raise RuntimeError(f"token_key '{token_key}' refused: {exc.reason}") from None
     if not token:
         raise RuntimeError(f"token_key '{token_key}' resolved to an empty keyring entry")
 
@@ -820,11 +880,16 @@ def _rebuild_cross_repo() -> None:
 # Columns a caller may rewrite after add_repo. `id`, `path`, `project_id`,
 # `workspace` and `name` are excluded on purpose: they are the repo's identity
 # on disk and in the cortex index, and changing one means a re-clone, not an
-# UPDATE. Everything here is metadata the forge can change under us.
-_UPDATABLE = ("url", "tier", "default_branch", "token_key", "username", "pr_username")
+# UPDATE. Everything here is metadata the forge can change under us — plus
+# `display_workspace`, the /repos group the repo shows in (repos.workspaces).
+_UPDATABLE = (
+    "url", "tier", "default_branch", "token_key", "username", "pr_username",
+    "display_workspace",
+)
 
 # Changing any of these changes who we authenticate AS, so the new identity must
-# be proven before it is written. `tier` and `default_branch` do not.
+# be proven before it is written. `tier`, `default_branch` and
+# `display_workspace` do not.
 _CREDENTIAL_FIELDS = ("url", "token_key", "username")
 
 
@@ -848,9 +913,9 @@ def _rest_whoami(url: str, token_key: str | None, account: str | None) -> tuple[
     else:
         return True, f"skipped — no known REST whoami for {host or 'this host'}"
     try:
-        from okuro.keyring.storage import KeyringStorage
+        from okuro.keyring.refs import resolve_for
 
-        token = KeyringStorage().get_key(token_key)
+        token = resolve_for(token_key, api)
     except Exception as exc:
         return False, _scrub(f"keyring lookup for '{token_key}' failed: {exc}")
     if not token:
@@ -886,6 +951,21 @@ def _apply_update(db, rid: str, fields: dict) -> None:
     )
 
 
+def _drop_vectors(db, project: str) -> int:
+    """Delete a project's vec_cortex rows; its cortex_docs (the FTS floor) stay.
+
+    Graph depth means no embeddings, but the indexer only stops WRITING them —
+    a file whose hash is unchanged short-circuits before anything is removed
+    (vectorstore.index_file), and search stops READING them. Without this, every
+    semantic→graph switch left the repo's vectors behind as dead weight.
+    Going back to semantic re-embeds on the next index pass (missing_vector).
+    """
+    from okuro.cortex.reclaim import vec_delete_ids
+
+    rows = db.fetchall("SELECT id FROM cortex_docs WHERE project = ?", (project,))
+    return vec_delete_ids(db, [r["id"] for r in rows])
+
+
 def update_repo(
     repo_id_or_slug: str,
     *,
@@ -911,8 +991,10 @@ def update_repo(
         verify:  probe the new identity before writing. False = write blind.
         force:   write even when the probe fails (records the failure).
         **fields: any of _UPDATABLE. Pass None to clear a nullable column.
+                  display_workspace must name an existing workspace.
 
-    Returns {id, updated: {...}, verified: {...} | None, status}.
+    Returns {id, updated: {...}, verified: {...} | None, status}, plus
+    vectors_dropped when the depth moved to graph (its embeddings are deleted).
     """
     from okuro.db import get_db
 
@@ -925,11 +1007,19 @@ def update_repo(
         )
     if not fields:
         raise ValueError("no fields given — nothing to update")
+    if "tier" in fields:
+        from okuro.cortex.tier_policy import normalize_depth
+
+        fields["tier"] = normalize_depth(fields["tier"])
 
     db = get_db()
     rec = get_repo(repo_id_or_slug)
     if not rec:
         raise ValueError(f"unknown repo: {repo_id_or_slug}")
+    if "display_workspace" in fields:
+        from okuro.repos.workspaces import require_workspace
+
+        fields["display_workspace"] = require_workspace(db, fields["display_workspace"])
 
     # Only write what actually differs; a no-op UPDATE still bumps updated_at
     # and would make the audit trail lie about when the credential last moved.
@@ -956,6 +1046,12 @@ def update_repo(
 
     _apply_update(db, rec["id"], changed)
 
+    from okuro.cortex.tier_policy import GRAPH
+
+    out: dict = {}
+    if changed.get("tier") == GRAPH:
+        out["vectors_dropped"] = _drop_vectors(db, rec["project_id"] or rec["id"])
+
     # A repo parked in 'error' by the auth alarm must come back on its own once
     # the credential is proven — otherwise the user fixes the cause and the UI
     # still shows red until the next daemon tick.
@@ -968,6 +1064,7 @@ def update_repo(
         "updated": changed,
         "verified": verified,
         "status": status,
+        **out,
     }
 
 

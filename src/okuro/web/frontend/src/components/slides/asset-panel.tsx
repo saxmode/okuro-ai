@@ -1,4 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Trash2 } from "lucide-react";
+import { dockRow } from "@/components/ui/dock";
+import { useDeferredRemove } from "@/hooks/use-deferred-remove";
+import { useDockFunctions } from "@/hooks/dock-functions";
 import { brandAssetsApi, tokenizeApiSrc, type BrandAsset } from "@/lib/slides-api";
 
 /**
@@ -8,6 +12,10 @@ import { brandAssetsApi, tokenizeApiSrc, type BrandAsset } from "@/lib/slides-ap
  * see them in a grid, click one to insert it as an image element on the current
  * slide. Backed by /api/brand-assets (a general subsystem reused by okuro-video
  * later), so the same library is available wherever brand artifacts are built.
+ *
+ * ELEMENT MODE (owner 2026-11-27): a tile carries no delete of its own. A click
+ * still inserts it and picks it; the slides page's one Dock comes to the tile with
+ * Delete, which takes it off at once and sends the delete when the Undo toast ends.
  */
 
 const KINDS = ["logo", "image", "portrait", "signature", "background"] as const;
@@ -53,10 +61,19 @@ export function AssetPanel({
     }
   };
 
-  const del = async (id: string) => {
-    await brandAssetsApi.remove(id);
+  const gone = useDeferredRemove(async (ids) => {
+    for (const id of ids) await brandAssetsApi.remove(id);
     await refresh();
-  };
+  }, "The asset could not be deleted — it is back");
+  const shown = assets.filter((a) => !gone.hidden.has(a.id));
+  // the tile's functions, answered for the slides page's Dock
+  const host = useDockFunctions((key) => {
+    const a = key.startsWith("asset:") ? shown.find((x) => `asset:${x.id}` === key) : undefined;
+    return a ? [
+      { id: "el:delete", icon: Trash2, label: "Delete asset — Undo in the toast", primary: true, member: "ui:slides.asset-actions",
+        onSelect: () => { host?.clear("Delete"); gone.remove([a.id], `Deleted ${a.kind} “${a.name}”`); } },
+    ] : null;
+  });
 
   return (
     <div className="flex flex-col gap-2 rounded-lg border border-border p-3">
@@ -82,25 +99,18 @@ export function AssetPanel({
         {err && <span className="text-xs text-error">{err}</span>}
       </div>
 
-      {assets.length === 0 ? (
+      {shown.length === 0 ? (
         <p className="py-2 text-center text-xs text-tertiary">No assets yet — upload a logo, portrait, image…</p>
       ) : (
         <div className="grid grid-cols-6 gap-2">
-          {assets.map((a) => (
-            <div key={a.id} className="group relative">
+          {shown.map((a) => (
+            <div key={a.id} className="relative">
               <button
-                onClick={() => onInsert(a)}
+                {...dockRow(`asset:${a.id}`, { onOpen: () => onInsert(a), shape: "native" })}
                 title={`${a.kind} · ${a.name} — click to insert`}
                 className="flex h-16 w-full items-center justify-center overflow-hidden rounded border border-border bg-surface-elevated hover:border-accent"
               >
                 <img src={tokenizeApiSrc(a.url)} alt={a.name} className="h-full w-full object-contain" />
-              </button>
-              <button
-                onClick={() => del(a.id)}
-                aria-label="delete asset"
-                className="absolute -right-1 -top-1 hidden h-4 w-4 items-center justify-center rounded-full bg-error text-[10px] text-inverse group-hover:flex"
-              >
-                ×
               </button>
               <span className="mt-0.5 block truncate text-[10px] text-tertiary">{a.kind}</span>
             </div>

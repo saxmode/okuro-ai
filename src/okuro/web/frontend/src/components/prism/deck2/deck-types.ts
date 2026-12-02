@@ -238,7 +238,14 @@ export interface ComposedRender {
   altHtml?: string | null;
   family?: string;
   component_ids?: string[];
+  /** True = this cell renders taller than the 900px stage (`solve.STAGE_H_PX`).
+   *  Under `prism.strict` such a cell refuses the build (`cell_overflows_stage`);
+   *  with strict off it ships, and the ZoomStage scales it down whole rather than
+   *  cutting it off. null = the measure browser did not run. */
   overflow?: boolean | null;
+  /** The measured height in px (`to_composed`). A boolean cannot tell a 12px
+   *  near-miss from a 3100px one, and the two need different fixes. */
+  height_px?: number | null;
   /** Share of this cell's rendered content words that come from its own claims
    *  (`to_composed.cell_fidelity`). A component that renders its gallery fixture
    *  instead of the document scores near 0 while passing every structural check,
@@ -292,7 +299,20 @@ export interface DeckTopic {
   l3?: DocView;
 }
 
+/** The solver's height-calibration id (kit/board/height-model.json). It no
+ *  longer paints anything — the deck's paint is `kit` + `theme`. */
 export type BrandId = "okuro" | "northwind" | "meridian";
+
+export type DeckAppearance = "light" | "dark";
+
+/** The design-engine kit a deck is painted in — ONE per delivery, chosen at
+ *  assemble time (or re-baked by the kit switch). `explicit` is false when the
+ *  build named no kit and okuro's own was used. */
+export interface DeckKit {
+  id: string;
+  appearance: DeckAppearance;
+  explicit?: boolean;
+}
 
 // ── accuracy accounting (PRISM v4 W3 §3d → W4 renders) ───────────────────────
 // Mirrors okuro.prism.authoring.accuracy.AccuracyReport.to_deckdoc(). Carried on
@@ -333,6 +353,33 @@ export interface DeckAccuracy {
   content_gaps: string[];        // rendered cells backed by no real content
 }
 
+// ── drift report (P1.4) ──────────────────────────────────────────────────────
+// Mirrors okuro.prism.workflow.drift.deck_drift(): every statement the deck
+// shows, judged against the source document at save time.
+
+export type DriftVerdict = "supported" | "unsupported" | "unverified";
+export interface DriftFinding { fact: string; why?: string }
+export interface DriftStatement {
+  path: string;                  // "hero/title" | "<topic>/<L1-L4>/<block|sN>"
+  topic: string;
+  col: number;                   // topic index; -1 for the hero
+  level: "hero" | "L1" | "L2" | "L3" | "L4";   // the READER's level names
+  text: string;
+  spans: string[];               // verbatim source spans the statement cites
+  verdict: DriftVerdict;
+  added: DriftFinding[];         // facts the source does not support
+  note?: string;
+  repaired: boolean;             // an unsupported first draft was repaired
+  before?: { text: string; added: DriftFinding[] };
+}
+export interface DeckDrift {
+  version: number;
+  gate: string;
+  counts: { statements: number; supported: number; unsupported: number;
+            unverified: number; repaired: number };
+  statements: DriftStatement[];
+}
+
 export interface DeckDoc {
   id: string;
   title: string;
@@ -342,12 +389,27 @@ export interface DeckDoc {
   topics: DeckTopic[];       // columns of the grid
   /** Optional accuracy accounting (W3 pipeline output; W4 renders it). */
   accuracy?: DeckAccuracy;
+  /** Drift report written at save (P1.4): each statement vs the source. */
+  drift?: DeckDrift;
   /** Multi-perspective lens tabs (Phase D). When present the viewer shows a tab
    *  bar; switching a tab re-renders every cell through its `lensSlides[lensId]`.
    *  The first lens (or the base `slide`) is the default view. */
   lenses?: DeckLens[];
   /** Luminance-aware brand logo, placed in a corner and flipped by canvas theme. */
   brandLogo?: BrandLogo;
+  /** The kit this deck's CONTENT is painted in (ruling R4: the viewer chrome
+   *  around it stays on the app's own design system). */
+  kit?: DeckKit;
+  /** The board tokens resolved from `kit` at bake time (prism/theme.py
+   *  resolve_kit_theme) — injected as the shadow host's `:host{}` block. A deck
+   *  without one renders the kit's default sheet (okuro-ds, dark). */
+  theme?: Record<string, string>;
+  /** The level this audience ENTERS the deck at, already in the viewer's own
+   *  L0–L3 keys. Served by the API, translated from the stored entry rung
+   *  (L1–L4 display dialect) by okuro.prism.depth — the viewer never reads the
+   *  stored field itself, so a display rung can never be taken for a viewer key
+   *  (which would seat every reader one rung too shallow). Absent = shallowest. */
+  entryLevel?: DeckLevel;
 }
 
 /** Resolve the effective slide for a cell honoring the active lens THEN the A/B

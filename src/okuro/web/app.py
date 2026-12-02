@@ -9,7 +9,10 @@
 #   def api_system
 #   def _split_author
 #   def api_about
+#   def api_terms
+#   def api_about_tiers
 #   def api_features
+#   def api_feature_set / _owner_asked (POST /api/features/{name} — a warning feature needs confirm + the owner)
 #   def api_models
 #   def api_doctor
 #   def api_bridge_providers
@@ -31,7 +34,10 @@
 #   def api_wf_upsert
 #   def api_wf_create
 #   def api_wf_delete
+#   def api_fs_browse        (read-only directory listing for the PathPicker; secrets stores never entered)
+#   def api_fs_roots
 #   def mount_spa
+#   def _index_html          (index.html + the edition and features metas the shell gates on)
 # AGENT_HEADER_END -->
 """okuro.web — utility API endpoints + SPA static mount.
 
@@ -53,7 +59,7 @@ import threading
 import time
 from pathlib import Path
 
-from fastapi import APIRouter, FastAPI, File, Form, Request, UploadFile, WebSocket
+from fastapi import APIRouter, FastAPI, File, Form, Query, Request, UploadFile, WebSocket
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from okuro.db.engine import okuro_home
@@ -84,6 +90,14 @@ def api_host():
     from okuro.system.host import get_host_status
 
     return get_host_status()
+
+
+@router.get("/api/system/live")
+def api_system_live():
+    """CPU %, RAM %, per GPU load + VRAM % — cheap, for the side panel's live strip."""
+    from okuro.system.live import live_reading
+
+    return live_reading()
 
 
 @router.get("/api/system")
@@ -141,16 +155,58 @@ def api_about():
     as 3.0.2 against a 3.1.0 tree — which is why the version keeps coming
     from the literal in ``okuro.__version__``. Authorship does not move
     between releases, so the same staleness costs nothing.
+
+    THIRD-PARTY COMPONENTS RIDE ALONG for the same reason authorship does:
+    the About page must not hold a hand-written copy of a fact the code
+    already owns. ``okuro.system.third_party`` is that one home, and a test
+    over it refuses a bundled component that is not listed — see the module
+    for how. One extra key on an existing response beats a second request for
+    a block that is always rendered beside this one.
     """
     from importlib.metadata import PackageNotFoundError, metadata
 
+    from okuro.system.third_party import components
+
+    third_party = components()
     try:
         meta = metadata("okuro")
     except PackageNotFoundError:
-        return {"author": None, "author_email": None}
+        return {"author": None, "author_email": None, "third_party": third_party}
 
     name, email = _split_author(meta.get("Author-email") or "")
-    return {"author": (meta.get("Author") or "").strip() or name, "author_email": email}
+    return {
+        "author": (meta.get("Author") or "").strip() or name,
+        "author_email": email,
+        "third_party": third_party,
+    }
+
+
+@router.get("/api/terms")
+def api_terms():
+    """The terms of use this okuro ships, and what this user accepted.
+
+    Read-only on purpose: acceptance happens at install, update and first
+    start (``okuro.cli.cmd_terms``), where it can stop something. A button
+    here would record consent from a page that gates nothing.
+    """
+    from okuro.legal.terms import status
+
+    return status()
+
+
+@router.get("/api/about/tiers")
+def api_about_tiers():
+    """About · Tiers — this host's edition and why, every edition side by side,
+    and each capability per edition.
+
+    Computed by ``okuro.ai_models.tiers.overview`` from the gates themselves
+    (edition catalogue, TTS engine registry, key catalogue, STT and embedding
+    hardware rules), so the page cannot drift from what the code enforces.
+    Read-only; one GPU probe per request.
+    """
+    from okuro.ai_models.tiers import overview
+
+    return overview()
 
 
 @router.get("/api/features")
@@ -173,19 +229,80 @@ def api_features():
     file edit plus a page reload — no deploy, no restart. Caching here would
     be the one thing that takes that property away.
     """
-    from okuro.features import FEATURES, feature_enabled, withheld_routes
+    from okuro.features import FEATURES, feature_choice, feature_enabled, withheld_routes
+
+    def _entry(name, spec) -> dict:
+        entry = {
+            "enabled": feature_enabled(name),
+            "summary": spec.summary,
+            "routes": list(spec.routes),
+        }
+        # A feature with a risk (agy — Google's terms) carries the words the
+        # switch shows before turning on, and the recorded choice (who, when).
+        if spec.warning:
+            entry["warning"] = spec.warning
+            entry["choice"] = feature_choice(name)
+        return entry
 
     return {
-        "features": {
-            name: {
-                "enabled": feature_enabled(name),
-                "summary": spec.summary,
-                "routes": list(spec.routes),
-            }
-            for name, spec in FEATURES.items()
-        },
+        "features": {name: _entry(name, spec) for name, spec in FEATURES.items()},
         "withheld_routes": sorted(withheld_routes()),
     }
+
+
+@router.post("/api/features/{name}")
+def api_feature_set(name: str, payload: dict = None,  # type: ignore[assignment]
+                    request: Request = None):  # type: ignore[assignment]
+    """Switch one feature: ``{"enabled": bool, "confirm": bool}``.
+
+    Turning a feature with a ``warning`` ON (the Antigravity route — Google's
+    terms) needs two things, or nothing is written: ``confirm: true`` (the
+    person read the warning — without it the answer is 409 ``{needs:
+    "confirm", warning}``, the same shape as a licence the owner has to accept),
+    and the OWNER as the caller — the master token, not an MCP call (403
+    otherwise): an agent cannot opt the owner in. Turning OFF never asks.
+    The answer is the feature's entry as ``GET /api/features`` shows it.
+    """
+    from fastapi import HTTPException
+
+    from okuro.features import FEATURES, FeatureNeedsConfirmation, set_feature
+
+    spec = FEATURES.get(name)
+    if spec is None:
+        raise HTTPException(status_code=404, detail=f"unknown feature: {name}")
+    body = payload or {}
+    if not isinstance(body.get("enabled"), bool):
+        raise HTTPException(status_code=400, detail="enabled (true/false) required")
+    on = body["enabled"]
+    if on and spec.warning and not _owner_asked(request):
+        raise HTTPException(status_code=403, detail=(
+            f"turning on {name!r} is the owner's choice — from the web UI or "
+            f"`okuro features enable {name}` in a terminal, not from an agent"))
+    try:
+        set_feature(name, on, confirmed=bool(body.get("confirm")),
+                    by=_licence_acceptor(request) + " via web")
+    except FeatureNeedsConfirmation as exc:
+        raise HTTPException(status_code=409, detail={
+            "needs": "confirm", "feature": name, "warning": exc.warning})
+    except ValueError as exc:  # a config.yaml okuro cannot read is never overwritten
+        from okuro.notify.errors import plain_error
+
+        raise plain_error(409, "Couldn't save the switch: okuro cannot read its config file.", exc)
+    return api_features()["features"][name]
+
+
+def _owner_asked(request: "Request | None") -> bool:
+    """Did the OWNER send this — the master token without the MCP mark
+    (``authority.answer_surface``, the rule a Try's advance download uses)?
+    A direct Python call (no HTTP request) is the caller's own process."""
+    if request is None:
+        return True
+    from okuro.orchestrator.api.recipes_api import _is_master, _presented_token
+    from okuro.orchestrator.authority import OWNER, answer_surface
+
+    actor, _ = answer_surface(getattr(request, "headers", {}) or {},
+                              is_master=_is_master(_presented_token(request)))
+    return actor == OWNER
 
 
 # /api/roles listing moved to okuro.orchestrator.api.roles (subagent #13) so
@@ -265,9 +382,10 @@ def api_models_discoveries(query: str = "", status: str = "", limit: int = 100,
     first. ``query`` substring-filters the durable list; ``status`` narrows to
     one lifecycle bucket. Dismissed rows are hidden unless explicitly asked for.
 
-    ``variants='hide'`` (default) omits rows carrying an identity-variant tag —
-    abliterated, uncensored, nsfw, roleplay. Ruling 3: the scan TAGS those and
-    keeps them, and this parameter is the toggle. ``category`` narrows to one
+    ``variants='hide'`` (default) omits rows carrying an identity-variant tag
+    (abliterated, uncensored). Ruling 3: the scan TAGS those and keeps them,
+    and this parameter is the toggle. Rows okuro hides from every view
+    (okuro.ai_models.hidden) are never listed. ``category`` narrows to one
     wanted bucket; ``interesting=true`` to rows the scan judged worth a look.
 
     ``categories`` is returned beside the rows: the per-bucket ledger of the
@@ -301,6 +419,27 @@ def api_models_discoveries(query: str = "", status: str = "", limit: int = 100,
     return {"discoveries": rows, "categories": list_category_scans()}
 
 
+@router.post("/api/models/discoveries/add")
+def api_models_discoveries_add(payload: dict):
+    """Add ONE model by its link (Try sheet B1): ``{"link": "https://huggingface.co/
+    <org>/<repo>" | "<org>/<repo>"}``. The model becomes a normal discovery row —
+    the feeds' own read, classifier, lineage, fit, reconcile and judgement — and
+    its Try asks the usual questions. 200 ``{status: added | listed, catalog_id,
+    display_name, shown, why, message}`` (``listed``: it was already there — the
+    answer points to its row). 400 / 404 / 403 / 502 ``{code, message, url}``
+    for not a link / not found / gated ("needs your OK on Hugging Face") /
+    Hugging Face did not answer."""
+    from fastapi import HTTPException
+
+    from okuro.ai_models.by_link import AddFailed, add_by_link
+
+    try:
+        return add_by_link(str((payload or {}).get("link") or ""))
+    except AddFailed as exc:
+        code = {"not_a_link": 400, "not_found": 404, "gated": 403}.get(exc.code, 502)
+        raise HTTPException(status_code=code, detail=exc.to_dict())
+
+
 @router.post("/api/models/discoveries/status")
 def api_models_discovery_status(payload: dict):
     """Advance a discovery's lifecycle: acknowledged | installed | dismissed."""
@@ -319,6 +458,192 @@ def api_models_discovery_status(payload: dict):
     if not ok:
         raise HTTPException(status_code=404, detail=f"unknown catalog_id: {catalog_id}")
     return {"ok": True, "catalog_id": catalog_id, "status": status}
+
+
+@router.get("/api/models/discoveries/for-you")
+def api_models_discoveries_for_you(limit: int = 100, include: str = ""):
+    """"New for you" — the one judgement's interesting rows, grouped by their
+    primary trigger (T1 new family · T2 new mode · T3 upgrade · T4 chains
+    unlocked · T5 a smaller version fits), best first. T2 is one entry per
+    new mode (``modes[{mode, label, headline, reasons, summary,
+    candidate_count, licence, fit, best[≤3 items]}]``). Each row carries its
+    headline (mode first), plain-word ``reasons`` (expert text in
+    ``details``), modes, the Module it would join (or a new Module
+    suggestion), chains, licence state, fit, the download ``budget`` (the same
+    object its onboarding request gets) and install state.
+
+    Rows set aside ("Not now") are left out and counted in ``set_aside``;
+    ``include=later`` also returns them as ``set_aside_items``."""
+    from fastapi import HTTPException
+
+    from okuro.ai_models.judgement import INCLUDES, for_you
+
+    inc = [x.strip() for x in (include or "").split(",") if x.strip()]
+    bad = [x for x in inc if x not in INCLUDES]
+    if bad:
+        raise HTTPException(status_code=400,
+                            detail=f"include is one of {', '.join(INCLUDES)}; got {bad[0]}")
+    return for_you(limit=limit, include=inc)
+
+
+@router.get("/api/models/discoveries/capabilities")
+def api_models_discoveries_capabilities(include: str = ""):
+    """The discovery page, capability first: what okuro COULD do
+    (``capabilities[{mode, name, what, kind, status new|covered, via,
+    on_machine, count, licence, fit, suggested{catalog_id, why}, options[
+    {catalog_id, target, main_job, same_model}]}]``) with EVERY option — no
+    top-3 cut, ``count == len(options)`` — and each model once in ``models``
+    (the "New for you" item plus publisher, pipeline_tag, first_seen_at,
+    popularity, format, needs_base, and a budget with ``one_variant_gb``).
+    Same rows and decisions as for-you; ``include=later`` adds the set-aside
+    rows as ``set_aside_items``."""
+    from fastapi import HTTPException
+    from fastapi.encoders import jsonable_encoder
+    from fastapi.responses import JSONResponse
+
+    from okuro.ai_models.capabilities import capabilities
+    from okuro.ai_models.judgement import INCLUDES
+
+    inc = [x.strip() for x in (include or "").split(",") if x.strip()]
+    bad = [x for x in inc if x not in INCLUDES]
+    if bad:
+        raise HTTPException(status_code=400,
+                            detail=f"include is one of {', '.join(INCLUDES)}; got {bad[0]}")
+    # Encoded HERE, in this handler's worker thread: a returned dict is encoded
+    # by FastAPI on the event loop, and this answer is ~10 MB (0.5 s in which
+    # no other request, however small, was answered). The rows are plain JSON
+    # already, so ``json.dumps`` with FastAPI's encoder only as its ``default``
+    # (for a datetime, a set …) gives the same bytes as ``jsonable_encoder``
+    # walking all of it (0.4 s); anything dumps cannot take goes the long way.
+    data = capabilities(include=inc)
+    try:
+        return Response(
+            json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":"),
+                       default=jsonable_encoder).encode("utf-8"),
+            media_type="application/json")
+    except (TypeError, ValueError):
+        return JSONResponse(jsonable_encoder(data))
+
+
+@router.get("/api/models/requests")
+def api_models_onboarding_requests(status: str = "", limit: int = 50):
+    """Onboarding requests a "Try it" created (package D6 consumes them)."""
+    from okuro.ai_models.judgement import list_requests
+
+    return {"requests": list_requests(status=status or None, limit=limit)}
+
+
+@router.post("/api/models/requests/{request_id}/start-again")
+def api_models_onboarding_start_again(request_id: str, payload: dict = None,  # type: ignore[assignment]
+                                      request: Request = None):  # type: ignore[assignment]
+    """F3 — a new queued request from a closed one's data; the onboarding
+    consumer starts a fresh task for it. The cancelled task is never revived.
+    404 unknown id; 409 when the request is still open or already went live.
+    ``reused: true`` when the model already has an open request (returned).
+    Like a Try it needs ``{"accept_licence": true}`` (the owner's "I have
+    checked the licence myself", recorded as evidence) — without it the
+    answer is 409 ``{needs: accept_licence, licence, reason}``."""
+    from fastapi import HTTPException
+
+    from okuro.ai_models.judgement import LicenceNotAccepted, start_again
+
+    try:
+        return start_again(request_id, accept_licence=bool((payload or {}).get("accept_licence")),
+                           accepted_by=_licence_acceptor(request))
+    except LicenceNotAccepted as exc:
+        raise HTTPException(status_code=409, detail={
+            "needs": "accept_licence", "licence": exc.licence, "reason": str(exc)})
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"unknown request: {request_id}")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+def _licence_acceptor(request: "Request | None") -> str:
+    """Who confirmed a licence, for the evidence row: the owner (master API
+    token — the web UI session or the owner's scripts) or another caller."""
+    if request is None:
+        return "direct call (no HTTP request)"
+    from okuro.orchestrator.api.recipes_api import _is_master, _presented_token
+
+    if _is_master(_presented_token(request)):
+        return "owner (master API token)"
+    return "api caller (not the master token)"
+
+
+def _try_surface(request: "Request | None") -> str:
+    """``"try"`` when the OWNER sent this Try — the master token and not an
+    MCP call (``authority.answer_surface``) — else "". Only then may a Try
+    carry the advance download permission (owner decision P1 = A)."""
+    if request is None:
+        return ""
+    from okuro.orchestrator.api.recipes_api import _is_master, _presented_token
+    from okuro.orchestrator.authority import OWNER, SURFACE_TRY, answer_surface
+
+    actor, _ = answer_surface(getattr(request, "headers", {}) or {},
+                              is_master=_is_master(_presented_token(request)))
+    return SURFACE_TRY if actor == OWNER else ""
+
+
+@router.get("/api/models/discoveries/{catalog_id:path}/try-choices")
+def api_models_discovery_try_choices(catalog_id: str):
+    """The two questions a Try asks after the licence (owner, 2026-10-15):
+    which quality — up to three choices from the model's real files and this
+    machine's fit, one recommended — and may okuro download without asking,
+    up to the chosen quality's size. Shape: ``try_choices.choices``. The
+    release's file list is fetched once and stored when okuro has none."""
+    from fastapi import HTTPException
+
+    from okuro.ai_models.try_choices import choices
+
+    try:
+        return choices(catalog_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"unknown catalog_id: {catalog_id}")
+
+
+@router.post("/api/models/discoveries/{catalog_id:path}/decision")
+def api_models_discovery_decision(catalog_id: str, payload: dict,
+                                  request: Request = None):  # type: ignore[assignment]
+    """The user's answer on a discovery: ``{"decision": "try"|"dismiss"|"later",
+    "accept_licence": bool, "mode"?: str, "download_allowed_gb"?: number,
+    "quality"?: str}`` (``quality``: the Try's quality answer, an option id of
+    GET .../try-choices — stored on the onboarding request)
+    (``download_allowed_gb``: "Download allowed up to N GB without asking" —
+    the owner's only, else 403; see ``judgement.decide``) (``mode``: a Try from a new-mode
+    card — the request targets a new Module for that mode). Every answer is logged for later ranking;
+    ``try`` creates (or returns the open) onboarding request. EVERY ``try``
+    needs ``accept_licence: true`` (the owner's "I have checked the licence
+    myself", owner decision 776c7b47) — without it the answer is 409 with the
+    licence to show (tag, okuro's reading, disclaimer, links). The
+    confirmation is stored as evidence with the licence text's sha256."""
+    from fastapi import HTTPException
+
+    from okuro.ai_models.judgement import LicenceNotAccepted, decide
+
+    body = payload or {}
+    allowed = body.get("download_allowed_gb")
+    surface = ""
+    if allowed is not None:
+        surface = _try_surface(request)
+        if not surface:
+            raise HTTPException(status_code=403, detail=(
+                "Only you can allow downloads in advance — this call is not "
+                "your okuro app session."))
+    try:
+        return decide(catalog_id, str(body.get("decision") or ""),
+                      accept_licence=bool(body.get("accept_licence")),
+                      mode=(str(body["mode"]) if body.get("mode") else None),
+                      accepted_by=_licence_acceptor(request),
+                      download_allowed_gb=allowed, permission_surface=surface,
+                      quality=(str(body["quality"]) if body.get("quality") else None))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"unknown catalog_id: {catalog_id}")
+    except LicenceNotAccepted as exc:
+        raise HTTPException(status_code=409, detail={
+            "needs": "accept_licence", "licence": exc.licence, "reason": str(exc)})
 
 
 @router.post("/api/models/pull/dry-run")
@@ -786,13 +1111,16 @@ async def api_stt(file: UploadFile = File(...)):
     import httpx
 
     from okuro.keyring.storage import KeyringStorage
+    from okuro.keys.catalog import canonical_name
+    from okuro.keys.resolver import resolve
 
-    key = KeyringStorage().get_key("groq_api_key")
+    # Keyring name from the key catalog (okuro/keys/catalog.yaml, id "groq").
+    key = resolve("groq", KeyringStorage())
     if not key:
         raise HTTPException(
             503,
             "STT unavailable: local faster-whisper not installed and no "
-            "groq_api_key in keyring",
+            f"{canonical_name('groq')} in keyring",
         )
     fname = file.filename or "clip.webm"
     mime = file.content_type or "audio/webm"
@@ -1118,8 +1446,47 @@ def api_flow_delete(flow_id: str):
 def api_fd_list():
     """List okuro-flow diagrams (summary shape)."""
     from okuro.flow_designer import list_flows
+    from okuro.flow_designer.links import artifact_counts
 
-    return {"flows": [f.to_summary() for f in list_flows()]}
+    counts = artifact_counts()
+    return {"flows": [{**f.to_summary(), "artifact_count": counts.get(f.id, 0)}
+                      for f in list_flows()]}
+
+
+# The flow READER (flow_designer/reader.py): artifacts linked to a flow, shown
+# beside the canvas. Declared BEFORE /{flow_id} so "artifacts" is not an id.
+@router.get("/api/flow-designer/artifacts")
+def api_fd_artifact_search(q: str | None = None, project: str | None = None, limit: int = 20):
+    """Artifacts a flow can link: semantic search, an exact id, or the newest."""
+    from okuro.flow_designer.reader import search_artifacts
+
+    return {"artifacts": search_artifacts(q, project=project, limit=limit)}
+
+
+@router.get("/api/flow-designer/reader/{artifact_id}")
+def api_fd_reader(artifact_id: str):
+    """One artifact for the reader: body, headings, successor, brand."""
+    from okuro.flow_designer.reader import reader_payload
+
+    found = reader_payload(artifact_id)
+    if found is None:
+        return Response(content=json.dumps({"error": f"no artifact {artifact_id!r}"}),
+                        status_code=404, media_type="application/json")
+    return found
+
+
+@router.get("/api/flow-designer/reader-sheet/{kit_id}")
+def api_fd_reader_sheet(kit_id: str):
+    """The engine's guest sheet for a brand's kit, scoped to
+    [data-brand="<kit>"] inside the active kit. JSON {kit, css, flags}: a
+    stylesheet <link> cannot carry the bearer, so the reader fetches it."""
+    from okuro.flow_designer.reader import guest_css
+
+    try:
+        return guest_css(kit_id)
+    except (FileNotFoundError, ValueError) as exc:
+        return Response(content=json.dumps({"error": str(exc)}), status_code=404,
+                        media_type="application/json")
 
 
 @router.get("/api/flow-designer/events")
@@ -1238,7 +1605,10 @@ def api_fd_get(flow_id: str):
 def _fd_save(payload: dict, *, fallback_id: str | None = None):
     """Returns ``(saved, err, conflict)``. ``conflict`` is the current doc when an
     optimistic-concurrency check fails (caller returns 409)."""
-    from okuro.flow_designer import FlowConflict, save_flow
+    from okuro.flow_designer import FlowConflict, get_flow, save_flow
+
+    from okuro.flow_designer.links import LinkError, check_new_anchors, normalize_links
+    from okuro.flow_designer.media import MediaError, normalize_nodes
 
     name = (payload.get("name") or "").strip()
     if not name:
@@ -1253,6 +1623,22 @@ def _fd_save(payload: dict, *, fallback_id: str | None = None):
             graph["viewport"] = payload["viewport"]
         if isinstance(payload.get("settings"), dict):
             graph["settings"] = payload["settings"]
+    if isinstance(graph.get("nodes"), list):
+        # node icon / screenshots: refs only through this door (shape check)
+        try:
+            graph = {**graph, "nodes": normalize_nodes(graph["nodes"], verify=False)}
+        except MediaError as exc:
+            return None, str(exc), None
+    # linked artifacts must exist; node anchors are checked for shape, and an
+    # anchor this save adds or changes must name a heading that exists — the
+    # same check a first link gets through flow_designer_save
+    try:
+        graph = normalize_links(graph, verify=False)
+        fid = payload.get("id") or fallback_id
+        before = get_flow(fid) if fid else None
+        check_new_anchors(graph, (before.graph or {}) if before else None)
+    except LinkError as exc:
+        return None, str(exc), None
     base_rev = payload.get("base_rev")
     try:
         saved = save_flow(
@@ -1280,9 +1666,38 @@ def api_fd_upsert(flow_id: str, payload: dict):
             status_code=409, media_type="application/json",
         )
     if err:
-        return Response(content=f'{{"error":"{err}"}}', status_code=400,
+        return Response(content=json.dumps({"error": err}), status_code=400,
                         media_type="application/json")
     return saved.to_detail()
+
+
+@router.post("/api/flow-designer/images")
+async def api_fd_image_upload(
+    file: UploadFile = File(...),
+    flow_id: str | None = Form(None),
+    caption: str | None = Form(None),
+):
+    """Store a screenshot for a node (upload or paste in the inspector) in
+    okuro's artifact image store and return its ref. The node then holds only
+    ``{id, caption}`` — the bytes never enter the graph JSON. Identical bytes
+    return the row that already holds them (no duplicates)."""
+    from okuro.sense.artifact_images import ImageError, store_image
+
+    data = await file.read()
+    where = f"/flow?id={flow_id}" if flow_id else "/flow"
+    try:
+        row = await asyncio.to_thread(
+            store_image, data,
+            source=f"uploaded in the okuro-flow inspector ({where})",
+            caption=(caption or None),
+            capture={"file": file.filename or ""},
+            reuse=True,
+        )
+    except ImageError as exc:
+        return Response(content=json.dumps({"error": str(exc)}), status_code=400,
+                        media_type="application/json")
+    return {"id": row["id"], "url": row["url"], "width": row.get("width"),
+            "height": row.get("height")}
 
 
 @router.post("/api/flow-designer")
@@ -1290,9 +1705,44 @@ def api_fd_create(payload: dict):
     """Create a new flow (id derived from name when absent)."""
     saved, err, _conflict = _fd_save(payload)
     if err:
-        return Response(content=f'{{"error":"{err}"}}', status_code=400,
+        return Response(content=json.dumps({"error": err}), status_code=400,
                         media_type="application/json")
     return saved.to_detail()
+
+
+@router.get("/api/flow-designer/{flow_id}/sync")
+def api_fd_sync_status(flow_id: str):
+    """Where each flow <-> linked-artifact pair stands against its sync point
+    (flow_designer/sync.py): in-sync | flow-changed | report-changed | both |
+    anchors-broken, with what changed on each side and the nodes whose section
+    is gone."""
+    from okuro.flow_designer import sync
+
+    found = sync.status(flow_id)
+    if found is None:
+        return Response(content='{"error":"not found"}', status_code=404, media_type="application/json")
+    return found
+
+
+@router.post("/api/flow-designer/{flow_id}/sync")
+def api_fd_sync_mark(flow_id: str, payload: dict | None = None):
+    """Record the pair(s) as agreeing now ("they match" — the user's word, or
+    the end of a reconcile). Body: {artifact_id?, origin?}."""
+    from okuro.flow_designer import sync
+
+    payload = payload or {}
+    try:
+        found = sync.mark_synced(flow_id, payload.get("artifact_id") or None, by="mark",
+                                 origin=(payload.get("origin") or "").strip() or "reconcile")
+    except sync.AnchorsBroken as exc:
+        # not in step: nodes would point at sections that are gone (409, named)
+        return Response(content=json.dumps({"error": str(exc), "anchors_broken": exc.broken}),
+                        status_code=409, media_type="application/json")
+    except ValueError as exc:
+        return Response(content=json.dumps({"error": str(exc)}), status_code=400, media_type="application/json")
+    if found is None:
+        return Response(content='{"error":"not found"}', status_code=404, media_type="application/json")
+    return found
 
 
 @router.get("/api/flow-designer/{flow_id}/history")
@@ -1506,13 +1956,38 @@ def api_wf_get(workflow_id: str):
     if wf is None:
         return Response(content='{"error":"not found"}', status_code=404,
                         media_type="application/json")
-    return wf.to_detail()
+    detail = wf.to_detail()
+    detail.update(_wf_run_facts(wf))
+    return detail
+
+
+def _wf_run_facts(wf) -> dict:
+    """What the designer's Run needs beside the graph (F5).
+
+    ``declared_params``: the ``{placeholders}`` a start must fill — the same
+    set ``workflow_start.check_startable`` refuses on, so the Run form asks for
+    exactly what the start will check. ``run_policy``: the policy a run gets
+    and where it came from (declared / shipped / default) — the designer edits
+    the declared one; ``{"error"}`` when the declared one is malformed.
+    """
+    from okuro.orchestrator.flow_compiler import FlowCompileError, declared_params
+    from okuro.orchestrator.run_options import workflow_run_policy
+
+    out: dict = {"declared_params": sorted(declared_params(wf))}
+    try:
+        out["run_policy"] = workflow_run_policy(wf.id)
+    except FlowCompileError as exc:
+        out["run_policy"] = {"error": str(exc)}
+    return out
 
 
 def _wf_save(payload: dict, *, fallback_id: str | None = None):
     """Returns ``(saved, err, conflict)``. ``conflict`` is the current doc when an
     optimistic-concurrency check fails (caller returns 409)."""
     from okuro.orchestrator.workflow_store import WorkflowConflict, save_workflow
+
+    from okuro.flow_designer.links import LinkError, normalize_links
+    from okuro.flow_designer.media import MediaError, normalize_nodes
 
     name = (payload.get("name") or "").strip()
     if not name:
@@ -1734,22 +2209,36 @@ def _in_mp_child() -> bool:
         return False
 
 
+#: Guards pool creation against shutdown, and carries the warm's cancel flag:
+#: a server that stops inside the warm's 3 s pause must not get a pool after.
+_FLOW_POOL_LOCK = threading.RLock()
+_FLOW_WARM_STOP = threading.Event()
+
+
 def _get_flow_pool():
     """Process pool for the flow draw — claude runs in a worker process (own
-    GIL) so the busy orchestrator loop can't starve the reader."""
+    GIL) so the busy orchestrator loop can't starve the reader. Its workers
+    exit with this process however it ends (okuro.system.owned_pool)."""
     global _FLOW_POOL
     if _in_mp_child():
         raise RuntimeError("flow pool must not be created inside a worker process")
-    if _FLOW_POOL is None:
-        import multiprocessing as _mp
-        from concurrent.futures import ProcessPoolExecutor
+    with _FLOW_POOL_LOCK:
+        if _FLOW_POOL is None:
+            from okuro.system.owned_pool import owned_pool
 
-        try:
-            ctx = _mp.get_context("forkserver")
-        except ValueError:
-            ctx = _mp.get_context("spawn")
-        _FLOW_POOL = ProcessPoolExecutor(max_workers=2, mp_context=ctx)
-    return _FLOW_POOL
+            _FLOW_POOL = owned_pool(2)
+        return _FLOW_POOL
+
+
+def shutdown_flow_pool() -> None:
+    """Stop the flow-draw pool and cancel a warm still in its pause. Called at
+    server shutdown (orchestrator lifespan); a later draw builds a new pool."""
+    global _FLOW_POOL
+    _FLOW_WARM_STOP.set()
+    with _FLOW_POOL_LOCK:
+        pool, _FLOW_POOL = _FLOW_POOL, None
+    if pool is not None:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _flow_pool_noop() -> bool:
@@ -1790,18 +2279,30 @@ def _cleanup_stale_pymp() -> None:
 
 def _warm_flow_pool() -> None:
     """Pre-spawn the forkserver + a worker so the FIRST draw doesn't eat the
-    ~55s cold-start, and sweep leaked pymp-* dirs. Background + best-effort."""
+    ~55s cold-start, and sweep leaked pymp-* dirs. Background + best-effort.
+
+    Called from the orchestrator's lifespan start, NEVER at import: until
+    2026-11-18 it ran at the bottom of this module, so every process that
+    imported it — each pytest / xdist worker, the jobs worker, a CLI — grew a
+    forkserver, a worker and a resource tracker, and any of them that died
+    abruptly left those three behind for good (okuro.system.owned_pool)."""
     if _in_mp_child():
         return  # a worker must never warm a pool — that is the cascade
-    import threading
+    _FLOW_WARM_STOP.clear()
 
     def _w() -> None:
         try:
-            import time as _t
-
-            _t.sleep(3)  # let module import finish before forkserver forks
+            # let the start finish before forkserver forks; a shutdown inside
+            # the pause cancels the warm
+            if _FLOW_WARM_STOP.wait(3):
+                return
             _cleanup_stale_pymp()
-            _get_flow_pool().submit(_flow_pool_noop).result(timeout=60)
+            # Under the lock shutdown takes, so a pool is never built after it.
+            with _FLOW_POOL_LOCK:
+                if _FLOW_WARM_STOP.is_set():
+                    return
+                pool = _get_flow_pool()
+            pool.submit(_flow_pool_noop).result(timeout=60)
         except Exception:
             pass
 
@@ -1874,7 +2375,9 @@ async def _flow_draw_events(prompt: str, request=None):
         "--permission-mode", "bypassPermissions", "--model", "sonnet",
         "--system-prompt", system,
     ]
-    env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")}
+    from okuro.bridge.child_env import without_provider_credentials
+
+    env = {k: v for k, v in without_provider_credentials(os.environ).items() if not k.startswith("CLAUDE")}
     # Extended thinking made the model plan the WHOLE graph before emitting a
     # single line — ~31s of dead air before the first node (measured: 36s→5s
     # to first node with thinking off). A flow graph is structured output, not
@@ -1999,8 +2502,9 @@ async def api_fd_draw_stream(payload: dict, request: Request):
 
 @router.get("/api/flow-designer/draw/sse")
 async def api_fd_draw_sse(request: Request):
-    """SSE variant — WebKitGTK (pywebview) delivers SSE incrementally (unlike
-    fetch ReadableStream, which it buffers), so nodes appear one-by-one. Prompt
+    """SSE variant — EventSource delivers incrementally where a WebKit engine
+    buffers a fetch ReadableStream (first seen in the WebKitGTK window okuro
+    used to open; Safari is still WebKit), so nodes appear one-by-one. Prompt
     + bearer arrive via the query string (EventSource can't POST or set headers;
     the bearer ``token`` is checked by the global middleware)."""
     import json
@@ -2312,6 +2816,9 @@ def api_projects(
         active_only=active_only,
         touched_within_days=touched_within_days,
         since=since,
+        # The page renders a clipped resume line with an expand; the expand
+        # needs the untouched text. The MCP read stays compact.
+        full_resume=True,
     )
 
 
@@ -2324,15 +2831,22 @@ def api_visit_get(surface: str):
 
 
 @router.post("/api/visits/{surface}")
-def api_visit_mark(surface: str):
+def api_visit_mark(surface: str, request: Request):
     """Record that the user opened `surface` now.
 
     Shifts the old `last_seen_at` into `previous_seen_at` and returns the
     record after the shift, so the caller gets the reference point to diff
     against in the same round-trip.
-    """
-    from okuro.sense.visits import mark_visit
 
+    AUTOMATION READS, NEVER SHIFTS (okuro.sense.attention): a shell gate or an
+    agent walk would otherwise consume the owner's "since you last looked"
+    reference. It gets the current record unchanged.
+    """
+    from okuro.sense.attention import is_automated
+    from okuro.sense.visits import get_visit, mark_visit
+
+    if is_automated(request.headers):
+        return get_visit(surface)
     return mark_visit(surface)
 
 
@@ -2784,16 +3298,40 @@ def api_assets_media_edit_tags(asset_id: str, payload: dict):
 
 
 @router.get("/api/assets/media/{asset_id}/file")
-def api_assets_media_file(asset_id: str):
-    """Serve a media asset's bytes by id (any kind)."""
-    from okuro.assets import store
+def api_assets_media_file(asset_id: str, variant: str | None = Query(None, pattern="^webm$")):
+    """Serve a media asset's bytes by id (any kind). ``?variant=webm`` serves a
+    clip as VP9/WebM (assets/playable, made once and kept) — the one form the
+    desktop app's Qt WebEngine decodes (it has no H.264); the original when no
+    variant can be made."""
+    from okuro.assets import store, playable
     a = store.get_asset(asset_id)
     if not a:
         return Response(status_code=404)
     p = store.resolve_file(a)
     if p is None:
         return Response(status_code=404)
+    if variant == "webm":
+        v = playable.playable_of(a)
+        if v is not None:
+            return FileResponse(str(v), media_type="video/webm")
     return FileResponse(str(p), media_type=a.get("mime") or "application/octet-stream")
+
+
+@router.get("/api/assets/media/{asset_id}/thumb")
+def api_assets_media_thumb(asset_id: str, w: int = 256):
+    """A small preview of a picture or a clip (assets/thumbs): about ``w`` px
+    on its short side, made once and kept. 404 when the asset has none (a
+    sound, a text, a clip without ffmpeg) — the page shows the item itself."""
+    from okuro.assets import store, thumbs
+    a = store.get_asset(asset_id)
+    if not a:
+        return Response(status_code=404)
+    p = thumbs.preview_of(a, w)
+    if p is None:
+        return Response(status_code=404)
+    mime = "image/webp" if p.suffix == ".webp" else (a.get("mime") or "application/octet-stream")
+    return FileResponse(str(p), media_type=mime,
+                        headers={"Cache-Control": "private, max-age=86400"})
 
 
 @router.post("/api/assets/media/{asset_id}/delete")
@@ -2886,7 +3424,7 @@ def api_dashboard_brain():
             "FROM progress ORDER BY updated_at DESC LIMIT 5"
         )
         result["thoughts"] = db.fetchall(
-            "SELECT id, content, status, project, created_at "
+            "SELECT id, content, status, project, created_at, authority, owner_quote, quote_status "
             "FROM thoughts WHERE status != 'dismissed' ORDER BY created_at DESC LIMIT 12"
         )
         # Apply the same min_confidence floor read_memory uses (0.3) so the
@@ -2894,7 +3432,8 @@ def api_dashboard_brain():
         # archive (≤0.05 → deleted; <0.3 → low-signal). Without this filter
         # the sidebar showed "fresh" rows that were actually rotting.
         result["memory"] = db.fetchall(
-            "SELECT id, topic, content, project, confidence, source_agent, created_at "
+            "SELECT id, topic, content, project, confidence, source_agent, created_at, "
+            "authority, owner_quote, quote_status "
             "FROM agent_memory WHERE confidence >= 0.3 "
             "ORDER BY created_at DESC LIMIT 8"
         )
@@ -2945,14 +3484,15 @@ def api_brain():
                     r[key] = []
         result["progress"] = progress_rows
         result["thoughts"] = db.fetchall(
-            "SELECT id, content, status, project, created_at "
+            "SELECT id, content, status, project, created_at, authority, owner_quote, quote_status "
             "FROM thoughts WHERE status != 'dismissed' ORDER BY created_at DESC LIMIT 200"
         )
         # Same confidence floor as the sidebar (/api/dashboard/brain) so the
         # /brain page Memory tab matches the agent-facing surface — without
         # this, agents and humans saw different sets of "current" memories.
         result["memory"] = db.fetchall(
-            "SELECT id, topic, content, project, confidence, source_agent, created_at "
+            "SELECT id, topic, content, project, confidence, source_agent, created_at, "
+            "authority, owner_quote, quote_status "
             "FROM agent_memory WHERE confidence >= 0.3 "
             "ORDER BY created_at DESC LIMIT 200"
         )
@@ -2976,31 +3516,33 @@ def api_dashboard_thought_status(thought_id: str, payload: dict):
 
 
 @router.get("/api/dashboard/compliance")
-def api_dashboard_compliance():
-    """Per-provider compliance scorecard. JSON for the web dashboard."""
+def api_dashboard_compliance(days: int = 30):
+    """Per-provider compliance over the last ``days`` days, grouped by population.
+
+    Every population is returned, in POPULATIONS order, so the panel shows
+    humans, headless runs, okuro spawns and the unclassified rest side by side
+    instead of one average across them. Computed live from `sessions`, not
+    read from the provider_compliance cache: the cache is fixed at 30 days and
+    once mixed headless runs into human sessions, which is how the dashboard
+    showed session_report at 38.7% while terminal sessions closed out every
+    time (2026-10-13).
+    """
     from okuro.cli.db_helpers import get_db
-    db = get_db()
-    rows = db.fetchall(
-        "SELECT provider, total_sessions, scored_sessions, avg_score, avg_normalized, "
-        "bootstrap_rate, report_rate, cortex_rate, memory_rate, progress_rate, "
-        "last_updated FROM provider_compliance ORDER BY total_sessions DESC"
+    from okuro.sense.telemetry import (
+        POPULATIONS, _live_scorecard_rows, population_totals,
     )
+    days = max(1, min(int(days), 365))
+    db = get_db()
+    totals = population_totals(db, None, days)
     return {
-        "providers": [
+        "window_days": days,
+        "groups": [
             {
-                "provider": r["provider"],
-                "total_sessions": r["total_sessions"],
-                "scored_sessions": r["scored_sessions"],
-                "avg_score": float(r["avg_score"] or 0),
-                "avg_normalized": float(r["avg_normalized"] or 0),
-                "bootstrap_rate": float(r["bootstrap_rate"] or 0),
-                "report_rate": float(r["report_rate"] or 0),
-                "cortex_rate": float(r["cortex_rate"] or 0),
-                "memory_rate": float(r["memory_rate"] or 0),
-                "progress_rate": float(r["progress_rate"] or 0),
-                "last_updated": r["last_updated"],
+                "population": pop,
+                "total_sessions": totals[pop],
+                "providers": _live_scorecard_rows(db, None, days, pop),
             }
-            for r in rows
+            for pop in POPULATIONS
         ],
     }
 
@@ -3149,6 +3691,11 @@ def api_schedules():
     now = datetime.now()
 
     last_runs = _load_daemon_last_runs()
+    # Outcome of each task's last run (status ok|failed|timeout, duration,
+    # consecutive failures/timeouts) and the runs in flight with their
+    # deadline — what a health alert reads to flag a hung or failing task.
+    last_results = _load_daemon_state_section("runs")
+    running = _load_daemon_state_section("running")
 
     rows = []
     for t in tasks:
@@ -3169,6 +3716,8 @@ def api_schedules():
             "run_on_startup": t.run_on_startup,
             "timeout_seconds": t.timeout_seconds,
             "last_run": last_runs.get(t.id),
+            "last_result": last_results.get(t.id),
+            "running": running.get(t.id),
             "next_run": next_run,
             "kind": t.kind,
             "tier": t.tier,
@@ -3177,8 +3726,9 @@ def api_schedules():
     return {"tasks": rows, "count": len(rows)}
 
 
-def _load_daemon_last_runs() -> dict:
-    """Read ~/.okuro/daemon/state.yaml if it exists — best-effort."""
+def _load_daemon_state_section(key: str) -> dict:
+    """One section of ~/.okuro/daemon/state.yaml (the scheduler's run record)
+    — best-effort, {} when absent or unreadable."""
     state_path = okuro_home() / "daemon" / "state.yaml"
     if not state_path.is_file():
         return {}
@@ -3186,11 +3736,16 @@ def _load_daemon_last_runs() -> dict:
         import yaml
         data = yaml.safe_load(state_path.read_text()) or {}
         if isinstance(data, dict):
-            runs = data.get("last_runs") or {}
-            return runs if isinstance(runs, dict) else {}
+            section = data.get(key) or {}
+            return section if isinstance(section, dict) else {}
     except Exception:
         return {}
     return {}
+
+
+def _load_daemon_last_runs() -> dict:
+    """task id -> ISO start of its last finished run."""
+    return _load_daemon_state_section("last_runs")
 
 
 def _cron_is_valid(expr: str) -> tuple[bool, str]:
@@ -3691,6 +4246,1080 @@ def api_notes_image_get(image_id: str):
     )
 
 
+# --- durable jobs: the one read surface (okuro.jobs.view) ---------------------
+
+@router.get("/api/jobs")
+async def api_jobs_list(kind: str | None = None, limit: int = 20):
+    """Newest durable jobs (every kind in the ``jobs`` table), live ones
+    refreshed from their unit: [{id, kind, label, status, outcome, progress,
+    summary?, error?, reason, not_before, started_at, ended_at}] under "jobs"."""
+    from okuro.jobs.view import list_views
+
+    return {"jobs": await asyncio.to_thread(list_views, kind or None, limit)}
+
+
+@router.get("/api/jobs/{job_id}")
+async def api_jobs_get(job_id: str):
+    """One durable job plus its ``result`` once settled. Outcome:
+    ok | noop | skipped | partial | failed (null while it runs)."""
+    from fastapi import HTTPException
+
+    from okuro.jobs.view import job_view
+
+    view = await asyncio.to_thread(job_view, job_id)
+    if view is None:
+        raise HTTPException(404, f"no job {job_id}")
+    return view
+
+
+#: Largest upload the files surface takes (a long recording or a phone video).
+_FILES_MAX_BYTES = 2 * 1024 ** 3
+
+#: ``?async=`` on the long knowledge routes: true = run as a durable job
+#: (202), false = answer now, omitted = okuro.jobs.knowledge.should_run_as_job
+#: decides (audio/video, > 25 MB, > 20 files in a zip or folder -> job).
+_ASYNC_Q = Query(None, alias="async", description="true = durable job (202 {job_id}); "
+                 "false = answer in this request; omit = by size/kind threshold")
+
+
+def _job_accepted(body: dict):
+    """202 + the job handle; poll GET /api/jobs/{job_id}."""
+    from fastapi.responses import JSONResponse
+
+    return JSONResponse(status_code=202, content={"async": True, **body})
+
+
+def _start_job(kind: str, args: dict, *, label: str | None = None, why: str = ""):
+    """Start a knowledge job and answer 202. Args the kind cannot read are a
+    400; a refused start (a kind's precheck) is a 503 with the reason. A job
+    started in the quiet window (03:30–06:30) is accepted as ``requeued``."""
+    from okuro.jobs import JobRefused, knowledge
+    from okuro.notify.errors import plain_error
+
+    try:
+        body = knowledge.start(kind, args, label=label)
+    except JobRefused as exc:
+        raise plain_error(503, "The job could not start", exc, with_reason=True)
+    except ValueError as exc:          # the kind's validate(args)
+        raise plain_error(400, "The job's settings are not valid", exc, with_reason=True)
+    if why:
+        body["why"] = why
+    return _job_accepted(body)
+
+
+def _ingest_upload_job(data: bytes, *, filename: str, mime: str | None, label: str | None = None,
+                       why: str = "", **args):
+    """Bytes into the blob store FIRST, then a file_ingest job naming the blob
+    — never a temp file that could vanish before the unit runs."""
+    from okuro.db.blobs import put_bytes
+
+    sha, _path, _existed = put_bytes(data)
+    return _start_job("file_ingest", {"blob": sha, "filename": filename, "mime": mime, **args},
+                      label=label, why=why)
+
+
+@router.post("/api/files", status_code=201)
+async def api_files_upload(
+    file: UploadFile = File(...),
+    project: str | None = Form(None),
+    title: str | None = Form(None),
+    claims: bool = Form(False),
+    force: bool = Form(False),
+    caption_images: bool | None = Form(None),
+    async_: bool | None = _ASYNC_Q,
+):
+    """Upload a file into the brain — the same pipeline as the file_ingest MCP
+    tool (okuro.files.store.ingest_bytes): original kept in the blob store,
+    text units + vectors + evidence artifact derived from it. An image is
+    captioned — ``caption_images`` omitted = local engine only, true = also
+    the cloud route, false = none; the row then carries ``captions``.
+
+    Long work (``?async=true``, or audio/video, > 25 MB, a zip of > 20 files)
+    answers 202 ``{async, job_id, kind, label, status, why, poll}`` instead:
+    the bytes are stored, the ingest runs as a file_ingest job."""
+    from fastapi import HTTPException
+
+    from okuro.files import ExtractError, ingest_bytes
+    from okuro.jobs import knowledge
+
+    data = await file.read(_FILES_MAX_BYTES + 1)
+    if not data:
+        raise HTTPException(400, "empty upload")
+    if len(data) > _FILES_MAX_BYTES:
+        raise HTTPException(413, "the file is larger than 2 GB")
+    name = file.filename or "file"
+    weight = knowledge.weigh_bytes(data, name, file.content_type)
+    as_job, why = knowledge.should_run_as_job(async_, weight)
+    if as_job:
+        if weight["kind"] is None:
+            raise HTTPException(415, f"no reader for '{name}'")
+        return await asyncio.to_thread(
+            _ingest_upload_job, data, filename=name, mime=file.content_type, why=why,
+            project=project or None, title=title or None, claims=claims, force=force,
+            caption_images=caption_images, created_by="web.upload")
+    try:
+        row = await asyncio.to_thread(
+            ingest_bytes, data, filename=file.filename or "file", mime=file.content_type,
+            project=project or None, title=title or None, claims=claims, force=force,
+            created_by="web.upload", caption_images=caption_images,
+        )
+    except ExtractError as exc:
+        raise HTTPException(415, str(exc))
+    children = row.pop("children", [])
+    row.pop("skipped", None)
+    return {"file": row, "children": children}
+
+
+@router.post("/api/files/folder", status_code=201)
+async def api_files_folder(payload: dict, async_: bool | None = _ASYNC_Q):
+    """Ingest a folder on THIS machine (LAN-only, bearer-gated like every
+    /api/* route): a container row plus one child per readable file.
+    Body: {"path": "...", "project"?: str, "title"?: str, "recursive"?: bool,
+    "claims"?: bool, "force"?: bool, "caption_images"?: bool (omitted = local
+    engine only, true = also cloud, false = none), "estimate_captions"?: bool}. ``estimate_captions`` is the dry run: the
+    caption estimate only, nothing ingested. A folder of audio/video, > 25 MB
+    or > 20 files (or ``?async=true``) answers 202 with a file_ingest job."""
+    from fastapi import HTTPException
+
+    from okuro.files import estimate_captions, ingest_folder
+
+    path = (payload.get("path") or "").strip()
+    if not path:
+        raise HTTPException(400, "path is required")
+    if payload.get("estimate_captions"):
+        try:
+            return {"estimate": await asyncio.to_thread(
+                estimate_captions, path, recursive=bool(payload.get("recursive", True)),
+                caption_images=payload.get("caption_images"))}
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc))
+    from okuro.jobs import knowledge
+
+    recursive = bool(payload.get("recursive", True))
+    try:
+        weight = await asyncio.to_thread(knowledge.weigh_folder, path, recursive)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc))
+    as_job, why = knowledge.should_run_as_job(async_, weight)
+    if as_job:
+        return await asyncio.to_thread(
+            _start_job, "file_ingest", {
+                "path": str(Path(path).expanduser().resolve()), "recursive": recursive,
+                "project": payload.get("project") or None, "title": payload.get("title") or None,
+                "claims": bool(payload.get("claims")), "force": bool(payload.get("force")),
+                "caption_images": payload.get("caption_images"), "created_by": "web.folder"},
+            why=why)
+    try:
+        row = await asyncio.to_thread(
+            ingest_folder, path, project=payload.get("project") or None,
+            title=payload.get("title") or None, recursive=bool(payload.get("recursive", True)),
+            claims=bool(payload.get("claims")), force=bool(payload.get("force")),
+            created_by="web.folder", caption_images=payload.get("caption_images"),
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc))
+    children = row.pop("children", [])
+    row.pop("skipped", None)
+    return {"file": row, "children": children}
+
+
+@router.get("/api/files")
+def api_files_list(project: str | None = None, kind: str | None = None, limit: int = 50,
+                   parent_id: str | None = None, include_versions: bool = False):
+    """Newest first; replaced versions only with include_versions=1."""
+    from okuro.files import list_files
+
+    return {"files": list_files(project=project or None, kind=kind or None, limit=limit,
+                                parent_id=parent_id or None, include_versions=include_versions)}
+
+
+# /search is declared BEFORE /{file_id} so the literal segment is not captured
+# as a file id (same rule as the notes routes above).
+@router.get("/api/files/search")
+def api_files_search(q: str, project: str | None = None, limit: int = 8):
+    """Best unit per file — each hit names its file, unit_idx, locator and text."""
+    from okuro.files import search_files
+
+    return {"hits": search_files(q, project=project or None, limit=limit)}
+
+
+@router.get("/api/files/{file_id}")
+def api_files_get(file_id: str):
+    """One file and every unit that was read from it, in reading order."""
+    from fastapi import HTTPException
+
+    from okuro.files import CONTAINER_KINDS, get_file, list_children, list_units
+
+    try:
+        row = get_file(file_id)
+    except KeyError:
+        raise HTTPException(404, f"file '{file_id}' not found")
+    out = {"file": row, "units": list_units(file_id)}
+    if row["kind"] in CONTAINER_KINDS:
+        out["children"] = list_children(file_id)
+    return out
+
+
+@router.get("/api/files/{file_id}/units")
+def api_files_units(file_id: str, start: int = Query(0, alias="from", ge=0),
+                    end: int | None = Query(None, alias="to", ge=0),
+                    limit: int | None = Query(None, ge=1)):
+    """A window of the file's units by 0-based unit_idx: ``from`` inclusive,
+    ``to`` exclusive, at most ``limit`` (default 50, cap 500). Returns
+    {file_id, total, start, end, next, units:[{unit_idx, locator, text}]};
+    ``next`` is the ``from`` of the following window, null at the end."""
+    from fastapi import HTTPException
+
+    from okuro.files import read_units
+
+    try:
+        return read_units(file_id, start, end, limit)
+    except KeyError:
+        raise HTTPException(404, f"file '{file_id}' not found")
+
+
+@router.get("/api/files/{file_id}/search")
+def api_files_search_in_file(file_id: str, q: str, limit: int = Query(20, ge=1, le=100)):
+    """Find in ONE file: every unit scored against ``q``, best first (text
+    match in reading order when no vectors). Returns {file_id, query, mode:
+    semantic|text, hits:[{unit_idx, locator, similarity, exact, snippet}]}."""
+    from fastapi import HTTPException
+
+    from okuro.files import search_in_file
+
+    try:
+        return search_in_file(file_id, q, limit)
+    except KeyError:
+        raise HTTPException(404, f"file '{file_id}' not found")
+
+
+@router.delete("/api/files/{file_id}")
+async def api_files_delete(file_id: str, confirm: bool = False, cascade: bool = False,
+                           lineage: bool = False, dry_run: bool = False):
+    """Delete one file for good — the owner's explicit exception to "originals
+    are never deleted" (okuro.files.delete). Removes units, vectors, claim
+    links, shelf rows, provenance, the evidence artifact; corpus links become
+    removed; the blob goes only when nothing else names those bytes.
+    ``?dry_run=true`` answers what WOULD go and changes nothing; otherwise
+    ``?confirm=true`` is required. ``cascade`` also deletes a container's
+    members, ``lineage`` every version. 404 unknown, 409 refused (members /
+    a newer version), 400 without confirm."""
+    from fastapi import HTTPException
+
+    from okuro.files.delete import delete_file
+
+    if not dry_run and not confirm:
+        raise HTTPException(400, "deleting a file cannot be undone — pass confirm=true "
+                                 "(or dry_run=true to see what would go)")
+    try:
+        return await asyncio.to_thread(delete_file, file_id, cascade=cascade, lineage=lineage,
+                                       dry_run=dry_run)
+    except KeyError:
+        raise HTTPException(404, f"file '{file_id}' not found")
+    except ValueError as exc:
+        raise HTTPException(409, str(exc))
+
+
+@router.patch("/api/files/{file_id}")
+def api_files_rename(file_id: str, payload: dict):
+    """Rename a file. Body: {"title": str} (3+ characters). The evidence
+    artifact takes the same title."""
+    from fastapi import HTTPException
+
+    from okuro.files import rename_file
+
+    try:
+        return {"file": rename_file(file_id, str(payload.get("title") or ""))}
+    except KeyError:
+        raise HTTPException(404, f"file '{file_id}' not found")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+def _file_or_404(file_id: str) -> dict:
+    from fastapi import HTTPException
+
+    from okuro.files import get_file
+
+    try:
+        return get_file(file_id)
+    except KeyError:
+        raise HTTPException(404, f"file '{file_id}' not found")
+
+
+@router.get("/api/files/{file_id}/claims")
+def api_files_claims_list(file_id: str, limit: int = Query(100, ge=1, le=500),
+                          offset: int = Query(0, ge=0)):
+    """The claims this file stands for (live KG triples citing it + its own
+    extraction's claims still live in the KG). Returns {file_id, count, limit,
+    offset, claims:[{triple_id, subject, predicate, object, confidence,
+    created_at, cites_file, source_artifact_id}]}; count = the row's claim_count."""
+    from fastapi import HTTPException
+
+    from okuro.files import list_claims
+
+    try:
+        return list_claims(file_id, limit, offset)
+    except KeyError:
+        raise HTTPException(404, f"file '{file_id}' not found")
+
+
+@router.post("/api/files/{file_id}/claims")
+async def api_files_claims(file_id: str, async_: bool | None = _ASYNC_Q):
+    """Extract claims into the knowledge graph from an already ingested file —
+    the step an upload without `claims` skipped. One LLM call over the units;
+    runs in a thread so the serving loop stays free. ``?async=true`` runs it
+    as a file_claims job (202); the default answers now (one bounded call)."""
+    from fastapi import HTTPException
+
+    from okuro.files import extract_claims
+
+    if async_:
+        row = await asyncio.to_thread(_file_or_404, file_id)
+        return await asyncio.to_thread(_start_job, "file_claims", {"file_id": file_id},
+                                       label=f"claims {row['title']}", why="async=true")
+    try:
+        row = await asyncio.to_thread(extract_claims, file_id)
+    except KeyError:
+        raise HTTPException(404, f"file '{file_id}' not found")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    claims = row.pop("claims", [])
+    return {"file": row, "claims_added": row.get("claims_added", 0), "claims": claims}
+
+
+@router.post("/api/files/{file_id}/rebuild")
+async def api_files_rebuild(file_id: str, payload: dict | None = None,
+                            async_: bool | None = _ASYNC_Q):
+    """Rebuild one file's derived layers from its stored original — the
+    file_rebuild MCP tool over HTTP. Body {"mode"?: "reembed" (default) |
+    "reextract" | "claims", "claims"?: bool, "caption_images"?: bool}.
+    A reextract of audio/video, a container, a file > 25 MB (or
+    ``?async=true``) answers 202 with a file_rebuild job; otherwise the result
+    now: reembed {units, vectors}, reextract / claims {file, ...}."""
+    from fastapi import HTTPException
+
+    from okuro.files import CONTAINER_KINDS, ExtractError, store
+    from okuro.jobs import knowledge
+
+    payload = payload or {}
+    mode = payload.get("mode") or "reembed"
+    if mode not in knowledge.REBUILD_MODES:
+        raise HTTPException(400, f"mode is one of {', '.join(knowledge.REBUILD_MODES)}")
+    row = await asyncio.to_thread(_file_or_404, file_id)
+    # a container re-reads every member: weighed as "more than the member cap"
+    weight = {"kind": row["kind"], "bytes": row.get("byte_size") or 0,
+              "members": knowledge.ASYNC_MEMBERS + 1 if row["kind"] in CONTAINER_KINDS else None}
+    if mode != "reextract" and async_ is None:
+        as_job, why = False, "reembed / claims answer now"
+    else:
+        as_job, why = knowledge.should_run_as_job(async_, weight)
+    if as_job:
+        return await asyncio.to_thread(
+            _start_job, "file_rebuild", {"file_id": file_id, "mode": mode,
+                                         "claims": bool(payload.get("claims")),
+                                         "caption_images": payload.get("caption_images")},
+            label=f"{mode} {row['title']}", why=why)
+    try:
+        if mode == "reembed":
+            return await asyncio.to_thread(store.reembed, file_id)
+        if mode == "claims":
+            out = await asyncio.to_thread(store.extract_claims, file_id)
+        else:
+            out = await asyncio.to_thread(store.reextract, file_id, claims=bool(payload.get("claims")),
+                                          caption_images=payload.get("caption_images"))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except ExtractError as exc:
+        raise HTTPException(415, str(exc))
+    children = out.pop("children", [])
+    out.pop("skipped", None)
+    return {"file": out, "children": children}
+
+
+@router.get("/api/files/{file_id}/versions")
+def api_files_versions(file_id: str):
+    """Every version of this file, oldest first (v1, v2, …)."""
+    from fastapi import HTTPException
+
+    from okuro.files import list_versions
+
+    try:
+        return {"versions": list_versions(file_id)}
+    except KeyError:
+        raise HTTPException(404, f"file '{file_id}' not found")
+
+
+@router.get("/api/files/{file_id}/diff")
+def api_files_diff(file_id: str, against: str | None = None):
+    """What changed from `against` (default: the version this one replaced)
+    to this version — units added / removed / changed, claims added / removed."""
+    from fastapi import HTTPException
+
+    from okuro.files.versions import diff_versions
+
+    try:
+        return diff_versions(against, file_id) if against else diff_versions(file_id)
+    except KeyError as exc:
+        raise HTTPException(404, str(exc).strip("'\""))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@router.post("/api/files/{file_id}/version", status_code=201)
+async def api_files_new_version(
+    file_id: str,
+    file: UploadFile = File(...),
+    title: str | None = Form(None),
+    claims: bool = Form(False),
+    async_: bool | None = _ASYNC_Q,
+):
+    """Upload a new version of this file. The old version stays (original,
+    units, vectors, artifact) but leaves default listing and search. Same
+    bytes as the old version return it unchanged (existed=true). Long work
+    (as POST /api/files) answers 202 with a file_ingest job (``supersedes``)."""
+    from fastapi import HTTPException
+
+    from okuro.files import CONTAINER_KINDS, ExtractError, ingest_bytes
+    from okuro.jobs import knowledge
+
+    data = await file.read(_FILES_MAX_BYTES + 1)
+    if not data:
+        raise HTTPException(400, "empty upload")
+    if len(data) > _FILES_MAX_BYTES:
+        raise HTTPException(413, "the file is larger than 2 GB")
+    name = file.filename or "file"
+    weight = knowledge.weigh_bytes(data, name, file.content_type)
+    as_job, why = knowledge.should_run_as_job(async_, weight)
+    if as_job:
+        old = await asyncio.to_thread(_file_or_404, file_id)
+        if old["kind"] in CONTAINER_KINDS or weight["kind"] in CONTAINER_KINDS:
+            raise HTTPException(400, "a zip or folder cannot be a new version — version the files inside it")
+        if weight["kind"] is None:
+            raise HTTPException(415, f"no reader for '{name}'")
+        return await asyncio.to_thread(
+            _ingest_upload_job, data, filename=name, mime=file.content_type, why=why,
+            label=f"ingest {name} (new version)", project=old.get("project"),
+            title=title or None, claims=claims, supersedes=file_id, created_by="web.version")
+    try:
+        row = await asyncio.to_thread(
+            ingest_bytes, data, filename=file.filename or "file", mime=file.content_type,
+            title=title or None, claims=claims, supersedes=file_id, created_by="web.version",
+        )
+    except KeyError:
+        raise HTTPException(404, f"file '{file_id}' not found")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except ExtractError as exc:
+        raise HTTPException(415, str(exc))
+    children = row.pop("children", [])
+    return {"file": row, "children": children}
+
+
+@router.post("/api/files/{file_id}/link-version")
+def api_files_link_version(file_id: str, payload: dict):
+    """Make this already uploaded file the new version of another — the
+    "replace it?" answer to an upload's version_candidate. Body:
+    {"supersedes": "<file id of the older version>"}."""
+    from fastapi import HTTPException
+
+    from okuro.files import link_version
+
+    old = str(payload.get("supersedes") or "").strip()
+    if not old:
+        raise HTTPException(400, "supersedes is required")
+    try:
+        return {"file": link_version(file_id, old)}
+    except KeyError as exc:
+        raise HTTPException(404, str(exc).strip("'\""))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@router.get("/api/files/{file_id}/original")
+def api_files_original(file_id: str):
+    """The stored original bytes. Streamed from the blob path rather than read
+    into memory — an upload can be a 2 GB recording. Bearer-gated like every
+    /api/* route, so the web UI fetches it as a blob (lib/api.ts filesApi)."""
+    from fastapi import HTTPException
+
+    from okuro.db.blobs import BlobError, blob_path_for
+    from okuro.files import get_file
+
+    try:
+        row = get_file(file_id)
+    except KeyError:
+        raise HTTPException(404, f"file '{file_id}' not found")
+    try:
+        path = blob_path_for(row["sha256"])
+    except BlobError:
+        path = None
+    if path is None or not path.is_file():
+        raise HTTPException(404, "the original is missing from the blob store")
+    return FileResponse(
+        path,
+        media_type=row.get("mime") or "application/octet-stream",
+        filename=row["filename"],
+    )
+
+
+# ── Library gap map ──────────────────────────────────────────────────────────
+# What a project asks about that no ingested file covers (okuro.library.gaps).
+# GET reads the stored latest run; estimate is the cost before the click; POST
+# runs one (one LLM call unless the cached needs are reused) in a thread.
+
+@router.get("/api/library/gaps")
+def api_library_gaps_latest(project: str):
+    """The latest stored gap map of a project; {"run": null} when there is none."""
+    from okuro.library import latest_gap_map
+
+    return {"run": latest_gap_map(project)}
+
+
+@router.get("/api/library/gaps/estimate")
+def api_library_gaps_estimate(project: str, refresh: bool = False):
+    """{llm_calls, input_chars, approx_tokens, cached_needs, sources} — no LLM call."""
+    from okuro.library import estimate_gap_map
+
+    return estimate_gap_map(project, refresh=refresh)
+
+
+@router.post("/api/library/gaps/run")
+async def api_library_gaps_run(payload: dict):
+    """Run a gap map. Body: {"project": str, "refresh"?: bool}. A failed run is
+    returned with status=failed and its error; an unknown project is a 404."""
+    from fastapi import HTTPException
+
+    from okuro.library import run_gap_map
+
+    project = str(payload.get("project") or "").strip()
+    if not project:
+        raise HTTPException(400, "project is required")
+    try:
+        return await asyncio.to_thread(run_gap_map, project, refresh=bool(payload.get("refresh")),
+                                       created_by="web.library_gaps")
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+
+
+# ── Library · consensus pass ─────────────────────────────────────────────────
+# What the ingested sources say about one topic — agreements, contradictions,
+# open questions, with locators (okuro.library.consensus). /estimate and /run
+# are declared BEFORE /{run_id} so the literal segments are not captured.
+
+@router.get("/api/library/consensus")
+def api_library_consensus_list(project: str | None = None, limit: int = 50):
+    from okuro.library.consensus import list_consensus_runs
+
+    return {"runs": list_consensus_runs(project or None, limit=limit)}
+
+
+@router.get("/api/library/consensus/estimate")
+def api_library_consensus_estimate(topic: str, project: str | None = None):
+    """What a run would cost — gather only, no LLM call."""
+    from okuro.library.consensus import estimate_consensus
+
+    return estimate_consensus(topic, project or None)
+
+
+@router.post("/api/library/consensus/run")
+async def api_library_consensus_run(payload: dict):
+    """Body: {"topic": str, "project"?: str, "write_kg"?: bool}. One LLM call;
+    runs in a thread so the serving loop stays free."""
+    from fastapi import HTTPException
+
+    from okuro.library.consensus import run_consensus
+
+    try:
+        run = await asyncio.to_thread(
+            run_consensus, str(payload.get("topic") or ""), payload.get("project") or None,
+            write_kg=bool(payload.get("write_kg")),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"run": run}
+
+
+@router.get("/api/library/consensus/{run_id}")
+def api_library_consensus_get(run_id: str):
+    from fastapi import HTTPException
+
+    from okuro.library.consensus import get_consensus_run
+
+    try:
+        return {"run": get_consensus_run(run_id)}
+    except KeyError:
+        raise HTTPException(404, f"consensus run '{run_id}' not found")
+
+
+# ── Library · discover ───────────────────────────────────────────────────────
+# Open-licence books, textbooks, papers and standards for a project
+# (okuro.library.discover): search intents, a run, its candidates, ingest one,
+# and scheduled watches. Runs and ingests go to a thread — they touch the
+# network. Literal segments are declared before the {id} routes.
+
+def _discover_err(exc: Exception):
+    from fastapi import HTTPException
+
+    if isinstance(exc, KeyError):
+        return HTTPException(404, str(exc).strip("'\""))
+    status = getattr(exc, "status", None)  # run.AttachError: 409 / 413 / 415
+    return HTTPException(status if isinstance(status, int) else 400, str(exc))
+
+
+@router.get("/api/library/discover/intents")
+def api_library_discover_intents(project: str):
+    """{"intents": [Intent]} — the stored intents; no LLM call."""
+    from okuro.library.discover import store
+
+    return {"intents": store.list_intents(project)}
+
+
+@router.post("/api/library/discover/intents/rebuild")
+async def api_library_discover_intents_rebuild(payload: dict):
+    """Body {"project"}. Rebuilds the intents now (1 LLM call; fallback without)."""
+    from okuro.library.discover.intents import build_intents_meta
+
+    project = str(payload.get("project") or "").strip()
+    if not project:
+        raise _discover_err(ValueError("project is required"))
+    intents, meta = await asyncio.to_thread(build_intents_meta, project, refresh=True)
+    return {"intents": intents, "llm_calls": meta.get("llm_calls"), "from": meta.get("from"),
+            "error": meta.get("error")}
+
+
+@router.patch("/api/library/discover/intents/{intent_id}")
+def api_library_discover_intent_patch(intent_id: str, payload: dict):
+    """Body {keywords?, must_terms?, exclude_terms?, enabled?} — marks the intent edited."""
+    from okuro.library.discover.intents import update_intent
+
+    try:
+        return update_intent(intent_id, payload or {})
+    except (KeyError, ValueError) as exc:
+        raise _discover_err(exc)
+
+
+def _csv(v: str | None) -> list[str] | None:
+    return [s.strip() for s in (v or "").split(",") if s.strip()] or None
+
+
+@router.get("/api/library/discover/estimate")
+def api_library_discover_estimate(project: str, sources: str | None = None,
+                                  limit_per_intent: int = 10, channels: str | None = None):
+    """What a run would cost — no network, no LLM. sources, channels = comma
+    lists (channels: work, interest; default both). The OpenAlex quality
+    lookup is in enrich_http_calls and the openalex credits breakdown."""
+    from okuro.library.discover import estimate_discover
+
+    try:
+        return estimate_discover(project, sources=_csv(sources), limit_per_intent=limit_per_intent,
+                                 channels=_csv(channels))
+    except ValueError as exc:
+        raise _discover_err(exc)
+
+
+@router.get("/api/library/discover/sources")
+def api_library_discover_sources():
+    """[{name, enabled, kinds, note}] under "sources"."""
+    from okuro.library.discover.connectors import describe
+
+    return {"sources": describe()}
+
+
+@router.post("/api/library/discover/run")
+async def api_library_discover_run(payload: dict, async_: bool | None = _ASYNC_Q):
+    """Body {project, sources?, limit_per_intent?, refresh_intents?, channels?} →
+    the discover dict: ``candidates`` pass the quality gate (convention
+    library.quality.min_tier, default reviewed), ``groups`` {reviewed,
+    preprint, unknown} hold every row by tier, ``tier_counts`` counts them
+    (retracted included — never listed). channels: ["work", "interest"]
+    (default both). When its own estimate says more than 120 s (or
+    ``?async=true``) it answers 202 with a library_discover job; the
+    candidates land in /candidates."""
+    from okuro.jobs import knowledge
+    from okuro.library.discover import discover, estimate_discover
+
+    project = str(payload.get("project") or "").strip()
+    if not project:
+        raise _discover_err(ValueError("project is required"))
+    sources = payload.get("sources") or None
+    channels = payload.get("channels") or None
+    limit = int(payload.get("limit_per_intent") or 10)
+    as_job, why = bool(async_), "async=true"
+    if async_ is None:
+        try:
+            est = await asyncio.to_thread(estimate_discover, project, sources=sources,
+                                          limit_per_intent=limit, channels=channels,
+                                          refresh_intents=bool(payload.get("refresh_intents")))
+        except ValueError as exc:
+            raise _discover_err(exc)
+        if int(est.get("approx_seconds") or 0) > knowledge.ASYNC_SECONDS:
+            as_job, why = True, (f"estimated up to {est['approx_seconds']} s — longer than "
+                                 f"{knowledge.ASYNC_SECONDS} s")
+    if as_job:
+        return await asyncio.to_thread(
+            _start_job, "library_discover", {
+                "project": project, "sources": sources, "limit_per_intent": limit,
+                "channels": channels,
+                "refresh_intents": bool(payload.get("refresh_intents"))}, why=why)
+    try:
+        return await asyncio.to_thread(
+            discover, project, sources=payload.get("sources") or None,
+            limit_per_intent=int(payload.get("limit_per_intent") or 10),
+            refresh_intents=bool(payload.get("refresh_intents")), channels=channels)
+    except ValueError as exc:
+        raise _discover_err(exc)
+
+
+@router.get("/api/library/discover/candidates")
+def api_library_discover_candidates(project: str, status: str | None = "new", limit: int = 200,
+                                    tier: str | None = None):
+    """{"candidates": [Scored], "tier_counts", "min_tier", "tiers"} —
+    status=new by default; status=all for every status. tier: unset = the
+    quality gate (library.quality.min_tier, default reviewed), "all" = every
+    tier but retracted, or a comma list (reviewed, preprint, unknown,
+    retracted). tier_counts cover the status filter, every tier."""
+    from okuro.library.discover import quality, store
+
+    try:
+        tiers = quality.parse_tiers(tier)
+    except ValueError as exc:
+        raise _discover_err(exc)
+    st = None if status in (None, "", "all") else status
+    return {"candidates": store.list_candidates(project, st, limit=limit, tiers=tiers),
+            "tier_counts": store.tier_counts(project, st), "min_tier": quality.min_tier(),
+            "tiers": tiers}
+
+
+@router.post("/api/library/discover/candidates/enrich")
+async def api_library_discover_enrich(project: str | None = None, payload: dict | None = None):
+    """Re-run the OpenAlex quality pass on the project's stored candidates —
+    no search, no LLM: ceil(n/50) DOI batches (1 credit each) plus at most
+    library.quality.max_title_lookups title searches (10 credits each); a
+    quality younger than 7 days is reused unless {"force": true}. Rescores
+    authority. → {project, candidates, quality (calls, credits, budget left,
+    errors), tier_counts, min_tier, top_reviewed}. ``project`` as query or body."""
+    from okuro.library.discover import enrich_project
+
+    payload = payload or {}
+    project = str(project or payload.get("project") or "").strip()
+    if not project:
+        raise _discover_err(ValueError("project is required"))
+    try:
+        return await asyncio.to_thread(enrich_project, project, force=bool(payload.get("force")),
+                                       status=payload.get("status") or None)
+    except ValueError as exc:
+        raise _discover_err(exc)
+
+
+@router.post("/api/library/discover/candidates/{candidate_id}/ingest")
+async def api_library_discover_ingest(candidate_id: str, payload: dict | None = None,
+                                      async_: bool | None = _ASYNC_Q):
+    """Body {project, claims?}. Downloads + ingests; 400/404 with the reason,
+    502 when the download failed (the candidate is marked failed). A source
+    that refused this host (403, a web page, no file listed) answers 502 with
+    ``attach_hint: {url, download_url, reason}`` beside ``detail``: the owner
+    downloads it in a browser and POSTs it to /attach. ``?async=true`` answers
+    202 with a library_fetch job (its result carries ``attach_hint`` on a refusal)."""
+    from fastapi import HTTPException
+    from fastapi.responses import JSONResponse
+
+    from okuro.files.extract import ExtractError
+    from okuro.library.discover import fetch_and_ingest
+    from okuro.library.discover import store as discover_store
+    from okuro.library.discover.connectors.base import FetchError, RefusedDownload
+
+    payload = payload or {}
+    if async_:
+        try:
+            cand = await asyncio.to_thread(discover_store.find_candidate, candidate_id,
+                                           payload.get("project") or None)
+        except (KeyError, ValueError) as exc:
+            raise _discover_err(exc)
+        return await asyncio.to_thread(
+            _start_job, "library_fetch", {"candidate_id": cand["id"],
+                                          "project": payload.get("project") or None,
+                                          "claims": bool(payload.get("claims"))},
+            label=f"fetch {cand['title']}", why="async=true")
+    try:
+        row = await asyncio.to_thread(fetch_and_ingest, candidate_id,
+                                      project=payload.get("project") or None,
+                                      claims=bool(payload.get("claims")))
+    except RefusedDownload as exc:
+        return JSONResponse(status_code=502, content={
+            "detail": str(exc), "attach_hint": getattr(exc, "attach_hint", None)
+            or {"url": exc.url, "download_url": exc.url, "reason": exc.reason}})
+    except (FetchError, ExtractError) as exc:
+        raise HTTPException(502, str(exc))
+    except (KeyError, ValueError) as exc:
+        raise _discover_err(exc)
+    # The contract the Discover page reads: {"file": row}; the candidate rides
+    # along so one answer carries both sides of the link.
+    return {"file": row, "candidate": row.get("candidate")}
+
+
+@router.post("/api/library/discover/candidates/{candidate_id}/attach")
+async def api_library_discover_attach(
+    candidate_id: str,
+    file: UploadFile = File(...),
+    project: str | None = Form(None),
+    claims: bool = Form(False),
+    async_: bool | None = _ASYNC_Q,
+):
+    """Multipart {file, project?, claims?}: the file the owner downloaded for a
+    candidate this host could not fetch → ingested with the candidate's
+    provenance + licence. Same {file, candidate} answer as /ingest; an
+    already-ingested candidate answers its file with existed=true. 409
+    dismissed · 413 over library.attach_max_bytes · 415 no reader / a saved
+    web page / not really a PDF · 404 unknown. The bytes are data only.
+    Long work (as POST /api/files: audio/video, > 25 MB, or ``?async=true``)
+    is checked here, stored, then answered 202 with a library_fetch job."""
+    from okuro.jobs import knowledge
+    from okuro.library.discover import attach_bytes
+    from okuro.library.discover.run import (attach_max_bytes, check_attach_bytes,
+                                            check_attach_candidate)
+
+    data = await file.read(attach_max_bytes() + 1)
+    as_job, why = knowledge.should_run_as_job(
+        async_, knowledge.weigh_bytes(data, file.filename or "file", file.content_type))
+    if as_job:
+        def _check_and_store():
+            from okuro.db.blobs import put_bytes
+
+            cand, existing = check_attach_candidate(candidate_id, project or None)
+            if existing is not None:
+                return None, existing
+            name, _kind = check_attach_bytes(data, file.filename, file.content_type, cand)
+            sha, _p, _e = put_bytes(data)
+            return {"candidate_id": cand["id"], "blob": sha, "filename": name,
+                    "mime": file.content_type, "project": project or None,
+                    "claims": claims, "label": f"attach {cand['title']}"}, None
+        try:
+            args, existing = await asyncio.to_thread(_check_and_store)
+        except (KeyError, ValueError) as exc:
+            raise _discover_err(exc)
+        if existing is not None:
+            return {"file": existing, "candidate": existing.get("candidate")}
+        label = args.pop("label")
+        return await asyncio.to_thread(_start_job, "library_fetch", args, label=label, why=why)
+    try:
+        row = await asyncio.to_thread(attach_bytes, candidate_id, data, filename=file.filename,
+                                      mime=file.content_type, project=project or None, claims=claims)
+    except (KeyError, ValueError) as exc:
+        raise _discover_err(exc)
+    return {"file": row, "candidate": row.get("candidate")}
+
+
+@router.post("/api/library/discover/candidates/{candidate_id}/dismiss")
+def api_library_discover_dismiss(candidate_id: str, payload: dict | None = None):
+    from okuro.library.discover import dismiss
+
+    try:
+        return dismiss(candidate_id, project=(payload or {}).get("project") or None)
+    except KeyError as exc:
+        raise _discover_err(exc)
+
+
+@router.get("/api/library/watches")
+def api_library_watches(project: str | None = None):
+    from okuro.library.discover import watch_list
+
+    return {"watches": watch_list(project or None)}
+
+
+@router.post("/api/library/watches")
+def api_library_watch_add(payload: dict):
+    """Body {project, cron?, mode? suggest|auto, sources?, max_items?, max_mb?}."""
+    from okuro.library.discover import watch_add
+
+    try:
+        return watch_add(str(payload.get("project") or "").strip(),
+                         cron=payload.get("cron") or "0 6 * * 1", mode=payload.get("mode") or "suggest",
+                         sources=payload.get("sources") or None,
+                         max_items=int(payload.get("max_items") or 5), max_mb=int(payload.get("max_mb") or 300))
+    except (ValueError, KeyError) as exc:
+        raise _discover_err(exc)
+
+
+@router.delete("/api/library/watches/{watch_id}")
+def api_library_watch_delete(watch_id: str):
+    from okuro.library.discover import watch_remove
+
+    try:
+        return {"removed": watch_remove(watch_id)}
+    except KeyError as exc:
+        raise _discover_err(exc)
+
+
+@router.post("/api/library/watches/{watch_id}/run")
+async def api_library_watch_run(watch_id: str):
+    from okuro.library.discover import watch_run
+
+    try:
+        return await asyncio.to_thread(watch_run, watch_id)
+    except KeyError as exc:
+        raise _discover_err(exc)
+
+
+# ── Filesystem browser (read-only) ───────────────────────────────────────────
+# The one backend for the web UI's PathPicker: every field where the owner
+# names a path on THIS machine browses through these two routes. Read-only by
+# construction — nothing here opens a file, writes, or follows a path into a
+# secrets store. Bearer-gated like every /api/* route (main.py middleware).
+
+#: Directory names that are somebody's secrets. Listed as entries so the
+#: owner sees they exist, never entered.
+_FS_SECRET_DIR_NAMES = frozenset({"keyring", ".ssh", ".gnupg"})
+#: Most entries one listing returns; the rest are reported as `truncated`.
+_FS_MAX_ENTRIES = 2000
+
+
+def _fs_secret_reason(p: Path) -> str | None:
+    """Why ``p`` (resolved) must not be entered, or None when it may be."""
+    for part in p.parts:
+        if part in _FS_SECRET_DIR_NAMES:
+            return f"{part} is a secrets store — okuro does not list it"
+    try:
+        keyring = (okuro_home() / "keyring").resolve()
+    except OSError:
+        return None
+    if p == keyring or keyring in p.parents:
+        return "okuro's keyring is a secrets store — okuro does not list it"
+    return None
+
+
+@router.get("/api/fs/browse")
+def api_fs_browse(path: str = "~", show_hidden: bool = False, files: bool = True,
+                  ext: str | None = None):
+    """List one directory on this machine: folders first, then files, each
+    sorted case-insensitively. ``ext`` (``.pdf,.md``) narrows the FILES only.
+    Symlinked folders are listed and enterable; secrets stores are listed as
+    ``locked`` entries and refused when asked for directly."""
+    import os
+
+    from fastapi import HTTPException
+
+    raw = (path or "").strip() or "~"
+    expanded = Path(raw).expanduser()
+    if not expanded.is_absolute():
+        raise HTTPException(400, "the path must be absolute or start with ~")
+    try:
+        resolved = expanded.resolve()
+    except (OSError, RuntimeError):
+        raise HTTPException(404, f"no such folder: {raw}")
+    if not resolved.exists():
+        raise HTTPException(404, f"no such folder: {resolved}")
+    if not resolved.is_dir():
+        raise HTTPException(400, f"not a folder: {resolved}")
+    reason = _fs_secret_reason(resolved)
+    if reason:
+        raise HTTPException(403, reason)
+
+    wanted = {
+        (e if e.startswith(".") else f".{e}").lower()
+        for e in (x.strip() for x in (ext or "").split(","))
+        if e
+    }
+    picked: list[tuple[bool, str, os.DirEntry]] = []
+    try:
+        with os.scandir(resolved) as it:
+            for entry in it:
+                if not show_hidden and entry.name.startswith("."):
+                    continue
+                try:
+                    is_dir = entry.is_dir()  # follows symlinks: a linked folder is a folder
+                    is_file = not is_dir and entry.is_file()
+                except OSError:
+                    continue
+                if not (is_dir or is_file):
+                    continue  # broken link, socket, fifo — nothing to pick
+                if is_file and (not files or (wanted and Path(entry.name).suffix.lower() not in wanted)):
+                    continue
+                picked.append((is_dir, entry.name, entry))
+    except PermissionError:
+        raise HTTPException(403, f"not readable: {resolved}")
+    except OSError as exc:
+        raise HTTPException(403, f"not readable: {resolved} ({exc.strerror or exc})")
+
+    picked.sort(key=lambda t: (not t[0], t[1].casefold(), t[1]))
+    truncated = len(picked) > _FS_MAX_ENTRIES
+    entries = []
+    for is_dir, name, entry in picked[:_FS_MAX_ENTRIES]:
+        try:
+            st = entry.stat()
+            size, mtime = (None if is_dir else st.st_size), st.st_mtime
+        except OSError:
+            size, mtime = None, None
+        child = resolved / name
+        row = {"name": name, "path": str(child), "kind": "dir" if is_dir else "file",
+               "size": size, "mtime": mtime}
+        if is_dir and _fs_secret_reason(child):
+            row["locked"] = True
+        entries.append(row)
+    return {
+        "path": str(resolved),
+        "parent": None if resolved.parent == resolved else str(resolved.parent),
+        "entries": entries,
+        "truncated": truncated,
+    }
+
+
+@router.get("/api/fs/roots")
+def api_fs_roots():
+    """Starting points for the browser, only those that exist and are
+    readable: home, the host's workspace root (``$OKURO_TM_ROOT`` or the
+    ``host.tm_root`` convention — the same lookup ``okuro init`` uses), the
+    ``host.important_mounts`` convention, every mounted volume under /mnt and
+    /media (one level, plus /media/<user>/<volume>), and /. Nothing is
+    hardcoded: a machine without those conventions gets home, mounts and /."""
+    import os
+
+    from okuro.yu.conventions import get_convention
+
+    seen: set[str] = set()
+    roots: list[dict] = []
+
+    def add(label: str, p: Path) -> None:
+        try:
+            r = p.resolve()
+        except OSError:
+            return
+        key = str(r)
+        if key in seen or not r.is_dir() or not os.access(r, os.R_OK | os.X_OK):
+            return
+        seen.add(key)
+        roots.append({"label": label, "path": key})
+
+    home = Path.home()
+    add("Home", home)
+    tm_root = os.environ.get("OKURO_TM_ROOT") or get_convention("host.tm_root")
+    if isinstance(tm_root, str) and tm_root.strip():
+        p = Path(tm_root.strip()).expanduser()
+        add(p.name or str(p), p)
+    mounts = get_convention("host.important_mounts") or []
+    for m in mounts if isinstance(mounts, list) else []:
+        if isinstance(m, str) and m.strip():
+            add(m.strip(), Path(m.strip()).expanduser())
+    for base in (Path("/mnt"), Path("/media")):
+        try:
+            children = sorted(base.iterdir(), key=lambda c: c.name.casefold())
+        except OSError:
+            continue
+        for child in children:
+            if os.path.ismount(child):
+                add(str(child), child)
+            elif child.is_dir() and base.name == "media":
+                # /media/<user>/<volume> — where desktop automounts land
+                try:
+                    for vol in sorted(child.iterdir(), key=lambda c: c.name.casefold()):
+                        if os.path.ismount(vol):
+                            add(str(vol), vol)
+                except OSError:
+                    continue
+    add("Computer", Path("/"))
+    return {"roots": roots}
+
+
 @router.post("/api/notes")
 def api_notes_create(payload: dict):
     from okuro.notes import upsert_note
@@ -3801,18 +5430,112 @@ def mount_spa(app: FastAPI, dist_dir: Path | None = None) -> None:
     # tag points at a chunk that no longer exists and the lazy routes raise
     # "Importing a module script failed". Hashed /assets/* stay long-cache
     # because the hash changes invalidate them automatically.
-    _NO_CACHE = {"sw.js", "manifest.json", "index.html"}
+    # build.json: the build this dist is, polled by every open page
+    # (public/sw-register.js) — a cached answer would never say "new build".
+    _NO_CACHE = {"sw.js", "manifest.json", "index.html", "build.json"}
     _NO_CACHE_HEADERS = {"Cache-Control": "no-cache, no-store, must-revalidate"}
 
-    @app.get("/{path:path}", include_in_schema=False)
-    async def spa_fallback(path: str):
+    def _methods_elsewhere(request: Request) -> set[str]:
+        """Methods another route accepts for this exact path (empty: no route)."""
+        from starlette.routing import Match
+
+        methods: set[str] = set()
+        for route in request.app.router.routes:
+            if getattr(route, "endpoint", None) is spa_fallback:
+                continue
+            try:
+                match, _ = route.matches(request.scope)
+            except Exception:  # noqa: BLE001 — a route that cannot judge this scope
+                continue
+            if match == Match.PARTIAL:
+                methods |= set(getattr(route, "methods", None) or ())
+        return methods
+
+    # Every method, not only GET: a GET-only catch-all matched every path, so a
+    # write to an /api path with NO route (a retired one, e.g. POST
+    # /api/people/<id>/apply-preset) answered 405 "method not allowed" instead
+    # of 404 (measured 2026-11-19, PEOPLE-PORT M2). A real wrong method on a
+    # routed path stays 405 with its Allow header.
+    @app.api_route("/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+                   include_in_schema=False)
+    async def spa_fallback(request: Request, path: str):
+        is_api = path == "api" or path.startswith("api/")
+        if request.method not in ("GET", "HEAD"):
+            allowed = _methods_elsewhere(request)
+            if allowed or not is_api:
+                return Response(json.dumps({"detail": "Method Not Allowed"}), status_code=405,
+                                media_type="application/json",
+                                headers={"Allow": ", ".join(sorted(allowed or {"GET", "HEAD"}))})
+        # An /api/* path that reached this catch-all has no route — answer that
+        # as JSON 404. Serving index.html with 200 here turned every frontend/
+        # backend version skew (a deploy rebuilds dist ~90 s before the backend
+        # restarts) into "JSON parse error" instead of a plain "not found".
+        if is_api:
+            return Response(json.dumps({"detail": "Not Found", "path": f"/{path}"}),
+                            status_code=404, media_type="application/json")
         # Serve asset file if it exists under dist/, otherwise fall back to index.html.
         file = target / path
-        if file.is_file():
+        if file.is_file() and file.name != "index.html":
             headers = _NO_CACHE_HEADERS if file.name in _NO_CACHE else {}
             return FileResponse(file, headers=headers)
-        return FileResponse(target / "index.html", headers=_NO_CACHE_HEADERS)
+        return Response(_index_html(target / "index.html"), media_type="text/html",
+                        headers=_NO_CACHE_HEADERS)
 
 
-# Pre-warm the flow-draw process pool so the first draw after startup is fast.
-_warm_flow_pool()
+_INDEX_CACHE: dict = {}
+
+
+def _build_stamp(dist: Path) -> str:
+    """The ``build`` of ``dist/build.json`` — digits only, else ''."""
+    try:
+        build = str(json.loads((dist / "build.json").read_text(encoding="utf-8")).get("build") or "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return build if build.isdigit() else ""
+
+
+def _index_html(path: Path) -> bytes:
+    """index.html with this host's edition in a ``<meta name="okuro-edition">``
+    and its enabled features in a ``<meta name="okuro-features">``.
+
+    The shell reads both SYNCHRONOUSLY before its first render, so an edition
+    without GPU management (air) never shows the GPU leaf, and a release never
+    shows a surface marked dev (``shell/views/sections.ts::SURFACE_MATURITY``,
+    shown only with the ``preview-surfaces`` feature) — not even for the frame
+    an API round-trip would take. The edition comes from THE one gate
+    (``ai_models.edition.host_edition``), the features from ``okuro.features``.
+    Cached per file mtime AND feature state: a rebuild is picked up, a
+    ``features:`` flip in config.yaml takes effect on the next load (the
+    register's own contract), and a request does not re-read the file."""
+    from okuro.ai_models.edition import host_edition
+    from okuro.features import feature_state
+
+    try:
+        enabled = " ".join(sorted(n for n, on in feature_state().items() if on))
+    except Exception:  # noqa: BLE001 — a config failure must not take the SPA down
+        log.exception("feature state unreadable; index.html served without it")
+        enabled = ""
+    mtime = path.stat().st_mtime
+    hit = _INDEX_CACHE.get(path)
+    if hit and hit[0] == (mtime, enabled):
+        return hit[1]
+    html = path.read_text(encoding="utf-8")
+    try:
+        edition = host_edition()
+    except Exception:  # noqa: BLE001 — a probe failure must not take the SPA down
+        log.exception("edition probe failed; index.html served without it")
+        edition = ""
+    if edition and "</head>" in html:
+        html = html.replace("</head>", f'<meta name="okuro-edition" content="{edition}">\n</head>', 1)
+    if "</head>" in html:
+        html = html.replace("</head>", f'<meta name="okuro-features" content="{enabled}">\n</head>', 1)
+    # The build this index.html belongs to (dist/build.json, stamped by the
+    # vite build): an open page compares it with /build.json and reloads when
+    # the server serves a newer one (public/sw-register.js, todo 9eede385).
+    build = _build_stamp(path.parent)
+    if build and "</head>" in html:
+        html = html.replace("</head>", f'<meta name="okuro-build" content="{build}">\n</head>', 1)
+    body = html.encode("utf-8")
+    if edition:
+        _INDEX_CACHE[path] = ((mtime, enabled), body)
+    return body

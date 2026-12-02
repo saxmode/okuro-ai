@@ -10,6 +10,9 @@
 #
 # Usage: build-frontend.sh [frontend_dir]
 #   frontend_dir defaults to <repo>/src/okuro/web/frontend
+#   OKURO_DIST_OUT=<dir>  build the SPA there instead of the live web/dist.
+#     The auto-deploy hook stages this way and swaps the result live only when
+#     the matching backend starts (scripts/swap-dist.py). Unset, nothing changes.
 set -euo pipefail
 
 # This script is a non-interactive build step — nothing below may ever ask a
@@ -52,31 +55,45 @@ fi
 #   4. corepack RUN — `corepack pnpm …` downloads the pinned pnpm into the
 #      user's cache and needs no write access anywhere else
 #   5. npm install -g pnpm        6. npm install -g --prefix ~/.local pnpm
-# Echoes the chosen mode on stdout; all installer chatter goes to stderr so
-# the captured mode stays clean.
+# Sets PNPM_RUN to the command prefix that runs pnpm here, and is called
+# WITHOUT command substitution.
+#
+# CLASS: a resolver that must MUTATE THE ENVIRONMENT cannot be invoked in a
+# subshell. This function used to echo a mode label into `MODE="$(ensure_pnpm)"`
+# — but rung 6 has to put ~/.local/bin on PATH, and a PATH export inside $( )
+# dies with the subshell that made it. Measured 2026-09-20 on a fresh Ubuntu
+# 24.04 (whose nodejs package ships NO corepack, so rungs 3-4 are unavailable
+# there): rung 6 installed pnpm successfully, echoed "direct", and the caller
+# then ran a bare `pnpm` that was never on ITS PATH — "pnpm: command not found"
+# at the case arm, one line after a successful install.
+#
+# Returning a command prefix instead of a label also collapses the four-way
+# case that followed: every rung differs only in how pnpm is spelled.
+# All installer chatter goes to stderr.
+PNPM_RUN=""
 ensure_pnpm() {
     if command -v volta >/dev/null 2>&1; then
-        if ! volta list pnpm 2>/dev/null | grep -q '^[[:space:]]*pnpm@'; then
+        if ! volta list pnpm 2>/dev/null | grep '^[[:space:]]*pnpm@' >/dev/null; then
             echo "[build-frontend] volta detected — installing pnpm into toolchain" >&2
             volta install pnpm >&2 || return 1
         fi
-        echo "volta"; return 0
+        PNPM_RUN="volta run pnpm"; return 0
     fi
-    if command -v pnpm >/dev/null 2>&1; then echo "direct"; return 0; fi
+    if command -v pnpm >/dev/null 2>&1; then PNPM_RUN="pnpm"; return 0; fi
     if command -v corepack >/dev/null 2>&1; then
         echo "[build-frontend] enabling pnpm via corepack" >&2
         corepack enable pnpm >/dev/null 2>&1 || true
-        if command -v pnpm >/dev/null 2>&1; then echo "direct"; return 0; fi
+        if command -v pnpm >/dev/null 2>&1; then PNPM_RUN="pnpm"; return 0; fi
         echo "[build-frontend] corepack cannot write a shim here — running pnpm through corepack instead" >&2
-        if ( cd "$FE" && corepack pnpm --version >/dev/null 2>&1 ); then echo "corepack"; return 0; fi
+        if ( cd "$FE" && corepack pnpm --version >/dev/null 2>&1 ); then PNPM_RUN="corepack pnpm"; return 0; fi
     fi
     if command -v npm >/dev/null 2>&1; then
         echo "[build-frontend] installing pnpm via npm" >&2
-        if npm install -g pnpm >&2 2>/dev/null; then echo "direct"; return 0; fi
+        if npm install -g pnpm >&2 2>/dev/null; then PNPM_RUN="pnpm"; return 0; fi
         echo "[build-frontend] global npm prefix is not writable — installing pnpm under ~/.local" >&2
         if npm install -g --prefix "$HOME/.local" pnpm >&2; then
             export PATH="$HOME/.local/bin:$PATH"
-            if command -v pnpm >/dev/null 2>&1; then echo "direct"; return 0; fi
+            if command -v pnpm >/dev/null 2>&1; then PNPM_RUN="pnpm"; return 0; fi
         fi
         return 1
     fi
@@ -91,13 +108,18 @@ ensure_pnpm() {
 # matching export endpoint 503s. ORDER MATTERS: build:export empties export-dist
 # (emptyOutDir), so build:export-deck MUST run AFTER it — otherwise the deck/
 # subdir is wiped and deck2 export 503s.
-MODE="$(ensure_pnpm)"
-case "$MODE" in
-    volta)    ( cd "$FE" && volta run pnpm install --frozen-lockfile && volta run pnpm build && volta run pnpm build:export && volta run pnpm build:export-deck ) ;;
-    direct)   ( cd "$FE" && pnpm install --frozen-lockfile && pnpm build && pnpm build:export && pnpm build:export-deck ) ;;
-    corepack) ( cd "$FE" && corepack pnpm install --frozen-lockfile && corepack pnpm build && corepack pnpm build:export && corepack pnpm build:export-deck ) ;;
-    *) echo "build-frontend: unknown pnpm mode '$MODE'" >&2; exit 1 ;;
-esac
+# Absolute, because vite resolves a relative outDir against the frontend dir and
+# the pin below resolves it against ours.
+if [ -n "${OKURO_DIST_OUT:-}" ]; then
+    mkdir -p "$OKURO_DIST_OUT"
+    OKURO_DIST_OUT="$(cd "$OKURO_DIST_OUT" && pwd)"
+    export OKURO_DIST_OUT
+fi
+ensure_pnpm || { echo "build-frontend: no usable pnpm — see the rungs above" >&2; exit 1; }
+echo "[build-frontend] pnpm via: $PNPM_RUN" >&2
+# $PNPM_RUN is deliberately unquoted: it may be two words ("corepack pnpm").
+# shellcheck disable=SC2086
+( cd "$FE" && $PNPM_RUN install --frozen-lockfile && $PNPM_RUN build && $PNPM_RUN build:export && $PNPM_RUN build:export-deck )
 
 # ── pin the dist to the commit that built it ──────────────────────────
 # scripts/update.sh reads this file to decide whether dist is stale
@@ -115,7 +137,7 @@ esac
 # `../dist` mirrors vite.config.ts:35 exactly — derived from $FE rather than
 # from REPO_ROOT so a caller passing a non-default frontend dir still pins the
 # dist that build actually produced.
-DIST="$(cd "$FE/.." && pwd)/dist"
+DIST="${OKURO_DIST_OUT:-$(cd "$FE/.." && pwd)/dist}"
 HEAD_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
 if [ -n "$HEAD_SHA" ] && [ -d "$DIST" ]; then
     printf '%s\n' "$HEAD_SHA" > "$DIST/.commit-sha"

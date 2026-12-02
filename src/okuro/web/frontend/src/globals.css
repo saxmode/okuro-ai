@@ -70,6 +70,8 @@
 @import "./shell/styles/tokens.css";
 @import "./shell/styles/shell.css";
 @import "./shell/styles/views.css";
+@import "./shell/styles/phone.css";
+@import "./shell/styles/chat-panel.css";
 
 /*
  * Okuro design token bridge.
@@ -705,9 +707,14 @@ select,
 /* Typographic roles — composite type styles curated per design profile via
  * visual.typography.roles (/tokens.css emits --type-<role>-*). Apply as
  * `class="type-title"` etc. Fallbacks here ARE the default scale, so roles
- * render sanely for profiles that don't define them. font-family inherits the
- * active --font-family-base so a brand's font applies to every role. */
+ * render sanely for profiles that don't define them. font-family reads the
+ * role's own --type-<role>-family: a kit with a second typeface puts it on the
+ * bands it chose (owner, 2026-11-25); with one typeface every role publishes the
+ * main family. NO FALLBACK ON PURPOSE: with no engine sheet the declaration is
+ * invalid at computed-value time, so font-family inherits from body — the one
+ * family the document already wears — instead of a second copy of a stack. */
 .type-display {
+  font-family: var(--type-display-family);
   font-size: var(--type-display-size, 5rem);
   font-weight: var(--type-display-weight, 800);
   line-height: var(--type-display-line, 1.15);
@@ -715,27 +722,31 @@ select,
   text-transform: var(--type-display-transform, uppercase);
 }
 .type-title {
+  font-family: var(--type-title-family);
   font-size: var(--type-title-size, 3.5rem);
   font-weight: var(--type-title-weight, 800);
-  line-height: var(--type-title-line, 1.2);
+  line-height: var(--type-title-line, 1.15);
   letter-spacing: var(--type-title-tracking, -0.01em);
   text-transform: var(--type-title-transform, uppercase);
 }
 .type-subtitle {
+  font-family: var(--type-subtitle-family);
   font-size: var(--type-subtitle-size, 2.5rem);
   font-weight: var(--type-subtitle-weight, 800);
-  line-height: var(--type-subtitle-line, 1.3);
+  line-height: var(--type-subtitle-line, 1.2);
   letter-spacing: var(--type-subtitle-tracking, 0);
   text-transform: var(--type-subtitle-transform, none);
 }
 .type-lead {
+  font-family: var(--type-lead-family);
   font-size: var(--type-lead-size, 2.25rem);
   font-weight: var(--type-lead-weight, 700);
-  line-height: var(--type-lead-line, 1.55);
+  line-height: var(--type-lead-line, 1.3);
   letter-spacing: var(--type-lead-tracking, 0);
   text-transform: var(--type-lead-transform, none);
 }
 .type-body {
+  font-family: var(--type-body-family);
   font-size: var(--type-body-size, 2rem);
   font-weight: var(--type-body-weight, 400);
   line-height: var(--type-body-line, 1.6);
@@ -743,15 +754,17 @@ select,
   text-transform: var(--type-body-transform, none);
 }
 .type-small {
+  font-family: var(--type-small-family);
   font-size: var(--type-small-size, 1.75rem);
   font-weight: var(--type-small-weight, 400);
-  line-height: var(--type-small-line, 1.5);
+  line-height: var(--type-small-line, 1.4);
   letter-spacing: var(--type-small-tracking, 0);
   text-transform: var(--type-small-transform, none);
 }
 .type-label {
+  font-family: var(--type-label-family);
   font-size: var(--type-label-size, 1.5rem);
-  font-weight: var(--type-label-weight, 700);
+  font-weight: var(--type-label-weight, 800);
   line-height: var(--type-label-line, 1.4);
   letter-spacing: var(--type-label-tracking, 0);
   text-transform: var(--type-label-transform, none);
@@ -785,10 +798,15 @@ select,
 
 /* Form-field width tiers — replaces w-full on inputs that don't need
  * the full column. Use: <Input className="w-field-xs" /> etc. */
-.w-field-xs { width: var(--field-xs); }
-.w-field-sm { width: var(--field-sm); }
-.w-field-md { width: var(--field-md); }
-.w-field-lg { width: var(--field-lg); }
+/* A TIER IS A PREFERRED WIDTH, NEVER MORE THAN THE COLUMN. Measured at 390px
+ * (phone audit W7, 2026-09-29): /system/settings Identity put `w-field-md`
+ * (360px) into a 320px card, so Name, Role and Main goal ran 10px off the
+ * screen. `max-width: 100%` caps every tier at its container, for every form
+ * that uses them; on a desktop column wider than the tier nothing changes. */
+.w-field-xs { width: var(--field-xs); max-width: 100%; }
+.w-field-sm { width: var(--field-sm); max-width: 100%; }
+.w-field-md { width: var(--field-md); max-width: 100%; }
+.w-field-lg { width: var(--field-lg); max-width: 100%; }
 
 /* THE SAME FOUR TIERS AS A FLOOR, and `min-width` is a different job from
  * `width` inside a flex row. Added in the p4 DELIVER pass, for a defect a
@@ -806,9 +824,11 @@ select,
  * WRAP, which is the behaviour that was wanted; without one, `flex-wrap`
  * alone changes nothing because the shrinkable child absorbs the whole
  * deficit. These are the kit's own `--field-*` values, not a literal. */
-.min-w-field-xs { min-width: var(--field-xs); }
-.min-w-field-sm { min-width: var(--field-sm); }
-.min-w-field-md { min-width: var(--field-md); }
+/* Capped at the container too (`min()`): a floor wider than a phone column
+ * would push its row off the screen instead of wrapping it. */
+.min-w-field-xs { min-width: min(var(--field-xs), 100%); }
+.min-w-field-sm { min-width: min(var(--field-sm), 100%); }
+.min-w-field-md { min-width: min(var(--field-md), 100%); }
 
 /* Row height tiers for list / table rows.
  * `row-default` matches Linear / Stripe norm (44px). Use `row-dense`
@@ -816,6 +836,222 @@ select,
 .h-row-dense { min-height: var(--row-dense); }
 .h-row-default { min-height: var(--row-default); }
 .h-row-spacious { min-height: var(--row-spacious); }
+
+/* STACKED ROW — `StackedRow` (components/ui/row.tsx). Class C2 of the phone
+ * audit 2026-09-27: list rows kept their desktop line on a phone, so every
+ * fixed-width cell (id, steps, age, actions) kept its width and the TITLE —
+ * the one cell a reader scans for — got what was left: 1 character on
+ * /work/tasks at 390px, 4 on /start/inbox. The row now asks its CONTAINER,
+ * not the viewport, so a narrow desktop pane stacks too:
+ *   narrow (<560px): line 1 = title (up to two lines), line 2 = lead + meta
+ *   wide  (>=560px): one line, lead | title | meta — the desktop row unchanged
+ * Actions sit outside the grid, centred across both lines. px, not rem: the
+ * shell root is 50%, so 1rem is 8px here and `@lg` would mean 256px. */
+.srow { container-type: inline-size; }
+.srow-in { display: flex; align-items: center; gap: var(--spacing-sm, 8px); }
+.srow-main {
+  flex: 1 1 auto; min-width: 0;
+  display: grid; grid-template-columns: auto minmax(0, 1fr);
+  grid-template-areas: "title title" "lead meta";
+  column-gap: var(--spacing-sm, 8px); row-gap: 2px; align-items: center;
+}
+.srow-lead { grid-area: lead; min-width: 0; }
+.srow-title {
+  grid-area: title; min-width: 0; overflow: hidden;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  overflow-wrap: anywhere; /* a pasted URL is one word; it must wrap, not run off */
+}
+.srow-meta {
+  grid-area: meta; min-width: 0;
+  display: flex; flex-wrap: wrap; align-items: center;
+  column-gap: var(--spacing-sm, 8px); row-gap: 2px;
+}
+/* Each fact stays whole; the LINE wraps. Clipping it cut the age off at 360px
+ * once the phone text floor made meta 12px (measured 2026-09-28). */
+.srow-meta > * { white-space: nowrap; }
+/* NARROW: THE ACTIONS STACK, so they take ONE tap target of width, not one per
+ * action (owner ruling 2026-10-13, every StackedRow). Side by side, Stop + Del
+ * took 2 x 44 + gap and left the title 196 of 328px at a 360px phone (59.8%,
+ * under the C2 floor); stacked they take 44 and the title gets 244. The row
+ * grows to the column's height instead — the 44px targets stay whole. */
+.srow-actions {
+  flex: 0 0 auto; display: flex; flex-direction: column;
+  align-items: center; gap: var(--spacing-xs);
+}
+@container (min-width: 560px) {
+  .srow-actions { flex-direction: row; }
+  /* `layout="two-line"` keeps the narrow form at every width: the collection
+   * template's lead-role name gets its own line (owner, 2026-11-21). */
+  .srow:not(.srow-two-line) .srow-main {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas: "lead title meta"; column-gap: var(--spacing-md, 16px);
+  }
+  .srow:not(.srow-two-line) .srow-title { display: block; white-space: nowrap; text-overflow: ellipsis; }
+  .srow:not(.srow-two-line) .srow-meta { flex-wrap: nowrap; }
+}
+/* THE PHONE TEXT FLOOR — class C6, phone audit 2026-09-27, option A.
+ * The design engine's phone block (`@media (max-width: 767px)` in /engine.css,
+ * brand standard, measured 2026-09-28) steps the type ladder DOWN a rung:
+ * `--font-size-3xs` 8px and `--font-size-2xs` 10px, while `--font-size-xs` is
+ * 12px. The `text-3xs` / `text-2xs` utilities read those tokens (`@theme
+ * inline`), so every status chip and meta line shrank on exactly the device
+ * held furthest from the eye. Measured before: 413 text runs under 12px on
+ * /work/tasks, 1134 on /know/brain. Under the phone query both floor at the
+ * engine's own `xs`. `:root:root` outranks the engine's `:root`, whatever the
+ * sheet order. Same query as `usePhoneShell` (PHONE_QUERY).
+ *
+ * NOT IN A PREVIEW DOCUMENT. DESIGN's preview frame clones this sheet, and a
+ * media query inside an iframe reads the FRAME's width: at a 1440 window the
+ * live-system frame is ~485px, so the floor fired there and the kit preview
+ * showed `--font-size-2xs` at xs (1.75rem) where okuro-ds declares 1.5rem.
+ * The floor is a fact about the device, and a preview shows the kit.
+ *
+ * THE LABEL ROLE IS FLOORED TOO (2026-11-21). Since the roles skip a step
+ * (adapter.TYPE_ROLES), `label` reads N8 — 10px at the phone rung L, under the
+ * same floor the raw utilities already obey. It floors at the engine's `xs`
+ * (N7 = 12px at L), where `small` also sits; label stays apart by weight and
+ * case. A role and a raw utility under one floor: one rule for the device. */
+@media (max-width: 767px), (pointer: coarse) and (max-height: 500px) {
+  :root:root:not([data-preview-document]) { --font-size-3xs: var(--font-size-xs); --font-size-2xs: var(--font-size-xs); --type-label-size: var(--font-size-xs); }
+}
+
+/* MASTER / DETAIL — `MasterDetail` (components/ui/master-detail.tsx), class
+ * C3 of the phone audit 2026-09-27. Wide: list and detail side by side. Under
+ * 720px of CONTAINER: one at a time, `data-open` picks which, and the detail
+ * carries a way back. A list's own desktop width (a tab rail as wide as its
+ * labels) gives way to the full width, and its rows get the 44px finger floor.
+ *
+ * A TAB RAIL IS CHROME, so its gap is on the SHELL scale (`--sh-s-24`), never
+ * the content scale: measured 2026-11-01 at rung XL, `--spacing-xl` (46 px)
+ * plus the rail's old `w-48` (221 px) and the section's `pl-6` (28 px) took
+ * 294 px — 39 % of DELIVER · PRODUCE's pane at 1366. A list beside a reader
+ * (Files) keeps the content gap: both sides are content. */
+.mdl { container-type: inline-size; }
+.mdl-in { display: flex; gap: var(--spacing-xl, 32px); }
+.mdl-in:has(> .mdl-master > [role=tablist][data-orientation=vertical]) { gap: var(--sh-s-24); }
+.mdl-master { flex: 0 0 auto; }
+.mdl-detail { flex: 1 1 auto; min-width: 0; }
+.mdl-back { display: none; }
+@container (max-width: 719px) {
+  .mdl-in { display: block; }
+  /* CHILD combinators, so a MasterDetail NESTS: with descendant ones an outer
+     `.mdl[data-open]` (the Know → Corpora rail) hid every inner `.mdl-master`
+     too — measured 2026-10-13, the Files list rendered 0 × 0 inside it. */
+  .mdl[data-open] > .mdl-in > .mdl-master,
+  .mdl:not([data-open]) > .mdl-in > .mdl-detail { display: none; }
+  .mdl-master > * { width: 100%; border-right-width: 0; padding-right: 0; }
+  /* the rail is the whole screen here: it scrolls with the page, not on its own */
+  .mdl-master > [role=tablist][data-orientation=vertical] { position: static; max-height: none; overflow: visible; }
+  .mdl-master [role=tab] { min-height: 44px; }
+  .mdl-back {
+    display: inline-flex; align-items: center; gap: var(--spacing-sm, 8px);
+    min-height: 44px; margin-bottom: var(--spacing-md, 16px);
+    font-size: var(--font-size-sm, 14px); color: var(--color-fg-muted, currentColor);
+  }
+  .mdl-back svg { width: 16px; height: 16px; }
+}
+
+/* RESPONSIVE TABLE — `ResponsiveTable` (components/ui/responsive-table.tsx),
+ * the table rung of P2 (B11, 2026-11-28). Wide: the table as written. Under
+ * 560px of CONTAINER: one card per row, one line per cell — the column's name
+ * (`data-col-label`, read off the header) on the left, the value on the right;
+ * a cell whose column has no name (actions) takes the whole line. The header
+ * row leaves the layout but stays in the accessibility tree. Measured before:
+ * /system/scheduled at 390px showed 2 of its 6 columns, the schedule and the
+ * next run behind a sideways scroll. px, not rem: the shell root is 50%. */
+.rtable { container-type: inline-size; }
+@container (max-width: 559px) {
+  .rtable-t, .rtable-t > tbody, .rtable-t > tfoot { display: block; width: 100%; min-width: 0; }
+  .rtable-t > thead {
+    position: absolute; width: 1px; height: 1px; overflow: hidden;
+    clip-path: inset(50%); white-space: nowrap;
+  }
+  .rtable-t > tbody > tr, .rtable-t > tfoot > tr {
+    display: flex; flex-direction: column; gap: 2px;
+    padding: var(--spacing-sm, 8px);
+  }
+  .rtable-t > tbody > tr + tr { border-top: 1px solid var(--color-border-subtle); }
+  /* the value keeps the right 60% whatever it holds (text, chips, a button); the name sits in the
+     left 40%, out of the flow — so a cell with several children never splits across lines */
+  .rtable-t > tbody > tr > :is(td, th), .rtable-t > tfoot > tr > :is(td, th) {
+    display: block; position: relative; width: auto; max-width: none; min-width: 0;
+    padding: 0 0 0 40%; text-align: start; white-space: normal; overflow-wrap: anywhere;
+  }
+  .rtable-t > tbody > tr > :is(td, th):not([data-col-label]) { padding-inline-start: 0; }
+  /* the name is one line (ellipsis) and the cell is at least one line tall, so a name can never
+     reach into the line below it */
+  .rtable-t > tbody > tr > :is(td, th)[data-col-label] { min-height: 1lh; }
+  .rtable-t > tbody > tr > :is(td, th)[data-col-label]::before {
+    content: attr(data-col-label); position: absolute; inset-inline-start: 0; top: 0;
+    width: calc(40% - var(--spacing-sm, 8px)); color: var(--color-fg-muted, currentColor);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  /* a cell with nothing to say leaves no empty line in its card */
+  .rtable-t > tbody > tr > td:empty { display: none; }
+}
+
+/* BOUNDED PAGE — a leaf that sizes itself to the viewport so an inner region
+ * scrolls while its header stays (task detail). The subtracted term is the
+ * shell's own plate token, never a copied number. The phone frame turns it
+ * off (phone.css): there the viewport less the plate is not the leaf's box,
+ * and two scrollers on one small screen trap the thumb (C4). */
+/* DOWN TO THE WINDOW'S BOTTOM (owner rule 2026-11-13: "the 80px band at the
+ * end of the page is always wrong"). A bounded leaf is the whole visible
+ * height; `.content` drops its bottom padding for it (shell.css) and the
+ * corner-actions reserve lives INSIDE: at the end of its scrolling region and
+ * on its bottom chrome (`--sh-canvas-foot`). It used to stop 80px short. */
+/* 2026-10-06 — the formula moved INTO the frames as `--sh-leaf-height`
+ * (shell.css / phone.css, "THE LEAF BOX"), so this rule and every sticky panel
+ * read one name. The `100dvh` fallback is for a page rendered outside a frame. */
+.sh-bounded { height: var(--sh-leaf-height, 100dvh); }
+/* A leaf that FILLS THE FRAME is the frame's height on the desktop plane,
+ * whatever sizing its own classes ask for: `h-full` inside the multi-pane grid
+ * resolves to CONTENT height (notes at 1920 grew to 2 852 px and the whole page
+ * scrolled, measured 2026-11-13). `.app` only — the phone frame keeps the
+ * leaf's own sizing (there `h-full` works, `.sh-bounded` flows). */
+.app [data-fills-frame] { height: var(--sh-leaf-height, 100dvh); }
+/* Every React Flow bottom panel (zoom controls, bottom-left / centre panels)
+ * keeps its 15px edge gap plus the corner clearance of a fills-frame leaf. */
+.react-flow__panel.bottom { margin-bottom: calc(15px + var(--sh-canvas-foot, 0px)); }
+/* ...and a bounded leaf's own scrolling region (task detail's pipeline, a
+ * facet list) keeps the reserve at its END, where the shell's scroller kept it:
+ * content travels under the corner actions while scrolling and its last row
+ * stops above them. */
+.sh-bounded .sh-bounded-scroll { padding-bottom: var(--sh-canvas-foot, 0px); }
+
+/* THE INBOX ROW'S PHONE FORM — the StackedRow contract (title first) applied
+ * to a row that cannot be a StackedRow: it expands in place and its title is a
+ * toggle button carrying badges. Keyed to the ROW (`@container` on the
+ * listitem), so the NOW strip's narrow column stacks too. Under 560px:
+ *   line 1  chevron · title (two lines; badges wrap under it)
+ *   line 2          · status · age · actions
+ * Measured before (390px): the title cell got 4 characters. */
+@container (max-width: 559px) {
+  .ibx-grid {
+    grid-template-columns: auto auto minmax(0, 1fr) auto;
+    grid-template-areas: "chev title title title" ". status age actions";
+    row-gap: 4px;
+  }
+  .ibx-chev { grid-area: chev; }
+  .ibx-status { grid-area: status; }
+  .ibx-title { grid-area: title; flex-wrap: wrap; }
+  .ibx-bar { display: none; }
+  .ibx-age { grid-area: age; text-align: left; }
+  .ibx-actions { grid-area: actions; }
+  .ibx-title-text.truncate {
+    flex-basis: 100%; white-space: normal; overflow-wrap: anywhere;
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  }
+}
+
+/* A finger, not a cursor: row actions get the 44px floor (WCAG 2.5.8 asks 24,
+ * the frame's own tap token is 44). A mouse keeps the compact desktop glyphs. */
+@media (pointer: coarse) {
+  .srow-actions > button, .srow-actions > a {
+    min-height: 44px; min-width: 44px;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+}
 
 /* Motion tokens — applied via utilities so every interaction shares
  * the same timing/easing. Prefer these over raw `transition-colors`.
@@ -885,8 +1121,8 @@ body {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   margin: 0;
-  /* pywebview's GTK / WebKit backend defaults text selection to OFF on
-     embedded views — Chromium-in-browser would let users select, but
+  /* pywebview defaults text selection to OFF on embedded views (first
+     seen on its GTK / WebKit backend, no longer used) — Chromium-in-browser would let users select, but
      inside the desktop window the default `user-select: auto` collapses
      to "none" via inherited webkit defaults. Forcing `text` here makes
      every page selectable; explicit components opt out via .select-none
@@ -985,4 +1221,66 @@ body {
 
 ::-webkit-scrollbar-thumb:hover {
   background: var(--color-borders-hover, #3a3a3a);
+}
+
+/* EVERY GRAPH CANVAS READS okuro-ds — the `--xy-*` bridge, 2026-10-04.
+   `@xyflow/react/dist/style.css` themes itself with hard literals keyed on the
+   `colorMode` class: in dark, `.react-flow.dark` paints `#141414` while the
+   okuro-ds ground is `#030303` (measured on /work/flow and /work/workflows —
+   `.fd-root` rgb(3,3,3), `.react-flow` rgb(20,20,20)). Every vendor rule reads
+   `var(--xy-NAME, var(--xy-NAME-default))`, and the unsuffixed name is the
+   library's public override seam. Declaring it HERE, once, covers all six
+   `<ReactFlow>` mounts (the ledger in lib/graph-theme.ts) — none needs its own
+   patch.
+
+   CANONICAL okuro-ds NAMES ONLY (D1, 685cc4b4), not the SPA aliases. Declared
+   on `.react-flow` itself, so each `var()` substitutes at the canvas and picks
+   up the nearest ground's values, not :root's.
+
+   NO LITERAL FALLBACKS, on purpose: if the engine sheet is absent the property
+   is invalid at computed-value time and the vendor's own `-default` takes over,
+   which is the correct degradation — a second hex here would be a second
+   source of truth.
+
+   The canvas ground is TRANSPARENT: the canvas is content on its ground, not
+   a surface. Whoever owns the pane (`.fd-root`, a card, a ground) paints it. */
+.react-flow {
+  --xy-background-color: transparent;
+  --xy-background-pattern-dots-color: var(--color-borders-subtle);
+  --xy-background-pattern-lines-color: var(--color-borders-subtle);
+  --xy-background-pattern-cross-color: var(--color-borders-subtle);
+
+  --xy-edge-stroke: var(--color-borders-default);
+  --xy-edge-stroke-selected: var(--color-foreground-primary);
+  --xy-connectionline-stroke: var(--color-foreground-secondary);
+  --xy-edge-label-background-color: var(--color-background-elevated);
+  --xy-edge-label-color: var(--color-foreground-primary);
+
+  --xy-node-color: var(--color-foreground-primary);
+  --xy-node-border: var(--border-width-hair) solid var(--color-borders-default);
+  --xy-node-background-color: var(--color-background-elevated);
+  --xy-node-group-background-color: var(--color-background-subtle);
+  --xy-node-boxshadow-hover: var(--shadow-xs);
+  --xy-node-boxshadow-selected: 0 0 0 var(--border-width-hair) var(--color-foreground-primary);
+  --xy-node-border-radius: var(--radius-md);
+
+  --xy-handle-background-color: var(--color-foreground-secondary);
+  --xy-handle-border-color: var(--color-background-base);
+
+  --xy-selection-background-color: transparent;
+  --xy-selection-border: var(--border-width-hair) dotted var(--color-foreground-secondary);
+
+  --xy-minimap-background-color: var(--color-background-elevated);
+  --xy-minimap-mask-background-color: var(--color-background-scrim);
+  --xy-minimap-node-background-color: var(--color-borders-default);
+
+  --xy-controls-button-background-color: var(--color-background-elevated);
+  --xy-controls-button-background-color-hover: var(--color-background-subtle);
+  --xy-controls-button-color: var(--color-foreground-primary);
+  --xy-controls-button-color-hover: var(--color-foreground-primary);
+  --xy-controls-button-border-color: var(--color-borders-default);
+  --xy-controls-box-shadow: var(--shadow-xs);
+
+  --xy-attribution-background-color: transparent;
+  --xy-resize-background-color: var(--color-accent);
 }

@@ -2,31 +2,25 @@
 // role: code
 // purpose: okuro·prism gallery — the /prism landing page. Tile grid (title +
 //   facet count + brand + updated) with search + sort. Click opens a doc;
-//   "+ New" starts the generate panel. Mirrors flow-gallery's list surface
-//   (no folders — prism docs don't have that axis yet).
+//   "+ New" starts the generate panel; "New deck" starts a motion deck from what + to whom. Mirrors flow-gallery's list surface
+//   (no folders — prism docs don't have that axis yet). ELEMENT MODE (owner 2026-11-27): a
+//   tile carries no buttons; a click still opens it and picks it, right-click / long-press picks
+//   it without opening, and the page's one Dock comes to it with its functions — a facet doc:
+//   Delete (Undo in the toast, no confirm); a motion deck: Script · Sheet.
 // AGENT_HEADER_END -->
-import { AlertTriangle, ArrowDownAZ, Boxes, Clock, LayoutGrid, Layers, List, Loader2, Plus, Search, Trash2 } from "lucide-react";
+import { AlertTriangle, ArrowDownAZ, Boxes, Clock, Film, LayoutGrid, Layers, List, Loader2, Plus, Search, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 
 import { Button } from "@/components/ui/button";
-import { prismApi, prismDeck2Api, type Deck2Summary, type DocSummary, type GenerateJob } from "@/lib/prism-api";
-import { parseApiDate } from "@/lib/format";
-
-function relTime(iso: string): string {
-  if (!iso) return "";
-  const t = parseApiDate(iso).getTime();
-  if (Number.isNaN(t)) return "";
-  const s = Math.max(0, (Date.now() - t) / 1000);
-  if (s < 60) return "just now";
-  const m = s / 60;
-  if (m < 60) return `${Math.floor(m)}m ago`;
-  const h = m / 60;
-  if (h < 24) return `${Math.floor(h)}h ago`;
-  const d = h / 24;
-  if (d < 30) return `${Math.floor(d)}d ago`;
-  return `${Math.floor(d / 30)}mo ago`;
-}
+import { Dock, dockRow, type DockItem } from "@/components/ui/dock";
+import { useElementDock } from "@/hooks/use-element-dock";
+import { useDeferredRemove } from "@/hooks/use-deferred-remove";
+import { prismApi, prismDeck2Api, prismStageApi, type Deck2Summary, type DocSummary, type GenerateJob, type StageRun } from "@/lib/prism-api";
+import { MotionDecks, motionDeckFunctions, motionDeckKey, motionTiles, progressLine } from "./motion-decks";
+import { NewMotionDeck } from "./new-motion-deck";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
+import { formatAge, parseApiDate } from "@/lib/format";
 
 /** Absolute calendar date for a tile tooltip (the mtime-derived created stamp). */
 function absDate(iso?: string): string {
@@ -38,6 +32,8 @@ function absDate(iso?: string): string {
 
 export function PrismGallery() {
   const navigate = useNavigate();
+  // CO-PRESENCE: New deck is a step of okuro's guide (New doc stays a plain button next to it).
+  const { ref: coNewDeckRef } = useCopresenceTarget("ui:prism.new-deck", "New deck");
   const [docs, setDocs] = useState<DocSummary[]>([]);
   // deck2 = the kit-first interactive decks (compiler → DeckDoc), a separate
   // store from the facet-tree docs; surfaced here so live decks are discoverable
@@ -49,6 +45,9 @@ export function PrismGallery() {
   // Deck-overview layout: tile grid (default) vs. a compact list. Scoped to the
   // interactive-decks section (the overview the owner asked to rework).
   const [deckView, setDeckView] = useState<"grid" | "list">("grid");
+  // Motion decks (okuro.stage runs): fetched with the rest, so one source decides the empty state.
+  const [stageRuns, setStageRuns] = useState<StageRun[]>([]);
+  const [newDeck, setNewDeck] = useState(false);
   // In-progress generations (spinner tiles). Terminal "done" jobs are hidden —
   // they trigger a doc-list refresh so the finished deck slides in as a real tile.
   const [jobs, setJobs] = useState<GenerateJob[]>([]);
@@ -56,12 +55,14 @@ export function PrismGallery() {
 
   const refresh = useCallback(async () => {
     try {
-      const [docsRes, decksRes] = await Promise.all([
+      const [docsRes, decksRes, stageRes] = await Promise.all([
         prismApi.list(),
         prismDeck2Api.list().catch(() => ({ decks: [] as Deck2Summary[] })),
+        prismStageApi.list().catch(() => ({ runs: [] as StageRun[] })),
       ]);
       setDocs(docsRes.docs);
       setDecks(decksRes.decks);
+      setStageRuns(stageRes.runs);
     } finally {
       setLoading(false);
     }
@@ -70,6 +71,16 @@ export function PrismGallery() {
   useEffect(() => {
     refresh();
   }, [refresh]);
+
+  // A motion deck being made moves through its phases for hours: re-read the runs while one moves.
+  const stageMoving = stageRuns.some((r) => r.task && r.decks.some((d) => progressLine(r, d).moving));
+  useEffect(() => {
+    if (!stageMoving) return;
+    const iv = setInterval(() => {
+      prismStageApi.list().then((res) => setStageRuns(res.runs)).catch(() => {});
+    }, 15000);
+    return () => clearInterval(iv);
+  }, [stageMoving]);
 
   // Poll the generation-job registry so a deck being built shows here (spinner
   // + live phase) even when the request was fired from another view.
@@ -97,15 +108,22 @@ export function PrismGallery() {
     };
   }, [refresh]);
 
+  // DELETE WITH UNDO (owner 2026-11-27; window.confirm is gone): the tile leaves at once, the
+  // DELETE goes when the toast ends — Undo brings it back untouched
+  const gone = useDeferredRemove(async (ids) => {
+    await Promise.all(ids.map((i) => prismApi.remove(i)));
+    setDocs((ds) => ds.filter((x) => !ids.includes(x.id)));
+  }, "The doc could not be deleted — it is back");
+
   const visible = useMemo(() => {
     const q = search.trim().toLowerCase();
-    let list = docs.filter((d) => !d.variant_of); // variants nest under their source in the viewer, not the gallery
+    let list = docs.filter((d) => !d.variant_of && !gone.hidden.has(d.id)); // variants nest under their source in the viewer, not the gallery
     if (q) list = list.filter((d) => d.title.toLowerCase().includes(q));
     const sorted = [...list];
     if (sort === "name") sorted.sort((a, b) => a.title.localeCompare(b.title));
     else sorted.sort((a, b) => (b.updated_at || "").localeCompare(a.updated_at || ""));
     return sorted;
-  }, [docs, search, sort]);
+  }, [docs, search, sort, gone.hidden]);
 
   const visibleDecks = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -124,19 +142,32 @@ export function PrismGallery() {
     return sorted;
   }, [decks, search, sort]);
 
-  const remove = async (e: React.MouseEvent, d: DocSummary) => {
-    e.stopPropagation();
-    if (!window.confirm(`Delete "${d.title}"? This cannot be undone.`)) return;
-    await prismApi.remove(d.id);
-    setDocs((ds) => ds.filter((x) => x.id !== d.id));
-  };
+  // ELEMENT MODE — the page's one Dock at the picked tile
+  const { ref: coDocActions } = useCopresenceTarget("ui:prism.doc-actions", "Doc functions");
+  const { ref: coMotionActions } = useCopresenceTarget("ui:prism.motion-deck-actions", "Motion deck functions");
+  const { selection, sel, key: pickedKey, surface, scroller, containerRef } = useElementDock((key): DockItem[] | null => {
+    if (key.startsWith("doc:")) {
+      const d = visible.find((x) => `doc:${x.id}` === key);
+      return d ? [
+        { id: "el:delete", icon: Trash2, label: "Delete doc — Undo in the toast", primary: true, member: "ui:prism.doc-actions",
+          onSelect: () => { sel.clear("Delete"); gone.remove([d.id], `Deleted “${d.title}”`); } },
+      ] : null;
+    }
+    for (const r of stageRuns) for (const d of r.decks) {
+      if (d.built && motionDeckKey(r, d) === key) return motionDeckFunctions(r, d, "ui:prism.motion-deck-actions");
+    }
+    return null;
+  });
+  const dockRoot = pickedKey?.startsWith("doc:") ? coDocActions : pickedKey ? coMotionActions : undefined;
 
   return (
-    <div className="flex h-full flex-col gap-3 p-4">
-      <div className="flex items-center gap-2">
+    <div ref={surface} className="relative flex h-full flex-col gap-3 p-4">
+      {/* WRAPS: unwrapped, the row needs ~970px and put New deck at x 1367 —
+          off a 1280 window, and under the docked chat panel at 1440. */}
+      <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm font-semibold text-fg">okuro·prism</span>
         <span className="text-xs text-tertiary">fast overview, drill in where it matters</span>
-        <div className="ml-auto flex items-center gap-2">
+        <div className="ml-auto flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-1.5 rounded-md border border-border px-2 py-1">
             <Search size={13} className="text-tertiary" />
             <input
@@ -174,20 +205,24 @@ export function PrismGallery() {
           >
             <Boxes size={13} /> Kit (37) ↗
           </a>
-          <Button size="sm" onClick={() => navigate("/prism?new=1")}>
+          <Button size="sm" variant="outline" onClick={() => navigate("/prism?new=1")}>
             <Plus size={15} /> New doc
+          </Button>
+          <Button ref={coNewDeckRef} size="sm" onClick={() => setNewDeck(true)} title="what it should carry + who it is for — the rest is one run">
+            <Film size={15} /> New deck
           </Button>
         </div>
       </div>
 
       {loading ? (
         <p className="text-sm text-tertiary">Loading…</p>
-      ) : visible.length === 0 && jobs.length === 0 && visibleDecks.length === 0 ? (
+      ) : visible.length === 0 && jobs.length === 0 && visibleDecks.length === 0 && motionTiles(stageRuns, search).length === 0 ? (
         <div className="flex flex-1 items-center justify-center rounded-xl border border-border text-sm text-tertiary">
-          {search ? "Nothing matches your search." : "No decks yet — generate one with New doc."}
+          {search ? "Nothing matches your search." : "No decks yet — start one with New deck."}
         </div>
       ) : (
-        <div className="flex flex-col gap-4 overflow-y-auto">
+        <div ref={scroller} className="flex flex-col gap-4 overflow-y-auto">
+          <MotionDecks runs={stageRuns} search={search} onOpenTask={(url) => navigate(url)} />
           {visibleDecks.length > 0 && (
             <div className="flex flex-col gap-2">
               <div className="flex items-center justify-between">
@@ -221,7 +256,7 @@ export function PrismGallery() {
                         ) : null}
                       </div>
                       <div className="flex items-center justify-between text-[11px] text-tertiary">
-                        <span title={absDate(d.created)}>{relTime(d.created || "") || "—"}</span>
+                        <span title={absDate(d.created)}>{formatAge(d.created)}</span>
                         <span>
                           {d.topics ?? 0} topic{d.topics === 1 ? "" : "s"} · L1–L4
                         </span>
@@ -258,7 +293,7 @@ export function PrismGallery() {
                         </span>
                       )}
                       <span className="shrink-0 text-[11px] text-tertiary" title={absDate(d.created)}>
-                        {relTime(d.created || "") || "—"}
+                        {formatAge(d.created)}
                       </span>
                     </div>
                   ))}
@@ -305,8 +340,8 @@ export function PrismGallery() {
           {visible.map((d) => (
             <div
               key={d.id}
-              onClick={() => navigate(`/prism?id=${encodeURIComponent(d.id)}`)}
-              className="group relative flex cursor-pointer flex-col gap-2 rounded-lg border border-border p-3 hover:border-accent/60"
+              {...dockRow(`doc:${d.id}`, { onOpen: () => navigate(`/prism?id=${encodeURIComponent(d.id)}`), shape: "tile" })}
+              className="relative flex cursor-pointer flex-col gap-2 rounded-lg border border-border p-3 hover:border-accent/60"
             >
               <div className="flex h-20 items-center justify-center rounded-md border border-border/60 bg-black/10 text-tertiary">
                 <Layers size={26} />
@@ -314,20 +349,13 @@ export function PrismGallery() {
               <div className="truncate text-sm font-medium text-fg">{d.title}</div>
               <div className="flex items-center justify-between text-[11px] text-tertiary">
                 <span>{d.facet_count} facet{d.facet_count === 1 ? "" : "s"}</span>
-                <span>{relTime(d.updated_at)}</span>
+                <span>{formatAge(d.updated_at)}</span>
               </div>
               {d.brand_id && (
                 <span className="w-fit rounded-full border border-accent/30 bg-accent/10 px-1.5 py-0.5 text-[10px] text-accent">
                   {d.brand_id}
                 </span>
               )}
-              <button
-                onClick={(e) => remove(e, d)}
-                aria-label="delete doc"
-                className="absolute right-2 top-2 hidden h-5 w-5 items-center justify-center rounded-full bg-[var(--color-status-error,#f92f77)] text-white group-hover:flex"
-              >
-                <Trash2 size={11} />
-              </button>
             </div>
           ))}
               </div>
@@ -335,6 +363,9 @@ export function PrismGallery() {
           )}
         </div>
       )}
+      <NewMotionDeck open={newDeck} onOpenChange={setNewDeck} onStarted={refresh} />
+      <Dock id="prism-gallery" label="Prism tile functions" containerRef={containerRef} groups={[]} selection={selection}
+        rootRef={dockRoot} />
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router";
 import { onboardingApi } from "@/lib/api";
+import { setKeyringSession } from "@/lib/keyring-api";
 import type { DetectionResult, OnboardingState } from "@/types/api";
 
 import { OnboardingShell } from "@/components/onboarding/shell";
@@ -13,11 +14,14 @@ import { WindowChrome } from "@/components/shell/window-chrome";
 
 import { CliSetupStep } from "@/components/onboarding/steps/cli-setup";
 import { EmbedSetupStep } from "@/components/onboarding/steps/embed-setup";
+import { BackupLocationStep } from "@/components/onboarding/steps/backup-location";
+import { ModelStoreStep } from "@/components/onboarding/steps/model-store";
 import { CanonDeployStep } from "@/components/onboarding/steps/canon-deploy";
 import { ProfileSourcesStep } from "@/components/onboarding/steps/profile-sources";
 import { QuestionnaireStep } from "@/components/onboarding/steps/questionnaire";
 import { PrinciplesStep } from "@/components/onboarding/steps/principles";
 import { DesignStep } from "@/components/onboarding/steps/design";
+import { KeysSetupStep } from "@/components/onboarding/steps/keys-setup";
 
 /**
  * Full onboarding flow on the new shell.
@@ -184,6 +188,18 @@ export function OnboardingPreviewPage() {
     },
 
     {
+      key: "backup_location",
+      label: "Backups",
+      node: <BackupLocationStep />,
+    },
+
+    {
+      key: "model_store",
+      label: "Models",
+      node: <ModelStoreStep />,
+    },
+
+    {
       key: "canon_deploy",
       label: "Agent CLIs",
       node: <CanonDeployStep />,
@@ -272,6 +288,13 @@ export function OnboardingPreviewPage() {
     },
 
     {
+      // After the vault: a keyring must exist to store keys.
+      key: "keys",
+      label: "API keys",
+      node: <KeysSetupStep />,
+    },
+
+    {
       key: "design",
       label: "Visual identity",
       node: <DesignStep onAfterSave={complete} />,
@@ -342,11 +365,16 @@ function CompletionStatus({
         </div>
 
         {services.length > 0 && (
-          <div className="border border-border bg-surface-elevated">
+          // THE NAME TRACK SIZES TO THE NAMES, ONE TRACK FOR ALL ROWS. It was
+          // `grid-cols-[12rem_1fr]` per row: written for a 16px rem, but the
+          // shell's root is 50%, so 12rem is 96px and `okuro-orchestrator`
+          // ran 24px into its status (measured, 1366x900). The rows are a
+          // subgrid of one grid, so a content-sized track still lines up.
+          <div className="grid grid-cols-[fit-content(50%)_minmax(0,1fr)] gap-x-4 border border-border bg-surface-elevated">
             {services.map(([name, status]) => (
               <div
                 key={name}
-                className="grid grid-cols-[12rem_1fr] gap-4 border-b border-border px-4 py-3 text-sm last:border-b-0"
+                className="col-span-2 grid grid-cols-subgrid border-b border-border px-4 py-3 text-sm last:border-b-0"
               >
                 <span className="text-fg-tertiary">{name}</span>
                 <span
@@ -575,6 +603,7 @@ function KeyringPage() {
       if (mode === "generate") {
         const r = await onboardingApi.initKeyringGenerated();
         setStorage(r.storage);
+        if (r.session_token) setKeyringSession(r.session_token);
       } else {
         if (pw.length < 8) {
           setSubmitting(false);
@@ -586,6 +615,7 @@ function KeyringPage() {
         }
         const r = await onboardingApi.initKeyring(pw);
         setStorage(r.storage);
+        if (r.session_token) setKeyringSession(r.session_token);
       }
       setDone(true);
     } catch (e) {

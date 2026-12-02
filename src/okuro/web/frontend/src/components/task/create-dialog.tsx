@@ -13,6 +13,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Input } from "@/components/ui/input";
+import { beginTaskStart, taskLabel } from "@/lib/task-start";
 import { taskApi, roleApi, flowApi } from "@/lib/api";
 import { peopleApi } from "@/lib/people-api";
 import type { TaskMode, PhaseSummary } from "@/types/api";
@@ -27,6 +28,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { PipelineView } from "@/components/task/pipeline-view";
 import { cn } from "@/lib/utils";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
 
 /** P5.4 — mirrors DELIVERY_CHANNELS in orchestrator/api/main.py. MS formats
  *  (PPTX/DOCX/XLSX) are deliberately absent; the backend rejects them. */
@@ -105,6 +107,10 @@ export function CreateDialog({
 }: CreateDialogProps) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  // CO-PRESENCE: what to do, and the Create that starts the run — okuro's guide
+  // points at both and never presses Create.
+  const { ref: coDescribeRef } = useCopresenceTarget("ui:tasks.create-describe", "What to accomplish");
+  const { ref: coConfirmRef } = useCopresenceTarget("ui:tasks.create-confirm", "Create");
 
   const [description, setDescription] = useState(initialDescription ?? "");
 
@@ -113,11 +119,15 @@ export function CreateDialog({
   // by a background re-render of the parent.
   useEffect(() => {
     if (open) {
+      // THE DEFAULT IS STATED ONCE, AT THE DECLARATION. The catch used to
+      // re-assign `""` on top of the initialiser, so the initialiser was a
+      // value nothing could ever read. Leaving the binding alone says the same
+      // thing and says it in one place: storage denied -> no draft.
       let draft = "";
       try {
         draft = localStorage.getItem(DRAFT_KEY) ?? "";
       } catch {
-        draft = "";
+        // Private mode or blocked site data — keep the empty default.
       }
       // An explicit prefill (todo / thought) always wins over a stale draft.
       setDescription(initialDescription ?? draft);
@@ -374,6 +384,8 @@ export function CreateDialog({
     setUploadLoaded(0);
     setError("");
     signalThinking("Creating task…");
+    // The toast opens NOW; the task_started announcement re-labels it.
+    const start = beginTaskStart(taskLabel(payloadDescription));
     try {
       const res = await taskApi.create(
         {
@@ -400,13 +412,15 @@ export function CreateDialog({
           ? {
               files: activeFiles,
               onProgress: (loaded) => setUploadLoaded(loaded),
+              headers: start.headers,
             }
-          : undefined,
+          : { headers: start.headers },
       );
       // Clarity gate blocked the task — no task_id was spawned. Surface the
       // clarifying questions inline so the user can answer and resubmit,
       // instead of navigating to /tasks/undefined.
       if (res.status === "intake_required" || !res.task_id) {
+        start.cancel();
         const questions = res.questions ?? [];
         setIntake({
           confidence: res.confidence,
@@ -418,6 +432,7 @@ export function CreateDialog({
         setIntakeRound((r) => r + 1);
         return;
       }
+      start.accepted({ taskId: res.task_id });
       await queryClient.invalidateQueries({ queryKey: ["tasks"] });
       await queryClient.invalidateQueries({ queryKey: ["systemStatus"] });
       try {
@@ -429,6 +444,7 @@ export function CreateDialog({
       onOpenChange(false);
       navigate(`/tasks/${res.task_id}`);
     } catch (err) {
+      start.failed(err);
       setError(err instanceof Error ? err.message : "Failed to create task");
     } finally {
       setSubmitting(false);
@@ -514,6 +530,7 @@ export function CreateDialog({
           <div>
             <Label className="text-fg-muted">What to accomplish</Label>
             <Textarea
+              ref={coDescribeRef}
               value={description}
               onChange={(e) => {
                 setDescription(e.target.value);
@@ -936,6 +953,7 @@ export function CreateDialog({
                 one clear primary action on screen. */}
             {!intake && (
               <Button
+                ref={coConfirmRef}
                 size="sm"
                 onClick={() => handleSubmit()}
                 disabled={!description.trim() || submitting}

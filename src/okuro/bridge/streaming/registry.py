@@ -20,7 +20,7 @@ Providers without an adapter raise :class:`AdapterNotImplemented` — the
 MCP tool surface converts that to a structured error so the web layer can
 degrade gracefully without sprinkling provider checks. Today that covers
 everything outside :data:`StreamRegistry.SUPPORTED_PROVIDERS`
-(claude, codex, antigravity).
+(claude, codex, antigravity, local).
 
 Wave 3c adds :class:`SessionEventBus` — a fan-out queue per session that
 the SSE HTTP route subscribes to. The registry hooks the adapter's
@@ -79,6 +79,27 @@ class AdapterNotImplemented(RuntimeError):
         self.wave = wave
 
 
+class ProviderSwitchedOff(AdapterNotImplemented):
+    """The provider has an adapter, and this install has it switched off —
+    antigravity until the install opts in (Google's terms,
+    okuro.system.agy_terms). A subclass so every boundary that already turns
+    AdapterNotImplemented into a 400 answers with THIS message, which says
+    how to turn it on, instead of a crash."""
+
+    def __init__(self, provider: str, message: str) -> None:
+        RuntimeError.__init__(self, message)
+        self.provider = provider
+        self.wave = 0
+
+
+def _refuse_if_switched_off(provider: str) -> None:
+    if provider == "antigravity":
+        from okuro.system import agy_terms
+
+        if not agy_terms.enabled():
+            raise ProviderSwitchedOff(provider, agy_terms.off_message())
+
+
 class SessionNotFound(LookupError):
     """No session with that id in the registry's in-memory map."""
 
@@ -105,6 +126,12 @@ def _sessions_root() -> Path:
     root = _okuro_home() / "sessions"
     root.mkdir(parents=True, exist_ok=True)
     return root
+
+
+def _live_only_types() -> frozenset:
+    from .claude import LIVE_ONLY_EVENT_TYPES
+
+    return LIVE_ONLY_EVENT_TYPES
 
 
 def _transcript_relative_path(session_id: str) -> str:
@@ -184,6 +211,10 @@ def _insert_session_row(
     mcp_token_expires_at: Optional[str] = None,
     is_agentic: bool = False,
     work_identity: Optional[dict] = None,
+    approval_overrides: Optional[dict] = None,
+    title: Optional[str] = None,
+    session_type: Optional[str] = None,
+    tool_scope: Optional[dict] = None,
 ) -> None:
     """Write a sessions_inline row. ``todo_id`` is the parent todo, or
     NULL for an unparented streaming session (orchestrator subagent /
@@ -205,10 +236,29 @@ def _insert_session_row(
     label ("orch-<role>"). ``subtask_role`` is load-bearing rather than
     descriptive — it is what arms the M5+ role hard gate, and the row is its
     only channel on the streaming path, which passes no environment at all.
+
+    ``approval_overrides`` is the per-session layer of the tier matrix
+    (``okuro.sense.tool_tiers.apply_session_overrides``) — e.g. the
+    unattended policy a ``local_agent_run`` session carries. Stored as JSON;
+    ``None`` keeps the column's ``'{}'`` default.
+
+    ``title`` (migration 166) is the conversation's user-facing name on the
+    chat page. NULL means nobody has named it — the API derives a display
+    name from the todo or the first user turn until a rename writes here.
+
+    ``session_type`` given explicitly wins over the one inside
+    ``work_identity``: a chat session carries a type but no dispatch, and
+    threading it through the work identity would claim an orchestrator
+    lineage it does not have.
+
+    ``tool_scope`` (``okuro.mcp.tool_scope``) lands in ``tool_surfaces`` as
+    its ``scope`` key: the tools this session may see and call. None keeps
+    the column's ``'{}'`` default — unfiltered.
     """
     from okuro.db import get_db
 
     wi = dict(work_identity or {})
+    surfaces = {"scope": tool_scope} if tool_scope else {}
     db = get_db()
     with db.write():
         db.execute(
@@ -217,9 +267,11 @@ def _insert_session_row(
                 id, todo_id, provider, model, status,
                 started_at, last_event_at, transcript_path,
                 mcp_token_hash, mcp_token_expires_at, is_agentic,
+                approval_overrides,
                 task_id, subtask_id, dispatch_epoch, agent_pid, agent_host,
-                subtask_role, agent_provider, session_type
-            ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                subtask_role, agent_provider, session_type, title,
+                tool_surfaces
+            ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 session_id,
@@ -232,6 +284,7 @@ def _insert_session_row(
                 mcp_token_hash,
                 mcp_token_expires_at,
                 1 if is_agentic else 0,
+                json.dumps(approval_overrides or {}, sort_keys=True),
                 wi.get("task_id"),
                 wi.get("subtask_id"),
                 wi.get("dispatch_epoch"),
@@ -239,9 +292,19 @@ def _insert_session_row(
                 wi.get("agent_host"),
                 wi.get("subtask_role"),
                 wi.get("agent_provider"),
-                wi.get("session_type"),
+                session_type or wi.get("session_type"),
+                title,
+                json.dumps(surfaces, sort_keys=True),
             ),
         )
+
+
+def _tool_scope_record(tools: Optional[list], section: Optional[str]) -> Optional[dict]:
+    """``create(tools=...)`` -> the stored scope, or None (unfiltered)."""
+    from okuro.mcp.tool_scope import CORE_SECTION, normalize_allow, scope_record
+
+    allow = normalize_allow(tools)
+    return scope_record(section or CORE_SECTION, allow) if allow else None
 
 
 def _identity_env(work_identity: Optional[dict]) -> dict:
@@ -312,6 +375,42 @@ def _bind_agent_process(session_id: str, adapter: Any, work_identity: dict) -> N
             subtask_id=work_identity.get("subtask_id"),
         ),
     )
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    """True when ``fn`` takes ``name`` as a keyword (or **kwargs)."""
+    import inspect
+
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+def _transcript_next_seq(session_id: str) -> int:
+    """One past the highest seq on disk — where a re-attached session's seq
+    line continues. Every line counts (gate events, stderr envelopes carry
+    seqs too); a collision would make the SSE de-dupe drop an event."""
+    path = _transcript_absolute(session_id)
+    top = -1
+    try:
+        with path.open("r", encoding="utf-8") as fp:
+            for line in fp:
+                try:
+                    evt = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(evt, dict):
+                    try:
+                        top = max(top, int(evt.get("seq", -1)))
+                    except (TypeError, ValueError):
+                        continue
+    except OSError:
+        return 0
+    return top + 1
 
 
 def _update_session_row(session_id: str, **fields: Any) -> None:
@@ -426,7 +525,11 @@ class StreamRegistry:
     block on the resulting Future.
     """
 
-    SUPPORTED_PROVIDERS: tuple[str, ...] = ("claude", "codex", "antigravity")
+    SUPPORTED_PROVIDERS: tuple[str, ...] = ("claude", "codex", "antigravity", "local")
+    # `local` (2026-09-22) is not a CLI: LocalStreamAdapter runs an agent loop
+    # in-process over an activated local model (okuro's loopback gateway) and
+    # calls okuro's tools over the same per-session /mcp/v1 bearer, so the
+    # gate, the transcript and the approval flow are the CLI adapters' own.
     # Wave 3b — codex's spawn-per-turn adapter landed alongside claude.
     # Each adapter exports the same public protocol
     # (start / send_input / cancel / stream / poll_events) so the
@@ -441,12 +544,30 @@ class StreamRegistry:
     def __init__(self) -> None:
         self._adapters: dict[str, Any] = {}
         self._buses: dict[str, SessionEventBus] = {}
-        # Per-session seq counter for gate-emitted events. The adapter
-        # owns its own seq for native events; gate events flow through
-        # an independent stamper because they originate off-thread and
-        # need to coexist on the same monotonic line.
+        # THE SINGLE SOURCE OF SEQUENCE NUMBERS for a session.
+        #
+        # It used to be two sources. The adapter numbered its own events
+        # from a private counter and the registry numbered gate events from
+        # this one, each unaware of the other's draws — so as soon as the
+        # gate emitted anything (it emits on EVERY tool call, and on the
+        # bootstrap the MCP connect performs), the adapter's next event
+        # reused a seq the gate had already taken. The SSE route de-dupes
+        # replayed seqs, so the browser silently dropped one of the two.
+        # Measured on the local adapter's e2e: the bootstrap gate event and
+        # the first `usage` both landed on seq 2.
+        #
+        # LocalStreamAdapter worked around it per-instance by re-reading the
+        # transcript tail; that is the instance fix. The class fix is here:
+        # every adapter draws from `_allocate_seq` via the allocator the
+        # registry installs at create() time, so adapter events and gate
+        # events share one strictly-monotonic line by construction.
         self._seq_lock = threading.Lock()
         self._next_seq: dict[str, int] = {}
+        # IS A TURN IN FLIGHT — per session, from the adapter's own events
+        # (claude.turn_transition). In memory on purpose: it is a fact about
+        # the agent process this okuro runs, so it dies with it, and a restart
+        # reads as "no agent" (`status()` live False), never a stale "open".
+        self._turn_open: dict[str, bool] = {}
         self._lock = threading.Lock()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._loop_thread: Optional[threading.Thread] = None
@@ -500,6 +621,11 @@ class StreamRegistry:
         cwd: Optional[str] = None,
         extra_env: Optional[dict] = None,
         work_identity: Optional[dict] = None,
+        approval_overrides: Optional[dict] = None,
+        title: Optional[str] = None,
+        session_type: Optional[str] = None,
+        adapter_options: Optional[dict] = None,
+        tools_section: Optional[str] = None,
     ) -> Any:
         """Spawn a new streaming session.
 
@@ -516,9 +642,30 @@ class StreamRegistry:
         return the bearer so the inline page can authenticate against
         ``/api/sessions/{id}/events``. The token is the same plaintext
         the CLI received — there is no second token.
+
+        ``approval_overrides`` lands on the session row and is folded into
+        every gate decision for this session (``tool_tiers``) — the channel a
+        caller with no human at the gate uses to deny instead of asking.
+
+        ``adapter_options`` is merged into the adapter's constructor kwargs —
+        the provider-specific spawn shape a caller wants (claude: the
+        isolation flags of :class:`ClaudeStreamAdapter`). Additive like
+        ``cwd``/``env``: omitted entirely when None, so adapters that do not
+        know these kwargs keep working. It can never override the
+        registry-owned kwargs (session id, transcript, endpoint, bearer).
+
+        ``tools`` is the session's TOOL SCOPE (it was accepted and ignored
+        until 2026-10-13): okuro tool names, ``fnmatch`` patterns
+        (``note_*``) or MCP-style ``{"name": ...}`` dicts. Stored on the row
+        and enforced by okuro's ``/mcp/v1`` — ``tools/list`` shows only these
+        names to the session and a call outside them is refused
+        (``okuro.mcp.tool_scope``). None/empty = every tool, as before.
+        ``tools_section`` labels the scope (``knowledge``, ``notes`` …) for
+        the panel header.
         """
         if provider not in self.SUPPORTED_PROVIDERS:
             raise AdapterNotImplemented(provider, wave=3)
+        _refuse_if_switched_off(provider)
 
         session_id = uuid.uuid4().hex
         transcript_relpath = _transcript_relative_path(session_id)
@@ -576,6 +723,12 @@ class StreamRegistry:
         _env.update(_identity_env(work_identity))
         if _env:
             _adapter_kwargs["env"] = _env
+        if adapter_options:
+            for _key, _value in adapter_options.items():
+                # Registry-owned kwargs stay registry-owned: the bearer and
+                # endpoint are the approval gate's identity, never a caller's.
+                if _key not in _adapter_kwargs:
+                    _adapter_kwargs[_key] = _value
         adapter = adapter_factory(**_adapter_kwargs)
 
         # Wire the registry's lifecycle hook BEFORE spawn so the very
@@ -590,6 +743,13 @@ class StreamRegistry:
             self._buses[session_id] = bus
         with self._seq_lock:
             self._next_seq[session_id] = 0
+        # Hand the adapter the session's seq allocator BEFORE it can emit
+        # anything (start() is awaited further down). Guarded by hasattr so
+        # a test fake or a third-party adapter that never learned about the
+        # allocator keeps working on its own counter — the same additive
+        # discipline `cwd` and `env` above follow.
+        if hasattr(adapter, "set_seq_allocator"):
+            adapter.set_seq_allocator(self._make_seq_allocator(session_id))
         adapter.on_event(self._make_bus_publisher(session_id))
         self._ensure_gate_listener()
 
@@ -603,6 +763,10 @@ class StreamRegistry:
             mcp_token_expires_at=None,
             is_agentic=is_agentic,
             work_identity=work_identity,
+            approval_overrides=approval_overrides,
+            title=title,
+            session_type=session_type,
+            tool_scope=_tool_scope_record(tools, tools_section),
         )
 
         with self._lock:
@@ -659,21 +823,205 @@ class StreamRegistry:
         with self._lock:
             return session_id in self._adapters
 
-    def send_input(self, session_id: str, message: str) -> dict:
+    def send_input(
+        self,
+        session_id: str,
+        message: str,
+        *,
+        preamble: Optional[str] = None,
+        client_id: Optional[str] = None,
+        origin: Optional[str] = None,
+    ) -> dict:
+        """Hand one user turn to the session's adapter.
+
+        ``preamble`` is okuro-authored context for THIS turn (the chat side
+        panel's view block). The four shipped adapters take it as a separate
+        input and keep it out of ``user_echo``; an adapter that predates the
+        seam (a test fake, a third-party adapter) gets it prepended to the
+        message instead, which is the only way it reaches the model there.
+
+        ``client_id`` is the sending browser's id for its optimistic bubble.
+        The adapter puts it on the ``user_echo`` so the browser adopts that
+        bubble instead of drawing the message twice; an adapter without the
+        seam simply does not get it (the browser then pairs by text).
+
+        ``origin`` names who wrote a turn that is not the user's own words —
+        ``"guide"``: the page's report on a guide the user just followed
+        (shell/chat/guide.ts). The adapter puts it on the ``user_echo`` so
+        the chat shows it as okuro's note; without the seam the report still
+        reaches the model, as plain text.
+        """
         adapter = self.get(session_id)
         if adapter.status in {"done", "cancelled", "error"}:
             raise SessionAlreadyTerminal(
                 f"session {session_id!r} is terminal ({adapter.status})"
             )
+        kwargs: dict[str, Any] = {}
+        if client_id and _accepts_kwarg(adapter.send_input, "client_id"):
+            kwargs["client_id"] = client_id
+        if origin and _accepts_kwarg(adapter.send_input, "origin"):
+            kwargs["origin"] = origin
+        if preamble and _accepts_kwarg(adapter.send_input, "preamble"):
+            coro = adapter.send_input(message, preamble=preamble, **kwargs)
+        elif preamble:
+            coro = adapter.send_input(f"{preamble}\n\n{message}", **kwargs)
+        else:
+            coro = adapter.send_input(message, **kwargs)
         # Spawn-per-turn adapters (codex) block here until the
         # turn completes — use a generous timeout to cover model latency.
-        self._submit(adapter.send_input(message), timeout=600.0)
+        self._submit(coro, timeout=600.0)
         # Persist the upstream CLI's session/thread id once the adapter
         # has captured it (codex assigns its own thread id).
         provider_session_id = getattr(adapter, "thread_id", None)
         if provider_session_id:
             _update_session_row(session_id, provider_session_id=provider_session_id)
         return {"ok": True}
+
+    def reattach(
+        self,
+        session_id: str,
+        *,
+        model: Optional[str] = None,
+        system: Optional[str] = None,
+        adapter_options: Optional[dict] = None,
+        adapter_factory: Optional[Any] = None,
+    ) -> dict:
+        """Give an existing session a FRESH agent process and okuro MCP link.
+
+        WHAT GOES STALE, measured 2026-10-13: the orchestrator runs under
+        systemd with ``KillMode=control-group``, so every deploy restart
+        kills every streaming CLI and empties this registry's adapter map.
+        The row still says ``running``; the next ``/input`` is a 404. And
+        while a claude process does live, its okuro tool list is the one it
+        fetched at connect. ``/mcp reconnect okuro`` (chat side panel) lands
+        here, and so does ``/model`` for a same-provider switch.
+
+        PER PROVIDER:
+
+        * claude — the live process (if any) is cancelled, a new one spawns
+          with ``--resume <id>``: same conversation, new bearer, new MCP
+          connection, new tool list, optionally a new model.
+        * codex / antigravity — spawn-per-turn, so a LIVE adapter already
+          connects fresh every turn; only ``model`` is applied. A dead one is
+          rebuilt (codex resumes its stored thread id, antigravity its
+          session HOME).
+        * local — runs inside okuro; a dead one is rebuilt WITHOUT history.
+
+        The browser's view token (migration 167) is untouched, so the page
+        keeps streaming with the token it holds. The seq line continues from
+        the transcript, never restarts at 0.
+        """
+        from okuro.db import get_db
+
+        row = get_db().fetchone(
+            "SELECT provider, model, provider_session_id FROM sessions_inline WHERE id = ?",
+            (session_id,),
+        )
+        if row is None:
+            raise SessionNotFound(session_id)
+        row = dict(row)
+        provider = row["provider"]
+        if provider not in self.SUPPORTED_PROVIDERS:
+            raise AdapterNotImplemented(provider, wave=3)
+        # An antigravity session from before the update (or before it was
+        # switched off) does not come back to life while the switch is off.
+        _refuse_if_switched_off(provider)
+        new_model = model or row.get("model") or self._default_model_for(provider)
+
+        with self._lock:
+            live = self._adapters.get(session_id)
+        live_ok = live is not None and live.status not in {"done", "cancelled", "error"}
+
+        if live_ok and provider in ("codex", "antigravity", "local"):
+            if model and hasattr(live, "model"):
+                live.model = model
+                if hasattr(live, "_resolved_model"):
+                    live._resolved_model = None
+                _update_session_row(session_id, model=model)
+            return {
+                "ok": True,
+                "provider": provider,
+                "model": getattr(live, "model", new_model),
+                "respawned": False,
+                "history": "carried",
+                "detail": f"{provider} connects to okuro afresh on every turn",
+            }
+
+        if live is not None:
+            with self._lock:
+                self._adapters.pop(session_id, None)
+            if live_ok:
+                try:
+                    self._submit(live.cancel(), timeout=10.0)
+                except Exception:  # noqa: BLE001 — the respawn is what matters
+                    logger.exception("registry.reattach: cancel of old adapter failed")
+
+        if adapter_factory is None:
+            adapter_factory = self._default_adapter_factory(provider)
+        token_plain, token_hash = _mint_session_token()
+        host, port = _resolve_inline_mcp_endpoint()
+        mcp_url = f"http://{host}:{port}/mcp/v1/" if host and port else None
+        kwargs: dict[str, Any] = dict(
+            session_id=session_id,
+            model=new_model,
+            system_prompt=system,
+            transcript_path=_transcript_absolute(session_id),
+            mcp_endpoint_url=mcp_url,
+            mcp_bearer_token=token_plain,
+        )
+        history = "carried"
+        if provider in ("claude", "antigravity"):
+            kwargs["resume"] = True
+        elif provider == "codex":
+            if row.get("provider_session_id"):
+                kwargs["thread_id"] = row["provider_session_id"]
+            else:
+                history = "not_carried"
+        else:
+            history = "not_carried"
+        for key, value in (adapter_options or {}).items():
+            if key not in kwargs:
+                kwargs[key] = value
+        adapter = adapter_factory(**kwargs)
+
+        adapter.on_event(self._make_event_hook(session_id))
+        with self._lock:
+            self._buses.setdefault(session_id, SessionEventBus())
+        with self._seq_lock:
+            if session_id not in self._next_seq:
+                self._next_seq[session_id] = _transcript_next_seq(session_id)
+        if hasattr(adapter, "set_seq_allocator"):
+            adapter.set_seq_allocator(self._make_seq_allocator(session_id))
+        adapter.on_event(self._make_bus_publisher(session_id))
+        self._ensure_gate_listener()
+
+        _update_session_row(
+            session_id,
+            status="running",
+            ended_at=None,
+            model=new_model,
+            mcp_token_hash=token_hash,
+            last_event_at=_utc_iso(),
+        )
+        with self._lock:
+            self._adapters[session_id] = adapter
+        self._submit(adapter.start(), timeout=15.0 if provider == "claude" else 600.0)
+        # Recorded by the registry, not left to the CLI's first init event:
+        # until a `running` follows the old adapter's terminal status, a
+        # browser reconnecting in that window would read the session as over.
+        self._publish_registry_event(session_id, {
+            "type": "status",
+            "state": "running",
+            "detail": "reattached",
+            "model": new_model,
+        })
+        return {
+            "ok": True,
+            "provider": provider,
+            "model": new_model,
+            "respawned": True,
+            "history": history,
+        }
 
     def cancel(self, session_id: str) -> dict:
         adapter = self.get(session_id)
@@ -706,6 +1054,14 @@ class StreamRegistry:
     def list_active(self) -> list[str]:
         with self._lock:
             return list(self._adapters.keys())
+
+    def open_turns(self) -> list[str]:
+        """Sessions whose agent is mid-turn right now (``status()['turn_open']``).
+        The agent is a child of this process: a restart cuts the turn."""
+        with self._lock:
+            live = set(self._adapters)
+        return sorted(sid for sid, is_open in list(self._turn_open.items())
+                      if is_open and sid in live)
 
     # -- SSE / event bus -----------------------------------------------------
 
@@ -818,6 +1174,15 @@ class StreamRegistry:
         out["pending_approvals"] = pending
         with self._seq_lock:
             out["next_seq"] = self._next_seq.get(session_id, 0)
+        # THE TURN'S TRUTH, FOR A BROWSER WHOSE STREAM WENT QUIET. `live`: an
+        # agent process for this session exists in THIS okuro (a restart
+        # empties the map, while the row still says `running`). `turn_open`:
+        # that agent is mid-turn. A browser holding an open turn reconciles
+        # against these two (web/frontend/src/hooks/use-session-stream.ts).
+        with self._lock:
+            live = session_id in self._adapters
+        out["live"] = live
+        out["turn_open"] = bool(live and self._turn_open.get(session_id))
         return out
 
     def _latest_usage(self, session_id: str) -> dict:
@@ -864,6 +1229,10 @@ class StreamRegistry:
             from .antigravity import AntigravityStreamAdapter
 
             return AntigravityStreamAdapter
+        if provider == "local":
+            from .local import LocalStreamAdapter
+
+            return LocalStreamAdapter
         raise AdapterNotImplemented(provider, wave=3)
 
     @staticmethod
@@ -871,28 +1240,66 @@ class StreamRegistry:
         """Per-provider default model when the caller doesn't pin one.
 
         Picked to match each CLI's "well-known sensible default" — claude
-        sonnet, codex gpt-5-codex, agy the mid Gemini tier. Overridden by
-        the explicit ``model`` argument to ``create()``.
+        sonnet, agy the mid Gemini tier. Overridden by the explicit
+        ``model`` argument to ``create()``.
 
         agy model names are DISPLAY strings (spaces + parens) as listed by
         `agy models` — not api ids.
+
+        codex is NOT a literal. ``gpt-5-codex`` sat here and 400ed every
+        turn on a ChatGPT-account install; the account's model lives in the
+        user's own config, so codex reads it from there and falls back to
+        "" (no ``-m``, codex's own default) rather than to a guess.
+
+        antigravity is NOT a literal either, for the same class of reason.
+        ``Gemini 3.5 Flash (High)`` sat here, was retired by agy 1.2.7, and
+        every spawn died rc=1 at argument validation. The adapter already
+        owns one default and resolves it against the live ``agy models``
+        list at spawn; a second copy here could only ever be the stale one,
+        and it is the copy that loses when the probe fails and the model
+        goes out unvalidated.
         """
+        if provider == "codex":
+            from .codex import resolve_codex_model
+
+            return resolve_codex_model()
+        if provider == "antigravity":
+            from .antigravity import AntigravityStreamAdapter
+
+            return AntigravityStreamAdapter.DEFAULT_MODEL
         return {
             "claude": "sonnet",
-            "codex": "gpt-5-codex",
-            "antigravity": "Gemini 3.5 Flash (High)",
+            # A gateway tier alias, not a bundle id: whichever activated model
+            # holds the tier today answers, so no model name is hardcoded.
+            "local": "standard",
         }.get(provider, "sonnet")
+
+    def _allocate_seq(self, session_id: str) -> int:
+        """Draw the next seq for ``session_id``. The only minting site."""
+        with self._seq_lock:
+            seq = self._next_seq.get(session_id, 0)
+            self._next_seq[session_id] = seq + 1
+        return seq
+
+    def _make_seq_allocator(self, session_id: str) -> Any:
+        """A zero-arg callable an adapter holds for its lifetime."""
+
+        def _alloc() -> int:
+            return self._allocate_seq(session_id)
+
+        return _alloc
 
     def _make_bus_publisher(self, session_id: str) -> Any:
         """Forward adapter events onto the per-session bus.
 
-        Adapter events already carry a ``seq`` stamped by the adapter
-        itself — we keep that seq for them. The wider per-session seq
-        counter the registry tracks is only consulted for events that
-        originate OUTSIDE the adapter (e.g. gate listener emissions).
+        An adapter holding the registry's allocator has already drawn its
+        seq from :meth:`_allocate_seq`, so nothing is re-stamped here.
 
-        We still bump :data:`_next_seq` so gate events that interleave
-        with adapter events stay strictly monotonic across the session.
+        The defensive bump below covers the OTHER kind of adapter — a test
+        fake or a third-party adapter with no ``set_seq_allocator`` — which
+        still numbers from its own counter. Keeping the shared counter at
+        or above what such an adapter has emitted stops a gate event from
+        landing on a seq that adapter already used.
         """
 
         def _hook(payload: dict) -> None:
@@ -953,17 +1360,43 @@ class StreamRegistry:
         """Stamp a gate event with a session-monotonic seq.
 
         The gate's listener fires from whichever loop owns the HTTP
-        request — we don't trust its seq numbering. Mint our own and
-        keep the original gate fields verbatim.
+        request — we don't trust its seq numbering. Draw from the
+        session's one allocator and keep the gate fields verbatim.
         """
-        with self._seq_lock:
-            seq = self._next_seq.get(session_id, 0)
-            self._next_seq[session_id] = seq + 1
-        out = dict(payload)
-        out["seq"] = seq
+        # NO SECRET VALUE IS PERSISTED OR BROADCAST: everything the registry
+        # writes to a transcript or the bus is stamped here (okuro.keyring.redact).
+        from okuro.keyring.redact import redact_event
+
+        out = redact_event(dict(payload))
+        out["seq"] = self._allocate_seq(session_id)
         out.setdefault("session_id", session_id)
         out.setdefault("ts", _utc_iso())
         return out
+
+    def _publish_registry_event(self, session_id: str, payload: dict) -> dict:
+        """An event the REGISTRY authors (not an adapter, not the gate):
+        seq from the session's one allocator, persisted, fanned out."""
+        event = self._stamp_gate_event(session_id, payload)
+        self._persist_transcript_line(session_id, event)
+        with self._lock:
+            bus = self._buses.get(session_id)
+        if bus is not None:
+            bus.publish(event)
+        return event
+
+    def publish_session_event(self, session_id: str, payload: dict) -> dict:
+        """Publish an okuro-authored event (``ui_stream``) on a live session.
+
+        Same path as the gate's events: one seq from the session allocator,
+        persisted to the transcript (so a reconnect replays it), fanned out
+        to the SSE bus. Raises :class:`SessionNotFound` for a session that is
+        not live in this process — there is nobody to stream to.
+        """
+        with self._lock:
+            live = session_id in self._buses
+        if not live:
+            raise SessionNotFound(session_id)
+        return self._publish_registry_event(session_id, dict(payload))
 
     def _persist_transcript_line(self, session_id: str, event: dict) -> None:
         """Append a gate event to the on-disk transcript.
@@ -988,7 +1421,13 @@ class StreamRegistry:
         (web SSE pubsub, approval-gate hooks) lands in wave 3 / 4.
         """
 
+        from .claude import turn_transition
+
         def _hook(payload: dict) -> None:
+            # An argument fragment is not a lifecycle fact and arrives ~every
+            # 25 characters; the call's tool_call_start bumps last_event_at.
+            if payload.get("type") in _live_only_types():
+                return
             try:
                 fields: dict[str, Any] = {"last_event_at": payload.get("ts") or _utc_iso()}
                 if payload.get("type") == "status":
@@ -1008,6 +1447,10 @@ class StreamRegistry:
                             # rejects 401. ``cancel()`` explicitly nulls
                             # the hash for the SIGTERM/SIGKILL path.
                 _update_session_row(session_id, **fields)
+                # The turn this session's agent is in (status() turn_open).
+                opened = turn_transition(payload)
+                if opened is not None:
+                    self._turn_open[session_id] = opened
             except Exception:  # noqa: BLE001
                 logger.exception(
                     "registry: event hook crashed (session=%s)", session_id
@@ -1034,6 +1477,14 @@ def get_registry() -> StreamRegistry:
     return _registry
 
 
+def open_turn_count() -> int:
+    """Sessions mid-turn in THIS process — 0 when no registry was ever made
+    (a diagnostic must not create one)."""
+    with _registry_lock:
+        reg = _registry
+    return len(reg.open_turns()) if reg is not None else 0
+
+
 def reset_registry_for_tests() -> None:
     """Drop the singleton — tests use this to start from a clean map."""
     global _registry
@@ -1043,10 +1494,12 @@ def reset_registry_for_tests() -> None:
 
 __all__ = [
     "AdapterNotImplemented",
+    "ProviderSwitchedOff",
     "SessionAlreadyTerminal",
     "SessionEventBus",
     "SessionNotFound",
     "StreamRegistry",
     "get_registry",
+    "open_turn_count",
     "reset_registry_for_tests",
 ]

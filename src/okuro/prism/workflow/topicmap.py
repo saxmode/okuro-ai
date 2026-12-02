@@ -27,6 +27,17 @@ invariants follow, and each one is the inverse of an old failure:
 * **No silent drops.** A topic whose refs do not resolve keeps its place and
   records them in ``unresolved_refs``. Dropping it would be a hidden cap wearing
   a repair's clothing.
+
+**Tables are visible here (P1.8).** The section map used to carry only gists, so
+the model could not see that a section IS a ranked 6x12 table — and no topic
+asked the question the table answers. Sections holding a markdown table now say
+so (rows + the table's own column names) and the prompt asks for a topic whose
+question the table answers. A table section is ALWAYS referenced: a map that
+leaves one out is asked again once, naming it, and a table still left out gets a
+topic of its own, recorded in ``TopicMap.tables_repaired``. The reader's form preferences
+("no tables") are stated as FORM, never grounds to drop material
+(``types.READER_FORM_RULE``): read as content, they left the ranked table in no
+topic on the 2026-09-22 rebuild.
 """
 
 from __future__ import annotations
@@ -35,7 +46,13 @@ import logging
 from typing import Any, Optional
 
 from okuro.prism.compiler import llm
-from okuro.prism.workflow.types import RecipientBrief, TopicMap, Understanding, WorkflowTopic
+from okuro.prism.workflow.types import (
+    READER_FORM_RULE,
+    RecipientBrief,
+    TopicMap,
+    Understanding,
+    WorkflowTopic,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +81,7 @@ _TOPICMAP_SCHEMA: dict[str, Any] = {
     },
 }
 
-_TOPICMAP_SYSTEM = """You are the TOPIC-MAP node of the prism deck workflow. You \
+_TOPICMAP_SYSTEM = f"""You are the TOPIC-MAP node of the prism deck workflow. You \
 have a holistic understanding of one document and a brief on the person who will \
 read it. Decide what TOPICS this deck should have for THIS reader, and the ARC \
 that connects them.
@@ -86,10 +103,18 @@ many topics; a short memo yields few. Do not compress distinct themes together t
 reach a tidy number, and do not split one theme to pad the count. Coverage is \
 judged against what the reader needs, not against a size.
 
+TABLES. A section whose entry carries "tables" holds a table in the source — a \
+ranked or compared set, with its own columns. A table answers a question of its own \
+("which options exist, and how do they compare?"). If this reader would use that \
+set, give it a topic whose question the TABLE answers and reference the table's \
+section there, so the table travels whole as one piece of material. Do not scatter \
+a table's rows across topics as incidental support.
+{READER_FORM_RULE}
+
 The ARC is the throughline joining the topics in order — the reason this sequence \
 is the right one for this reader (e.g. situation -> options -> recommendation -> ask).
 Order the topics so the arc reads start to finish.
-Return ONLY {"arc": "...", "topics": [...]}."""
+Return ONLY {{"arc": "...", "topics": [...]}}."""
 
 
 def _repair(topics: list[WorkflowTopic], valid_ids: set[str]) -> list[WorkflowTopic]:
@@ -134,10 +159,16 @@ def topic_map(
     *,
     provider: Optional[str] = None,
     invoke_fn=None,
+    tables: Optional[dict[str, list[Any]]] = None,
 ) -> TopicMap:
-    """Reason out the recipient-relevant topics for this document, with an arc."""
+    """Reason out the recipient-relevant topics for this document, with an arc.
+
+    ``tables`` is ``SourceText.section_tables`` — ``{section_id: [SourceTable]}``
+    — so the model sees which sections ARE tables. None = the caller has no body.
+    """
     if not understanding.sections:
         raise ValueError("topicmap: understanding has no sections")
+    tables = tables or {}
 
     doc_view = {
         "title": understanding.source_title,
@@ -149,8 +180,14 @@ def topic_map(
         "open_questions": understanding.open_questions,
         "word_count": understanding.word_count,
     }
-    section_view = [{"id": s.id, "heading": s.heading, "gist": s.gist, "covers": s.covers}
-                    for s in understanding.sections]
+    section_view = []
+    for s in understanding.sections:
+        entry: dict[str, Any] = {"id": s.id, "heading": s.heading, "gist": s.gist,
+                                 "covers": s.covers}
+        if tables.get(s.id):
+            entry["tables"] = [{"rows": len(t.rows), "columns": list(t.columns)}
+                               for t in tables[s.id]]
+        section_view.append(entry)
     # Reader NAMES go to the LLM only when the deck is allowed to name its
     # readers. Everything else about a recipient is firewalled, so the name
     # is an opt-in too — prism owns the setter (and the no-attribution lint);
@@ -166,15 +203,43 @@ def topic_map(
         "\n\nDecide the topics this reader needs, and the arc. A section id may be "
         "used by more than one topic. Return ONLY the JSON."
     )
-    data = llm.call_json(
-        system_prompt=_TOPICMAP_SYSTEM, user_prompt=user, schema=_TOPICMAP_SCHEMA,
-        stage="wf.topicmap", provider=provider, capability="standard",
-        # 600s: reasons over the whole section map at once, so it scales with the
-        # source the same way mine/project/outline do.
-        timeout=600, thinking_tokens=8000, invoke_fn=invoke_fn,
-    )
+    def ask(prompt: str) -> tuple[dict[str, Any], list[WorkflowTopic]]:
+        data = llm.call_json(
+            system_prompt=_TOPICMAP_SYSTEM, user_prompt=prompt, schema=_TOPICMAP_SCHEMA,
+            stage="wf.topicmap", provider=provider, capability="standard",
+            # 600s: reasons over the whole section map at once, so it scales with
+            # the source the same way mine/project/outline do.
+            timeout=600, thinking_tokens=8000, invoke_fn=invoke_fn,
+        )
+        topics = _repair(_parse_topics(data), set(understanding.section_ids()))
+        if not topics:
+            raise ValueError("topicmap: no usable topics returned")
+        return data, topics
 
-    topics = [
+    data, topics = ask(user)
+    missed = _unused_tables(topics, tables)
+    if missed:
+        # ONE bounded re-ask naming the omission: the model reasons about WHERE a
+        # table belongs; code only insists that it belongs somewhere.
+        logger.warning("topicmap: table section(s) %s referenced by no topic — asking "
+                       "again", missed)
+        data, topics = ask(user + "\n\n" + _missed_tables_note(missed, understanding, tables,
+                                                               data))
+    repaired = _unused_tables(topics, tables)
+    if repaired:
+        logger.warning("topicmap: table section(s) %s still referenced by no topic — "
+                       "each gets a topic of its own", repaired)
+        topics = _repair(topics + [_table_topic(sid, understanding, tables)
+                                   for sid in repaired],
+                         set(understanding.section_ids()))
+    logger.info("topicmap: %d topics over %d sections (overlap allowed, no cap)",
+                len(topics), len(understanding.sections))
+    return TopicMap(arc=(data.get("arc") or "").strip(), topics=topics,
+                    tables_repaired=repaired)
+
+
+def _parse_topics(data: dict[str, Any]) -> list[WorkflowTopic]:
+    return [
         WorkflowTopic(
             id=str(t.get("id") or "").strip(),
             title=str(t.get("title") or "").strip(),
@@ -185,9 +250,37 @@ def topic_map(
         )
         for t in data.get("topics") or []
     ]
-    topics = _repair(topics, set(understanding.section_ids()))
-    if not topics:
-        raise ValueError("topicmap: no usable topics returned")
-    logger.info("topicmap: %d topics over %d sections (overlap allowed, no cap)",
-                len(topics), len(understanding.sections))
-    return TopicMap(arc=(data.get("arc") or "").strip(), topics=topics)
+
+
+def _unused_tables(topics: list[WorkflowTopic], tables: dict[str, list[Any]]) -> list[str]:
+    used = {r for t in topics for r in t.section_refs}
+    return [sid for sid in tables if tables[sid] and sid not in used]
+
+
+def _table_label(sid: str, understanding: Understanding, tables: dict[str, list[Any]]) -> str:
+    heading = next((s.heading for s in understanding.sections if s.id == sid), sid)
+    dims = ", ".join(f"{len(t.rows)} rows x {len(t.columns)} columns" for t in tables[sid])
+    return f"{sid} ({heading!r}: {dims})"
+
+
+def _missed_tables_note(missed: list[str], understanding: Understanding,
+                        tables: dict[str, list[Any]], previous: dict[str, Any]) -> str:
+    return ("YOUR PREVIOUS TOPIC MAP:\n" + llm.dumps(previous) + "\n\n"
+            "It references NO topic for these sections, and each holds a source TABLE: "
+            + "; ".join(_table_label(s, understanding, tables) for s in missed) + ". "
+            "A table's data must reach the deck. Return the complete topic map again with "
+            "every one of these sections referenced by the topic whose question it "
+            "answers, or by a topic of its own. Return ONLY the JSON.")
+
+
+def _table_topic(sid: str, understanding: Understanding,
+                 tables: dict[str, list[Any]]) -> WorkflowTopic:
+    """The last resort for a table the model left out twice: a topic of its own,
+    worded from the source's heading only, so the data still reaches the deck."""
+    heading = next((s.heading for s in understanding.sections if s.id == sid), sid)
+    return WorkflowTopic(
+        title=heading,
+        question_it_answers=f"What does the source's {heading!r} table show?",
+        why_this_recipient=("The source's own data table. No reasoned topic referenced "
+                            "it, so it has a topic of its own: nothing drops silently."),
+        section_refs=[sid], priority=0.5)

@@ -50,15 +50,20 @@ export const TOKENS = {
   /** `--sh-sidebar-open: 37.5rem` — tokens.css:583 */
   sidebarOpen: 300,
   /**
-   * `--sh-sidebar-collapsed: 9rem` — tokens.css:590.
+   * `--sh-sidebar-collapsed: 8rem` — tokens.css:694.
    *
    * 72, NOT 48. This read 48 until 2026-09-17 because the collapsed BAR is 48
    * and both tokens said "collapsed"; the CSS was corrected from the owner's
    * annotated frame and this mirror was not, so `window.__okuroShell.expected`
    * published a plane 24px too wide on every navigation. The live test is what
    * stops the pair separating again.
+   *
+   * 64, NOT 72, SINCE 2026-09-19 (002462f56, the owner: "collapsed bar is 88px
+   * wide. should be 80."). The CSS moved to `8rem` and this mirror stayed at
+   * 72 — the same drift a second time, and the live gate caught it as +8 on the
+   * two collapsed rows of the oracle.
    */
-  sidebarCollapsed: 72,
+  sidebarCollapsed: 64,
   /** the bar icon's own left padding inside a collapsed bar —
    *  `.bar-ico{left:var(--sh-s-16)}`, shell.css:788 */
   iconPad: 16,

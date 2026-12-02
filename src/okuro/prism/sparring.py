@@ -244,9 +244,9 @@ def _apply_panel(session: SparringSession, move: dict[str, Any]) -> None:
     from okuro.prism.redteam import red_team
 
     position = _position_text(session)
+    # Only what the owner typed for this move. The session's person id is a
+    # slug of the person's name; it never goes to the panel's providers.
     hint = str(move.get("audience_hint") or "").strip()
-    if not hint and session.person_id:
-        hint = f"the recipient {session.person_id}"
 
     block = red_team(
         position,
@@ -528,6 +528,8 @@ def _save_session(session: SparringSession, *, origin: str = "") -> SparringSess
         raise ValueError("topic required")
     turns = session.turns if isinstance(session.turns, list) else []
     state_json = json.dumps({"turns": turns}, separators=(",", ":"))
+    from okuro.stack.registry import normalise_brand_ref
+    session.brand_id = normalise_brand_ref(session.brand_id)  # the brand's own id (A19)
 
     db = get_db()
     with db.write() as conn:

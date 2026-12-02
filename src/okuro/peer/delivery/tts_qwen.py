@@ -6,10 +6,11 @@
 #   bug). Qwen pins its own torch/transformers, so it runs as a subprocess against
 #   its isolated venv (OKURO_QWEN_PYTHON) driving qwen_worker.py. One subprocess
 #   per artifact: the whole script is rendered in a single model load (worker
-#   one-shots, per-sentence fallback on fault). VRAM reserved via the inference
-#   broker (BURST) so a brief never OOMs; broker rejection / any fault raises so
+#   one-shots, per-sentence fallback on fault). VRAM booked by okuro's one process
+#   host (gpu_run.run_worker) so a brief never OOMs; broker rejection / any fault raises so
 #   the caller degrades to Kokoro (HR-C3).
-# index: paths/config | def _gpu_lease | def available | def synth
+# index: paths/config | def available | def synth | def synth_many (runs the worker
+#   through okuro's one process host, gpu_run.run_worker)
 # AGENT_HEADER_END -->
 """Qwen3-TTS CustomVoice narrator backend — subprocess seam to the isolated venv.
 
@@ -27,13 +28,10 @@ retunes without code changes. GPU0 (the Ada) is pinned; the worker re-pins it.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
 import os
-import subprocess
 import tempfile
-import threading
 from pathlib import Path
 
 log = logging.getLogger("okuro.peer.delivery.tts_qwen")
@@ -55,46 +53,9 @@ _TIMEOUT_S = int(os.environ.get("OKURO_QWEN_TIMEOUT_S", "1800"))
 # heavy tenant on top. GPU0 (the Ada) is the only supported device.
 _VRAM_GB = float(os.environ.get("OKURO_QWEN_VRAM_GB", "8"))
 _GPU_INDEX = int(os.environ.get("OKURO_QWEN_GPU", "0"))
-
-
-@contextlib.contextmanager
-def _gpu_lease():
-    """Reserve Qwen's VRAM through okuro's inference broker for the job's life.
-
-    Qwen is a BURST tenant (media): the broker admits it only if it genuinely
-    fits (accounting for non-okuro GPU users too), evicting other BURST/WARM
-    leases if needed; otherwise it rejects and we raise so the channel degrades
-    to Kokoro rather than OOMing. A heartbeat keeps the lease alive across the
-    worker run. If the broker module is absent (non-okuro deployment) we run
-    unreserved with a warning.
-    """
-    try:
-        from okuro.inference.broker import BURST, Broker, BrokerRejection
-    except Exception as exc:  # broker not present in this deployment
-        log.warning("inference broker unavailable (%s) — running Qwen unreserved", exc)
-        yield
-        return
-
-    broker = Broker()
-    try:
-        lease = broker.request("qwen3-tts-customvoice", _VRAM_GB, _GPU_INDEX,
-                               tier=BURST, caller="tts_qwen")
-    except BrokerRejection as exc:
-        raise RuntimeError(f"GPU busy — pro audio engine not admitted: {exc}") from exc
-
-    stop = threading.Event()
-
-    def _beat():
-        while not stop.wait(60.0):
-            broker.heartbeat(lease.lease_id)
-
-    hb = threading.Thread(target=_beat, name="qwen-lease-hb", daemon=True)
-    hb.start()
-    try:
-        yield
-    finally:
-        stop.set()
-        broker.release(lease.lease_id)
+_WAIT_S = float(os.environ.get("OKURO_QWEN_WAIT_S", "300"))
+#: the name the GPU owner books, measures and learns this worker under
+_MODEL_ID = "qwen3-tts-customvoice"
 
 
 def _qwen_python() -> str:
@@ -115,8 +76,17 @@ def available() -> bool:
 
 def _worker_env() -> dict[str, str]:
     env = dict(os.environ)
-    env["CUDA_VISIBLE_DEVICES"] = "0"          # the Ada (GPU0) only
+    # the card: the process host sets CUDA_VISIBLE_DEVICES to the granted one
+    # (gpu=_GPU_INDEX, PCI bus order) — never set here
     env["HF_HOME"] = os.environ.get("OKURO_QWEN_HF_HOME", _DEFAULT_HF_HOME)
+    # Owner rule: nothing runs from the RAID. The model folder is a SETTING, so
+    # no link in a model store shows where it is — judge the bytes in it. A
+    # refusal raises like any worker fault: the caller falls back to Kokoro.
+    from okuro.ai_models.cold_reads import home_refusal
+
+    why = home_refusal(env["HF_HOME"], by="voice:qwen")
+    if why:
+        raise RuntimeError(f"{why} (its model folder HF_HOME={env['HF_HOME']})")
     env["HF_HUB_OFFLINE"] = "1"                # weights already cached — never hit net
     env["TRANSFORMERS_OFFLINE"] = "1"
     return env
@@ -234,12 +204,19 @@ def synth_many(items: list[dict]):
         job_path = Path(td) / "job.json"
         job_path.write_text(json.dumps({"segments": segments}))
 
-        with _gpu_lease():                     # reserve VRAM for the whole run
-            proc = subprocess.run(
+        # okuro's one process host books the worker, runs it on the granted
+        # card and gives the lease back when it exits — this module books nothing
+        from okuro.inference import gpu_run
+
+        try:
+            proc = gpu_run.run_worker(
                 [_qwen_python(), str(_WORKER), "--in", str(job_path)],
-                env=_worker_env(), capture_output=True, text=True,
-                timeout=_TIMEOUT_S * max(1, len(segments)),
+                name=_MODEL_ID, vram_gb=_VRAM_GB, gpu=str(_GPU_INDEX), wait_s=_WAIT_S,
+                priority="interactive", env=_worker_env(),
+                timeout_s=_TIMEOUT_S * max(1, len(segments)),
             )
+        except gpu_run.NotAdmitted as exc:
+            raise RuntimeError(f"GPU busy — pro audio engine not admitted: {exc}") from exc
         if proc.returncode != 0:
             raise RuntimeError(
                 f"qwen_worker exited {proc.returncode}: "

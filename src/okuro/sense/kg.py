@@ -182,14 +182,37 @@ def _kg_query_lexical(db, entity: str, aof, direction: str,
     where.append(val_sql)
     params.extend(val_params)
 
+    # A triple is only as endorsed as the memory or artifact it came from
+    # (okuro.sense.provenance): read that row's authority through, so the
+    # caller sees "owner endorsed" vs "agent proposal" beside the fact.
     sql = f"""SELECT id, subject, predicate, object, valid_from, valid_to,
-                     project, source_memory_id, confidence, created_at
+                     project, source_memory_id, source_artifact_id, confidence, created_at,
+                     COALESCE(
+                       (SELECT m.authority FROM agent_memory m WHERE m.id = kg_triples.source_memory_id),
+                       (SELECT a.authority FROM artifacts a WHERE a.id = kg_triples.source_artifact_id)
+                     ) AS source_authority,
+                     COALESCE(
+                       (SELECT m.owner_quote FROM agent_memory m WHERE m.id = kg_triples.source_memory_id),
+                       (SELECT a.owner_quote FROM artifacts a WHERE a.id = kg_triples.source_artifact_id)
+                     ) AS source_owner_quote,
+                     COALESCE(
+                       (SELECT m.quote_status FROM agent_memory m WHERE m.id = kg_triples.source_memory_id),
+                       (SELECT a.quote_status FROM artifacts a WHERE a.id = kg_triples.source_artifact_id)
+                     ) AS source_quote_status
               FROM kg_triples
               WHERE {' AND '.join(where)}
               ORDER BY (valid_from IS NULL), valid_from DESC, created_at DESC
               LIMIT ?"""
     rows = db.fetchall(sql, tuple(params + [limit]))
-    return [dict(r) for r in rows]
+    from okuro.sense.provenance import label
+
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["source_label"] = label(d.get("source_authority"), d.get("source_owner_quote"),
+                                  d.get("source_quote_status"))
+        out.append(d)
+    return out
 
 
 def kg_query(entity: str, as_of=None, direction: str = "both",

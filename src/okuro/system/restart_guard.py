@@ -39,11 +39,11 @@ _PROBE_ORCHESTRATOR = "okuro-orchestrator"
 _PROBE_EMBED = "okuro-embed"
 
 # Timer-fired oneshot jobs. They are not long-lived, so "restart" means "run it
-# again now" — but systemd will kill an in-progress run to do that, and
-# okuro-db-backup mid-write leaves a truncated backup: the one file you reach
-# for after a disaster. Their probe needs no HTTP; systemd already knows whether
-# the job is executing.
-ONESHOT_JOBS = frozenset({"okuro-db-backup", "okuro-db-dedup", "okuro-db-vacuum"})
+# again now" — but systemd will kill an in-progress run to do that. Their probe
+# needs no HTTP; systemd already knows whether the job is executing.
+# (okuro-db-backup and okuro-db-vacuum were retired 2026-10-05: the backup is
+# restic's, the VACUUM is the daemon task db-vacuum.)
+ONESHOT_JOBS = frozenset({"okuro-db-dedup"})
 
 PROBEABLE = frozenset(
     {_PROBE_DAEMON, _PROBE_ORCHESTRATOR, _PROBE_EMBED} | ONESHOT_JOBS
@@ -203,10 +203,29 @@ def _check_orchestrator() -> Verdict:
             f"(chat CLIs are not in their own scope, unlike engines)",
             detail,
         )
+    # A BackgroundTask (a repo add / sync, a corpus add, a cortex re-index)
+    # runs after its response, inside the request; a stop waits for it only
+    # until the service manager's own stop timeout kills the process — on
+    # 2026-10-18 systemd SIGKILLed a repo sync 90 s into "Waiting for
+    # background tasks to complete" and its row stayed 'indexing' for 16 h.
+    # The deploy drain waits for these (okuro.system.deploy_drain); this is
+    # the same evidence for the plain restart. Absent on a build that predates
+    # the registry: read as none, like chat_turns_in_flight above.
+    background = [b for b in (health.get("background_in_flight") or []) if isinstance(b, dict)]
+    detail["background_in_flight"] = background
+    if background:
+        names = ", ".join(str(b.get("name") or "?") for b in background[:3])
+        return Verdict(
+            False,
+            f"{len(background)} background task(s) running ({names}) — a restart "
+            f"kills them part-way, past the service manager's stop timeout",
+            detail,
+        )
     return Verdict(
         True,
-        "idle: no agents attached to /mcp/v1, no chat turns streaming (engines "
-        "survive in their own scopes; in-flight requests are waited out)",
+        "idle: no agents attached to /mcp/v1, no chat turns streaming, no "
+        "background tasks (engines survive in their own scopes; in-flight "
+        "requests are waited out)",
         detail,
     )
 
@@ -306,8 +325,7 @@ def _check_oneshot(name: str) -> Verdict:
     if state == "active":
         return Verdict(
             False,
-            f"{name} is running right now — restarting kills the in-progress run"
-            + (" and leaves a truncated backup" if name == "okuro-db-backup" else ""),
+            f"{name} is running right now — restarting kills the in-progress run",
             detail,
         )
     if state in ("inactive", "failed"):
@@ -371,6 +389,20 @@ def check_restart_safe(name: str) -> Verdict:
             False,
             f"handler(s) mid-run: {', '.join(handlers)} — shutdown does not wait "
             f"for them, so they would be SIGKILLed after ~90s",
+            detail,
+        )
+    # Thin relay (P4): every client's MCP calls run in this process, and a
+    # SIGTERM cancels the MCP server at once — a call in a handler is cut.
+    busy = [c.get("name", "?") for c in (health.get("mcp_in_flight_calls") or [])
+            if isinstance(c, dict)]
+    busy += [j.get("name", "?") for j in (health.get("mcp_jobs_running") or [])
+             if isinstance(j, dict)]
+    if busy or health.get("mcp_in_flight"):
+        detail["mcp_in_flight"] = health.get("mcp_in_flight")
+        return Verdict(
+            False,
+            f"MCP work in flight: {', '.join(busy) or health.get('mcp_in_flight')} — a "
+            f"restart cuts it; `okuro service drain` waits for it first",
             detail,
         )
     return Verdict(True, "idle: no agent sessions, no handlers running", detail)

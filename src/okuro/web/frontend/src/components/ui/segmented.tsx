@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { ReactNode, Ref } from "react";
 import { useRef } from "react";
 import { cn } from "@/lib/utils";
 
@@ -63,6 +63,8 @@ interface SegmentedProps<V extends string | null = string> {
   describedBy?: string;
   /** The group holds a value the server refused. `aria-invalid` on the group. */
   invalid?: boolean;
+  /** The group's element — co-presence registers it as a control okuro can show. */
+  rootRef?: Ref<HTMLDivElement>;
 }
 
 /**
@@ -96,6 +98,7 @@ export function Segmented<V extends string | null = string>({
   ariaLabelledBy,
   describedBy,
   invalid,
+  rootRef,
 }: SegmentedProps<V>) {
   const wrapperCls =
     variant === "pills"
@@ -170,6 +173,7 @@ export function Segmented<V extends string | null = string>({
 
   return (
     <div
+      ref={rootRef}
       role="radiogroup"
       aria-label={ariaLabelledBy ? undefined : ariaLabel}
       aria-labelledby={ariaLabelledBy}

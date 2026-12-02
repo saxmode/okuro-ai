@@ -62,7 +62,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import sys
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -72,6 +71,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from okuro.orchestrator.yamlfast import yload
 from okuro.db.engine import okuro_home
+from okuro.clock import local_now
 
 logger = logging.getLogger("okuro.orchestrator.api.roles")
 
@@ -307,14 +307,19 @@ def spawn_role_task(
     the task directory name suffix (e.g. ``rolemaint-<role-id>``). It does
     NOT affect the decomposer — scope is in the description.
 
-    **Why the role name is a parameter now.** This function had
+    **Why the role name is a parameter.** This function had
     ``role-researcher`` written into its argv, which made it the
     role-refresh spawner rather than the role spawner. The structure-research
-    dispatch needs the identical machinery — pre-create the task dir, same
+    dispatch needed the identical machinery — pre-create the task dir, same
     subprocess path, same failure handling — against a DIFFERENT required
     role. Copying it would have produced two spawners that agree today and
     drift on the first edit to either, which is the class DP10/DP11 names.
-    The default keeps both existing callers byte-identical in behaviour.
+
+    S5 deleted that second caller, so today only role-refresh reaches this
+    through ``_spawn_role_researcher_task`` and the default is what every
+    call uses. The parameter stays: the roles flow that replaces the deleted
+    dispatch needs the same machinery against the same different role, and
+    re-hardcoding the name now would mean re-learning this in a month.
     """
     # Deferred imports to avoid a circular import with main.py at module load.
     from okuro.orchestrator.api.main import (  # type: ignore
@@ -325,7 +330,7 @@ def spawn_role_task(
     safe = "".join(c if c.isalnum() or c in "-_" else "-" for c in role_scope_label)
     safe = safe.strip("-")[:40] or "stale"
     task_id = (
-        f"task-{task_prefix}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{safe}"
+        f"task-{task_prefix}-{local_now().strftime('%Y%m%d-%H%M%S')}-{safe}"
     )
 
     # Pre-create the task dir so engine startup never races.
@@ -333,17 +338,11 @@ def spawn_role_task(
     task_path.mkdir(parents=True, exist_ok=True)
     (task_path / "artifacts").mkdir(exist_ok=True)
 
-    cmd = [
-        sys.executable,
-        "-m",
-        "okuro.orchestrator.engine",
-        "--task-id",
-        task_id,
-        "--required-roles",
-        required_role,
-        "--yes",
-        description,
-    ]
+    # B9 — the one option set; the engine reads it back into create_task.
+    from okuro.orchestrator.run_options import RunOptions
+
+    cmd = RunOptions(required_roles=[required_role], yes=True,
+                     source="roles").engine_argv(task_id, description)
 
     pid = spawn_orchestrator(cmd, task_id)
     if not pid:
@@ -442,17 +441,22 @@ def _count_learnings_since(
     parsing the task log. Safe fallback on any DB error: returns 0.
     """
     try:
+        from okuro.clock import to_sql_utc
         from okuro.db import get_db
 
         db = get_db()
         if not role_ids:
             return 0
         placeholders = ",".join(["?"] * len(role_ids))
+        # started_iso is isoformat() ('T', '+00:00'); created_at is SQLite
+        # datetime('now') (space). As strings ' ' < 'T', so every row written
+        # on the job's own start date compared as OLDER than the job and a
+        # same-day maintenance run always reported learned=0. Compare instants.
         row = db.fetchone(
             f"SELECT COUNT(*) AS cnt FROM role_knowledge "
             f"WHERE role_id IN ({placeholders}) "
-            f"AND created_at >= ? AND confidence > 0.0",
-            (*role_ids, started_iso),
+            f"AND datetime(created_at) >= ? AND confidence > 0.0",
+            (*role_ids, to_sql_utc(started_iso) or started_iso),
         )
         return int(row["cnt"]) if row else 0
     except Exception:  # noqa: BLE001
@@ -512,7 +516,7 @@ def _refresh_job_from_orchestrator(job: dict) -> dict:
         job["learned"] = _count_learnings_since(
             role_ids, job.get("started_at") or ""
         )
-    elif orch_status in ("failed", "cancelled"):
+    elif orch_status in ("failed", "cancelled", "stopped"):
         job["status"] = "failed"
         job["finished_at"] = datetime.now(timezone.utc).isoformat()
         job["error"] = f"Orchestrator task {task_id} ended: {orch_status}"

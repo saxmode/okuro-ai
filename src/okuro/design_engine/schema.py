@@ -23,7 +23,7 @@ wrong brand). Linting is the opposite -- it FLAGS and never rejects:
 
 from __future__ import annotations
 
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -132,6 +132,94 @@ class Signals(_Strict):
     def foreground_override(self, role: str) -> str | None:
         """The authored ink for one role, or None to compute it."""
         return (self.foregrounds or {}).get(role)
+
+
+class Categories(_Strict):
+    """THE STANDARD CATEGORY SET -- owner ruling 2026-10-05 (option C).
+
+    "Add flow-designer node colors to the standard set (all design systems
+    should have those for charts, node colors, graph palettes)."
+
+    So every kit carries these five, the same way every kit carries the four
+    signals: AUTHORED values with a default, never computed, overridable per
+    kit. They are the flow designer's node categories as they stood on the day
+    of the ruling (process, input, output, decision, group); the three grey
+    categories (note, title, mdnote) are not here because greys are the
+    engine's neutrals and are read from the ladder, not authored twice.
+
+    The brand's `additional` colours (up to ten, per kit) extend this set; they
+    do not replace it. The ruling also fixes what a chart uses by DEFAULT --
+    shades of the foreground or the accent (`ChartSettings.base`) -- so these
+    are for things that need a NAMED, stable hue per kind: node categories,
+    graph groups, a series a user picked on purpose.
+
+    Fields are colour names, emitted names are POSITIONAL (`category-1` ..
+    `category-5`), for the same reason as `additional`: a consumer binds to a
+    slot, and re-tuning a hue must not repoint every var() that uses it.
+    """
+
+    blue: str = "#4aa3ff"
+    green: str = "#46d17a"
+    amber: str = "#ffc24d"
+    pink: str = "#ff6fae"
+    violet: str = "#b07cff"
+
+    _norm = field_validator("blue", "green", "amber", "pink", "violet")(_hex_field)
+
+    ORDER: ClassVar[tuple[str, ...]] = ("blue", "green", "amber", "pink", "violet")
+
+    def pairs(self) -> list[tuple[str, str, str]]:
+        """(emitted name, colour name, value), positional."""
+        return [
+            (f"category-{i}", name, getattr(self, name))
+            for i, name in enumerate(self.ORDER, start=1)
+        ]
+
+
+class MediaColours(_Strict):
+    """THE MEDIA SET -- owner ruling 2026-11-24 (okuro Studio, question 8, A).
+
+    "A new palette of 11 in the design system: 5 item colours (image, film,
+    sound, text, 3D; mask and depth use the image colour) + 6 property colours
+    (character, clothing, lighting, scene, angle, motion), in every kit,
+    adjustable per kit."
+
+    Like `Categories`: AUTHORED values with a default, never computed,
+    overridable per kit, each with a computed ink. Unlike `Categories` the
+    emitted names are NAMED (`media-image` .. `media-motion`), not positional:
+    a consumer binds to the KIND it paints (a picture port, a lighting wire),
+    and that kind never moves, so re-tuning a hue repoints nothing. Labels
+    always carry the name; a colour is never the only cue.
+    """
+
+    image: str = "#4aa3ff"
+    film: str = "#b07cff"
+    sound: str = "#ffc24d"
+    text: str = "#46d17a"
+    object3d: str = "#ff6fae"
+    character: str = "#ff8a5c"
+    clothing: str = "#2fd3c7"
+    lighting: str = "#f4e66b"
+    scene: str = "#9bd65a"
+    angle: str = "#8fd8ff"
+    motion: str = "#e58cff"
+
+    _norm = field_validator(
+        "image", "film", "sound", "text", "object3d", "character", "clothing",
+        "lighting", "scene", "angle", "motion",
+    )(_hex_field)
+
+    ORDER: ClassVar[tuple[str, ...]] = (
+        "image", "film", "sound", "text", "object3d",
+        "character", "clothing", "lighting", "scene", "angle", "motion",
+    )
+    #: the emitted kind of a field whose Python name cannot be the kind itself
+    KIND: ClassVar[dict[str, str]] = {"object3d": "3d"}
+
+    def pairs(self) -> list[tuple[str, str, str]]:
+        """(emitted name, colour name, value), named by kind."""
+        return [(f"media-{self.KIND.get(name, name)}", name, getattr(self, name))
+                for name in self.ORDER]
 
 
 class Neutrals(_Strict):
@@ -340,6 +428,39 @@ class WeightAssignment(_Strict):
         if not 1 <= v <= 4:
             raise ValueError("weight assignment is a slot ordinal 1..4")
         return v
+
+
+FamilyChoice = Literal["main", "second"]
+
+
+class FamilyAssignment(_Strict):
+    """WHICH TYPEFACE EACH TYPE BAND WEARS. The owner's ruling of 2026-11-25.
+
+        "So for every role (title, headings, leads, paragraphs) I not only need
+        to be able to assign weight, but also a type-family. If only the main
+        type is set, it goes everywhere the same. if two types are set the main
+        type is auto assigned and the other ones can be overwritten on the role
+        level."
+
+    SO THE DEFAULT IS `main` FOR ALL FOUR, and it is also the fallback: a band
+    set to `second` on a brand with no `font_second` wears the main family.
+    `Brand.family_of` is the one place that rule lives.
+
+    THE WEIGHT ORDINAL READS THE BAND'S OWN FAMILY. Each family carries its own
+    four slots (`FontSettings.slot_1..4`), because a slot holds a verbatim style
+    NAME and the names are the family's: "ExtraBold" in one, "Bold" as the only
+    face of another. `weights.{band} = 1` therefore means "the heaviest range of
+    whichever family this band wears" -- the Figma `weight_1..4` contract holds
+    per family, unchanged.
+
+    WORDS, NOT ORDINALS, because there are exactly two answers and the file
+    should say which: `"second"` reads where `2` would need the schema beside it.
+    """
+
+    titles: FamilyChoice = "main"
+    headings: FamilyChoice = "main"
+    leads: FamilyChoice = "main"
+    paragraphs: FamilyChoice = "main"
 
 
 class CaseAssignment(_Strict):
@@ -610,6 +731,24 @@ class ShadowAnchors(_Strict):
     blurred: float = c.SHADOW_ANCHOR_BLURRED
 
 
+class DockMotion(_Strict):
+    """THE DOCK'S MOTION (the okuro-action-bar, owner A4A 2026-11-26): his artifact's
+    values as their own tokens, beside the speed ladder rather than on it.
+
+    The bar flies to an element, changes width and glides its items in `fly`; new
+    items come in over `enter`, each `stagger` after the one before, once the old
+    ones are out over `leave`; `curve` is the curve of all of it. A typed sub-model
+    with defaults, so a kit saved before it existed still loads and gets these.
+    Emitted as `--motion-dock-fly/-in/-out/-stagger` (ms) and `--motion-dock-easing`.
+    """
+
+    fly: int = Field(default=300, ge=0, le=5000)
+    enter: int = Field(default=200, ge=0, le=5000)
+    leave: int = Field(default=100, ge=0, le=5000)
+    stagger: int = Field(default=35, ge=0, le=1000)
+    curve: str = "cubic-bezier(0.55, -0.15, 0.35, 1.2)"
+
+
 class MotionSettings(_Strict):
     """Speeds and curves. Cannot exist in Figma at all, so these are purely his.
 
@@ -641,6 +780,7 @@ class MotionSettings(_Strict):
     signature: str | None = None
     default_curve: str = "ease-in-out"
     default_speed: str = "medium"
+    dock: DockMotion = Field(default_factory=DockMotion)
 
     @model_validator(mode="after")
     def _defaults_exist(self) -> "MotionSettings":
@@ -1123,14 +1263,36 @@ def shade_of(canonical: str, amount: float, pole: str, neutrals: Neutrals) -> st
     return c.composite(toward, amount, canonical)
 
 
+class ChartSettings(_Strict):
+    """What a chart is painted with when the brand has no additional colours.
+
+    Owner ruling 2026-10-05: "Default for charts is shades of either the
+    foreground or the accent color." The shades are rungs of the ground's own
+    ladder (`adapter.CHART_LADDER_STEPS`), so a chart is correct on every
+    ground by construction; `base` only chooses WHICH ink the rungs are of.
+    Authored `additional` colours still win when a brand has them.
+    """
+
+    base: Literal["foreground", "accent"] = "foreground"
+
+
 class Brand(_Strict):
     """One authored brand. Everything else in the engine is a function of this."""
 
     id: str = "unnamed"
     signals: Signals = Signals()
+    categories: Categories = Categories()
+    media: MediaColours = MediaColours()
+    charts: ChartSettings = ChartSettings()
     neutrals: Neutrals = Neutrals()
     brand: BrandColours = BrandColours(canonical="#d41bd1")
     font: FontSettings = FontSettings()
+    # THE SECOND TYPEFACE (owner, 2026-11-25). Absent = one family everywhere,
+    # which is every brand that existed before it -- so the field is additive and
+    # a kit without it emits the sheet it always emitted. `families` says which
+    # band wears it; `family_of` resolves the pair.
+    font_second: FontSettings | None = None
+    families: FamilyAssignment = FamilyAssignment()
     weights: WeightAssignment = WeightAssignment()
     case: CaseAssignment = CaseAssignment()
     tracking: TrackingAssignment = TrackingAssignment()
@@ -1206,6 +1368,38 @@ class Brand(_Strict):
             data = {**data, "brand": patched}
         return data
 
+    def family_of(self, band: str) -> FontSettings:
+        """The typeface one type band wears -- the ONE resolver of `families`.
+
+        `second` only when the brand has a second family; otherwise main, which
+        is the owner's "if only the main type is set, it goes everywhere the
+        same" stated as code. Every reader of a band's face or weight goes
+        through here, so the sheet, the adapter and the usage API cannot
+        disagree about which family a band is in.
+        """
+        if band not in TYPE_BANDS:
+            raise ValueError(
+                f"unknown type band {band!r}; the four are {', '.join(TYPE_BANDS)}"
+            )
+        if self.font_second is not None and getattr(self.families, band) == "second":
+            return self.font_second
+        return self.font
+
+    def band_weight(self, band: str) -> int:
+        """The CSS weight of one band: its slot ordinal, read in its own family."""
+        return self.family_of(band).numeric(getattr(self.weights, band))
+
+    def band_family_css(self, band: str) -> str:
+        """The `font-family` value one band renders with: face, then fallbacks."""
+        font = self.family_of(band)
+        return f'"{font.family}", {font.stack}'
+
+    def authored_fonts(self) -> tuple[tuple[str, FontSettings], ...]:
+        """Each family the brand states, keyed by its field: main, then second."""
+        if self.font_second is None:
+            return (("font", self.font),)
+        return (("font", self.font), ("font_second", self.font_second))
+
     def surface(self, pole: str) -> str:
         """The brand's own neutral used as a GROUND of this polarity."""
         return self.neutrals.white if pole == "light" else self.neutrals.black
@@ -1229,6 +1423,50 @@ class Brand(_Strict):
                     "value": entry.value,
                     "polarity": pole,
                     "foreground": self.ink(pole),
+                }
+            )
+        return out
+
+    def category_colours(self) -> list[dict[str, str]]:
+        """The standard category set, each with its computed foreground.
+
+        Same shape and same ink rule as `additional_colours` -- one threshold,
+        the brand's own neutral of the opposite polarity -- so a consumer that
+        reads one reads the other.
+
+        PLUS `standard`: the value every kit inherits when it authors nothing
+        (the schema default). The kit editor offers "reset to standard" from
+        it, so no page has to type the five hexes a second time.
+        """
+        out: list[dict[str, str]] = []
+        for name, label, value in self.categories.pairs():
+            pole = c.polarity(value)
+            out.append(
+                {
+                    "name": name,
+                    "label": label,
+                    "value": value,
+                    "polarity": pole,
+                    "foreground": self.ink(pole),
+                    "standard": Categories.model_fields[label].default,
+                }
+            )
+        return out
+
+    def media_colours(self) -> list[dict[str, str]]:
+        """The media set (owner ruling 2026-11-24), each with its computed
+        foreground -- the `category_colours` shape, so one reader reads both."""
+        out: list[dict[str, str]] = []
+        for name, label, value in self.media.pairs():
+            pole = c.polarity(value)
+            out.append(
+                {
+                    "name": name,
+                    "label": label,
+                    "value": value,
+                    "polarity": pole,
+                    "foreground": self.ink(pole),
+                    "standard": MediaColours.model_fields[label].default,
                 }
             )
         return out
@@ -1485,27 +1723,33 @@ def lint(brand: Brand) -> list[c.Flag]:
                 )
             )
 
-    for slot in (1, 2, 3, 4):
-        try:
-            brand.font.numeric(slot)
-        except ValueError as exc:
-            flags.append(c.Flag("font.weight-unreadable", str(exc), f"font.slot_{slot}"))
+    # PER FAMILY: each typeface owns its four slots, so each is read and ordered
+    # on its own. A single-family brand runs this once, exactly as before.
+    for field, font in brand.authored_fonts():
+        for slot in (1, 2, 3, 4):
+            try:
+                font.numeric(slot)
+            except ValueError as exc:
+                flags.append(
+                    c.Flag("font.weight-unreadable", str(exc), f"{field}.slot_{slot}")
+                )
 
-    numbers = []
-    for slot in (1, 2, 3, 4):
-        try:
-            numbers.append(brand.font.numeric(slot))
-        except ValueError:
-            numbers = []
-            break
-    if numbers and numbers != sorted(numbers, reverse=True):
-        flags.append(
-            c.Flag(
-                "font.weights-not-monotone",
-                f"slots 1..4 weigh {numbers}; slot 1 is meant to be the heaviest "
-                "fatness range the family offers and slot 4 the lightest.",
-                "font",
+        numbers = []
+        for slot in (1, 2, 3, 4):
+            try:
+                numbers.append(font.numeric(slot))
+            except ValueError:
+                numbers = []
+                break
+        if numbers and numbers != sorted(numbers, reverse=True):
+            flags.append(
+                c.Flag(
+                    "font.weights-not-monotone",
+                    f"{font.family}: slots 1..4 weigh {numbers}; slot 1 is meant to "
+                    "be the heaviest fatness range the family offers and slot 4 "
+                    "the lightest.",
+                    field,
+                )
             )
-        )
 
     return flags

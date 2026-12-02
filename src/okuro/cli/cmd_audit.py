@@ -4,7 +4,8 @@
 # purpose: okuro audit — compliance, health, and pre-publish safety audit.
 # index:
 #   imports
-#   def audit
+#   def audit (group; runs the health audit without a subcommand)
+#   def audit_onboarding (U3: judge one onboarding run from its records)
 #   def _check_no_env_secrets
 #   def _check_db_current
 #   def _check_keyring
@@ -24,12 +25,15 @@ import re
 from .output import console, ok, warn, fail, heading, info, data_table
 
 
-@click.command()
+@click.group(invoke_without_command=True)
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON.")
 @click.option("--pre-publish", "pre_publish", is_flag=True,
               help="Scan source tree for secrets, hardcoded paths, and machine-specific values that must not ship.")
-def audit(as_json, pre_publish):
+@click.pass_context
+def audit(ctx, as_json, pre_publish):
     """Run compliance and health audit across all subsystems."""
+    if ctx.invoked_subcommand:
+        return
     if pre_publish:
         _run_pre_publish(as_json)
         return
@@ -472,3 +476,43 @@ def _run_pre_publish(as_json: bool) -> None:
     has_fails = any(f["severity"] == "fail" for f in findings)
     if has_fails:
         raise SystemExit(1)
+
+
+@audit.command("onboarding")
+@click.argument("task_id")
+@click.option("--json", "as_json", is_flag=True, help="The full result as JSON.")
+@click.option("--tasks-dir", type=click.Path(file_okay=False),
+              help="Read the run from here (e.g. a copy) instead of the live tasks dir.")
+@click.option("--home", type=click.Path(file_okay=False),
+              help="okuro home holding okuro.db, inference.db, jobs/ and logs/ (default: live).")
+@click.option("--repo", type=click.Path(file_okay=False),
+              help="The okuro checkout whose git log is read (default: the one this runs from).")
+@click.option("--deploy-log", type=click.Path(dir_okay=False),
+              help="The auto-deploy log (default: <home>/logs/auto-deploy.log).")
+def audit_onboarding(task_id, as_json, tasks_dir, home, repo, deploy_log):
+    """U3 acceptance audit of one onboarding run (read-only) — a planned run
+    (P4) or a run of the retired drawn flow.
+
+    PASS / FAIL / NOT REACHED per check (research, consent, download, Recipe,
+    tests, go-live, Make, integrity, installs, workarounds, planned), each
+    finding with its evidence. Exit 0 all PASS, 1 any FAIL, 2 no FAIL but
+    something NOT REACHED."""
+    import json as _json
+
+    from okuro.orchestrator.onboarding_audit import FAIL, NOT_REACHED, Sources, audit as run_audit
+    from okuro.orchestrator.onboarding_audit import render
+
+    try:
+        doc = run_audit(Sources.default(task_id, tasks_dir=tasks_dir, home=home, repo=repo,
+                                        deploy_log=deploy_log))
+    except FileNotFoundError as exc:
+        fail(str(exc))
+        raise SystemExit(1)
+    if as_json:
+        click.echo(_json.dumps(doc, indent=2, default=str))
+    else:
+        click.echo(render(doc))
+    if doc["summary"][FAIL]:
+        raise SystemExit(1)
+    if doc["summary"][NOT_REACHED]:
+        raise SystemExit(2)

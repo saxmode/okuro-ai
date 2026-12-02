@@ -88,7 +88,7 @@ def compose_facet_messages(
     Self-grounding: sources on each level's PROSE + the concrete data points on its
     blocks (both already claim-grounded by the build's gates), so it works on any
     stored deck. ``claims`` is folded in as extra grounding when available."""
-    from okuro.bridge.invoke import invoke
+    from okuro.bridge.isolated import invoke_isolated
     from okuro.prism.generate import _extract_json_span, _lenient_json_loads
 
     rungs = facet.get("rungs") or {}
@@ -119,7 +119,7 @@ def compose_facet_messages(
         "Write the headline + lede for each level given. Return ONLY the JSON object."
     )
     try:
-        res = invoke(prompt=user, system_prompt=_SYS, provider=provider, capability="standard", timeout=180)
+        res = invoke_isolated(user, system_prompt=_SYS, provider=provider, capability="standard", timeout=180)
         if not (isinstance(res, dict) and res.get("success")):
             return {}
         data = _lenient_json_loads(_extract_json_span(res.get("output") or "", "{", "}"))

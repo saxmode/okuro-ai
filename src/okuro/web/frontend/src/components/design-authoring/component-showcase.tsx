@@ -48,7 +48,7 @@
  */
 
 import * as React from "react";
-import { Inbox, Plus, Settings, Trash2 } from "lucide-react";
+import { Folder, FolderOpen, Inbox, Plus, Settings, Trash2 } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import {
@@ -112,6 +112,7 @@ import {
 import { EmptyState } from "@/components/ui/empty-state";
 import { FacetBar } from "@/components/ui/facet-bar";
 import { BandFilter } from "@/components/ui/band-filter";
+import { PathPicker } from "@/components/ui/path-picker";
 import {
   FieldLabel,
   StringListEditor,
@@ -119,15 +120,23 @@ import {
 } from "@/components/ui/form-primitives";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { LoadMore } from "@/components/ui/load-more";
 import { LoadingSkeleton } from "@/components/ui/loading-skeleton";
 import { MarkdownContent } from "@/components/ui/markdown-content";
+import { MasterDetail } from "@/components/ui/master-detail";
 import MarkdownRender from "@/components/ui/markdown-render";
+import type { Components } from "react-markdown";
 import { MetricCard } from "@/components/ui/metric-card";
 import { Progress } from "@/components/ui/progress";
 import { Row } from "@/components/ui/row";
+import { RowGroups, type RowGroup } from "@/components/ui/row-groups";
+import { ResponsiveTable } from "@/components/ui/responsive-table";
+import { ResizeHandle } from "@/components/ui/resize-handle";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { SectionLabel } from "@/components/ui/section-label";
 import { Segmented } from "@/components/ui/segmented";
+import { Dock, type DockGroup } from "@/components/ui/dock";
+import { Filter, Search, Workflow, ZoomIn } from "lucide-react";
 import {
   Select,
   SelectContent,
@@ -154,6 +163,7 @@ import { StatusBadge } from "@/components/ui/status-badge";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
+import { TreeLabel, TreeRow } from "@/components/ui/tree-row";
 import {
   Timeline,
   TimelineBadge,
@@ -264,6 +274,7 @@ export const SHOWCASE_INVENTORY: { file: string; group: ShowcaseGroup }[] = [
   { file: "form-primitives", group: "forms" },
   { file: "facet-bar", group: "forms" },
   { file: "band-filter", group: "forms" },
+  { file: "path-picker", group: "forms" },
   // overlays
   { file: "dialog", group: "overlays" },
   { file: "sheet", group: "overlays" },
@@ -279,6 +290,10 @@ export const SHOWCASE_INVENTORY: { file: string; group: ShowcaseGroup }[] = [
   { file: "separator", group: "navigation" },
   { file: "section-label", group: "navigation" },
   { file: "row", group: "navigation" },
+  { file: "master-detail", group: "navigation" },
+  { file: "tree-row", group: "navigation" },
+  { file: "resize-handle", group: "navigation" },
+  { file: "dock", group: "navigation" },
   // feedback
   { file: "toast", group: "feedback" },
   { file: "progress", group: "feedback" },
@@ -286,12 +301,15 @@ export const SHOWCASE_INVENTORY: { file: string; group: ShowcaseGroup }[] = [
   { file: "status-badge", group: "feedback" },
   { file: "empty-state", group: "feedback" },
   { file: "loading-skeleton", group: "feedback" },
+  { file: "load-more", group: "feedback" },
   { file: "timeline", group: "feedback" },
   // data
   { file: "card", group: "data" },
   { file: "metric-card", group: "data" },
   { file: "markdown-content", group: "data" },
   { file: "markdown-render", group: "data" },
+  { file: "row-groups", group: "data" },
+  { file: "responsive-table", group: "data" },
 ];
 
 /* ------------------------------------------------------------- the scaffold */
@@ -303,6 +321,33 @@ export const SHOWCASE_INVENTORY: { file: string; group: ShowcaseGroup }[] = [
  * display name so that "every file is shown" is a set comparison against the
  * directory listing instead of a judgement call.
  */
+/** The Dock on a small surface of its own: the same component every page configures. */
+function DockSpecimen() {
+  const ref = React.useRef<HTMLDivElement>(null);
+  const [order, setOrder] = React.useState("newest");
+  const [query, setQuery] = React.useState("");
+  const [kind, setKind] = React.useState("any");
+  const groups: DockGroup[] = [
+    { id: "go", items: [{ id: "place", icon: Workflow, label: "Place — All",
+      open: () => ({ kind: "values", closeOnAnswer: true, values: [{ id: "all", label: "All", count: 12, selected: true }, { id: "mine", label: "Mine", count: 4 }], onPick: () => {} }) }] },
+    { id: "find", items: [
+      { id: "search", icon: Search, label: "Search", active: !!query,
+        open: () => ({ kind: "search", value: query, placeholder: "Search", onChange: setQuery }) },
+      { id: "filter", icon: Filter, label: "Filter", active: kind !== "any", badge: kind !== "any" ? 1 : null,
+        open: () => ({ kind: "values", values: [{ id: "any", label: "Any", count: 12, selected: kind === "any" }, { id: "film", label: "Film", count: 5, selected: kind === "film" }, { id: "picture", label: "Picture", count: 7, selected: kind === "picture" }], onPick: (v) => setKind(v === kind ? "any" : v) }) },
+    ] },
+    { id: "view", fold: true, items: [{ id: "zoom", icon: ZoomIn, label: `Order — ${order}`,
+      open: () => ({ kind: "values", closeOnAnswer: true, values: [{ id: "newest", label: "Newest", selected: order === "newest" }, { id: "title", label: "Title", selected: order === "title" }], onPick: setOrder }) }] },
+    { id: "act", items: [{ id: "new", icon: Plus, label: "New", primary: true, onSelect: () => {} }] },
+  ];
+  return (
+    <div ref={ref} data-surface="foreground" style={{ position: "relative", width: "100%", minWidth: 320, height: 168 }}>
+      <Dock id="showcase" label="Showcase tools" containerRef={ref} groups={groups}
+        reset={{ active: kind !== "any" || !!query, label: "Reset filters and search", onReset: () => { setKind("any"); setQuery(""); } }} />
+    </div>
+  );
+}
+
 function Specimen({
   file,
   hint,
@@ -319,6 +364,8 @@ function Specimen({
     // It opens into a full-width row by design — a regular block would show
     // the collapsed item and hide the whole point of the component.
     "band-filter",
+    // a surface the bar centres in and flies across
+    "dock",
     "dialog",
     "sheet",
     "side-panel",
@@ -483,6 +530,7 @@ function FormsGroup() {
   const [aliases, setAliases] = React.useState<string[]>(["meridian", "mrd"]);
   const [facets, setFacets] = React.useState<Partial<Record<"kind" | "state", string>>>({});
   const [bandKind, setBandKind] = React.useState("all");
+  const [specimenPath, setSpecimenPath] = React.useState("~/documents");
   const [bandState, setBandState] = React.useState("flagged");
   const container = useFrameBody();
 
@@ -656,6 +704,17 @@ function FormsGroup() {
             ]}
           />
         </BandFilter>
+      </Specimen>
+
+      <Specimen file="path-picker" hint="typed or browsed; Browse lists the okuro host read-only">
+        <div style={{ minWidth: 320, maxWidth: 420 }}>
+          <PathPicker
+            mode="directory"
+            label="Folder"
+            value={specimenPath}
+            onChange={setSpecimenPath}
+          />
+        </div>
       </Specimen>
     </Group>
   );
@@ -880,8 +939,27 @@ function OverlaysGroup() {
   );
 }
 
+/** The master-detail specimen's list: a ground and one line about it. */
+const MASTER_DETAIL_ITEMS: [string, string][] = [
+  ["solid", "The ladder's own surface, the ground most specimens sit on."],
+  ["solid-inverse", "The same ladder read from the other end."],
+  ["transparent", "No paint of its own; it takes the ground beneath it."],
+];
+
+const TREE_SPECIMEN: { id: string; label: string; parent: string | null; meta: string }[] = [
+  { id: "grounds", label: "Grounds", parent: null, meta: "9" },
+  { id: "solid", label: "solid", parent: "grounds", meta: "3" },
+  { id: "solid-inverse", label: "solid-inverse", parent: "grounds", meta: "2" },
+  { id: "guests", label: "Guests", parent: null, meta: "0" },
+];
+
 function NavigationGroup() {
   const [picked, setPicked] = React.useState("root");
+  const [entry, setEntry] = React.useState("solid");
+  const [entryOpen, setEntryOpen] = React.useState(false);
+  const [treeOpen, setTreeOpen] = React.useState(true);
+  const [treePick, setTreePick] = React.useState("solid");
+  const [paneWidth, setPaneWidth] = React.useState(160);
 
   return (
     <Group id="navigation">
@@ -954,6 +1032,94 @@ function NavigationGroup() {
         </div>
       </Specimen>
 
+      <Specimen file="master-detail" hint="one pane at a time below 720px: pick an entry, then go back">
+        <div style={{ minWidth: 280, width: "100%", maxWidth: 520 }}>
+          <MasterDetail
+            open={entryOpen}
+            onBack={() => setEntryOpen(false)}
+            backLabel="All grounds"
+            onReselect={() => setEntryOpen(true)}
+            master={
+              <div style={{ display: "grid" }}>
+                {MASTER_DETAIL_ITEMS.map(([name]) => (
+                  <Row
+                    key={name}
+                    as="button"
+                    hover
+                    divider
+                    data-master-entry={name}
+                    aria-current={name === entry || undefined}
+                    onClick={() => {
+                      setEntry(name);
+                      setEntryOpen(true);
+                    }}
+                  >
+                    <span>{name}</span>
+                  </Row>
+                ))}
+              </div>
+            }
+            detail={
+              <span className="ds-n6" data-slot="foreground" data-render="foreground">
+                {MASTER_DETAIL_ITEMS.find(([name]) => name === entry)?.[1]}
+              </span>
+            }
+          />
+        </div>
+      </Specimen>
+
+      <Specimen file="tree-row" hint="the shell's fixed tree geometry; open, pick, hover for the meta">
+        <div style={{ minWidth: 240, width: "100%", maxWidth: 320 }}>
+          <TreeLabel>Grounds</TreeLabel>
+          {TREE_SPECIMEN.filter((n) => n.parent === null || treeOpen).map((n) => {
+            const isFolder = n.parent === null;
+            return (
+              <TreeRow
+                key={n.id}
+                data-tree-entry={n.id}
+                depth={isFolder ? 0 : 1}
+                expanded={n.id === "grounds" ? treeOpen : undefined}
+                onExpand={() => setTreeOpen(!treeOpen)}
+                toggleLabel={`${treeOpen ? "Collapse" : "Expand"} ${n.label}`}
+                icon={n.id === treePick || (n.id === "grounds" && treeOpen) ? <FolderOpen /> : <Folder />}
+                label={n.label}
+                meta={n.meta}
+                active={n.id === treePick}
+                onPick={() => setTreePick(n.id)}
+              />
+            );
+          })}
+          <TreeRow dashed icon={<Plus />} label="Drop here to make a guest" />
+        </div>
+      </Specimen>
+
+      <Specimen file="dock" hint="tap a tool: it glides right, its choices open in the line; ✓ or a press outside closes">
+        <DockSpecimen />
+      </Specimen>
+
+      <Specimen file="resize-handle" hint="drag it, or focus it and use the arrow keys; double-click resets">
+        <div style={{ display: "flex", height: 96, minWidth: 320, width: "100%" }}>
+          <div style={{ width: paneWidth, flex: "none", overflow: "hidden", padding: 8 }}>
+            <span className="ds-n6" data-slot="foreground" data-render="foreground">
+              {paneWidth} px
+            </span>
+          </div>
+          <ResizeHandle
+            value={paneWidth}
+            min={96}
+            max={240}
+            onChange={setPaneWidth}
+            onReset={() => setPaneWidth(160)}
+            label="Resize the left pane"
+          />
+          <div style={{ flex: 1, minWidth: 0, padding: 8 }}>
+            <span className="ds-n6" data-slot="foreground" data-render="foreground">
+              The pane to its right takes what is left.
+            </span>
+          </div>
+        </div>
+      </Specimen>
+
       <Specimen file="scroll-area" hint="the bar is a ladder rung, not a grey">
         <ScrollArea style={{ height: 120, width: 280 }}>
           <div style={{ display: "grid", gap: 8, padding: 8 }}>
@@ -992,6 +1158,17 @@ const TOAST_SPECIMENS: Record<(typeof TOAST_TONES)[number], [string, string]> = 
 
 function FeedbackGroup() {
   const [progress, setProgress] = React.useState(62);
+  const [pages, setPages] = React.useState(1);
+  const [pageLoading, setPageLoading] = React.useState(false);
+  // A local pretend fetch: the button shows its loading state for a moment,
+  // then one more entry appears ABOVE it — the list never unmounts.
+  const loadPage = React.useCallback(() => {
+    setPageLoading(true);
+    window.setTimeout(() => {
+      setPages((n) => n + 1);
+      setPageLoading(false);
+    }, 600);
+  }, []);
 
   return (
     <Group id="feedback">
@@ -1141,6 +1318,31 @@ function FeedbackGroup() {
         </div>
       </Specimen>
 
+      <Specimen file="load-more" hint="the end of a list that grows; the list above never jumps">
+        <div style={{ display: "grid", gap: 8, minWidth: 220 }}>
+          {Array.from({ length: pages }, (_, i) => (
+            <span key={i} className="ds-n6" data-slot="foreground" data-render="foreground">
+              Page {i + 1}
+            </span>
+          ))}
+          <LoadMore
+            hasMore={pages < 3}
+            loading={pageLoading}
+            onMore={loadPage}
+            count={pages}
+            auto={false}
+          />
+          <LoadMore
+            hasMore
+            loading={false}
+            onMore={() => undefined}
+            count={0}
+            auto={false}
+            error="The next page did not load."
+          />
+        </div>
+      </Specimen>
+
       <Specimen file="timeline">
         <Timeline>
           <TimelineEntry timestamp={new Date().toISOString()} tone="accent">
@@ -1177,6 +1379,39 @@ forever, with no counter.
 
 > A ground is a colour. Nothing branches on its kind.
 `;
+
+/** The markdown-render specimen's component map: built once — react-markdown
+ *  takes each entry as a component TYPE, so a map written inline remounted the
+ *  specimen's text on every render of the showcase. */
+const RENDER_SPECIMEN: Components = {
+  p: ({ children }) => (
+    <p
+      className="ds-n5 ds-paragraphs"
+      data-slot="foreground"
+      data-render="foreground"
+      style={{ margin: 0 }}
+    >
+      {children}
+    </p>
+  ),
+  strong: ({ children }) => <strong>{children}</strong>,
+};
+
+/** The row-groups specimen's collection: two groups, grouped by what each row asks
+ *  of you (rule.collection-groups-by-ask). The first is longer than its preview, so
+ *  "+ N more" shows and opens it; an empty group is left out by the part itself. */
+const ROW_GROUPS_SPECIMEN: RowGroup<string>[] = [
+  {
+    key: "needs-you",
+    label: "Needs you",
+    meta: "4 items",
+    items: ["Approve the brand ground", "Pick a typeface", "Review the contrast pass", "Name the kit"],
+    preview: 2,
+    moreNoun: "to decide",
+  },
+  { key: "running", label: "Running", meta: "1 item", items: ["Emitting the sheet"] },
+  { key: "done", label: "Done", meta: "none", items: [] },
+];
 
 function DataGroup() {
   const [expanded, setExpanded] = React.useState(false);
@@ -1237,23 +1472,38 @@ function DataGroup() {
         hint="the renderer under markdown-content, driven directly"
       >
         <div style={{ maxWidth: 520 }}>
-          <MarkdownRender
-            components={{
-              p: ({ children }) => (
-                <p
-                  className="ds-n5 ds-paragraphs"
-                  data-slot="foreground"
-                  data-render="foreground"
-                  style={{ margin: 0 }}
-                >
-                  {children}
-                </p>
-              ),
-              strong: ({ children }) => <strong>{children}</strong>,
-            }}
-          >
+          <MarkdownRender components={RENDER_SPECIMEN}>
             {"The **same renderer**, with the component map handed in by the caller."}
           </MarkdownRender>
+        </div>
+      </Specimen>
+
+      <Specimen file="row-groups" hint="a head and a fact line per group; + N more opens a long one">
+        <div style={{ display: "grid", minWidth: 320, width: "100%", maxWidth: 520 }}>
+          <RowGroups
+            groups={ROW_GROUPS_SPECIMEN}
+            renderItem={(item) => (
+              <Row key={item} divider>
+                <span>{item}</span>
+              </Row>
+            )}
+          />
+        </div>
+      </Specimen>
+
+      <Specimen file="responsive-table" hint="a table on a wide box; under 560 px each row a card, each cell named by its column">
+        <div style={{ display: "grid", gap: 16, width: "100%" }}>
+          {[640, 320].map((w) => (
+            <div key={w} style={{ width: "100%", maxWidth: w }}>
+              <ResponsiveTable className="w-full">
+                <thead><tr><th className="text-left">Job</th><th className="text-left">Schedule</th><th className="text-left">Next run</th></tr></thead>
+                <tbody>
+                  <tr><td>Morning update</td><td>Daily at 06:00</td><td>in 13 h</td></tr>
+                  <tr><td>Role refresh</td><td>Daily at 05:00</td><td>in 12 h</td></tr>
+                </tbody>
+              </ResponsiveTable>
+            </div>
+          ))}
         </div>
       </Specimen>
     </Group>

@@ -29,6 +29,8 @@
 #   def detect_system
 #   def get_profile_endpoint
 #   def patch_profile
+#   def get_backup_location .. set_backup_location
+#   def get_model_store .. set_model_store      (M3: where new models land)
 #   def init_keyring
 #   def canon_skip
 #   def complete_onboarding
@@ -73,6 +75,7 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
+from okuro.notify.errors import plain_error
 from okuro.orchestrator.yamlfast import yload
 
 logger = logging.getLogger("okuro.orchestrator.api.onboarding")
@@ -340,6 +343,24 @@ STEP_DEFS: list[_StepDef] = [
         gates=False,
     ),
     _StepDef(
+        # Where backups go. Full backups and pre-migration snapshots are
+        # each a whole copy of a multi-GB okuro.db; left in ~/.okuro they
+        # fill the home volume. Skippable: unset means ~/.okuro/backups.
+        key="backup_location",
+        label="Backup location",
+        check="_check_backup_location",
+        gates=False,
+    ),
+    _StepDef(
+        # Where NEW models land (Onboarding v2 M3): the model store. A picture
+        # or video model is several GB; the hot store fills. Skippable: unset
+        # means the first hot declared store. Files already there never move.
+        key="model_store",
+        label="Model store",
+        check="_check_model_store",
+        gates=False,
+    ),
+    _StepDef(
         # H6: explicit consent before okuro writes to the user's home dir.
         # Runs after cli_setup so the user has at least one CLI to register
         # the MCP server with. `gates=False` → the user may skip; the /complete
@@ -506,11 +527,24 @@ def _merge_profile_patch(base: dict, patch: ProfilePatch) -> dict:
     writes (``format_preferences.preferred``) compose with earlier
     writes from the questionnaire step. Non-dict values (scalars, lists)
     still replace.
+
+    Owner keys with a validator (yu.profile.VALIDATED_KEYS) then pass the
+    ONE normalise step update_profile runs too (W0 review fbdb307a M3): an
+    explicit null or {} clears the key, an invalid value raises ValueError
+    (the route answers 400) and nothing is stored.
     """
+    from okuro.yu.profile import VALIDATED_KEYS, normalise_profile
+
     patch_dict = patch.model_dump(exclude_none=True)
     merged = json.loads(json.dumps(base))  # deep clone so caller's base is untouched
     _deep_merge(merged, patch_dict)
-    return merged
+    sent = patch.model_dump(exclude_unset=True)
+    for key in VALIDATED_KEYS.keys() & sent.keys():
+        # exclude_none drops a top-level null and a deep merge of {} keeps the
+        # old value — neither would clear it.
+        if sent[key] in (None, {}):
+            merged[key] = None
+    return normalise_profile(merged, sent.keys())
 
 
 QUESTIONNAIRE: list[dict] = [
@@ -893,10 +927,33 @@ def _check_embed_setup() -> tuple[bool, Optional[str]]:
     return True, f"{cfg.tier} / {cfg.device}"
 
 
+def _check_backup_location() -> tuple[bool, Optional[str]]:
+    """Done iff the user chose a backup dir (config.yaml ``backup.dir``,
+    or $OKURO_BACKUP_DIR). The default ~/.okuro/backups is not a choice."""
+    import os
+
+    from okuro.db.engine import BACKUP_DIR_ENV, _load_config
+
+    chosen = os.environ.get(BACKUP_DIR_ENV) or (_load_config().get("backup") or {}).get("dir")
+    return (True, str(chosen)) if chosen else (False, None)
+
+
+def _check_model_store() -> tuple[bool, Optional[str]]:
+    """Done iff the owner chose where new models land
+    (``conventions.ai_models.pull_store`` or $OKURO_PULL_STORE). The default
+    (first hot store) is not a choice."""
+    from okuro.ai_models.model_store import chosen_name
+
+    name = chosen_name()
+    return (True, name) if name else (False, None)
+
+
 # Map check function names to callables
 _CHECK_FNS: dict[str, callable] = {
     "_check_cli_setup": _check_cli_setup,
     "_check_embed_setup": _check_embed_setup,
+    "_check_backup_location": _check_backup_location,
+    "_check_model_store": _check_model_store,
     "_check_canon_deploy": _check_canon_deploy,
     "_check_identity": _check_identity,
     "_check_profile_sources": _check_profile_sources,
@@ -1041,13 +1098,139 @@ def patch_profile(patch: ProfilePatch) -> dict:
     worth). Other sections remain unchanged. Returns the merged profile.
     """
     base = _load_profile()
-    merged = _merge_profile_patch(base, patch)
+    try:
+        merged = _merge_profile_patch(base, patch)
+    except ValueError as exc:            # a validated key's value: refused, never stored
+        raise plain_error(400, "Couldn't save your profile", exc, with_reason=True)
     try:
         _save_profile(merged)
     except Exception as exc:
         logger.exception("profile save failed")
         raise HTTPException(status_code=500, detail=f"profile save failed: {exc}")
     return merged
+
+
+class BackupLocationRequest(BaseModel):
+    """Directory for every okuro backup; ``move`` brings existing ones."""
+    dir: str
+    move: bool = False
+
+
+@router.get("/backup")
+def get_backup_location():
+    """Current backup dir, the default, and one candidate per volume."""
+    from okuro.system import backup as bk
+
+    _chosen, detail = _check_backup_location()
+    current = bk.backups_dir()
+    return {
+        "current": str(current),
+        "chosen": detail,
+        "default": str(bk.okuro_dir() / "backups"),
+        "existing_items": len(bk._okuro_items(current)),
+        "candidates": bk.suggest_backup_dirs(),
+    }
+
+
+@router.get("/backup/check")
+def check_backup_location(path: str):
+    """Validate a typed path without creating anything."""
+    from okuro.system import backup as bk
+
+    return bk.check_backup_dir(path)
+
+
+@router.post("/backup")
+def set_backup_location(body: BackupLocationRequest, request: Request):
+    """Write ``backup.dir`` to config.yaml. Localhost-only."""
+    from okuro.orchestrator.api.main import _require_loopback
+    from okuro.system import backup as bk
+
+    _require_loopback(request)
+    try:
+        return bk.set_backup_dir(body.dir, move=body.move)
+    except ValueError as exc:
+        raise plain_error(400, "Couldn't use this backup folder", exc, with_reason=True)
+
+
+class ModelStoreRequest(BaseModel):
+    """Where new models land: a declared store's name, or an absolute folder.
+    ``move``: okuro's own models (its bundle store) go along."""
+    target: str
+    move: bool = False
+
+
+def _model_store_move_job() -> Optional[dict]:
+    """``{id, status}`` of the unsettled ``model_store_move`` job, or None."""
+    try:
+        from okuro.jobs import runner
+        from okuro.jobs import store as S
+
+        r = runner.runner()
+        for job in r.store.list((*S.LIVE, *S.PENDING), limit=200):
+            if job.get("kind") != "model_store_move":
+                continue
+            state = (r.state(job["id"]) or {}).get("state")
+            if state not in S.SETTLED:
+                return {"id": job["id"], "status": state}
+    except Exception:  # noqa: BLE001 — job state is display; the location still answers
+        logger.debug("model_store_move job lookup failed", exc_info=True)
+    return None
+
+
+@router.get("/model-store")
+def get_model_store():
+    """Where new models land, why, and every declared store with free space;
+    ``move_job`` = a move still running (the picker follows it)."""
+    from okuro.ai_models import model_store as ms
+
+    return {**ms.location(), "move_job": _model_store_move_job()}
+
+
+@router.get("/model-store/check")
+def check_model_store(path: str):
+    """Validate a typed folder without creating anything."""
+    from okuro.ai_models import model_store as ms
+
+    return ms.check_path(path)
+
+
+@router.post("/model-store")
+def set_model_store(body: ModelStoreRequest, request: Request):
+    """Write ``conventions.ai_models.pull_store`` to config.yaml. Localhost-only.
+
+    With ``move`` and something to carry (``model_store.would_move``), the
+    move — okuro's models and the folders its pulls downloaded, possibly
+    many GB — runs as a ``model_store_move`` job: 202 with the job handle
+    (``poll`` = GET /api/jobs/{id}); 409 ``{message, job_id}`` while one
+    runs; 400 when it cannot start (precheck). Otherwise the answer is the
+    set's own result, at once."""
+    from fastapi.responses import JSONResponse
+
+    from okuro.ai_models import model_store as ms
+    from okuro.orchestrator.api.main import _require_loopback
+
+    _require_loopback(request)
+    if body.move and ms.would_move(body.target):
+        from okuro.jobs import JobRefused, runner
+        from okuro.jobs.knowledge import accepted
+
+        busy = _model_store_move_job()
+        if busy:
+            raise HTTPException(409, detail={"message": "okuro's models are already moving.",
+                                             "job_id": busy["id"]})
+        try:
+            job_id = runner.start("model_store_move", {
+                "target": body.target, "label": f"move okuro's models to {body.target}"})
+        except JobRefused as exc:
+            why = str(exc).split(" refused: ", 1)[-1]
+            raise plain_error(400, f"okuro's models cannot move now: {why}")
+        job = runner.runner().store.get(job_id) or {"id": job_id, "kind": "model_store_move"}
+        return JSONResponse(status_code=202, content=accepted(job))
+    try:
+        return ms.set_store(body.target, move=body.move)
+    except ValueError as exc:
+        raise plain_error(400, "Couldn't use this folder for models", exc, with_reason=True)
 
 
 @router.post("/keyring")
@@ -1103,10 +1286,20 @@ def init_keyring(body: KeyringInitRequest, request: Request):
         config_json = store.keys_file.parent / "config.json"
         storage_backend = "file" if config_json.exists() else "os-keychain"
 
+        # Open a keyring session on the fresh vault, so the wizard's next
+        # step (Keys) can store API keys. A generated master is never shown
+        # to the user, so without this the unlock gate would be a dead end
+        # on the recommended path.
+        from okuro.orchestrator.api.keyring import open_session
+
+        session_token, expires_at = open_session(store)
+
         return {
             "status": "initialized",
             "storage": storage_backend,
             "generated": bool(body.generate),
+            "session_token": session_token,
+            "expires_at": expires_at,
         }
     except Exception as exc:
         logger.exception("keyring init failed")
@@ -1233,7 +1426,7 @@ def _build_consumers(base_home: Optional[Path] = None) -> ConsumersResponse:
     scratch home; production passes None (real home).
     """
     from okuro.canon.consumers import list_consumers
-    from okuro.cli.mcp_config import real_user_home, registration_status
+    from okuro.cli.mcp_config import client_home, registration_status
 
     reg = registration_status(base_home=base_home)
     reg_providers = reg.get("providers", {})
@@ -1246,7 +1439,7 @@ def _build_consumers(base_home: Optional[Path] = None) -> ConsumersResponse:
         logger.warning("cli probe failed during consumer status: %s", exc)
         cli_states = {}
 
-    home = base_home or real_user_home()
+    home = base_home or client_home()
     out: list[ConsumerStatus] = []
     for c in list_consumers():
         sid = c.short_name
@@ -1437,10 +1630,12 @@ def complete_onboarding(request: Request) -> OnboardingState:
     # completing onboarding.
     try:
         from okuro.cli.db_helpers import default_db_path, get_db
+        from okuro.roles.ship_promotions import settle as settle_ship_promotions
         from okuro.roles.vectors import backfill_missing_role_vectors
 
         if default_db_path().exists():
             db = get_db()
+            settle_ship_promotions(db)
             written = backfill_missing_role_vectors(db)
             db.close()
             if written:
@@ -1465,6 +1660,27 @@ def complete_onboarding(request: Request) -> OnboardingState:
             )
     except Exception as exc:  # noqa: BLE001
         logger.warning("post-onboarding recurring-def install skipped: %s", exc)
+
+    # The drawn workflows those jobs run. Without this a `workflow_id` in a
+    # shipped definition names a row that does not exist, and the schedule
+    # fails at dispatch rather than at install — the same silence the
+    # definition installer's own loader check exists to prevent.
+    try:
+        from okuro.orchestrator.workflow_store import install_bundled_workflows
+
+        workflows = install_bundled_workflows()
+        if workflows:
+            logger.info(
+                "post-onboarding: installed %d workflow(s): %s",
+                len(workflows), ", ".join(workflows),
+            )
+        from okuro.orchestrator.workflow_store import refresh_bundled_workflows
+
+        refreshed = refresh_bundled_workflows()
+        if refreshed["refreshed"] or refreshed["owner_edited"]:
+            logger.info("post-onboarding: workflow refresh %s", refreshed)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("post-onboarding workflow install skipped: %s", exc)
 
     # Install the orchestrator so subsequent `okuro` launches reuse it.
     # We only auto-install orchestrator + daemon; embed is opt-in because
@@ -1737,16 +1953,14 @@ def _fork_from_scan(kit_id: str, found, source: str):
     engine describes a typeface by its measured faces, so naming a family it
     cannot measure would author weight slots that resolve to nothing.
     """
-    from okuro.design_engine import store
-    from okuro.design_engine.api import installed_families
+    from okuro.design_engine import font_inventory, store
     from okuro.design_engine.fork import fork_kit
 
     measured = None
     if found.font_family:
-        measured = next(
-            (f for f in installed_families() if f["family"] == found.font_family),
-            None,
-        )
+        # CASE IGNORED, as fontconfig matches: a site that says "Spinwerad"
+        # finds the installed `spinwerad`, and the kit takes the installed spelling.
+        measured = font_inventory.find(found.font_family)
         if measured is None:
             logger.info(
                 "scan of %s found font %r, which is not installed here; "
@@ -1758,7 +1972,7 @@ def _fork_from_scan(kit_id: str, found, source: str):
         brand = fork_kit(
             kit_id,
             colour=found.accent,
-            font_family=found.font_family if measured else None,
+            font_family=measured["family"] if measured else None,
             font_faces=measured["faces"] if measured else None,
             font_quad=measured["quad"] if measured else None,
             radius_base=found.radius_px,
@@ -2048,7 +2262,8 @@ Examples:
 - Need: "always explain what you did" → {{"name": "TRANSPARENT-ACTIONS", "description": "Log and explain every action taken. No silent changes."}}
 """
 
-    result = invoke(prompt=prompt, capability="analysis", timeout=60)
+    # R3 — a single-shot formulation: tool mode, no agent session.
+    result = invoke(prompt=prompt, capability="analysis", timeout=60, tool=True)
 
     if not result.get("success"):
         raise HTTPException(503, f"LLM formulation failed: {result.get('error', 'unknown')}")

@@ -221,6 +221,32 @@ def wcag_contrast(a: str, b: str) -> float:
     return (hi + 0.05) / (lo + 0.05)
 
 
+MEDIA_EXTREMES: tuple[str, str] = ("#ffffff", "#000000")
+"""What a picture can put behind a translucent surface, bounded.
+
+A veil composited over a picture is linear in every channel of the picture, and
+relative luminance is monotone in every channel, so the composite's luminance
+over ANY picture lies between its luminance over pure white and over pure
+black. Those two pictures are therefore the whole worst case."""
+
+
+def worst_contrast_over_media(text: str, veil: str, alpha: float) -> float:
+    """The lowest contrast `text` can have on `veil` at `alpha` over ANY picture.
+
+    The glass case (`.ds-blur-background`): the engine knows the veil and the
+    ink, never the picture. The composite's luminance spans the interval its two
+    `MEDIA_EXTREMES` bound. If the text's own luminance falls INSIDE that
+    interval, some picture makes the glass exactly as light as the text and the
+    honest worst case is 1:1. Otherwise contrast only falls as the composite
+    approaches the text, so the nearer extreme is the worst case.
+    """
+    over = [composite(veil, alpha, m) for m in MEDIA_EXTREMES]
+    lums = [relative_luminance(o) for o in over]
+    if min(lums) <= relative_luminance(text) <= max(lums):
+        return 1.0
+    return min(wcag_contrast(text, o) for o in over)
+
+
 # ---------------------------------------------------------------------------
 # Compositing
 # ---------------------------------------------------------------------------

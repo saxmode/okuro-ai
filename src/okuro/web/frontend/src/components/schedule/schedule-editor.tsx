@@ -33,7 +33,7 @@ export function validateCron(expr: string): string | null {
     return `Expected 5 fields, got ${parts.length}`;
   }
   // Each field may only contain the chars we know (digits, *, /, -, ,)
-  const ok = /^[0-9*/,\-]+$/;
+  const ok = /^[0-9*/,-]+$/;
   for (let i = 0; i < parts.length; i++) {
     const field = parts[i] ?? "";
     if (!ok.test(field)) {

@@ -1,0 +1,33 @@
+/* ---------------------------------------------------------------------------
+   OKURO'S BODY (shell/components/OkuroBlob.tsx). The envelope a state wears
+   around the PulseEngine canvas — only where the engine has no word for it;
+   energy and tempo are the engine's (the table in OkuroBlob.tsx).
+   `data-state` sits on .co-agent-body; `data-paused` while the loop rests.
+   Tokens only: accent = okuro, warning = it is waiting for you. Every
+   envelope is drawn at 120 px and scaled with the blob (CopresenceLayer).
+   --------------------------------------------------------------------------- */
+.co-agent-body{position:relative;width:100%;height:100%;border-radius:50%;transform-origin:50% 50%;
+  transition:transform var(--sh-speed-medium) var(--sh-curve),box-shadow var(--sh-speed-medium) var(--sh-curve)}
+/* work — busy: an arc of okuro's colour orbits it while a turn is in flight
+   (6 px at 120 px in the stage, ~2.4 px at 48 px in the phone's peek) */
+.co-agent-body[data-state=work]::after{content:"";position:absolute;inset:0;border-radius:50%;pointer-events:none;
+  border:calc(1.5 * var(--sh-s-4)) solid transparent;border-top-color:var(--color-accent);
+  animation:co-orbit calc(2 * var(--sh-speed-medium)) linear infinite}
+@keyframes co-orbit{to{transform:rotate(1turn)}}
+/* listen — leans in toward you */
+.co-agent-body[data-state=listen]{transform:scale(1.06)}
+/* ask — holds its breath: okuro's colour inside, a warning ring around (~3 px at 46 px) */
+.co-agent-body[data-state=ask]{box-shadow:0 0 0 var(--sh-s-8) var(--color-warning)}
+/* show — "here": grows and shrinks beside the control until you click */
+.co-agent-body[data-state=show]{animation:co-pulse calc(2 * var(--sh-speed-medium)) ease-in-out infinite}
+@keyframes co-pulse{0%,100%{transform:scale(1)}50%{transform:scale(1.32)}}
+.co-blob{position:relative;border-radius:50%}
+.co-blob canvas{display:block}
+/* Reduced motion: one still frame per state (drawn by the engine) and still
+   envelopes; show keeps its grown size and wears okuro's ring instead of pulsing;
+   work keeps its arc, standing still. */
+@media (prefers-reduced-motion: reduce){
+  .co-agent-body{transition:none}
+  .co-agent-body[data-state=show]{animation:none;transform:scale(1.32);box-shadow:0 0 0 var(--sh-s-4) var(--color-accent)}
+  .co-agent-body[data-state=work]::after{animation:none;transform:rotate(45deg)}
+}

@@ -55,6 +55,7 @@ def generate_all() -> list[str]:
         if adapter.detect():
             generated.extend(adapter.generate_instructions())
             generated.extend(adapter.install_hooks())
+            generated.extend(adapter.install_skills())
 
     return generated
 
@@ -80,23 +81,37 @@ def regen_all_provider_instructions() -> list[str]:
     ``~/.codex/AGENTS.md``, ``~/.gemini/AGENTS.md``, etc.) AND the hook
     caches in sync with the live profile in okuro.db.
 
+    The provider files are written only after the user's consent
+    (``_deployment.deploy_consented``): every onboarding save lands here, and
+    before 3.3.0 a save made before the wizard's consent step — or after an
+    explicit skip — wrote into every detected AI tool. The two caches live
+    under ~/.okuro, not in any tool's config, so they refresh either way.
+
     Returns:
         List of absolute paths of files written, across all adapters
         plus the two profile caches.
     """
+    from ._deployment import deploy_consented
+
     paths: list[str] = []
-    _seed_instruction_ledger()
-    for adapter in list_providers():
-        try:
-            if not adapter.detect():
-                continue
-            paths.extend(adapter.generate_instructions())
-        except Exception as exc:  # noqa: BLE001
-            log.warning(
-                "regen_all_provider_instructions: adapter %r failed: %s",
-                getattr(adapter, "name", adapter),
-                exc,
-            )
+    if deploy_consented():
+        _seed_instruction_ledger()
+        for adapter in list_providers():
+            try:
+                if not adapter.detect():
+                    continue
+                paths.extend(adapter.generate_instructions())
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "regen_all_provider_instructions: adapter %r failed: %s",
+                    getattr(adapter, "name", adapter),
+                    exc,
+                )
+    else:
+        log.info(
+            "regen_all_provider_instructions: no deploy consent yet — "
+            "provider files left untouched"
+        )
 
     # Profile-driven caches consumed by hook scripts. Single refresh
     # covers all providers because the cache content is provider-agnostic.

@@ -5,6 +5,8 @@
 # index:
 #   imports
 #   def create_session
+#   def mint_session
+#   def end_refused_session
 #   def session_report
 #   def tool_performance
 #   def session_history
@@ -13,11 +15,14 @@
 #   def _calculate_compliance
 #   def _detect_session_type
 #   def is_ghost_session
+#   def is_idle_follow_on
 #   def _calculate_compliance_v2
 #   def _infer_project_from_tools
 #   def close_orphaned_sessions
 #   def aggregate_provider_compliance
-#   def _calculate_tool_rates
+#   def _backfill_entrypoints
+#   def _live_scorecard_rows
+#   def population_totals
 #   def compliance_scorecard
 #   def get_provider_compliance
 #   def _performance_from_jsonl
@@ -39,9 +44,11 @@ _SESSION_REPORT_DB_BUSY_TIMEOUT_MS = 1500
 
 
 # Provider -> ordered list of env vars carrying the CLI's NATIVE session id
-# (the one the transcript index `agent_sessions` keys on). okuro's stdio MCP
-# server is one subprocess per session, spawned by the CLI, so it inherits
-# these. Explicit map first so claude's transcript uuid wins over the derived
+# (the one the transcript index `agent_sessions` keys on). An in-process
+# (stdio) okuro MCP server is one subprocess per session, spawned by the CLI,
+# so it inherits these. Under the relay the server is okuro-daemon, which
+# inherits none of them: see _resolve_provider_session_id. Explicit map first
+# so claude's transcript uuid wins over the derived
 # CLAUDE_CODE_BRIDGE_SESSION_ID. Extending to a new provider = one line.
 _PROVIDER_SESSION_ENV = {
     "claude-code": ["CLAUDE_CODE_SESSION_ID"],
@@ -61,8 +68,25 @@ def _resolve_provider_session_id(provider: str | None) -> str | None:
     ``*_SESSION_ID`` fallback (excluding known non-transcript ids like the
     BRIDGE-derived one and desktop-environment noise). Returns None when the
     provider exposes nothing (e.g. claude-desktop) — the caller degrades.
+
+    UNDER THE RELAY this process is okuro-daemon, whose environment is no
+    client's: reading it gave every relay session None, or the daemon's own id
+    if it was started from a CLI shell. The client's id travels with the call
+    instead — Claude Code's ``CLAUDE_CODE_SESSION_ID`` IS the relay session the
+    shim states (``session_state.client_session_id``). No other provider's
+    transcript id is forwarded, so those resolve to None, never the daemon's.
     """
     import os as _os
+
+    from okuro.sense.session_state import (
+        CLIENT_SESSION_ENV,
+        client_session_id,
+        relay_base_session,
+    )
+
+    if relay_base_session.get() is not None:
+        known = _PROVIDER_SESSION_ENV.get(provider or "") or ()
+        return client_session_id() if CLIENT_SESSION_ENV in known else None
 
     known = _PROVIDER_SESSION_ENV.get(provider or "")
     if known is not None:
@@ -89,6 +113,53 @@ def _resolve_provider_session_id(provider: str | None) -> str | None:
     return None
 
 
+# Provider -> env var carrying the CLI's own LAUNCH label (how it was started).
+# Only a provider listed here can prove a session is interactive or headless;
+# every other provider's sessions classify as 'unclassified' rather than being
+# assumed human. Same per-provider rule as _PROVIDER_SESSION_ENV: no generic
+# scan, because a CLI started from inside another CLI's shell inherits the
+# parent's variable and would be mislabelled.
+_PROVIDER_LAUNCH_ENV = {
+    "claude-code": "CLAUDE_CODE_ENTRYPOINT",  # 'cli' | 'sdk-cli' | ...
+}
+
+#: Compliance populations, in display order. A rate is only meaningful within
+#: one: a headless probe that answers "OK" and a two-hour terminal session
+#: are not the same kind of event.
+POPULATIONS = ("interactive", "headless", "subagent", "unclassified")
+
+# One SQL definition of the population, so every reader agrees on it. Order
+# matters: an okuro-minted spawn is 'subagent' whatever its CLI says, and the
+# dispatcher's `orch-*` providers are okuro spawns even where session_type was
+# left 'direct'. 'unknown' is the backfill's "no transcript found" marker.
+_POPULATION_SQL = """CASE
+    WHEN COALESCE(session_type, 'direct') = 'subagent'
+         OR provider LIKE 'orch-%' THEN 'subagent'
+    WHEN entrypoint LIKE 'sdk%' THEN 'headless'
+    WHEN entrypoint IS NOT NULL AND entrypoint != 'unknown' THEN 'interactive'
+    ELSE 'unclassified' END"""
+
+
+def _resolve_entrypoint(provider: str | None) -> str | None:
+    """The CLI's launch label from the inherited env, or None when unknowable."""
+    import os as _os
+
+    var = _PROVIDER_LAUNCH_ENV.get(provider or "")
+    return (_os.environ.get(var) or None) if var else None
+
+
+def uses_cortex(tools) -> bool:
+    """Did this tool set touch cortex at all?
+
+    A PREFIX, not a list. The list this replaces was copied into four scorers
+    and every copy omitted `cortex_search_code` — the cortex tool agents call
+    most (1921 of 2603 cortex calls in closed-out sessions, measured
+    2026-10-13) — so a session that searched code only through cortex scored
+    as a cortex miss. A new cortex tool now counts the day it ships.
+    """
+    return any(str(t).startswith("cortex_") for t in tools or ())
+
+
 def create_session(
     session_id: str,
     provider: str = "unknown",
@@ -100,8 +171,13 @@ def create_session(
     task_id: str | None = None,
     subtask_id: str | None = None,
     dispatch_epoch: str | None = None,
+    predecessor_session_id: str | None = None,
 ) -> None:
     """Write initial session row at bootstrap time with ended_at=null.
+
+    ``predecessor_session_id`` (a follow-on session, see closeout.start_follow_on)
+    is written into ``metadata`` as ``{"predecessor_session_id": ...}``; without
+    it the column keeps its ``{}`` default.
 
     ROCK-SOLID v5 P4.1 — ``task_id`` / ``subtask_id`` / ``generation`` give the
     session a WORK identity. Without them this table records who is running and
@@ -133,7 +209,14 @@ def create_session(
 
     if session_type is None:
         session_type = _detect_session_type(provider)
-    if pid is None:
+    # A relay chat has no process here: os.getpid() is the shared daemon, and a
+    # row carrying it was reaped as dead after every deploy (the pid signal of
+    # close_orphaned_sessions). Its pid stays NULL and its agent is the chat
+    # (agents.caller_identity); the reaper uses its activity instead.
+    from okuro.sense.agents import caller_identity as _caller_identity
+
+    relayed_chat = pid is None and _caller_identity()["transport"] == "relay"
+    if pid is None and not relayed_chat:
         pid = _os.getpid()
     if host is None:
         try:
@@ -147,24 +230,28 @@ def create_session(
     agent_id: str | None = None
     try:
         from okuro.sense.agents import upsert_heartbeat
-        agent_id = upsert_heartbeat(provider=provider, pid=pid)
+        agent_id = upsert_heartbeat(provider=provider, pid=pid)  # pid None (relay) = the chat
     except Exception:
         agent_id = None
 
     provider_session_id = _resolve_provider_session_id(provider)
+    entrypoint = _resolve_entrypoint(provider)
+
+    metadata = json.dumps({"predecessor_session_id": predecessor_session_id}) if predecessor_session_id else "{}"
 
     db = get_db()
     row_id = str(uuid.uuid4())
     db.execute(
         """INSERT INTO sessions (id, session_id, provider, task_hint, project,
                                  started_at, session_type, pid, host, agent_id,
-                                 provider_session_id,
-                                 task_id, subtask_id, dispatch_epoch)
-           VALUES (?, ?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?)
+                                 provider_session_id, entrypoint,
+                                 task_id, subtask_id, dispatch_epoch, metadata)
+           VALUES (?, ?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT (session_id) DO UPDATE SET
                agent_id = COALESCE(sessions.agent_id, excluded.agent_id),
                provider_session_id = COALESCE(sessions.provider_session_id,
                                               excluded.provider_session_id),
+               entrypoint = COALESCE(sessions.entrypoint, excluded.entrypoint),
                -- COALESCE on the EXISTING value, like the columns above: a
                -- re-bootstrap of the same session must not silently re-point
                -- it at different work. A genuine re-dispatch mints a new
@@ -174,8 +261,68 @@ def create_session(
                dispatch_epoch = COALESCE(sessions.dispatch_epoch,
                                          excluded.dispatch_epoch)""",
         (row_id, session_id, provider, task_hint, project,
-         session_type, pid, host, agent_id, provider_session_id,
-         task_id, subtask_id, dispatch_epoch),
+         session_type, pid, host, agent_id, provider_session_id, entrypoint,
+         task_id, subtask_id, dispatch_epoch, metadata),
+    )
+    db.conn.commit()
+
+
+def mint_session(provider: str = "unknown", task_hint: str = "", project: str | None = None,
+                 predecessor_session_id: str | None = None) -> str:
+    """Mint a new okuro session: telemetry marker, then its sessions row. Returns the new id.
+
+    The one minting path for the core bootstrap (assembler._mint_session) and the
+    follow-on session an early session_report leads to (closeout.start_follow_on),
+    so both stamp the same work identity and differ only in the predecessor link.
+
+    P4.1 — the work identity is resolved at the TRANSPORT boundary, never from
+    this process's environment. Under HTTP MCP this code runs inside the one
+    shared daemon, whose environment carries no subagent's task id — reading it
+    here is what filed every dispatched session as "unknown work" and left the
+    lease and reap queries with nothing to match. pid/host come from the same
+    identity for the same reason: the reap signals the pid on this row, and
+    os.getpid() here is the daemon. An interactive human session resolves no
+    identity and keeps NULL, which is correct: it was not dispatched to anything.
+
+    ``predecessor_session_id`` lands in the row's ``metadata`` JSON (the column
+    already exists and holds ``{}`` otherwise), so no migration is needed.
+    """
+    from okuro.telemetry.logger import write_bootstrap_marker
+    from okuro.sense.work_identity import resolve_work_identity
+
+    sid = write_bootstrap_marker(provider=provider, task_hint=task_hint or "")
+    _wi = resolve_work_identity()
+    create_session(
+        session_id=sid,
+        provider=provider,
+        task_hint=task_hint or "",
+        project=project,
+        task_id=(_wi.task_id or None) if _wi else None,
+        subtask_id=_wi.subtask_id if _wi else None,
+        dispatch_epoch=_wi.dispatch_epoch if _wi else None,
+        pid=_wi.agent_pid if _wi else None,
+        host=_wi.agent_host if _wi else None,
+        predecessor_session_id=predecessor_session_id,
+    )
+    return sid
+
+
+def end_refused_session(session_id: str) -> None:
+    """End, unscored, the row a REFUSED bootstrap minted (BOOTSTRAP INCOMPLETE).
+
+    The assembler mints the session before the completeness gate can refuse the packet, so every refused
+    ``bootstrap(sections=[...])`` used to leave an open row that no agent owned: noise in session_history until the
+    reaper reached it (measured 2026-11-22: the 20:30 row of a sections-bootstrap). end_reason
+    'bootstrap_refused' and a NULL score keep it out of every rate.
+    """
+    from okuro.db import get_db
+
+    db = get_db()
+    db.execute(
+        """UPDATE sessions SET ended_at = datetime('now'), end_reason = 'bootstrap_refused',
+                  compliance_score = NULL, compliance_normalized = NULL
+            WHERE session_id = ? AND ended_at IS NULL""",
+        (session_id,),
     )
     db.conn.commit()
 
@@ -289,8 +436,9 @@ def _pid_is_live(pid, host) -> bool:
     """True when that pid is running HERE. A pid on another host is unknowable
     from this process, so it is reported live — refusing to dispatch is the
     safe side of that ambiguity, and okuro is single-host today anyway."""
-    import os as _os
     import socket as _socket
+
+    from okuro.system.pid import pid_exists
 
     if not pid:
         return False
@@ -299,11 +447,7 @@ def _pid_is_live(pid, host) -> bool:
             return True
     except Exception:
         pass
-    try:
-        _os.kill(int(pid), 0)
-        return True
-    except (OSError, ValueError, TypeError):
-        return False
+    return pid_exists(pid)
 
 
 def session_report(
@@ -641,8 +785,7 @@ def _calculate_compliance(session_id: str, tools_used: list[str]) -> int:
         score += 1
     if "log_progress" in tools_used:
         score += 1
-    cortex_tools = {"cortex_search", "cortex_route", "cortex_read_header", "cortex_read_section"}
-    if cortex_tools & set(tools_used):
+    if uses_cortex(tools_used):
         score += 1
     score += 1  # calling session_report itself
     return score
@@ -692,6 +835,37 @@ def is_ghost_session(
     return True
 
 
+#: Calls a follow-on can make without having done work of its own: the close-out calls, which only plan or report.
+_FOLLOW_ON_NON_WORK = frozenset({"session_report", "session_closeout"})
+
+
+def is_idle_follow_on(metadata: str | None, tools_used: list[str] | None) -> bool:
+    """A follow-on session (closeout.start_follow_on) that recorded no work beyond reads.
+
+    Such a row is the tail of a conversation whose work, and score, sit in its predecessor: typically one read after
+    an early session_report, or a repeat report. Scoring it on its own polluted the per-row numbers — measured
+    2026-11-22: a follow-on holding tools_used '[]' got compliance_score 0 from the rescore, because its CONVERSATION
+    has transcript activity. So it is treated like a ghost: never scored, ended as 'ghost' by the reaper.
+    """
+    try:
+        meta = json.loads(metadata) if metadata else {}
+    except (json.JSONDecodeError, TypeError):
+        return False
+    if not (isinstance(meta, dict) and meta.get("predecessor_session_id")):
+        return False
+    from okuro.sense.tool_tiers import classify_tool
+
+    return all(t in _FOLLOW_ON_NON_WORK or classify_tool(t) == "read" for t in (tools_used or []))
+
+
+def _metadata_of(row) -> str | None:
+    """A row's metadata column, or None when the row (or a test double of it) does not carry one."""
+    try:
+        return row["metadata"]
+    except (KeyError, IndexError):
+        return None
+
+
 def _calculate_compliance_v2(
     tools_used: list[str],
     session_type: str = "direct",
@@ -724,13 +898,11 @@ def _calculate_compliance_v2(
             return 1, 0.7, {}
 
     weights = _SCORING_WEIGHTS.get(session_type, _SCORING_WEIGHTS["direct"])
-    cortex_tools = {"cortex_search", "cortex_route", "cortex_read_header",
-                    "cortex_read_section", "cortex_read_file"}
     tool_set = set(tools_used)
 
     breakdown = {
         "bootstrap": 1 if "bootstrap" in tool_set else 0,
-        "cortex": 1 if (tool_set & cortex_tools) else 0,
+        "cortex": 1 if uses_cortex(tool_set) else 0,
         "memory": 1 if "write_memory" in tool_set else 0,
         "progress": 1 if "log_progress" in tool_set else 0,
         "report": 1 if "session_report" in tool_set else 0,
@@ -790,22 +962,13 @@ def _infer_project_from_tools(session_id: str, task_hint: str | None) -> str | N
 def _pid_alive(pid: int | None) -> bool:
     """Return True if the given PID exists on this host, False otherwise.
 
-    Uses signal 0 (`os.kill(pid, 0)`) — the POSIX existence probe. A
-    PermissionError means the process exists but is owned by another user,
-    which still counts as alive for our purposes.
+    ``okuro.system.pid.pid_exists`` — never signal 0, which on Windows
+    terminates the process it probes. A process owned by another user still
+    counts as alive for our purposes.
     """
-    import os as _os
-    if not pid or pid <= 0:
-        return False
-    try:
-        _os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+    from okuro.system.pid import pid_exists
+
+    return pid_exists(pid)
 
 
 def close_orphaned_sessions(
@@ -862,7 +1025,7 @@ def close_orphaned_sessions(
         my_host = None
 
     rows = db.fetchall(
-        """SELECT session_id, provider, started_at, task_hint, project, pid, host
+        """SELECT session_id, provider, started_at, task_hint, project, pid, host, metadata
            FROM sessions WHERE ended_at IS NULL"""
     )
 
@@ -938,8 +1101,11 @@ def close_orphaned_sessions(
             duration_s = 0
 
         session_type = _detect_session_type(row["provider"])
-        ghost = is_ghost_session(tools, duration_s)
+        idle_follow_on = is_idle_follow_on(_metadata_of(row), tools)
+        ghost = is_ghost_session(tools, duration_s) or idle_follow_on
         raw, normalized, _ = _calculate_compliance_v2(tools, session_type, duration_seconds=duration_s)
+        if idle_follow_on:
+            raw, normalized = None, None       # never scored: its conversation's work sits in the predecessor
         end_reason = "ghost" if ghost else "timeout"
         tools_json = json.dumps(tools)
 
@@ -1008,7 +1174,7 @@ def _rescore_sessions(db, window_days: int) -> int:
     """
     rows = db.fetchall(f"""
         SELECT session_id, provider, tools_used, started_at, ended_at,
-               provider_session_id
+               provider_session_id, metadata
         FROM sessions
         WHERE started_at > datetime('now', '-{window_days} days')
     """)
@@ -1059,6 +1225,13 @@ def _rescore_sessions(db, window_days: int) -> int:
     for r in rows:
         tools = _tools_of(r)
 
+        # A follow-on with no work of its own is never scored (see is_idle_follow_on). NULL, not skip: an earlier
+        # pass, or the session_report of a repeat report, may already have written a score.
+        if is_idle_follow_on(_metadata_of(r), tools):
+            db.execute("UPDATE sessions SET compliance_score = NULL, compliance_normalized = NULL "
+                       "WHERE session_id = ?", (r["session_id"],))
+            continue
+
         # Empty okuro tool set: only scorable when the transcript confirms real
         # work (score 0 = total non-compliance). Without a bridged transcript
         # showing activity, idle CLI and real-non-okuro work are
@@ -1091,44 +1264,152 @@ def _rescore_sessions(db, window_days: int) -> int:
     return rescored
 
 
+# The cached aggregate (provider_compliance) feeds the bootstrap "Provider
+# compliance" line and the nudges — both addressed to an agent working WITH a
+# human. Headless runs and okuro's own spawns are a different population and
+# stay out. 'unclassified' means two different things, so it is chosen per
+# provider: for a provider WITH a launch label it means "transcript missing",
+# which for claude-code is a headless run (only `-p` can skip persistence) —
+# measured 2026-10-13, keeping those rows held the bootstrap line at report
+# 20.3% over 779 sessions; for a provider WITHOUT one it is the only
+# population there is.
+def _cache_populations(provider: str) -> tuple[str, ...]:
+    if provider in _PROVIDER_LAUNCH_ENV:
+        return ("interactive",)
+    return ("interactive", "unclassified")
+
+
+def _claude_transcript_entrypoint(native_id: str, source_path: str | None,
+                                  index: dict[str, str]) -> str | None:
+    """`entrypoint` as recorded in a Claude Code transcript, or None."""
+    path = source_path if source_path and Path(source_path).exists() else index.get(native_id)
+    if not path:
+        return None
+    try:
+        with open(path, errors="replace") as fh:
+            for i, line in enumerate(fh):
+                if i >= 200:
+                    break
+                if '"entrypoint"' not in line:
+                    continue
+                try:
+                    val = json.loads(line).get("entrypoint")
+                except (json.JSONDecodeError, AttributeError):
+                    continue
+                if val:
+                    return str(val)
+    except OSError:
+        return None
+    return None
+
+
+def _claude_transcript_index() -> dict[str, str]:
+    """native session id -> transcript path, one directory listing per call."""
+    root = Path.home() / ".claude" / "projects"
+    try:
+        return {p.stem: str(p) for p in root.glob("*/*.jsonl")}
+    except OSError:
+        return {}
+
+
+#: Provider -> (index builder, transcript reader) for the historical backfill.
+#: Same key set as _PROVIDER_LAUNCH_ENV; a provider added there without a
+#: reader here simply leaves its pre-capture rows 'unclassified'.
+_TRANSCRIPT_ENTRYPOINT = {
+    "claude-code": (_claude_transcript_index, _claude_transcript_entrypoint),
+}
+
+
+def _backfill_entrypoints(db, window_days: int) -> int:
+    """Give pre-capture sessions their launch label from their own transcript.
+
+    Live capture (create_session) only covers sessions started after it
+    shipped. Older rows are resolved once here: found -> the transcript's own
+    value; not found after a day -> 'unknown', so the row is not retried on
+    every tick. A row younger than a day may still be waiting for its
+    transcript to be indexed, so it is left NULL until then.
+    """
+    providers = [p for p in _PROVIDER_LAUNCH_ENV if p in _TRANSCRIPT_ENTRYPOINT]
+    if not providers:
+        return 0
+    placeholders = ",".join("?" * len(providers))
+    rows = db.fetchall(
+        f"""SELECT s.session_id, s.provider, s.provider_session_id,
+                   s.started_at < datetime('now', '-1 day') AS settled,
+                   (SELECT a.source_path FROM agent_sessions a
+                     WHERE a.session_id = s.provider_session_id LIMIT 1) AS source_path
+            FROM sessions s
+            WHERE s.entrypoint IS NULL AND s.provider IN ({placeholders})
+              AND s.started_at > datetime('now', '-{int(window_days)} days')""",
+        tuple(providers),
+    )
+    if not rows:
+        return 0
+    indexes: dict[str, dict] = {}
+    updated = 0
+    for r in rows:
+        build, read = _TRANSCRIPT_ENTRYPOINT[r["provider"]]
+        value = None
+        if r["provider_session_id"]:
+            if r["provider"] not in indexes:
+                indexes[r["provider"]] = build()
+            value = read(r["provider_session_id"], r["source_path"], indexes[r["provider"]])
+        if value is None:
+            if not r["settled"]:
+                continue
+            value = "unknown"
+        db.execute("UPDATE sessions SET entrypoint = ? WHERE session_id = ?",
+                   (value, r["session_id"]))
+        updated += 1
+    db.conn.commit()
+    return updated
+
+
 def aggregate_provider_compliance(window_days: int = 30) -> str:
     """Aggregate compliance stats per provider into provider_compliance table."""
     from okuro.db import get_db
 
     db = get_db()
 
+    # Resolve each session's population before anything reads it.
+    _backfill_entrypoints(db, window_days)
+
     # Score every non-ghost session before aggregating so the average reflects
     # all real sessions, not just the ones that closed via session_report.
     _rescore_sessions(db, window_days)
 
-    # Engaged = a protocol score was assigned (non-empty okuro tool set).
-    # avg, scored and the per-tool rates all share this one denominator so the
-    # columns are cross-readable. `excluded` = sessions with no okuro engagement
-    # (the metric's known blind spot), surfaced rather than silently averaged.
-    rows = db.fetchall(f"""
-        SELECT
-            provider,
-            COUNT(*) AS total,
-            SUM(CASE WHEN compliance_score IS NOT NULL THEN 1 ELSE 0 END) AS scored,
-            AVG(compliance_score) AS avg_score,
-            AVG(compliance_normalized) AS avg_norm,
-            SUM(CASE WHEN compliance_score IS NULL THEN 1 ELSE 0 END) AS ghost_count,
-            AVG(quality_score) AS avg_quality,
-            SUM(CASE WHEN quality_score IS NOT NULL THEN 1 ELSE 0 END) AS quality_scored
-        FROM sessions
-        WHERE started_at > datetime('now', '-{window_days} days')
-        GROUP BY provider
-    """)
+    # Rates over the populations an interactive agent belongs to, counted per
+    # CONVERSATION (see _live_scorecard_rows) — the same numbers the dashboard
+    # shows, so the bootstrap line and the panel cannot disagree.
+    by_pops = {
+        pops: {r["provider"]: r for r in _live_scorecard_rows(db, None, window_days, pops)}
+        for pops in (("interactive",), ("interactive", "unclassified"))
+    }
+    providers = set().union(*(set(v) for v in by_pops.values()))
+    rows = [by_pops[_cache_populations(p)][p] for p in sorted(providers)
+            if p in by_pops[_cache_populations(p)]]
+    # Quality per (provider, population), combined with the same per-provider
+    # choice, so the quality columns describe the same sessions as the rates.
+    quality: dict[str, dict] = {}
+    for r in db.fetchall(f"""
+            SELECT provider, {_POPULATION_SQL} AS population,
+                   SUM(quality_score) AS q_sum,
+                   SUM(CASE WHEN quality_score IS NOT NULL THEN 1 ELSE 0 END) AS q_n
+            FROM sessions
+            WHERE started_at > datetime('now', '-{int(window_days)} days')
+            GROUP BY provider, population"""):
+        if r["population"] not in _cache_populations(r["provider"]):
+            continue
+        q = quality.setdefault(r["provider"], {"sum": 0.0, "n": 0})
+        q["sum"] += float(r["q_sum"] or 0)
+        q["n"] += int(r["q_n"] or 0)
 
     updated = 0
     for row in rows:
-        scored = row["scored"] or 0
-        if scored == 0:
+        if not row["scored_sessions"]:
             continue
-
-        # Calculate per-tool rates from sessions
-        tool_rates = _calculate_tool_rates(db, row["provider"], window_days)
-
+        q = quality.get(row["provider"]) or {"sum": 0.0, "n": 0}
+        avg_quality = q["sum"] / q["n"] if q["n"] else None
         db.execute(
             """INSERT INTO provider_compliance
                    (provider, total_sessions, scored_sessions, avg_score, avg_normalized,
@@ -1150,13 +1431,12 @@ def aggregate_provider_compliance(window_days: int = 30) -> str:
                    last_updated = datetime('now'),
                    window_days = excluded.window_days""",
             (
-                row["provider"], row["total"], row["scored"],
-                round(row["avg_score"] or 0, 1), round(row["avg_norm"] or 0, 2),
-                tool_rates.get("bootstrap", 0), tool_rates.get("report", 0),
-                tool_rates.get("cortex", 0), tool_rates.get("memory", 0),
-                tool_rates.get("progress", 0),
-                round(row["avg_quality"], 1) if row["avg_quality"] is not None else None,
-                row["quality_scored"] or 0, window_days,
+                row["provider"], row["total_sessions"], row["scored_sessions"],
+                row["avg_score"] or 0, round(row["avg_normalized"] or 0, 2),
+                row["bootstrap_rate"], row["report_rate"], row["cortex_rate"],
+                row["memory_rate"], row["progress_rate"],
+                round(avg_quality, 1) if avg_quality is not None else None,
+                q["n"], window_days,
             ),
         )
         updated += 1
@@ -1165,44 +1445,8 @@ def aggregate_provider_compliance(window_days: int = 30) -> str:
     return f"Compliance: {updated} providers aggregated"
 
 
-def _calculate_tool_rates(db, provider: str, window_days: int) -> dict[str, float]:
-    """Per-tool usage rates over ENGAGED sessions (compliance_score IS NOT NULL).
-
-    Same denominator as ``avg_score`` so the scorecard's Avg and per-tool rate
-    columns are cross-readable — previously they used different filters.
-    """
-    rows = db.fetchall(
-        f"""SELECT tools_used FROM sessions
-            WHERE provider = ? AND started_at > datetime('now', '-{window_days} days')
-              AND compliance_score IS NOT NULL""",
-        (provider,),
-    )
-    if not rows:
-        return {}
-
-    total = len(rows)
-    cortex_tools = {"cortex_search", "cortex_route", "cortex_read_header",
-                    "cortex_read_section", "cortex_read_file"}
-    counts = {"bootstrap": 0, "report": 0, "cortex": 0, "memory": 0, "progress": 0}
-
-    for r in rows:
-        tools = set(json.loads(r["tools_used"])) if r["tools_used"] else set()
-        if "bootstrap" in tools:
-            counts["bootstrap"] += 1
-        if "session_report" in tools:
-            counts["report"] += 1
-        if tools & cortex_tools:
-            counts["cortex"] += 1
-        if "write_memory" in tools:
-            counts["memory"] += 1
-        if "log_progress" in tools:
-            counts["progress"] += 1
-
-    return {k: round(100.0 * v / total, 1) for k, v in counts.items()}
-
-
 def _live_scorecard_rows(db, provider: str | None, days: int,
-                         session_type: str | None) -> list[dict]:
+                         population: str | tuple | None = None) -> list[dict]:
     """Compute the rates from `sessions` over the requested window.
 
     WHY NOT THE AGGREGATE. `provider_compliance` is pre-aggregated at its own
@@ -1212,47 +1456,70 @@ def _live_scorecard_rows(db, provider: str | None, days: int,
     than an absent one — a reader compares two windows, sees the same figures,
     and concludes the behaviour is stable.
 
-    ``session_type`` splits the population. Sessions okuro's own dispatcher
-    minted carry 'subagent'; interactive CLI sessions carry 'direct'. Mixing
-    them averages a human's session with a machine's.
+    ``population`` (one of POPULATIONS, or a tuple of them) splits by WHO the
+    session was for — see _POPULATION_SQL. Mixing them averages a human's
+    session with a machine's: measured 2026-10-13, headless `claude -p` runs
+    were 86% of claude-code sessions and dragged session_report to 38.7%.
+
+    THE UNIT IS THE CONVERSATION, NOT THE ROW. okuro mints a session row per
+    MCP subprocess, and a reconnect or deploy restarts that subprocess inside
+    the same conversation: measured 2026-10-13, 1248 claude-code 'cli' rows in
+    30 days were 91 conversations, one of them 102 rows over 8 days. The
+    close-out lands only in the last row, so per-row rates measured fragments.
+    Rows sharing a native session id are merged (union of tools) and scored
+    once; a row without one is its own conversation.
     """
     where = "WHERE started_at > datetime('now', ?)"
     params: list = [f"-{int(days)} days"]
     if provider:
         where += " AND provider = ?"
         params.append(provider)
-    if session_type:
-        where += " AND COALESCE(session_type, 'direct') = ?"
-        params.append(session_type)
+    if population:
+        pops = (population,) if isinstance(population, str) else tuple(population)
+        where += f" AND ({_POPULATION_SQL}) IN ({','.join('?' * len(pops))})"
+        params.extend(pops)
 
     rows = db.fetchall(
-        f"SELECT provider, tools_used, compliance_score, compliance_normalized "
+        f"SELECT session_id, provider, provider_session_id, session_type, "
+        f"tools_used, compliance_score "
         f"FROM sessions {where}", tuple(params)
     )
-    cortex_tools = {"cortex_search", "cortex_route", "cortex_read_header",
-                    "cortex_read_section", "cortex_read_file"}
-    per: dict[str, dict] = {}
+    convs: dict[tuple, dict] = {}
     for r in rows:
-        p = per.setdefault(r["provider"] or "unknown", {
-            "provider": r["provider"] or "unknown", "total_sessions": 0,
+        prov = r["provider"] or "unknown"
+        c = convs.setdefault((prov, r["provider_session_id"] or r["session_id"]), {
+            "provider": prov, "scored": False, "tools": set(),
+            "session_type": r["session_type"] or "direct",
+        })
+        if r["compliance_score"] is None:
+            continue
+        c["scored"] = True
+        try:
+            c["tools"].update(json.loads(r["tools_used"]) if r["tools_used"] else [])
+        except (json.JSONDecodeError, TypeError):
+            pass
+
+    per: dict[str, dict] = {}
+    for c in convs.values():
+        p = per.setdefault(c["provider"], {
+            "provider": c["provider"], "total_sessions": 0,
             "scored_sessions": 0, "_score_sum": 0.0, "_norm_sum": 0.0,
             "bootstrap": 0, "report": 0, "cortex": 0, "memory": 0, "progress": 0,
         })
         p["total_sessions"] += 1
-        if r["compliance_score"] is None:
+        if not c["scored"]:
             continue
         p["scored_sessions"] += 1
-        p["_score_sum"] += float(r["compliance_score"] or 0)
-        p["_norm_sum"] += float(r["compliance_normalized"] or 0)
-        try:
-            tools = set(json.loads(r["tools_used"])) if r["tools_used"] else set()
-        except Exception:
-            tools = set()
+        tools = c["tools"]
+        _, normalized, breakdown = _calculate_compliance_v2(sorted(tools), c["session_type"])
+        # Same score definition as _rescore_sessions: buckets that fired.
+        p["_score_sum"] += sum(breakdown.values()) if breakdown else 0
+        p["_norm_sum"] += float(normalized or 0)
         if "bootstrap" in tools:
             p["bootstrap"] += 1
         if "session_report" in tools:
             p["report"] += 1
-        if tools & cortex_tools:
+        if uses_cortex(tools):
             p["cortex"] += 1
         if "write_memory" in tools:
             p["memory"] += 1
@@ -1279,6 +1546,35 @@ def _live_scorecard_rows(db, provider: str | None, days: int,
     return out
 
 
+_POPULATION_TITLES = {
+    "interactive": "Interactive sessions (launched from a terminal — a human is present)",
+    "headless": "Headless runs (`claude -p` and other SDK launches — no human)",
+    "subagent": "okuro-minted subprocesses (session_type='subagent' or orch-*)",
+    "unclassified": "Unclassified (provider exposes no launch label, or pre-capture row with no transcript)",
+}
+
+
+def population_totals(db, provider: str | None, days: int) -> dict[str, int]:
+    """Conversation count per population over the window — every population keyed.
+
+    Counted in the same unit as _live_scorecard_rows (rows sharing a native
+    session id are one conversation), so a tab's badge matches its table.
+    """
+    where = "WHERE started_at > datetime('now', ?)"
+    params: list = [f"-{int(days)} days"]
+    if provider:
+        where += " AND provider = ?"
+        params.append(provider)
+    out = {p: 0 for p in POPULATIONS}
+    for r in db.fetchall(
+        f"SELECT {_POPULATION_SQL} AS population, "
+        f"COUNT(DISTINCT COALESCE(provider_session_id, session_id)) AS n FROM sessions "
+        f"{where} GROUP BY population", tuple(params)
+    ):
+        out[r["population"]] = int(r["n"] or 0)
+    return out
+
+
 def compliance_scorecard(
     provider: str | None = None,
     days: int = 30,
@@ -1286,8 +1582,8 @@ def compliance_scorecard(
 ) -> str:
     """Provider compliance scorecard over the LAST ``days`` days.
 
-    ``split_population`` renders interactive ('direct') and okuro-minted
-    ('subagent') sessions as separate blocks instead of one average.
+    ``split_population`` renders one block per population (POPULATIONS)
+    instead of one average across humans and machines.
     """
     from okuro.db import get_db
 
@@ -1323,25 +1619,18 @@ def compliance_scorecard(
         lines.append("")
 
     if split_population:
-        _table("Interactive sessions (a human is present)",
-               _live_scorecard_rows(db, provider, days, "direct"))
-        sub = _live_scorecard_rows(db, provider, days, "subagent")
-        if sub:
-            _table("okuro-minted subprocesses (session_type='subagent')", sub)
-        else:
-            lines.append(
-                "_No sessions tagged `session_type='subagent'` in this window._\n"
-            )
-        # STATED, because the split is smaller than it looks. Nested agents a
-        # CLIENT spawns INSIDE its own process (Claude Code's Agent tool) carry
-        # no okuro environment, so they land in 'direct' alongside humans. The
-        # split separates okuro's OWN spawns and nothing else — see
-        # mcp_middleware._is_non_interactive_session's stated known gap.
+        for pop in POPULATIONS:
+            _table(_POPULATION_TITLES[pop], _live_scorecard_rows(db, provider, days, pop))
+        # STATED, because the split has edges. Interactive vs headless is the
+        # CLI's own launch label; only providers in _PROVIDER_LAUNCH_ENV have
+        # one, so every other provider lands in 'unclassified' rather than
+        # being assumed human. Nested agents a client spawns INSIDE its own
+        # process (Claude Code's Agent tool) share the parent's okuro session
+        # and are counted with it.
         lines.append(
-            "_Split covers okuro-minted spawns only. A client that spawns "
-            "nested agents inside its own process passes no okuro environment, "
-            "so those sessions are recorded as `direct` and are NOT separated "
-            "here._\n"
+            "_Interactive/headless comes from the CLI's launch label "
+            "(claude-code: CLAUDE_CODE_ENTRYPOINT). Providers without one are "
+            "'unclassified', not assumed interactive._\n"
         )
     else:
         _table("All sessions", rows)

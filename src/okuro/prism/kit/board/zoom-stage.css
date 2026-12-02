@@ -12,15 +12,27 @@
   width: 100%;
   height: 100%;
   overflow: hidden;
+  /* A stage is CONTENT wherever it is mounted — the focused slide, a peek, a
+     grid thumbnail — so it carries the kit's ground, ink and face itself
+     rather than inheriting the viewer chrome's (which is the app's own). */
   background: var(--bg-base);
+  color: var(--fg-body);
+  font-family: var(--font-body);
   display: flex;
   align-items: center;
   justify-content: center;
 }
-/* the scaled element — JS sets transform: scale(...) on it */
+/* the scaled element — JS sets transform: scale(...) on it.
+   P3.3: `height` was a FIXED --canvas-h, so a composed slide taller than the
+   canvas (`.composed-slide` is min-height, deliberately auto-growing) overflowed
+   this box and was clipped by the stage's overflow:hidden. min-height keeps the
+   letterbox contract for a short slide while letting a tall one make the canvas
+   tall, which is the height zoom-stage.js now divides by — so the whole slide is
+   always inside the stage, scaled down rather than cut off. */
 .zoom-canvas {
   width: var(--canvas-w);
-  height: var(--canvas-h);
+  height: auto;
+  min-height: var(--canvas-h);
   flex: 0 0 auto;
   transform-origin: center center;
   transform: scale(var(--zoom, 1));
@@ -93,6 +105,8 @@
   border-radius: var(--radius-card);
   overflow: hidden;
   background: var(--bg-base);
+  color: var(--fg-body);          /* a thumbnail is content: kit ink + face */
+  font-family: var(--font-body);
   cursor: pointer;
   transition: border-color var(--motion-fast), transform var(--motion-fast);
 }

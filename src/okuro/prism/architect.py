@@ -20,7 +20,6 @@ Mirrors the ``prism-structure-architect`` charter (the roles table).
 from __future__ import annotations
 
 import logging
-import os
 from typing import Any, Optional
 
 logger = logging.getLogger("okuro.prism.architect")
@@ -88,23 +87,13 @@ def structure(
         "Produce the topic tree. Return ONLY the JSON object."
     )
 
-    from okuro.bridge.invoke import invoke
+    from okuro.bridge.isolated import invoke_isolated
     from okuro.prism.generate import _extract_json_span, _lenient_json_loads
 
     # Reasoning budget: the split + arc is the deck's narrative spine — the one
     # stage where real thinking pays off. Not the pipeline's default 0.
-    _prev = os.environ.get("MAX_THINKING_TOKENS")
-    os.environ["MAX_THINKING_TOKENS"] = "8000"
-    try:
-        res = invoke(
-            prompt=user, system_prompt=_ARCH_SYSTEM, provider=provider,
-            capability="standard", timeout=300,
-        )
-    finally:
-        if _prev is None:
-            os.environ.pop("MAX_THINKING_TOKENS", None)
-        else:
-            os.environ["MAX_THINKING_TOKENS"] = _prev
+    res = invoke_isolated(user, system_prompt=_ARCH_SYSTEM, provider=provider,
+                          capability="standard", timeout=300, thinking_tokens=8000)
 
     if not (isinstance(res, dict) and res.get("success")):
         raise RuntimeError((res or {}).get("error") if isinstance(res, dict) else "invoke failed")

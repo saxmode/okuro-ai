@@ -127,10 +127,9 @@ class SwitchTierResponse(BaseModel):
 
 def _require_localhost(request: Request) -> None:
     """Match the policy used by /api/cortex/reindex + /api/keyring/*."""
-    client = request.client
-    host = client.host if client else None
-    if host not in {"127.0.0.1", "::1", "localhost"}:
-        raise HTTPException(403, "embed config writes are localhost-only")
+    from okuro.keys.proxy_trust import require_local_or_owner
+
+    require_local_or_owner(request, "embed config writes are localhost-only")
 
 
 def _serialize_config(cfg) -> EmbedConfigResponse:
@@ -180,10 +179,13 @@ def list_tiers() -> TierOptions:
         )
         for spec in embed_cfg.TIERS.values()
     ]
+    from okuro.ai_models.model_for import EMBEDDINGS, model_for
+
+    choice = model_for(EMBEDDINGS, detection)  # the edition decides both
     return TierOptions(
         tiers=tiers,
-        recommended=embed_detect.recommended_tier(detection),
-        recommended_device=embed_detect.recommended_device(detection),
+        recommended=choice.level,
+        recommended_device=choice.device,
     )
 
 
@@ -241,13 +243,21 @@ def estimate_switch(tier: str) -> ReindexEstimate:
 # ── PUT (localhost-only mutator) ──────────────────────────────────────
 
 
-def _drop_vec_for_dim_change() -> None:
-    """Drop vec_cortex + clear cortex_docs so the next reindex re-embeds."""
-    from okuro.db import get_db
-    db = get_db()
-    with db.write():
-        db.execute("DROP TABLE IF EXISTS vec_cortex")
-        db.execute("DELETE FROM cortex_docs")
+def _realign_for_switch(cfg) -> dict:
+    """The one vec_* realign step (okuro.embed.repair), for a person's switch.
+
+    The same step the tier move-down, update.sh and the deploy hook run — this
+    endpoint used to own a private copy that covered vec_cortex only. Now:
+    vec_cortex is rebuilt at the new dim (its re-index is queued below),
+    empty tables follow at once, populated ones are re-embedded by
+    ``_repair_vec_dims_when_ready`` once okuro-embed serves the new dim.
+    ``check_service=False``: the service still serves the OLD tier here and is
+    restarted onto the new one right after — the person's choice is the
+    authority, not the service it replaces.
+    """
+    from okuro.embed.repair import ensure_vec_dims
+
+    return ensure_vec_dims(empty_only=True, cfg=cfg, check_service=False)
 
 
 def _repair_vec_dims_when_ready(target_dim: int, timeout_s: float = 120.0) -> None:
@@ -376,6 +386,18 @@ def put_config(
         except ValueError:
             raise HTTPException(400, f"malformed device {body.device!r}")
 
+    # okuro-embed runs offline: a tier whose model is not on disk can only
+    # crash-loop it (F4, 3.3.0). Download it now — the person is waiting on
+    # this switch and is online — or refuse before anything is changed.
+    if not embed_cfg.fetch_model(body.tier):
+        spec = embed_cfg.TIERS[body.tier]
+        raise HTTPException(
+            409,
+            f"The {body.tier!r} tier needs {spec.model_id}, which is not on this "
+            "machine and could not be downloaded. Connect to the internet and "
+            "pick it again, or choose another tier. Nothing was changed.",
+        )
+
     detection = embed_detect.capabilities()
     new_cfg = embed_cfg.EmbedConfig(
         tier=body.tier,  # type: ignore[arg-type]
@@ -393,11 +415,16 @@ def put_config(
         int(current_dim_str) if current_dim_str else persisted.dim
     )
     new_dim = persisted.dim
-    dim_changed = current_dim != new_dim
+    # The tables' own dims decide, not only cortex_meta's record of the last
+    # switch: a tier change that bypassed this endpoint left the record and
+    # the tables apart (3.3.0 fix round 5).
+    realign = _realign_for_switch(persisted)
+    cortex_rebuilt = any(t.get("reindex_queued") for t in realign["tables"])
+    reembed_due = any(t.get("deferred") for t in realign["tables"])
+    dim_changed = current_dim != new_dim or cortex_rebuilt
 
     job_id: Optional[str] = None
     if dim_changed:
-        _drop_vec_for_dim_change()
         job_id = _enqueue_reindex_after_switch(new_dim, persisted.tier)
 
     # Regenerate unit files so CUDA_VISIBLE_DEVICES + OKURO_EMBED_TIER
@@ -410,11 +437,12 @@ def put_config(
     except Exception as exc:  # noqa: BLE001
         logger.warning("post-switch service regenerate failed: %s", exc)
 
-    # Realign the 9 non-cortex vec_* tables. Cortex is handled by the
-    # reindex pipeline above; the rest are out-of-band re-embeds. Done in
-    # a background thread because the embed service is restarting and we
-    # must wait for /health before issuing embed_one() calls.
-    if dim_changed:
+    # Re-embed the populated non-cortex vec_* tables the realign above
+    # deferred. Cortex is handled by the reindex pipeline; the rest are
+    # out-of-band re-embeds. Done in a background thread because the embed
+    # service is restarting and we must wait for /health before issuing
+    # embed_one() calls.
+    if reembed_due:
         import threading
         threading.Thread(
             target=_repair_vec_dims_when_ready,

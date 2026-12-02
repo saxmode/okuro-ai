@@ -3,6 +3,8 @@
  * Source of truth: okuro/orchestrator/api/models.py + api/main.py
  */
 
+import type { Projection } from "./projection";
+
 // -- Status Enums --
 
 export type TaskStatus =
@@ -18,7 +20,13 @@ export type TaskStatus =
   | "blocked"
   | "deliberating"
   | "awaiting_decision"
-  | "waiting_user";
+  | "waiting_user"
+  // F3 — a projection, not a persisted status: halt_reason "cancelled".
+  // Closed — no action starts it again.
+  | "cancelled"
+  // B4 — the owner ended the run by an answer (a rejected plan, a stop).
+  // Never "done"; Continue may add work to it.
+  | "stopped";
 
 export type AwaitingKind =
   | "panel_confirmation"
@@ -113,11 +121,12 @@ export interface PhaseSummary {
 }
 
 // -- Canonical snapshot — single source of truth for the FE. -----------
-// Step 1+2 of the canonical-state migration. The five color_class values
-// are FE-fixed; every status carries its color + label decided by the BE
-// so the FE has zero derivation in component code.
+// Step 1+2 of the canonical-state migration. The six color_class ROLES
+// are FE-fixed; every status carries its role + label decided by the BE
+// so the FE has zero derivation in component code. lib/color-class.ts is
+// the only renderer; the kit decides what each role looks like.
 
-export type ColorClass = "neutral" | "info" | "warning" | "error" | "success";
+export type ColorClass = "neutral" | "accent" | "info" | "warning" | "error" | "success";
 
 export interface SnapshotLifecycle {
   state: string;
@@ -164,6 +173,33 @@ export interface SnapshotSubtask {
   artifact: string;
   blocked_by_gate: boolean;
   blocking_gate_phase: number;
+  /** O5 — served by state_reader.py `_job_view` for a job step; null for an
+   *  agent subtask. Absent on older backends. */
+  job?: SnapshotJob | null;
+}
+
+export interface SnapshotJob {
+  id: string;
+  kind: string;
+  state: string;
+  since: string;
+  reason: string;
+  not_before: string;
+  exit_code?: number | null;
+  result_path: string;
+  waiting: boolean;
+  /** How far the job got — served for kinds that record it (test_batch:
+   *  runs and variants; pull: bytes, total null when unknown); null =
+   *  state + elapsed only. */
+  progress?: {
+    done: number;
+    failed?: number;
+    total: number | null;
+    unit: string;
+    variants_done?: number;
+    variants_total?: number;
+    label?: string;
+  } | null;
 }
 
 export interface SnapshotPhase {
@@ -238,6 +274,27 @@ export interface TaskSnapshot {
     color_class: ColorClass;
     label: string;
   } | null;
+  /** F3 — a cancelled task is never revived. When it came from an onboarding
+   *  request, this names the fresh start: a NEW request from the same data
+   *  (POST endpoint). Null for every other task; absent on older backends. */
+  start_again?: SnapshotStartAgain | null;
+  /** Re-plan primitive — absent on older backends. */
+  replans?: ReplanView[];
+  replan_reviews?: ReplanReview[];
+  /** true = a valid re-plan is applied on its own; false = you approve it. */
+  auto_replan?: boolean;
+  invariants?: TaskInvariant[];
+  /** B6 shared status feed — the words every task surface renders. Absent
+   *  on older backends and on an unreadable task's minimal shape. */
+  projection?: Projection;
+}
+
+export interface SnapshotStartAgain {
+  kind: "onboarding_request";
+  request_id: string;
+  label: string;
+  endpoint: string;
+  method: "POST";
 }
 
 // -- Task shapes --
@@ -262,6 +319,12 @@ export interface TaskSummary {
    *  badge color + label without ever switching on raw status strings. */
   color_class?: ColorClass;
   label?: string;
+  /** The run's state as the reader names it (`state_reader`): one word for
+   *  a person ("Needs you", "Partly done") and its tone. Newer than
+   *  color_class/label; the run list groups on it (2026-11-21). */
+  state_key?: string;
+  state_word?: string;
+  state_tone?: "attention" | "success" | "warning" | "error" | "neutral" | "info" | "accent";
 }
 
 export interface TaskDetail {
@@ -304,7 +367,9 @@ export interface ContinuationSuggestion {
 export interface Intervention {
   id: string;
   ts: string;
-  kind: "initial" | "continuation";
+  /** `replan` = a re-plan SIGNAL from a step or the phase review; the
+   *  owner's view of it is `TaskSnapshot.replans` (see ReplanView). */
+  kind: "initial" | "continuation" | "replan";
   text: string;
   before_phase_id: number;
   /**
@@ -314,6 +379,59 @@ export interface Intervention {
    * the user's voice, not the orchestrator's suggestion stream.
    */
   source: "initial" | "user_typed" | "suggestion_accepted" | "unknown";
+  /** kind "replan" only — the raw signal record. */
+  replan?: Record<string, unknown>;
+}
+
+/** Re-plan primitive — the owner's view of ONE signal (snapshot `replans`).
+ *  Built server-side (replan.signal_view); the FE only renders it. */
+export interface ReplanView {
+  id: string;
+  /** "step:<subtask id>" or "engine:phase-<id>" */
+  source: string;
+  from_subtask: string;
+  phase_id: number | null;
+  /** findings = the step finished and questions the rest;
+   *  blocked = the step could not do its work here. */
+  kind: "findings" | "blocked" | string;
+  status: "pending" | "applied" | "declined" | "refused" | "needs_owner" | "failed" | string;
+  reason: string;
+  /** What the finding changes for the plan, in the signal's own words ("" when
+   *  it only repeats the reason; absent on older backends). */
+  consequence?: string;
+  /** The quoted finding the change rests on ("" when none). */
+  finding: string;
+  findings: string[];
+  instruction: string;
+  note: string;
+  owner_choice: string;
+  gate_id: string;
+  gate_phase_id: number | null;
+  diff_artifact_id: string;
+  new_phases: number[];
+  removed: { id: string; description: string }[];
+  added: { id: string; phase_id: number | null; description: string }[];
+  gates: { kept: string[]; added: string[]; removed: string[] };
+  ts: string;
+}
+
+/** One phase-boundary review (snapshot `replan_reviews`). */
+export interface ReplanReview {
+  phase_id: number;
+  phase_name: string;
+  verdict?: "no" | "replan" | "skipped" | "forced" | string;
+  reason?: string;
+  finding?: string;
+  source_ref?: string;
+  note?: string;
+  at?: string;
+}
+
+/** An owner invariant in force on the task (system default or the task's own). */
+export interface TaskInvariant {
+  name: string;
+  what: string;
+  source: "system" | "task" | string;
 }
 
 export interface TaskState {
@@ -398,7 +516,21 @@ export interface ArtifactInfo {
   audience?: "user" | "process" | "agent" | null;
   /** Producer identifier (agent/role/user) — brain artifacts only. */
   created_by?: string | null;
+  /**
+   * Brain artifacts: "partial" — saved in parts, its author is still writing
+   * it — or "final". Absent on disk files and on an older API.
+   */
+  status?: ArtifactStatus | null;
+  /** Whether the owner endorsed it (okuro.sense.provenance). */
+  authority?: "owner_decision" | "agent_proposal" | "evidence" | "unverified" | null;
+  /** His words when endorsed. */
+  owner_quote?: string | null;
+  /** Whether his words were found in his own messages (migration 291). */
+  quote_status?: "unchecked" | "found" | "not_found" | null;
 }
+
+/** artifacts.status (migration *_artifact_status.sql). */
+export type ArtifactStatus = "partial" | "final";
 
 /**
  * Stream C delivery — an audience-adapted render of an artifact for one
@@ -452,7 +584,13 @@ export interface ActivityEvent {
     // finding detail (severity/summary/file/line) so the feed can render WHAT
     // was flagged and WHY — for every verdict, not just blocked_review.
     | "critic_finding"
-    | "phase_blocked_by_review_cap";
+    | "phase_blocked_by_review_cap"
+    // A durable job step's state / progress / log heartbeat, written into
+    // the task's .activity.jsonl by okuro.jobs.activity (job_step.py).
+    | "job_state"
+    // A steady job's progress (a pull's bytes), throttled: at its start,
+    // every ~5 % and ~30 s, and at its end (job_step._progress_heartbeat).
+    | "job_progress";
   name?: string;
   preview?: string;
   text?: string;
@@ -481,6 +619,12 @@ export interface ActivityEvent {
   // retry-budget-exhausted state surfaced via phase_blocked_by_review_cap.
   verdict?: "PASS" | "CONDITIONAL" | "FAIL" | "NEEDS_USER" | "CAP";
   load_bearing_findings?: number;
+  // U3 r2 — the round of a review marker and what it came to for the owner
+  // (`message` says it in the feed's words, projection.review_round_text).
+  // Absent on rows written before 2026-10-12.
+  round?: number;
+  max_rounds?: number;
+  outcome?: "running" | "passed" | "fixing" | "needs_you" | "accepted" | "not_passed";
   message?: string;
   // smart_gate_deliberation — clarity confidence + the deliberation band
   // [threshold, ceiling) that triggered the auto-route, plus a human reason.
@@ -509,6 +653,10 @@ export interface ActivityEvent {
   // override reason when the Critic's load-bearing finding forced FAIL.
   scorer_verdict?: string;
   override_reason?: string;
+  // job_state — the job behind a job step (kind, okuro.jobs state).
+  job_id?: string;
+  kind?: string;
+  state?: string;
 }
 
 // -- Structured review history (GET /api/tasks/{id}/review) --
@@ -873,135 +1021,6 @@ export interface StructureSourceList {
   never_polled: string[];
 }
 
-/** What POST /api/roles/structure-research answers with: the run it just
- *  polled, and the task it spawned against what actually moved. */
-export interface StructureResearchRun {
-  run_id: string;
-  task_id: string | null;
-  status: "running" | "failed";
-  error: string | null;
-  started_at: string;
-  polled: number;
-  changed: string[];
-  alarmed: string[];
-}
-
-/**
- * THE ACTION CONTAINER — the backlog of changes to what a role IS.
- *
- * Distinct from role KNOWLEDGE, which is what a role knows. A knowledge sweep
- * writes `role_knowledge`; a structural action changes a `roles` column or a
- * gate in the designer, and it only ever does so after a human approved it.
- */
-export type StructureActionState =
-  | "proposed"
-  | "researched"
-  | "planned"
-  | "critiqued"
-  | "approved"
-  | "implemented"
-  | "verified"
-  /** The write was reversed from this action's own snapshot. Terminal. */
-  | "restored"
-  | "rejected"
-  | "superseded";
-
-export type StructureActionKind = "finding" | "source_health";
-
-export interface StructureActionEvent {
-  id: string;
-  action_id: string;
-  from_state: string | null;
-  to_state: string;
-  actor: string | null;
-  reason: string | null;
-  at: string;
-}
-
-export interface StructureAction {
-  id: string;
-  kind: StructureActionKind;
-  state: StructureActionState;
-  title: string;
-  source_id: string | null;
-  run_id: string | null;
-  fetch_id: string | null;
-  evidence_url: string | null;
-  quoted_sentence: string | null;
-  quote_verified: boolean;
-  okuro_element: string | null;
-  /** Explicit ids, never a count — the write path refuses a number. */
-  affected_role_ids: string[];
-  rubric_version: string | null;
-  source_hash_at_proposal: string | null;
-  research_artifact_id: string | null;
-  plan_artifact_id: string | null;
-  critique_artifact_id: string | null;
-  diff_artifact_id: string | null;
-  migration_id: string | null;
-  todo_id: string | null;
-  /** Why the row is where it is, when where it is was not somebody's
-   *  choice — a refused approval moves it back and says so here. */
-  last_refusal: string | null;
-  created_by: string | null;
-  created_at: string | null;
-  decided_by: string | null;
-  decided_at: string | null;
-  superseded_by: string | null;
-  updated_at: string | null;
-  events?: StructureActionEvent[];
-}
-
-/**
- * What `implement` answers with: the row, plus the three things the row
- * cannot carry — where the snapshot went, which migration file was written,
- * and which roles were written straight into the store.
- */
-export interface StructureActionImplemented extends StructureAction {
-  snapshot: string;
-  /** The generated migration's FILENAME, unnumbered, or null when every
-   *  affected role was written in the database. Whoever commits it numbers
-   *  it; `verify` matches the ledger on the stem. */
-  migration: string | null;
-  /** Where that file was LEFT — the outbox, never a checkout. */
-  migration_outbox_path: string | null;
-  database_writes: string[];
-  /** Per role, the exact columns that were written. `restore` reverses this
-   *  set rather than a hard-coded one. */
-  written_columns: Record<string, string[]>;
-  evidence_artifact_id: string;
-}
-
-/**
- * What `verify` answers with. `refused` present means the write happened and
- * the measurement declined to call it an improvement — a result, not an
- * error, which is why this comes back 200 with the row still `implemented`.
- */
-export interface StructureActionVerified extends StructureAction {
-  refused?: string;
-  /** The roles actually re-scored. Empty when the call was refused — for a
-   *  pending migration, nothing was measured. */
-  verified_roles: string[];
-  /** The ledger name of the applied migration, or null while it is still a
-   *  file in the outbox. */
-  migration_applied?: string | null;
-}
-
-export interface StructureActionList {
-  actions: StructureAction[];
-  count: number;
-  /**
-   * Counts under the SAME filters the rows honour. Every state is present,
-   * including the ones at zero — a missing key and a zero are different
-   * claims, and a grouped panel renders the first as an absent group.
-   */
-  by_state_filtered: Record<StructureActionState, number>;
-  /** The registry-wide picture, which is the useful second number under a filter. */
-  by_state_total: Record<StructureActionState, number>;
-  filters: { state: string | null; kind: string | null };
-  states: StructureActionState[];
-}
-
 export interface RoleKnowledgeStats {
   role_id: string;
   total_entries: number;
@@ -1355,6 +1374,12 @@ export interface InferenceCli {
   installed: boolean;
   path?: string | null;
   authenticated: boolean | null;
+  /** On PATH but cannot start (e.g. a stale npm install) — offer Reinstall. */
+  broken?: boolean;
+  broken_detail?: string | null;
+  /** Installed but switched off by okuro (agy until turned on, Google's terms). */
+  off?: boolean;
+  off_detail?: string | null;
   install_preview: { linux?: string | null; darwin?: string | null };
   authenticate: {
     command?: string;
@@ -1388,6 +1413,10 @@ export interface CliState {
   installed: boolean;
   path?: string | null;
   authenticated: boolean | null;
+  broken?: boolean;
+  broken_detail?: string | null;
+  off?: boolean;
+  off_detail?: string | null;
   error?: string;
 }
 

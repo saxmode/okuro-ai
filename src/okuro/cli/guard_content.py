@@ -5,7 +5,7 @@
 #   brand/person tokens and for credentials.
 # index:
 #   imports
-#   EXCLUDED_SUFFIXES / EXCLUDED_PREFIXES
+#   EXCLUDED_SUFFIXES / EXCLUDED_PREFIXES / CONTENT_EXEMPT_PATHS
 #   STOPWORD_PARTS / NEVER_TOKENS
 #   def token_files
 #   def load_tokens
@@ -15,9 +15,9 @@
 #   def find_tokens
 #   def find_secrets
 #   def scan_staged_secrets
-#   def refresh_tokens
+#   def refresh_tokens / def generate_tokens
 #   def iter_added_lines
-#   def scan_staged
+#   def never_ship_rx / def scan_staged
 #   def main
 # AGENT_HEADER_END -->
 """Two content guards: no real brand/person token, and no credential.
@@ -102,6 +102,14 @@ EXCLUDED_BASENAMES = (
 )
 EXCLUDED_PREFIXES = (
     "src/okuro/web/dist/", "node_modules/",
+)
+#: Files of curated PUBLIC-FIGURE text, exempt from the CONTENT scan as a
+#: whole: every name in them is an author or a famous namesake, never a CRM
+#: entry, so bare first-name tokens from the CRM match them by design. The
+#: owner gate (release/gates.py gate_owner) still scans them. Keep this short —
+#: a path here is a file nobody may put personal data into.
+CONTENT_EXEMPT_PATHS = (
+    "src/okuro/web/frontend/src/lib/quotes.ts",  # pulse quote pool
 )
 #: Minimum token length — anything shorter false-positives on ordinary text.
 MIN_TOKEN_LEN = 3
@@ -209,14 +217,77 @@ _SECRET_PREFIX_RX = re.compile(
       | dop_v1_[a-f0-9]{60,}           # DigitalOcean
       | npm_[A-Za-z0-9]{30,}           # npm
       | hf_[A-Za-z0-9]{30,}            # Hugging Face
+      | figd_[A-Za-z0-9_-]{30,}        # Figma personal access token
+      | shp(?:at|ss|ca|pa)_[a-fA-F0-9]{32}  # Shopify
+      | ntn_[A-Za-z0-9]{40,}           # Notion integration token
+      | (?:sk|rk)_live_[A-Za-z0-9]{20,}  # Stripe live keys
+      | glsa_[A-Za-z0-9_]{32,}         # Grafana service account
+      | xapp-[A-Za-z0-9-]{20,}         # Slack app-level token
     )
     """
 )
+
+#: Vendor label per prefix — the EVIDENCE for a vendor key. It used to be the
+#: first 8 characters of the match, which put part of the key into a terminal
+#: and an agent's context; a label says which vendor without a single char.
+_VENDOR_LABELS = (
+    ("sk-ant-", "Anthropic key"), ("sk-", "OpenAI-style key"),
+    ("ghp_", "GitHub token"), ("gho_", "GitHub token"), ("ghu_", "GitHub token"),
+    ("ghs_", "GitHub token"), ("github_pat_", "GitHub token"),
+    ("glpat-", "GitLab token"), ("xox", "Slack token"), ("xapp-", "Slack token"), ("AIza", "Google API key"),
+    ("AKIA", "AWS key id"), ("ASIA", "AWS key id"), ("dop_v1_", "DigitalOcean token"),
+    ("npm_", "npm token"), ("hf_", "Hugging Face token"), ("figd_", "Figma token"),
+    ("shp", "Shopify token"), ("ntn_", "Notion token"), ("sk_live_", "Stripe key"),
+    ("rk_live_", "Stripe key"), ("glsa_", "Grafana token"),
+)
+
+
+def _vendor_label(match: str) -> str:
+    for prefix, label in _VENDOR_LABELS:
+        if match.startswith(prefix):
+            return label
+    return "vendor key"
+
 
 #: An armoured private key. The header alone is proof; no length test needed.
 _PRIVATE_KEY_RX = re.compile(
     r"-----BEGIN (?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY(?: BLOCK)?-----"
 )
+
+#: A JSON Web Token: base64url header ``{"`` (always ``eyJ``), payload and
+#: signature. Three dot-joined segments of real length — a bearer credential
+#: whatever the variable is called.
+_JWT_RX = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+)
+
+#: A connection string carrying a password: ``scheme://user:pass@host``
+#: (postgres, mysql, mongodb+srv, redis, amqp — and https with a token in the
+#: userinfo, which is the same leak).
+_URL_CREDENTIAL_RX = re.compile(
+    r"""(?xi)
+    \b(?P<scheme>[a-z][a-z0-9+.-]{1,20})://
+    (?P<user>[^\s:/@'"`]+):(?P<pw>[^\s/@'"`]+)@[^\s/'"`]+
+    """
+)
+
+#: Well-known DEFAULT passwords (docker images, local dev stacks, docs). They
+#: are public by definition; refusing a commit over `postgres:postgres@localhost`
+#: would make the guard cry wolf in every compose file.
+_DEFAULT_PASSWORDS = frozenset({
+    "postgres", "password", "pass", "passwd", "root", "admin", "secret",
+    "guest", "user", "test", "changeme", "pw", "pwd", "mysql", "redis",
+})
+
+
+def _is_real_url_password(user: str, pw: str) -> bool:
+    low = pw.lower()
+    if low in _DEFAULT_PASSWORDS or low == user.lower():
+        return False
+    if any(m in low for m in ("<", "{", "$", "%(", "*", "...", "xxx", "your", "example",
+                              "placeholder", "redacted", "secret:")):
+        return False
+    return len(pw) >= 6
 
 #: The heuristic: a secret-NAMED variable assigned a long quoted literal.
 _NAMED_SECRET_RX = re.compile(
@@ -284,9 +355,14 @@ def find_secrets(text: str) -> list[tuple[str, str]]:
 
     out: list[tuple[str, str]] = []
     for m in _SECRET_PREFIX_RX.finditer(text):
-        out.append(("vendor key", m.group(0)[:8] + "…"))
+        out.append(("vendor key", _vendor_label(m.group(0))))
     if _PRIVATE_KEY_RX.search(text):
         out.append(("private key", "PEM private key block"))
+    if _JWT_RX.search(text):
+        out.append(("jwt", "JSON Web Token"))
+    for m in _URL_CREDENTIAL_RX.finditer(text):
+        if _is_real_url_password(m.group("user"), m.group("pw")):
+            out.append(("url credential", f"{m.group('scheme').lower()}://<user>:<password>@…"))
     for m in _NAMED_SECRET_RX.finditer(text):
         if not _looks_like_placeholder(m.group("val")):
             out.append(("hardcoded credential", f"{m.group('name')}=…"))
@@ -301,12 +377,39 @@ def scan_staged_secrets(root: Path) -> list[tuple[str, int, str, str]]:
         capture_output=True, text=True, errors="replace", check=True,
     ).stdout
     findings: list[tuple[str, int, str, str]] = []
+    vault_name = _vault_matcher()
     for path, lineno, text in iter_added_lines(diff):
         if _excluded(path) or path in _SECRET_SCAN_EXEMPT_PATHS:
             continue
         for kind, evidence in find_secrets(text):
             findings.append((path, lineno, kind, evidence))
+        # Exact match against the vault: catches a credential of ANY shape —
+        # the case the shape patterns above deliberately miss. Not fenced by
+        # the correct-usage markers: a real value is a leak wherever it sits.
+        name = vault_name(text)
+        if name:
+            findings.append((path, lineno, "keyring value", name))
     return findings
+
+
+def _vault_matcher():
+    """text -> NAME of the first current keyring value in it, else None.
+
+    Best effort: a locked or absent vault (fresh install, CI) means no value
+    check, never a refused commit. Compares in memory, prints names only.
+    """
+    try:
+        from okuro.keyring.redact import contains_secret
+    except Exception:  # noqa: BLE001 — okuro not importable here
+        return lambda _text: None
+
+    def check(text: str):
+        try:
+            return contains_secret(text)
+        except Exception:  # noqa: BLE001
+            return None
+
+    return check
 
 
 def token_files() -> list[Path]:
@@ -477,6 +580,28 @@ def _candidate_tokens(names: list[str]) -> set[str]:
     return out - NEVER_TOKENS
 
 
+def _synthetic_company_ids(db, is_synthetic) -> set[str]:
+    """Companies whose members (affiliations, any status) are ALL synthetic.
+
+    A company with no members stays real: an empty company is something the
+    owner entered by hand, not a fixture.
+    """
+    members: dict[str, list[bool]] = {}
+    try:
+        rows = db.fetchall(
+            "SELECT a.company_id, p.tags AS person_tags FROM affiliations a "
+            "JOIN persons p ON p.id = a.person_id"
+        )
+    except Exception:
+        return set()  # an older store without affiliations: nothing to skip
+    for row in rows:
+        row = dict(row)
+        cid = row.get("company_id")
+        if cid:
+            members.setdefault(cid, []).append(is_synthetic(row.get("person_tags")))
+    return {cid for cid, flags in members.items() if flags and all(flags)}
+
+
 def refresh_tokens(db=None, *, force: bool = False) -> dict:
     """Regenerate ~/.okuro/guard/tokens.txt from the CRM.
 
@@ -492,25 +617,7 @@ def refresh_tokens(db=None, *, force: bool = False) -> dict:
         if age_days < REFRESH_DAYS:
             return {"refreshed": False, "reason": f"fresh ({age_days:.1f}d)"}
 
-    if db is None:
-        from okuro.db import get_db
-        db = get_db()
-
-    names: list[str] = []
-    for sql in (
-        "SELECT display_name FROM persons WHERE active = 1",
-        "SELECT organization FROM persons WHERE active = 1",
-        "SELECT name FROM companies WHERE active = 1",
-        "SELECT id FROM companies WHERE active = 1",
-        "SELECT domain FROM companies WHERE active = 1",
-    ):
-        for row in db.fetchall(sql):
-            val = next(iter(dict(row).values()), None)
-            if val:
-                # a domain's registrable label is the brand: zebrabrand.ch
-                names.append(str(val).split(".", 1)[0] if "." in str(val) else str(val))
-
-    tokens = sorted(_candidate_tokens(names) - _ignored())
+    tokens = generate_tokens(db)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(
         "# okuro CONTENT guard — GENERATED from the CRM (persons + companies).\n"
@@ -523,6 +630,46 @@ def refresh_tokens(db=None, *, force: bool = False) -> dict:
     )
     target.chmod(0o600)
     return {"refreshed": True, "tokens": len(tokens), "path": str(target)}
+
+
+def generate_tokens(db=None) -> list[str]:
+    """The token list the CRM yields NOW, written nowhere — what
+    :func:`refresh_tokens` writes, and what the release push-audit check
+    (okuro.release.protocol) holds the written list against."""
+    if db is None:
+        from okuro.db import get_db
+        db = get_db()
+
+    from okuro.peer.scope import is_synthetic
+
+    synthetic_companies = _synthetic_company_ids(db, is_synthetic)
+    names: list[str] = []
+    for sql in (
+        "SELECT display_name, tags FROM persons WHERE active = 1",
+        "SELECT organization, tags FROM persons WHERE active = 1",
+        "SELECT name, id AS company_id FROM companies WHERE active = 1",
+        "SELECT id, id AS company_id FROM companies WHERE active = 1",
+        "SELECT domain, id AS company_id FROM companies WHERE active = 1",
+    ):
+        for row in db.fetchall(sql):
+            row = dict(row)
+            # A test person (tag "synthetic") is not real data to protect: a
+            # test name that echoes a module or a scope word would make every
+            # line naming that module or word a false positive.
+            if is_synthetic(row.get("tags")):
+                continue
+            # Same for a test company. companies has no tags column, so a
+            # company is synthetic when it has members and every one of them
+            # is synthetic (found live 2026-11-12: a fixture company named
+            # after a module armed its words against that whole module).
+            if row.get("company_id") in synthetic_companies:
+                continue
+            val = next(iter(row.values()), None)
+            if val:
+                # a domain's registrable label is the brand: zebrabrand.ch
+                names.append(str(val).split(".", 1)[0] if "." in str(val) else str(val))
+
+    return sorted(_candidate_tokens(names) - _ignored())
 
 
 def _excluded(path: str) -> bool:
@@ -554,25 +701,49 @@ def iter_added_lines(diff_text: str):
             lineno += 1
 
 
+def never_ship_rx():
+    """The never-ship terms of the extensions installed here — the release
+    gate's own list (okuro.extensions.never_ship) — compiled, or None when no
+    extension declares any. An extension that cannot be read raises: the
+    guard fails closed, as the gate does."""
+    from okuro.extensions.never_ship import never_ship_terms
+    from okuro.release.gates import compile_never_ship
+
+    terms, problems = never_ship_terms()
+    if problems:
+        raise RuntimeError("; ".join(f"{where}: {why}" for where, why in problems))
+    return compile_never_ship(terms)
+
+
 def scan_staged(root: Path) -> list[tuple[str, int, str]]:
-    """(path, line, token) for every real-data token a staged addition carries."""
+    """(path, line, token) for every real-data token a staged addition carries,
+    and for every never-ship term a staged addition to a SHIPPED file carries
+    (owner 2026-11-02: caught at commit, not only at release; what the export
+    leaves out — tests, docs — may name an extension)."""
     try:
         refresh_tokens()  # freshness-gated; a failure must not mask the scan
     except Exception:
         pass  # stale beats absent; load_tokens() below is the authority
     rx = compile_tokens(load_tokens())
-    if rx is None:
+    ns = never_ship_rx()
+    if rx is None and ns is None:
         return []
-    ignore_rx = compile_phrase_exceptions()
-    scoped = load_scoped_exceptions()
+    ignore_rx = compile_phrase_exceptions() if rx is not None else None
+    scoped = load_scoped_exceptions() if rx is not None else None
     diff = subprocess.run(
         ["git", "-C", str(root), "diff", "--cached", "-U0",
          "--no-color", "--diff-filter=ACMR"],
         capture_output=True, text=True, errors="replace", check=True,
     ).stdout
+    from okuro.release.manifest import selects
+
     findings: list[tuple[str, int, str]] = []
     for path, lineno, text in iter_added_lines(diff):
-        if _excluded(path):
+        if ns is not None and selects(path):
+            for m in ns.finditer(text):
+                findings.append((path, lineno, f"{m.group(0).lower()} (never-ship: a word "
+                                               "of an installed extension)"))
+        if rx is None or _excluded(path) or path in CONTENT_EXEMPT_PATHS:
             continue
         for m in find_tokens(text, rx, ignore_rx, path=path, scoped=scoped):
             findings.append((path, lineno, m.group(0).lower()))

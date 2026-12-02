@@ -345,6 +345,14 @@ def autopilot_gate(
     signal F3 rates) and the chosen option string is returned so the caller can
     apply the SAME resolution its REST endpoint would — in-process, no park.
     """
+    # B1 (owner decision D1) — a download / make-live question is the
+    # owner's alone. Neither the profile resolver nor the recurring floor
+    # answers it, whatever the task's autopilot flag: the caller parks it
+    # "needs you" (unless the owner's pre-consent already answered it).
+    if (payload or {}).get("owner_only"):
+        logger.info("autopilot: %s gate %s is the owner's alone — parking", kind,
+                    (payload or {}).get("gate_id", ""))
+        return None
     orch = getattr(config, "orchestrator", None)
     # Task-level override wins; None = inherit the global config default.
     task_flag = getattr(task, "autopilot", None)

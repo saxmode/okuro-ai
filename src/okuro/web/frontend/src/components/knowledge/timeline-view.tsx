@@ -7,6 +7,7 @@ import {
   TimelineTitle,
   TimelineBody,
 } from "@/components/ui/timeline";
+import { nodeStatusChip } from "@/hooks/use-knowledge";
 import { parseApiDate } from "@/lib/format";
 import type { KnowledgeNode, KnowledgeNodeType } from "@/types/knowledge";
 
@@ -127,7 +128,9 @@ export function TimelineView({
                       {TYPE_LABEL[node.type]}
                     </TimelineBadge>
                     {node.project && <TimelineBadge tone="muted">{node.project}</TimelineBadge>}
-                    {node.status && <TimelineBadge tone="muted">{node.status}</TimelineBadge>}
+                    {nodeStatusChip(node) && (
+                      <TimelineBadge tone="muted">{nodeStatusChip(node)}</TimelineBadge>
+                    )}
                   </TimelineBadges>
                 </TimelineEntry>
               );

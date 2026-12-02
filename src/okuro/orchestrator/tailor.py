@@ -5,7 +5,8 @@
 #   a plain-language, user-voiced deliverable. Archives the reviewer body as a
 #   process-audience evidence copy; the user tab then shows only the tailored
 #   form. Sibling of compressor.py. Model-agnostic via bridge_invoke.
-# index: imports | _load_user_voice | _build_prompt | _tailor_one | run_tailor
+# index: imports | _load_user_voice | _build_prompt | split_title (human title
+#   from the tailored heading) | _tailor_one | run_tailor
 # AGENT_HEADER_END -->
 """Tailor — reviewer-body -> user-facing deliverable translation (Stream B).
 
@@ -40,6 +41,7 @@ exceptions; this module also degrades internally.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Optional
 
 log = logging.getLogger("okuro.orchestrator.tailor")
@@ -78,10 +80,17 @@ Rewrite the deliverable so the reader gets the outcome, not the audit trail.
 - If the input shows a failure, a gap, an open question, or an unverified
   item, PRESERVE it honestly — do not paper over it.
 - This is a WORDING + STRUCTURE pass, not a re-analysis. Same truth, clearer form.
+- Machine hand-off lines (`KEY: value` such as `MODULE: depth`, bare ids,
+  file lists meant for the next agent) are NOT for this reader: state what
+  they mean in words ("MoGe is in the new draft Module Depth") and drop the
+  raw line.
 - Output ONLY the rewritten markdown. No commentary about what you changed.
+- The FIRST line of your output is `# <title>`: a short title a person
+  understands that names the outcome (e.g. "MoGe is in a new draft Module:
+  Depth"). Never a subtask number, a slug or a file name.
 
 {voice_block}
-# DELIVERABLE TITLE
+# WORKING TITLE (internal — replace it with a human one)
 {title}
 
 # DELIVERABLE BODY (reviewer-shaped — rewrite this)
@@ -97,56 +106,10 @@ def _load_user_voice() -> str:
     the voice the user sees everywhere else. Returns "" when the profile is
     unavailable so the pass still runs with generic clarity guidance.
     """
-    try:
-        from okuro.yu.profile import get_profile_raw
+    from okuro.notify.owner_voice import owner_voice_block
 
-        profile = get_profile_raw() or {}
-    except Exception:
-        return ""
-
-    if not isinstance(profile, dict) or not profile:
-        return ""
-
-    comm = profile.get("communication") if isinstance(profile.get("communication"), dict) else {}
-    fmt = comm.get("format_preferences") if isinstance(comm.get("format_preferences"), dict) else {}
-
-    def _texts(items, limit: int = 5) -> list[str]:
-        if not isinstance(items, list):
-            return []
-        out: list[str] = []
-        for item in items:
-            if isinstance(item, str):
-                t = item.strip()
-            elif isinstance(item, dict):
-                t = str(item.get("rule", "")).strip()
-            else:
-                t = ""
-            if t and t not in out:
-                out.append(t)
-            if len(out) >= limit:
-                break
-        return out
-
-    do_lines: list[str] = []
-    do_lines.extend(_texts(comm.get("patterns")))
-    do_lines.extend(t for t in _texts(fmt.get("preferred")) if t not in do_lines)
-
-    avoid_lines: list[str] = []
-    avoid_lines.extend(_texts(fmt.get("avoid")))
-    avoid_lines.extend(t for t in _texts(comm.get("pet_peeves")) if t not in avoid_lines)
-
-    if not do_lines and not avoid_lines:
-        return ""
-
-    parts = ["# READER VOICE — write to these preferences"]
-    if do_lines:
-        parts.append("Do:")
-        parts.extend(f"- {t}" for t in do_lines)
-    if avoid_lines:
-        parts.append("Avoid:")
-        parts.extend(f"- {t}" for t in avoid_lines)
-    parts.append("")
-    return "\n".join(parts)
+    return owner_voice_block(heading="# READER VOICE — write to these preferences",
+                             style="bullets", limit=5)
 
 
 def _build_prompt(*, title: str, body: str, voice_block: str) -> str:
@@ -155,6 +118,30 @@ def _build_prompt(*, title: str, body: str, voice_block: str) -> str:
         body=body,
         voice_block=(voice_block + "\n") if voice_block else "",
     )
+
+
+#: A title that is machine identity, not a name: "3.1 — onboarding-module".
+_MACHINE_TITLE = re.compile(r"^\s*\d+(\.\d+)*\s*[—-]\s*[\w.-]+\s*$")
+
+
+def split_title(tailored: str, fallback: str) -> tuple[str, str]:
+    """``(title, body)`` from tailor output whose first line is ``# <title>``.
+
+    The raw title stays the reviewer's handle (``<subtask> — <artifact_name>``
+    — the deterministic file_exists check matches it on the superseded raw
+    row, which artifact_list returns by default), so only the TAILORED row
+    gets the human title. No usable heading → the fallback and the whole
+    text, unchanged.
+    """
+    text = (tailored or "").strip()
+    first, _, rest = text.partition("\n")
+    m = re.match(r"^#\s+(.+?)\s*#*\s*$", first.strip())
+    if not m:
+        return fallback, text
+    title = m.group(1).strip()
+    if len(title) < 3 or len(title) > 160 or _MACHINE_TITLE.match(title):
+        return fallback, text
+    return title, rest.strip() or text
 
 
 def _tailor_one(
@@ -189,6 +176,9 @@ def _tailor_one(
         provider=provider or "claude",
         model=model or "sonnet",
         timeout=timeout,
+        # R3 — a text transform, not an agent session: no MCP, no CLAUDE.md,
+        # no built-in tools (the stage used to run with ~165 tools).
+        tool=True,
     )
     if not result.get("success"):
         log.warning("[%s] tailor: bridge_invoke failed for %s: %s",
@@ -196,6 +186,7 @@ def _tailor_one(
         return None
 
     tailored_body = (result.get("output") or "").strip()
+    human_title, tailored_body = split_title(tailored_body, title)
     if not tailored_body:
         log.warning("[%s] tailor: bridge returned empty output for %s", subtask_id, raw_id)
         return None
@@ -222,7 +213,7 @@ def _tailor_one(
     #    user tab shows only this clean version.
     tailored_id = artifact_write(
         kind=kind if kind in _TAILORABLE_KINDS else "report",
-        title=title,
+        title=human_title,
         body=tailored_body,
         summary=(full.get("summary") or "")[:600] or None,
         task_id=task_id,

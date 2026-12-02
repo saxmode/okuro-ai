@@ -9,13 +9,16 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { MarkdownContent } from "@/components/ui/markdown-content";
 import { KnowledgePanel } from "@/components/roles/knowledge-panel";
 import { MaintenancePanel } from "@/components/roles/maintenance-panel";
+import { ShelfPanel } from "@/components/roles/shelf-panel";
 import { FitBar, FitPanel } from "@/components/role/role-fit";
+import { FrameOverlay } from "@/shell/components/PageTitle";
 
 type GradeTab =
   | "full"
   | "lean"
   | "micro"
   | "entries"
+  | "shelf"
   | "fit"
   | "maintenance";
 
@@ -24,6 +27,7 @@ const TABS: { key: GradeTab; label: string }[] = [
   { key: "lean", label: "LEAN" },
   { key: "micro", label: "MICRO" },
   { key: "entries", label: "KNOWLEDGE" },
+  { key: "shelf", label: "SHELF" },
   { key: "fit", label: "FIT" },
   { key: "maintenance", label: "MAINTENANCE" },
 ];
@@ -94,7 +98,11 @@ export function RoleViewer({ roleId, onClose }: RoleViewerProps) {
     setEditing(false);
   };
 
+  /* In the frame's overlay layer, not the leaf: the leaf scroller's transform
+     would make this `fixed inset-0` cover the scrolled page instead of the
+     window (measured y=-6963 after scrolling ROLES to the bottom at 1366). */
   return (
+    <FrameOverlay>
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-surface/95 backdrop-blur-sm">
       <div className="flex h-[85vh] w-[75vw] flex-col rounded border border-border bg-surface-elevated">
         {/* Header */}
@@ -192,6 +200,8 @@ export function RoleViewer({ roleId, onClose }: RoleViewerProps) {
             <p className="text-sm text-tertiary">Role not found</p>
           ) : tab === "entries" ? (
             <KnowledgePanel roleId={roleId} />
+          ) : tab === "shelf" ? (
+            <ShelfPanel roleId={roleId} />
           ) : tab === "fit" ? (
             <ScrollArea className="h-full">
               {fit ? (
@@ -225,5 +235,6 @@ export function RoleViewer({ roleId, onClose }: RoleViewerProps) {
         )}
       </div>
     </div>
+    </FrameOverlay>
   );
 }

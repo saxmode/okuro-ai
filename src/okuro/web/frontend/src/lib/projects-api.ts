@@ -26,7 +26,14 @@ export interface ProjectProgress {
   updated_at: string;
   age_days: number;
   summary?: string;
+  /** The resume line CLIPPED to ~180 chars (line breaks kept) — the glance. */
   next_steps?: string;
+  /**
+   * The same resume line UNTOUCHED, present only when the clip cut it. The
+   * board's expand reveals it inline (owner ruling 2026-09-07: clip-with-
+   * expand). HTTP only — the MCP read stays compact for its token budget.
+   */
+  next_steps_full?: string;
   blockers?: string;
 }
 

@@ -380,7 +380,12 @@ export function RepoDetailPage() {
           )}
           <span className="text-xs font-normal text-fg-muted">· click a file to inspect</span>
         </h2>
-        <div className="grid gap-3 lg:grid-cols-[1fr_18rem]">
+        {/* THE INSPECTOR TRACK SIZES TO THE INSPECTOR. It was `18rem`, written
+            for a 16px rem: under the shell's 8px root that is 144px — the file
+            path broke over 5 lines and the imports truncated (measured at
+            1366x900) — and it was reserved even with nothing selected. Now it
+            follows its content up to 40% of the row, and is 0 when empty. */}
+        <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_fit-content(40%)]">
           <div className="h-[520px] overflow-hidden rounded-lg border border-border">
             {graphLoading ? (
               <div className="flex h-full items-center justify-center text-fg-muted">

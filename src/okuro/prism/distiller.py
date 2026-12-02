@@ -22,7 +22,6 @@ it against a golden source.
 from __future__ import annotations
 
 import logging
-import os
 from typing import Any, Optional
 
 logger = logging.getLogger("okuro.prism.distiller")
@@ -128,7 +127,7 @@ def distill(
     # first max_chars. Bodies that already fit stay a single call (unchanged path).
     chunks = chunk_body(text, max_chars)
 
-    from okuro.bridge.invoke import invoke
+    from okuro.bridge.isolated import invoke_isolated
     from okuro.prism.generate import _extract_json_span, _lenient_json_loads
 
     # Reasoning budget: extraction quality (atomicity, dedup, verbatim grounding,
@@ -143,10 +142,8 @@ def distill(
         # (up to max_chars) AND an 8k thinking budget, so it is structurally the
         # slowest call. At 240 a ~28k-char plan timed out at stage 1 and killed the
         # whole 15-25min build (nothing before it persists).
-        res = invoke(
-            prompt=user, system_prompt=_DISTILL_SYSTEM, provider=provider,
-            capability="standard", timeout=600,
-        )
+        res = invoke_isolated(user, system_prompt=_DISTILL_SYSTEM, provider=provider,
+                              capability="standard", timeout=600, thinking_tokens=8000)
         if not (isinstance(res, dict) and res.get("success")):
             raise RuntimeError((res or {}).get("error") if isinstance(res, dict) else "invoke failed")
         out: list[dict[str, Any]] = []
@@ -181,28 +178,20 @@ def distill(
     # persists — so retry ONCE per chunk on an empty parse before giving up.
     claims: list[dict[str, Any]] = []
     coverage_notes: list[str] = []
-    _prev = os.environ.get("MAX_THINKING_TOKENS")
-    os.environ["MAX_THINKING_TOKENS"] = "8000"
-    try:
-        for idx, chunk in enumerate(chunks):
-            part = f" (part {idx + 1} of {len(chunks)})" if len(chunks) > 1 else ""
-            user = (
-                f"ROOT DOCUMENT (kind={kind}){part}:\n\n{chunk}\n\n"
-                "Extract the complete claim set. Return ONLY the JSON object."
-            )
+    for idx, chunk in enumerate(chunks):
+        part = f" (part {idx + 1} of {len(chunks)})" if len(chunks) > 1 else ""
+        user = (
+            f"ROOT DOCUMENT (kind={kind}){part}:\n\n{chunk}\n\n"
+            "Extract the complete claim set. Return ONLY the JSON object."
+        )
+        part_claims, note = _attempt(user)
+        if not part_claims:
+            logger.warning("distill: chunk %d/%d produced no claims — retrying once",
+                           idx + 1, len(chunks))
             part_claims, note = _attempt(user)
-            if not part_claims:
-                logger.warning("distill: chunk %d/%d produced no claims — retrying once",
-                               idx + 1, len(chunks))
-                part_claims, note = _attempt(user)
-            claims.extend(part_claims)
-            if note:
-                coverage_notes.append(note)
-    finally:
-        if _prev is None:
-            os.environ.pop("MAX_THINKING_TOKENS", None)
-        else:
-            os.environ["MAX_THINKING_TOKENS"] = _prev
+        claims.extend(part_claims)
+        if note:
+            coverage_notes.append(note)
 
     # Per-chunk parsing restarts ids at c1 — renumber to one global sequence so no
     # two chunks collide on an id a later stage cites.

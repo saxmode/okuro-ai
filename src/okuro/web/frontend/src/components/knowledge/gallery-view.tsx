@@ -14,7 +14,7 @@ import { useMemo, useState } from "react";
 import { Search, X, ArrowDownNarrowWide, ArrowUpNarrowWide } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
-import { nodeTypeFromId } from "@/hooks/use-knowledge";
+import { nodeStatusChip, nodeTypeFromId } from "@/hooks/use-knowledge";
 import { useIncremental } from "@/hooks/use-incremental";
 import type { KnowledgeNode, KnowledgeNodeType } from "@/types/knowledge";
 
@@ -229,7 +229,8 @@ function GalleryCard({
     node.confidence == null ? 1 : 0.55 + 0.45 * Math.max(0, Math.min(1, node.confidence));
   const chips: string[] = [];
   if (node.kind) chips.push(node.kind);
-  if (node.status) chips.push(node.status);
+  const status = nodeStatusChip(node);
+  if (status) chips.push(status);
   if (node.is_supersedes_head) chips.push("head");
   if (node.confidence != null) chips.push(`conf ${node.confidence.toFixed(2)}`);
 

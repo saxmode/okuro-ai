@@ -32,7 +32,13 @@ async def list_tools() -> list[Tool]:
     return [
         Tool(
             name="keyring_get",
-            description="Retrieve a secret value by name from the encrypted keyring.",
+            description=(
+                "Check a secret by NAME: returns {name, exists, updated_at, usage} — "
+                "NEVER the value, in any session. To USE a secret, pass its name to the "
+                "tool that needs it (token_key / secret_key / password_key / secret) or "
+                "run a shell command under `okuro secret run VAR=<name> -- <command>`; "
+                "okuro resolves the value server-side."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -81,11 +87,11 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 
     try:
         if name == "keyring_get":
-            value = storage.get_key(arguments["name"])
-            if value is None:
-                result = {"error": f"Key '{arguments['name']}' not found"}
-            else:
-                result = {"name": arguments["name"], "value": value}
+            # Metadata only — no MCP surface hands a model a secret value
+            # (okuro.keyring.refs).
+            from . import refs
+
+            result = refs.metadata(arguments.get("name") or "", storage)
         elif name == "keyring_set":
             storage.add_key(arguments["name"], arguments["value"])
             result = {"success": True, "name": arguments["name"]}

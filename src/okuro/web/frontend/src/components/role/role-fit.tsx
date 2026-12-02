@@ -360,8 +360,16 @@ export function TierUsagePanel() {
     },
   ];
 
+  // TWO DEFECTS, ONE PLACE. (1) The rows' `@2xl:` columns queried a container
+  // that is not there: the role viewer renders in the frame's overlay layer,
+  // outside every `.pane`, so the query never matched and the table always
+  // stacked (measured at 1366: one 956px track). `@container` on the section
+  // gives it its own. (2) The tracks were `4rem 9rem`, written for a 16px rem:
+  // under the shell's 8px root that is 32px and 72px, against a 38px grade and
+  // a 200px budget. The tracks now size to their content, shared by every row
+  // through a subgrid, the budget capped so the reader column keeps its room.
   return (
-    <section className="rounded border border-border-subtle bg-surface px-3 py-2.5">
+    <section className="@container rounded border border-border-subtle bg-surface px-3 py-2.5">
       <h4 className="text-2xs font-medium case-label tracking-wider text-fg-muted">
         Tier usage
       </h4>
@@ -369,11 +377,11 @@ export function TierUsagePanel() {
         Which grade is read on which path. Not a property of this role — of the
         code.
       </p>
-      <div className="mt-2 space-y-2">
+      <div className="mt-2 space-y-2 @2xl:grid @2xl:grid-cols-[max-content_fit-content(30%)_minmax(0,1fr)] @2xl:gap-x-3 @2xl:gap-y-2 @2xl:space-y-0">
         {rows.map((r) => (
           <div
             key={r.grade}
-            className="grid gap-x-3 gap-y-0.5 border-t border-border-subtle pt-2 @2xl:grid-cols-[4rem_9rem_1fr]"
+            className="grid gap-x-3 gap-y-0.5 border-t border-border-subtle pt-2 @2xl:col-span-full @2xl:grid-cols-subgrid"
           >
             <span className="text-2xs font-medium case-label tracking-wider text-accent">
               {r.grade}

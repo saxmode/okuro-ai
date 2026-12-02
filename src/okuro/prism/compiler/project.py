@@ -72,13 +72,22 @@ def _audience_descriptor(prof: AudienceProfile) -> str:
              f"{' (composite — satisfy all)' if prof.composite else ''}",
              f"Jargon tolerance: {prof.jargon_tolerance}",
              f"Depth ceiling: L{prof.depth_ceiling}"]
-    for r in prof.recipients:
+    # Readers are labelled, never named or titled: the affiliation role
+    # ("CFO") identifies on a small board, and this block goes to a model.
+    # What the role implies arrives as the reader's SLIDER VECTOR, never as a
+    # label — function and seniority left the projection on 2026-09-23, so the
+    # lens (compiler.profile._lens_text) no longer carries either.
+    for i, r in enumerate(prof.recipients):
         lens = r.lens or "(no cognitive profile — use role defaults)"
-        lines.append(f"- {r.role or 'reader'} lens: {lens}")
+        lines.append(f"- Reader {chr(ord('A') + i % 26)} lens: {lens}")
     if prof.prefer_modules:
         lines.append(f"Prefers module types: {', '.join(prof.prefer_modules)}")
     if prof.avoid_modules:
         lines.append(f"Avoids module types: {', '.join(prof.avoid_modules)}")
+    if prof.usage_conflicts:
+        lines.append(
+            f"Conflicting non-negotiables on: {', '.join(prof.usage_conflicts)} — one reader "
+            "REQUIRES a level another cannot follow; serve both (layer it), drop neither.")
     return "\n".join(lines)
 
 

@@ -23,13 +23,38 @@ Three invariants hold for every function here:
 
 Counting semantics — what "a tool call" is
 ------------------------------------------
-A tool call is an ``agent_events`` row with ``tool_name IS NOT NULL``.
+A tool call is an ``agent_events`` row with ``tool_norm IS NOT NULL``,
+which is true exactly when ``tool_name`` is set (see below).
 The ingesters denormalize the *first* ``tool_use`` block of an assistant
 event into ``tool_name`` (``claude_code._flatten_content``), so an
 assistant turn emitting several tool_use blocks at once is counted once.
 Measured on the live store 2026-07-27: 50 such events out of 296,836
 (0.017%), 0 in the trailing 7 days. Counts are therefore exact to within
 that margin; ``counting_note`` in every payload says so.
+
+WHICH NAME IDENTIFIES A TOOL
+----------------------------
+``e.tool_norm``, never ``e.tool_name``. The raw name is the one the
+front-end happened to record, and the front-ends disagree: measured
+2026-09-30 on the live store, ``bootstrap`` appears under SEVEN names and
+646 distinct ``tool_name`` values describe 480 distinct tools. Grouping on
+the raw name therefore reported the largest spelling as if it were the
+whole truth — ``mcp__okuro__bootstrap`` 5,799 next to a separate row of
+``bootstrap`` 140, with no caller able to notice.
+
+``tool_norm`` is a GENERATED column (migration 171) derived from
+``tool_name`` by :data:`okuro.trace.toolnames.SQL_EXPR`, so it is right for
+every row that has ever been ingested and for every row a future ingester
+writes, with no backfill and nothing to remember. The raw name stays on the
+row: ``group_by='tool_raw'`` and the ``tool_raw=`` filter are the escape
+hatches for the rare question that needs one recorded spelling — see
+``toolnames`` for the three generic verbs (``authenticate``, ``view_image``,
+``cortex_search``, 132 events between them) that the normalised name merges
+across genuinely unrelated servers.
+
+``tool=`` and ``group_by='tool'`` both speak the normalised name; ``tool_raw=``
+and ``group_by='tool_raw'`` both speak the recorded one. The pairs do not
+cross, so a key you read out of one result is a valid filter back into it.
 
 The false-heartbeat trap
 ------------------------
@@ -44,9 +69,29 @@ class rather than returning a bare number.
 
 from __future__ import annotations
 
+import re
+
+from okuro.trace.toolnames import normalise as normalise_tool
+
 # Tools whose OUTPUT is stored text from the corpus itself. A signature
 # appearing in one of their results is an echo of the record, never a
-# live emission. Names are compared after stripping any ``mcp__<srv>__``.
+# live emission. Names are compared AFTER normalisation (toolnames.normalise),
+# so one entry here covers every front-end's spelling of the same tool.
+#: The deferred-tool loader. Calling it is how an agent reaches a tool whose
+#: schema is not loaded yet, so a ToolSearch that names an okuro tool is a step
+#: TOWARD okuro, not away from it.
+_LOADER_TOOL = "ToolSearch"
+_LOADED_SERVER_RE = re.compile(r"mcp__([A-Za-z0-9_-]+?)__[A-Za-z0-9_]")
+
+
+def _loaded_servers(text: str | None) -> set[str]:
+    """Servers whose tools a ToolSearch event names (``select:mcp__okuro__x``)."""
+    marker = f"[tool_use {_LOADER_TOOL}]"
+    body = (text or "")
+    i = body.find(marker)
+    return set(_LOADED_SERVER_RE.findall(body[i + len(marker):])) if i >= 0 else set()
+
+
 _CORPUS_ECHO_TOOLS = frozenset({
     "trace_search", "session_trace", "trace_stats", "session_list",
     "transcript_search", "session_history", "list_tool_invocations",
@@ -73,11 +118,17 @@ _DEFAULT_MATCH_TYPES = ("tool_result",)
 _COUNTING_NOTE = (
     "A tool call = agent_events row with tool_name set (first tool_use block "
     "per assistant event). 50 of 296,836 events in full history carry >1 block, "
-    "so counts are exact to ~0.02%."
+    "so counts are exact to ~0.02%. Tools are identified by the NORMALISED "
+    "name (agent_events.tool_norm, migration 171): one logical tool is one "
+    "row whichever front-end recorded it. group_by='tool_raw' shows each "
+    "provider's own spelling."
 )
 
 _GROUP_COLUMNS = {
-    "tool": "e.tool_name",
+    # 'tool' groups on the NORMALISED name, so one logical tool is one row.
+    # 'tool_raw' is the escape hatch that still shows each provider's spelling.
+    "tool": "e.tool_norm",
+    "tool_raw": "e.tool_name",
     "provider": "s.provider",
     "day": "substr(e.timestamp, 1, 10)",
     "project": "s.project_path",
@@ -103,13 +154,6 @@ def _like_prefix(prefix: str) -> str:
     """Build a LIKE pattern matching anything starting with ``prefix``."""
     esc = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     return f"{esc}%"
-
-
-def _bare_tool(name: str | None) -> str:
-    """``mcp__okuro__cortex_search`` -> ``cortex_search``; else unchanged."""
-    if not name:
-        return ""
-    return name.split("__")[-1] if name.startswith("mcp__") else name
 
 
 # Stored timestamps are ISO-8601 UTC with a 'T' separator and 'Z' suffix on
@@ -146,42 +190,56 @@ def _scope(provider, project) -> tuple[list[str], list, dict]:
     return clauses, params, {"provider": provider, "project": project}
 
 
-def _like_suffix(suffix: str) -> str:
-    """Build a LIKE pattern matching anything ending with ``suffix``."""
-    esc = suffix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    return f"%{esc}"
+def _tool_filter(
+    tool, tool_prefix, *, tool_raw=None, match_bare: bool = True,
+) -> tuple[list[str], list]:
+    """Filter clauses for a tool.
 
+    ``tool`` NAMES A TOOL, NOT A SPELLING. It is normalised and compared to
+    ``e.tool_norm``, so the caller gets the tool regardless of which front-end
+    recorded the call. Measured on the live store 2026-09-30, ``bootstrap``
+    appears under seven names (``mcp__okuro__bootstrap`` 5,799 · bare
+    ``bootstrap`` from codex 140 · ``mcp__tm-launcher__bootstrap`` 263 ·
+    ``mcp__okuro-sense__bootstrap`` 16 · ``mcp__tm_launcher__bootstrap`` 11 ·
+    ``okuro:bootstrap`` 1 · ``okuro_bootstrap`` 1). Any of those seven as
+    ``tool`` therefore answers the same question and returns the same 6,230.
 
-def _tool_filter(tool, tool_prefix, *, match_bare: bool = False) -> tuple[list[str], list]:
-    """Filter clauses for a tool name.
+    THIS IS A DELIBERATE DEFAULT CHANGE, AND THE OLD DEFAULT WAS THE BUG. Until
+    migration 171 the cross-provider match was opt-in via ``match_bare=True``,
+    so the DEFAULT call compared the raw spelling and reported a confident zero
+    for every provider but the one the name was spelled for — the reading that
+    produced a "codex never bootstraps" finding. A default that is wrong for
+    the common case is not a safe default. ``match_bare`` is still accepted so
+    existing callers keep working, and it is now a no-op: the column does what
+    the flag used to ask for, always.
 
-    ``match_bare`` makes the match CROSS-PROVIDER. The same okuro tool is
-    stored under a different name by every front-end: measured on the live
-    store 2026-09-17, ``bootstrap`` appears as ``mcp__okuro__bootstrap``
-    (claude-code, 5,263 events), bare ``bootstrap`` (codex, 140),
-    ``mcp__okuro-sense__bootstrap`` (16) and two one-off spellings. An exact
-    filter therefore answers for ONE provider and returns a confident zero
-    for the others — which is indistinguishable from a provider that never
-    called the tool, and is exactly the reading a cross-provider comparison
-    must not make.
+    ``tool_raw`` IS THE ESCAPE HATCH, and it is an escape hatch for a real
+    question: which SPELLING was recorded. It compares ``e.tool_name``
+    exactly. It is also the way to separate the three generic verbs the
+    normalised name merges across unrelated servers (``authenticate`` across
+    Figma and Gmail, ``view_image`` across a codex builtin and comfyui,
+    ``cortex_search`` plus one stray context7 event — 132 events in total; see
+    ``toolnames``).
 
-    The bare match accepts the name itself or any ``mcp__<server>__<name>``
-    form. It does NOT accept ``<name>_<something>``: ``bootstrap`` must not
-    quietly count ``bootstrap_project``, and the underscore is escaped so
-    LIKE's single-character wildcard cannot make it.
+    ``tool_prefix`` STAYS ON THE RAW NAME, DELIBERATELY. A prefix filter is
+    normally a question about the SERVER — ``tool_prefix='mcp__okuro__'`` means
+    "every okuro tool" — and the normalised name has had the server removed, so
+    it cannot answer that. Normalising the prefix first would also silently
+    break that call: ``normalise('mcp__okuro__')`` has no tool part and comes
+    back unchanged, so ``tool_norm LIKE 'mcp__okuro__%'`` would match nothing.
+    The consequence is stated rather than hidden: a prefix filter is
+    provider-scoped, so ``without_tool_prefix='mcp__okuro__cortex'`` reads a
+    codex session that called bare ``cortex_search`` as never having called
+    cortex. Use ``tool=`` for the cross-provider form.
     """
     clauses: list[str] = []
     params: list = []
     if tool:
-        if match_bare:
-            bare = _bare_tool(tool)
-            clauses.append(
-                "(e.tool_name = ? OR e.tool_name LIKE ? ESCAPE '\\')"
-            )
-            params.extend([bare, _like_suffix(f"__{bare}")])
-        else:
-            clauses.append("e.tool_name = ?")
-            params.append(tool)
+        clauses.append("e.tool_norm = ?")
+        params.append(normalise_tool(tool))
+    if tool_raw:
+        clauses.append("e.tool_name = ?")
+        params.append(tool_raw)
     if tool_prefix:
         clauses.append("e.tool_name LIKE ? ESCAPE '\\'")
         params.append(_like_prefix(tool_prefix))
@@ -191,6 +249,7 @@ def _tool_filter(tool, tool_prefix, *, match_bare: bool = False) -> tuple[list[s
 def tool_counts(
     *,
     tool: str | None = None,
+    tool_raw: str | None = None,
     tool_prefix: str | None = None,
     provider: str | None = None,
     project: str | None = None,
@@ -202,6 +261,15 @@ def tool_counts(
     """How many times was each tool called, in a window, optionally grouped.
 
     Answers "how often was Grep called last week, per provider".
+
+    THE DRILL-DOWN ROUND TRIP IS EXACT, AND IT HAD TO BE MADE SO ON PURPOSE.
+    A key returned under ``group_by='tool'`` is a normalised name, so feeding
+    it back as ``tool=`` has to filter on the same column the grouping used.
+    While the filter still compared the raw spelling, ``group_by='tool'``
+    returned ``bootstrap: 6230`` and the obvious follow-up ``tool='bootstrap'``
+    answered 140 — a 97% drop with nothing raised. ``tool_raw`` is the filter
+    that pairs with ``group_by='tool_raw'``; the two pairs do not cross.
+    ``tests/trace/test_stats.py::test_tool_drilldown_round_trips`` holds it.
     """
     from okuro.db import get_db
 
@@ -212,9 +280,9 @@ def tool_counts(
 
     wc, wp, window = _window(since_days, all_history)
     sc, sp, scope = _scope(provider, project)
-    tc, tp = _tool_filter(tool, tool_prefix)
+    tc, tp = _tool_filter(tool, tool_prefix, tool_raw=tool_raw)
 
-    clauses = ["e.tool_name IS NOT NULL", *wc, *sc, *tc]
+    clauses = ["e.tool_norm IS NOT NULL", *wc, *sc, *tc]
     params = [*wp, *sp, *tp]
     where = " AND ".join(clauses)
     col = _GROUP_COLUMNS[group_by]
@@ -246,7 +314,11 @@ def tool_counts(
     return {
         "mode": "tool_counts",
         "window": window,
-        "filters": {**scope, "tool": tool, "tool_prefix": tool_prefix},
+        "filters": {
+            **scope, "tool": tool, "tool_raw": tool_raw,
+            "tool_prefix": tool_prefix,
+            "matched_on": "tool_norm" if tool else ("tool_name" if tool_raw else None),
+        },
         "group_by": group_by,
         "total_calls": total["calls"],
         "total_sessions": total["sessions"],
@@ -265,29 +337,31 @@ def tool_adoption(
     project: str | None = None,
     since_days: int | None = 7,
     all_history: bool = False,
-    match_bare: bool = False,
+    match_bare: bool = True,
+    tool_raw: str | None = None,
 ) -> dict:
     """What share of sessions called this tool at least once.
 
     Denominator is sessions that made >=1 tool call in the window — a
     session that never called any tool cannot be said to have skipped one.
 
-    Pass ``match_bare=True`` for any comparison ACROSS providers: the same
-    tool is stored under a different name per front-end and an exact filter
-    reports a confident zero for every provider but the one it was spelled
-    for. See :func:`_tool_filter`.
+    CROSS-PROVIDER BY DEFAULT since migration 171. ``tool`` is normalised, so
+    the same tool is found whichever front-end spelled it. ``match_bare`` is
+    still accepted and is now a NO-OP — the column does what the flag used to
+    ask for. Pass ``tool_raw`` to ask about one recorded spelling instead.
+    See :func:`_tool_filter`.
     """
     from okuro.db import get_db
 
     db = get_db()
-    if not tool and not tool_prefix:
-        return {"error": "tool or tool_prefix is required"}
+    if not tool and not tool_prefix and not tool_raw:
+        return {"error": "tool, tool_raw or tool_prefix is required"}
 
     wc, wp, window = _window(since_days, all_history)
     sc, sp, scope = _scope(provider, project)
-    tc, tp = _tool_filter(tool, tool_prefix, match_bare=match_bare)
+    tc, tp = _tool_filter(tool, tool_prefix, tool_raw=tool_raw)
 
-    base = ["e.tool_name IS NOT NULL", *wc, *sc]
+    base = ["e.tool_norm IS NOT NULL", *wc, *sc]
     base_params = [*wp, *sp]
 
     denom_rows = db.fetchall(
@@ -330,8 +404,12 @@ def tool_adoption(
         "filters": {
             **scope,
             "tool": tool,
+            "tool_raw": tool_raw,
             "tool_prefix": tool_prefix,
-            "match_bare": match_bare,
+            # Not `match_bare`: echoing a flag that no longer changes anything
+            # would read as though it still did. This names the column that
+            # answered, which is the fact a caller needs.
+            "matched_on": "tool_norm" if tool else ("tool_name" if tool_raw else None),
         },
         "denominator": "sessions with >=1 tool call in window",
         "sessions_total": total_d,
@@ -369,7 +447,7 @@ def session_tools(
     wc, wp, window = _window(since_days, all_history)
     sc, sp, scope = _scope(provider, project)
 
-    clauses = ["e.tool_name IS NOT NULL", *wc, *sc]
+    clauses = ["e.tool_norm IS NOT NULL", *wc, *sc]
     params: list = [*wp, *sp]
     if session_id:
         clauses.append("e.session_id = ?")
@@ -379,7 +457,7 @@ def session_tools(
     having_params: list = []
     focus_expr = "0"
     if tool:
-        focus_expr = "SUM(CASE WHEN e.tool_name = ? THEN 1 ELSE 0 END)"
+        focus_expr = "SUM(CASE WHEN e.tool_norm = ? THEN 1 ELSE 0 END)"
     if without_tool_prefix:
         having.append(
             "SUM(CASE WHEN e.tool_name LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END) = 0"
@@ -387,7 +465,7 @@ def session_tools(
         having_params.append(_like_prefix(without_tool_prefix))
 
     # focus_expr binds in the SELECT list, so its param must lead.
-    select_params = [tool] if tool else []
+    select_params = [normalise_tool(tool)] if tool else []
     where_params = list(params)
     order = "focus_calls DESC, total_calls DESC" if tool else "total_calls DESC"
 
@@ -415,18 +493,18 @@ def session_tools(
         placeholders = ",".join("?" for _ in ids)
         for r in db.fetchall(
             f"""
-            SELECT session_id, tool_name, COUNT(*) AS calls
+            SELECT session_id, tool_norm, COUNT(*) AS calls
             FROM agent_events
-            WHERE session_id IN ({placeholders}) AND tool_name IS NOT NULL
+            WHERE session_id IN ({placeholders}) AND tool_norm IS NOT NULL
                   {'' if all_history else f'AND timestamp >= {_TS_THRESHOLD}'}
-            GROUP BY session_id, tool_name
+            GROUP BY session_id, tool_norm
             ORDER BY calls DESC
             """,
             (*ids, *([] if all_history else wp)),
         ):
             bucket = breakdown.setdefault(r["session_id"], [])
             if len(bucket) < top:
-                bucket.append({"tool": r["tool_name"], "calls": r["calls"]})
+                bucket.append({"tool": r["tool_norm"], "calls": r["calls"]})
         for r in db.fetchall(
             f"""
             SELECT session_id, provider, project_path, git_branch, first_ts, last_ts
@@ -538,7 +616,10 @@ def after_signature(
         if not r["parent_tool"]:
             excluded["no_parent"] += 1
             continue
-        if _bare_tool(r["parent_tool"]) in _CORPUS_ECHO_TOOLS:
+        # Normalised, not raw: the echo classifier has to recognise the parent
+        # tool whichever front-end spelled it. The helper this replaced only
+        # understood the mcp__server__tool form.
+        if normalise_tool(r["parent_tool"]) in _CORPUS_ECHO_TOOLS:
             excluded["corpus_echo"] += 1
             continue
         ptext = (r["parent_text"] or "").lower()
@@ -549,12 +630,13 @@ def after_signature(
 
     immediate: dict[str, int] = {}
     within: dict[str, int] = {}
+    loads: dict[str, int] = {}
     no_follow = 0
     for a in kept:
         follows = db.fetchall(
             """
-            SELECT tool_name FROM agent_events
-            WHERE session_id = ? AND ord > ? AND tool_name IS NOT NULL
+            SELECT tool_norm, text FROM agent_events
+            WHERE session_id = ? AND ord > ? AND tool_norm IS NOT NULL
             ORDER BY ord ASC LIMIT ?
             """,
             (a["session_id"], a["ord"], n_follow),
@@ -562,9 +644,12 @@ def after_signature(
         if not follows:
             no_follow += 1
             continue
-        immediate[follows[0]["tool_name"]] = immediate.get(follows[0]["tool_name"], 0) + 1
+        immediate[follows[0]["tool_norm"]] = immediate.get(follows[0]["tool_norm"], 0) + 1
         for f in follows:
-            within[f["tool_name"]] = within.get(f["tool_name"], 0) + 1
+            within[f["tool_norm"]] = within.get(f["tool_norm"], 0) + 1
+            if f["tool_norm"] == _LOADER_TOOL:
+                for server in _loaded_servers(f["text"]):
+                    loads[server] = loads.get(server, 0) + 1
 
     def _rank(counts: dict[str, int], denom: int) -> list[dict]:
         ordered = sorted(counts.items(), key=lambda kv: -kv[1])[:limit_n]
@@ -588,6 +673,14 @@ def after_signature(
         "anchors_capped": anchors_capped,
         "immediate_next": _rank(immediate, followed),
         "within_next_n": _rank(within, sum(within.values())),
+        # The ToolSearch calls inside within_next_n, by the server whose tool
+        # each one loads, on the SAME denominator — so a caller can count
+        # "loaded an okuro tool" as routing next to "called an okuro tool".
+        "loads_within_next_n": [
+            {"server": srv, "calls": c,
+             "share": round(c / sum(within.values()), 4) if within else None}
+            for srv, c in sorted(loads.items(), key=lambda kv: (-kv[1], kv[0]))
+        ],
         "distinct_tools_immediate": len(immediate),
         "distinct_tools_within": len(within),
         "capped": len(within) > limit_n or len(immediate) > limit_n,
@@ -815,12 +908,20 @@ def instruction_cohort(
       rollouts are ``codex exec`` runs; pooling them with interactive
       sessions measures fan-out, not adoption.
 
-    * ``numerator_valid`` goes False for any provider with zero tool_name
+    * ``numerator_valid`` goes False for any provider with zero tool-name
       coverage in the window. antigravity's ingester writes NULL into
-      ``tool_name`` for every event it has ever produced, so every
+      ``tool_name`` for every event it has ever produced (``antigravity.py``
+      builds the row positionally and puts None in the tool slot), so every
       tool-shaped query in this module returns a structural zero for it no
       matter how healthy ingestion is. A zero that means "cannot see" must
       not render the same as a zero that means "never called".
+
+      Gemini used to be in the same position and no longer is: its names
+      were in the chat archive the ingester already parsed, and
+      ``gemini._first_tool_name`` now reads them (4,787 calls under 43 names
+      measured on disk 2026-09-30). The figure only appears in the store
+      after a re-index, so a gemini cohort read before that still reports
+      ``numerator_valid: false`` — correctly.
 
     * ``spanning`` is counted and never folded in. A large value is itself
       the finding: it means instruction content is changing faster than
@@ -891,11 +992,13 @@ def instruction_cohort(
             "counting_note": _COHORT_NOTE,
         }
 
-    # Which sessions called the tool. Bare-name matched, so one call answers
-    # for every provider (see _tool_filter).
+    # Which sessions called the tool. Normalised-name matched, so one call
+    # answers for every provider (see _tool_filter). This mode forced the
+    # cross-provider match on before migration 171 made it the default; the
+    # explicit argument is gone rather than kept as decoration.
     called: set[str] = set()
     if tool:
-        tc, tp = _tool_filter(tool, None, match_bare=True)
+        tc, tp = _tool_filter(tool, None)
         ids = [r["session_id"] for r in sessions]
         for i in range(0, len(ids), 400):
             chunk = ids[i:i + 400]
@@ -911,7 +1014,7 @@ def instruction_cohort(
             ):
                 called.add(r["session_id"])
 
-    # Providers whose events carry NO tool_name at all in this set — their
+    # Providers whose events carry NO tool name at all in this set — their
     # numerator is structurally zero and is reported as unusable, not as 0.
     tool_capable: set[str] = set()
     ids = [r["session_id"] for r in sessions]
@@ -922,7 +1025,7 @@ def instruction_cohort(
             f"""
             SELECT DISTINCT s.provider AS provider
             FROM agent_events e JOIN agent_sessions s ON s.session_id = e.session_id
-            WHERE e.session_id IN ({marks}) AND e.tool_name IS NOT NULL
+            WHERE e.session_id IN ({marks}) AND e.tool_norm IS NOT NULL
             """,
             tuple(chunk),
         ):

@@ -65,6 +65,9 @@ export interface ForkKitDialogProps {
   taken: string[];
   pending: boolean;
   onCreate: (brand: BrandJson) => void;
+  /** `import`: the source came from a file whose id is already taken here, so
+      the same id prompt is worded as an import rather than a fork. */
+  mode?: "fork" | "import";
 }
 
 export function ForkKitDialog({
@@ -75,12 +78,14 @@ export function ForkKitDialog({
   taken,
   pending,
   onCreate,
+  mode = "fork",
 }: ForkKitDialogProps) {
   const [raw, setRaw] = useState("");
+  const importing = mode === "import";
 
   useEffect(() => {
-    if (open) setRaw(`${source.id}-copy`);
-  }, [open, source.id]);
+    if (open) setRaw(`${source.id}-${importing ? "imported" : "copy"}`);
+  }, [open, source.id, importing]);
 
   const id = slugify(raw);
 
@@ -103,11 +108,13 @@ export function ForkKitDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
-          <DialogTitle>Fork {source.id}</DialogTitle>
+          <DialogTitle>{importing ? `Import ${source.id}` : `Fork ${source.id}`}</DialogTitle>
           <DialogDescription>
-            {fromScreen
-              ? "Copies what is on screen, including unsaved changes."
-              : `Copies ${source.id} as saved.`}{" "}
+            {importing
+              ? `${source.id} already exists here. Import the file under a new id.`
+              : fromScreen
+                ? "Copies what is on screen, including unsaved changes."
+                : `Copies ${source.id} as saved.`}{" "}
             The new kit is your own brand and is saved in your instance, never in
             okuro&rsquo;s package.
           </DialogDescription>
@@ -140,7 +147,7 @@ export function ForkKitDialog({
             CANCEL
           </Button>
           <Button onClick={submit} disabled={Boolean(problem) || pending}>
-            {pending ? "FORKING…" : "FORK"}
+            {importing ? (pending ? "IMPORTING…" : "IMPORT") : pending ? "FORKING…" : "FORK"}
           </Button>
         </DialogFooter>
       </DialogContent>

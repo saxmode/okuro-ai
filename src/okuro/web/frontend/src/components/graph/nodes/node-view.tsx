@@ -4,6 +4,7 @@
 //   /workflows and the orchestrator's run view share it instead of each
 //   re-implementing the same card. Business logic as data, not as branches.
 // AGENT_HEADER_END -->
+import { paintOf } from "@/lib/palette";
 import React from "react";
 
 /** Which slots a view lets an author edit by double-clicking ON the node.
@@ -31,12 +32,39 @@ export type SlotSource = string | ((data: NodeDataLike) => unknown);
 
 export type NodeDataLike = Record<string, unknown>;
 
+/** A placeholder is ALWAYS drawn — never only while selected. A placeholder
+ *  that appears on click changes the node's height under the pointer; that
+ *  option existed and was removed (owner, 2026-10-11). Selection may change
+ *  an outline, never a node's size or content. */
+export interface EmptySlot {
+  text: string;
+}
+
 export interface NodeBadge {
   key: string;
   text: React.ReactNode;
   title?: string;
   /** "bad" (error tone) · "accent" · omit for the default outline */
   className?: string;
+}
+
+/** One of a node's "data" ports, as `data.ports[]` holds it (graph.ts). */
+export interface NodePort {
+  id: string;
+  label?: string;
+  t?: string;
+  dir?: "in" | "out";
+  side?: string;
+}
+
+/** A port a keyboard can reach: its label is a BUTTON with this name. Enter,
+ *  Space or a click calls the bridge's PORT_OPEN(nodeId, portId) — what that
+ *  opens is the view's business (the Prompt Sets canvas: the set's rule). */
+export interface PortOpen {
+  /** the button's accessible name */
+  name: string;
+  /** what it opens is open now (aria-expanded); omit when it opens nothing that stays */
+  expanded?: boolean;
 }
 
 /**
@@ -49,7 +77,7 @@ export interface NodeBadge {
  * | axis       | /flow                  | /workflows              | orchestrator   |
  * |------------|------------------------|-------------------------|----------------|
  * | editable   | title, tag             | title, sub (= prompt)   | nothing        |
- * | colorOf    | data.color, 16 swatches| derived: risk + validity| server status  |
+ * | colorOf    | data.color, engine slot| derived: risk + validity| server status  |
  * | fields     | tag / title / sub      | role / title / prompt   | same, read-only|
  * | ports      | "data"                 | "stack-tb"              | "stack-tb"     |
  * | badges     | none                   | risk, tier, criteria, … | run state      |
@@ -82,13 +110,21 @@ export interface NodeViewConfig {
    *  clamp, so dragging a node taller actually reveals more. null = no clamp
    *  (/flow's subtitle is one short line by construction). */
   subClamp: number | null;
-  /** What to draw in a slot that is empty.
-   *
-   *  `onlyWhenSelected` keeps an unnamed node clean on a busy canvas while
-   *  still giving the author working on one something to double-click. /flow
-   *  shows its em dash unconditionally and must keep doing so. */
-  emptyTitle: { text: string; onlyWhenSelected?: boolean };
-  emptySub: { text: string; onlyWhenSelected?: boolean } | null;
+  /** What to draw in a slot that is empty. /flow shows its em dash. */
+  emptyTitle: EmptySlot;
+  /** A function answers per node — a /workflows subtask lacks a prompt, a
+   *  note has none to lack. null (or a function returning null) = nothing. */
+  emptySub: EmptySlot | ((data: NodeDataLike) => EmptySlot | null) | null;
+  /** OPTIONAL, "data" ports only — absent in /flow and /workflows, so their
+   *  DOM does not change. For each port it answers (non-null), the port's
+   *  label is a button a keyboard reaches by Tab (see PortOpen). A drag handle
+   *  is not focusable, so without this a port has no keyboard path at all. */
+  portOpen?: ((data: NodeDataLike, port: NodePort) => PortOpen | null) | null;
+  /** OPTIONAL, "data" ports only — /flow's "tap an empty port to add a
+   *  connected node": the "+" on every port without an edge. Absent = on
+   *  (/flow); false = a view where an empty port adds nothing, so it must not
+   *  offer to. */
+  portAdd?: boolean;
 }
 
 /** /flow's config — and the default, so anything rendering these nodes without
@@ -96,7 +132,9 @@ export interface NodeViewConfig {
 export const NODE_VIEW_FLOW: NodeViewConfig = {
   id: "flow",
   editable: ["title", "tag"],
-  colorOf: (data) => data.color as string | undefined,
+  // A stored slot (or a legacy hex, mapped to its nearest category) becomes the
+  // engine var it names — lib/palette is the one place that decides.
+  colorOf: (data) => paintOf(data.color),
   fields: { chip: "tag", title: "title", sub: "sub" },
   ports: "data",
   badges: null,

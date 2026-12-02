@@ -2,7 +2,7 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: okuro uninstall — remove everything okuro put on the system.
-# index: imports | def uninstall | def _remove_services | def _unregister_mcp | def _list_instruction_files | def _maybe_delete_data_dir
+# index: imports | def uninstall | def _remove_services | def _unregister_mcp | def _remove_provider_files | def _remove_app_bundle | def _maybe_delete_data_dir
 # AGENT_HEADER_END -->
 """okuro uninstall — roll back everything onboarding did.
 
@@ -15,6 +15,12 @@ Flags:
   --keep-data       preserve ~/.okuro/ (keyring, DB, design profiles)
   --dry-run         print what would happen, change nothing
   --yes             skip the "delete ~/.okuro/?" confirmation (CI)
+  --print-footprint print the provider footprint as JSON and exit (the wipe
+                    scripts read it; hidden)
+
+What okuro wrote into a provider's home (~/.claude, ~/.codex, ~/.cursor,
+~/.gemini, the shell profile) is the provider footprint — one list per
+adapter, ``okuro.sense.providers._footprint`` — and only that is removed.
 """
 
 from __future__ import annotations
@@ -33,11 +39,21 @@ from okuro.db.engine import okuro_home
 @click.option("--keep-data", is_flag=True, help="Preserve ~/.okuro/ (secrets, memory, config).")
 @click.option("--dry-run", is_flag=True, help="Print the plan; don't change anything.")
 @click.option("--yes", "assume_yes", is_flag=True, help="Skip confirmation on data-dir deletion.")
-def uninstall(keep_data: bool, dry_run: bool, assume_yes: bool) -> None:
+@click.option("--print-footprint", is_flag=True, hidden=True,
+              help="Print what okuro writes into provider homes (JSON) and exit. Read by scripts/*-wipe.sh.")
+def uninstall(keep_data: bool, dry_run: bool, assume_yes: bool, print_footprint: bool) -> None:
     """Remove okuro services, MCP registrations, and (optionally) your data dir.
 
     Handy after a test run. Reinstall with ``./install.sh`` or ``okuro init``.
     """
+    if print_footprint:
+        import json
+
+        from okuro.sense.providers._footprint import export
+
+        click.echo(json.dumps(export(), indent=1, sort_keys=True, ensure_ascii=False))
+        return
+
     from okuro import __version__
 
     console.print(f"\n  [bold]Okuro v{__version__}[/bold] — uninstall\n")
@@ -48,14 +64,17 @@ def uninstall(keep_data: bool, dry_run: bool, assume_yes: bool) -> None:
     heading("MCP registrations")
     _unregister_mcp(dry_run)
 
-    heading("Instruction files")
-    _list_instruction_files(dry_run)
+    heading("Provider files")
+    _remove_provider_files(dry_run)
 
     heading("Linger (Linux only)")
     _disable_linger(dry_run)
 
     heading("CLI symlink + PATH block")
     _remove_cli_symlink_and_path(dry_run)
+
+    heading("App bundle (macOS)")
+    _remove_app_bundle(dry_run)
 
     heading("Data directory")
     _maybe_delete_data_dir(dry_run, keep_data, assume_yes)
@@ -157,25 +176,38 @@ def _unregister_mcp(dry_run: bool) -> None:
             ok(f"{provider}: removed {count} okuro entr{'y' if count == 1 else 'ies'}")
 
 
-# ── instruction files ──────────────────────────────────────────────────
+# ── provider files ─────────────────────────────────────────────────────
 
 
-def _list_instruction_files(dry_run: bool) -> None:  # noqa: ARG001
-    """Instruction files (CLAUDE.md, AGENTS.md, …) may mix okuro content with
-    the user's own. Rather than destructively rewriting them, we LIST them so
-    the user can review and delete the ones they want gone. Safer default.
+def _remove_provider_files(dry_run: bool) -> None:
+    """Remove the provider footprint: everything each adapter wrote into a provider's home, or okuro's part of a
+    shared file (a GEMINI.md block, hooks.json keys, settings.json hook entries), and nothing that is not okuro's.
 
-    ``dry_run`` is kept in the signature and unused: this function only ever
-    prints now, so the dry run and the real run are the same run. The caller
-    passes it positionally alongside every other step.
+    Whole instruction files (CLAUDE.md, AGENTS.md, okuro.mdc) are LISTED, not deleted: they are the files a user
+    may have edited, so the user decides. The wipe scripts purge them unless --keep-instructions.
     """
+    from okuro.sense.providers._footprint import entries
+    from okuro.sense.providers._footprint_apply import apply
+
     home = Path.home()
-    candidates = [
-        home / ".claude" / "CLAUDE.md",
-        home / ".codex" / "AGENTS.md",
-        home / ".gemini" / "GEMINI.md",
-        home / ".cursor" / "rules" / "okuro.mdc",
-    ]
+    try:
+        done = apply(home, entries(), dry_run=dry_run, instructions="list")
+    except Exception as exc:  # noqa: BLE001 — one unreadable file must not abort the rest of the uninstall
+        warn(f"provider files: {exc}")
+        return
+
+    review: list[Path] = []
+    for verb, path, provider in done:
+        if verb == "review":
+            review.append(path)
+        elif verb == "kept":
+            info(f"{provider}: kept {path} (no okuro marker, not okuro's)")
+        elif verb.startswith("failed"):
+            warn(f"{provider}: {verb} {path}")
+        elif verb.startswith("would"):
+            info(f"{provider}: {verb} {path}")
+        else:
+            ok(f"{provider}: {verb} {path}")
 
     # ~/.okuro/TOOL-PROTOCOL.md was auto-deleted here, being pure okuro. The
     # file is no longer generated (its doctrine renders into the packet and
@@ -184,20 +216,45 @@ def _list_instruction_files(dry_run: bool) -> None:  # noqa: ARG001
     # silently — the same rule that governs every other file in this list.
     stale_protocol = home / ".okuro" / "TOOL-PROTOCOL.md"
     if stale_protocol.exists():
-        candidates.append(stale_protocol)
+        review.append(stale_protocol)
 
-    # For CLAUDE.md / AGENTS.md / GEMINI.md — list so user decides.
-    remaining = [p for p in candidates if p.exists()]
-    if not remaining:
-        info("No provider instruction files found.")
-        return
-
-    console.print("  [dim]These files were written by okuro but may contain your own edits — review and delete manually if you want a clean slate:[/dim]")
-    for p in remaining:
-        console.print(f"    [bold]{p}[/bold]")
+    if review:
+        console.print("  [dim]These files were written by okuro but may contain your own edits — review and delete manually if you want a clean slate:[/dim]")
+        for p in review:
+            console.print(f"    [bold]{p}[/bold]")
+    elif not done:
+        info("No okuro provider files found.")
 
 
 # ── linger ─────────────────────────────────────────────────────────────
+
+
+def _remove_app_bundle(dry_run: bool) -> None:
+    """Remove okuro's .app — only a bundle whose Info.plist says it is okuro's
+    (interpreter.bundle_owner, report 9da9754e finding I). A Safari web app
+    the user named "Okuro" sits at the same path and is left alone."""
+    import platform
+
+    if platform.system() != "Darwin":
+        info("not macOS — nothing to do")
+        return
+    from okuro.system.interpreter import BUNDLE_NAMES, bundle_owner
+
+    for app in (Path.home() / "Applications" / name for name in BUNDLE_NAMES):
+        owner = bundle_owner(app)
+        if owner == "absent":
+            continue
+        if owner == "foreign":
+            info(f"{app}: another app, not okuro's — left untouched")
+            continue
+        if dry_run:
+            info(f"would remove {app}")
+            continue
+        try:
+            shutil.rmtree(app)
+            ok(f"removed {app}")
+        except OSError as exc:
+            warn(f"could not remove {app}: {exc}")
 
 
 def _remove_cli_symlink_and_path(dry_run: bool) -> None:

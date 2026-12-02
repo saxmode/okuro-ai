@@ -21,7 +21,6 @@ Mirrors the ``prism-component-expert`` charter (the roles table).
 from __future__ import annotations
 
 import logging
-import os
 from typing import Any, Optional
 
 logger = logging.getLogger("okuro.prism.arranger")
@@ -207,16 +206,9 @@ def arrange_topic(
 
     # Reasoning budget: choosing the RIGHT module per rung (not the habitual one)
     # is a judgment task — give it real thinking instead of the pipeline's default 0.
-    _prev = os.environ.get("MAX_THINKING_TOKENS")
-    os.environ["MAX_THINKING_TOKENS"] = "8000"
-    try:
-        from okuro.bridge.invoke import invoke
-        res = invoke(prompt=user, system_prompt=system, provider=provider, capability="standard", timeout=300)
-    finally:
-        if _prev is None:
-            os.environ.pop("MAX_THINKING_TOKENS", None)
-        else:
-            os.environ["MAX_THINKING_TOKENS"] = _prev
+    from okuro.bridge.isolated import invoke_isolated
+    res = invoke_isolated(user, system_prompt=system, provider=provider, capability="standard",
+                          timeout=300, thinking_tokens=8000)
 
     if not (isinstance(res, dict) and res.get("success")):
         raise RuntimeError((res or {}).get("error") if isinstance(res, dict) else "invoke failed")

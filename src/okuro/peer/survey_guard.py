@@ -9,11 +9,14 @@
 
 WHY A GUARD AND NOT A COMMENT. ``reviewed=False`` on a catalogue is a fact
 about words nobody has checked. Without enforcement it is a note that loses
-an argument to a deadline. These are psychometric items — NCS-6, REI, SNS,
-SGL — and a rendering that drifts measures something other than the scale it
-is named after, while ``score_survey`` still records the axis at
-``CONF_DIRECT`` 0.95. The failure is silent and arrives wearing high
-confidence, which is exactly the overtrust shape P3.4 exists to catch.
+an argument to a deadline. The cards are self-report items — preference
+cards scored at ``CONF_DIRECT`` 0.95, and single cards standing in for a
+construct (need for cognition, rational, experiential, numeracy, graph
+literacy) scored at ``CONF_SINGLE_CARD`` 0.75. None of them is a validated
+instrument item. A rendering that drifts measures something other than the
+card it translates, while ``score_survey`` still records the axis as if the
+words were right. The failure is silent and arrives wearing confidence,
+which is exactly the overtrust shape P3.4 exists to catch.
 
 WHERE IT FIRES: at CREATION — minting a token, generating an offline HTML —
 never at consumption. Refusing to render ``/q/{token}`` would break a link
@@ -75,15 +78,17 @@ def require_deliverable_language(
             f"by {last['reviewer']}: \"{last['verdict']}\" "
             f"Overriding sends wording a native speaker has already rejected — "
             f"and a survey answered against a drifted item is still recorded "
-            f"at 0.95 confidence, so the damage is a confident number nobody "
-            f"can tell apart from a good one. "
+            f"at 0.95 confidence (0.75 for a single card standing in for a "
+            f"construct), so the damage is a confident number nobody can tell "
+            f"apart from a good one. "
         )
     else:
         opening = (
             f"The {cat.lang!r} survey translation has not been reviewed by "
-            f"anyone who speaks it, so its items may no longer measure what "
-            f"they are named after — and a survey answered against a drifted "
-            f"item is still recorded at 0.95 confidence. "
+            f"anyone who speaks it, so its items may no longer ask what the "
+            f"English card asks — and a survey answered against a drifted "
+            f"item is still recorded at 0.95 confidence (0.75 for a single "
+            f"card standing in for a construct). "
         )
     raise UnreviewedLanguage(
         opening +

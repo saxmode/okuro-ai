@@ -1,5 +1,18 @@
 import type { ActivityEvent } from "@/types/api";
 
+/** Feldtrenner fuer den Dedupe-Schluessel — als ESCAPE, nie als rohes Byte.
+
+    Der Wert stand hier als echtes 0x01 im Quelltext. Das funktioniert: der
+    TypeScript-Parser nimmt ein Steuerzeichen in einem String-Literal an. Es
+    kostet aber genau das, wofuer Quelltext da ist — `file` haelt die Datei
+    fuer Binaerdaten, `grep` ueberspringt sie, und Diff-Ansichten zeigen sie
+    als "binary file". Gemessen am ausgelieferten 3.1.1-Baum: die einzige
+    Datei von 1507, die so gemeldet wurde.
+
+    SOH bleibt die richtige Wahl als Trenner — er kann in keinem der Felder
+    vorkommen. Nur geschrieben wird er jetzt so, dass man ihn lesen kann. */
+const SEP = "\u0001";
+
 /**
  * Phase 4 — activity fidelity + scale.
  *
@@ -27,7 +40,7 @@ export function activityKey(ev: ActivityEvent): string {
     ev.subtask_id ?? "",
     e.role ?? "",
     text,
-  ].join("");
+  ].join(SEP);
 }
 
 export interface MergedActivity {

@@ -2,7 +2,7 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: Shared helpers for profile-compliance hooks across providers.
-# index: imports | helpers | def extract_profile_compliance_rules | def build_profile_turn_context | writers
+# index: imports | helpers | def extract_profile_compliance_rules | def build_profile_turn_context | def detect_profile_violations | writers
 # AGENT_HEADER_END -->
 """Shared compliance-rules cache for provider hook scripts.
 
@@ -22,7 +22,9 @@ import calendar
 import json
 import logging
 import os
+import re
 import time
+import uuid
 from collections import Counter
 from typing import Any
 from okuro.db.engine import okuro_home
@@ -38,7 +40,7 @@ def _turn_context_path() -> str:
     return str(okuro_home() / "profile-turn-context.txt")
 
 
-def atomic_write_text(path: str, content: str) -> str:
+def atomic_write_text(path: str, content: str, *, mode: int | None = None) -> str:
     """Atomically write ``content`` to ``path`` (temp file + os.replace).
 
     Shared by every provider adapter that persists a config or hook-script
@@ -46,22 +48,31 @@ def atomic_write_text(path: str, content: str) -> str:
     place. ``os.replace`` is atomic on POSIX and on same-volume Windows, so
     a concurrent reader sees either the whole old file or the whole new one
     — never a truncated mid-write.
+
+    ``mode`` (a hook script: 0o755) is set on the TEMP file, before the
+    rename: a chmod after it leaves the name pointing at a 0644 file for a
+    moment, and a hook launched then is "Permission denied" (todo 94915bbe).
     """
     target_dir = os.path.dirname(path) or "."
     os.makedirs(target_dir, exist_ok=True)
     ts = time.strftime("%Y%m%dT%H%M%S")
+    # Unique per CALL, not per process-second: two threads installing the same
+    # hook in one second shared one temp name, and the second rename found the
+    # first one's file already gone (FileNotFoundError). "x" refuses a clash.
     tmp_path = os.path.join(
         target_dir,
-        f"{os.path.basename(path)}.tmp.{os.getpid()}.{ts}",
+        f"{os.path.basename(path)}.tmp.{os.getpid()}.{ts}.{uuid.uuid4().hex[:12]}",
     )
     try:
-        with open(tmp_path, "w") as f:
+        with open(tmp_path, "x") as f:
             f.write(content)
             f.flush()
             try:
                 os.fsync(f.fileno())
             except OSError:
                 pass  # fsync optional — atomicity comes from rename
+        if mode is not None:
+            os.chmod(tmp_path, mode)
         os.replace(tmp_path, path)
     except Exception:
         try:
@@ -115,88 +126,43 @@ _BUCKET_DIRECTIVES: dict[str, str] = {
 # that validity is now a property of the DETECTOR, and both consumers derive
 # from it, so retiring the next detector cannot reach half the system.
 #
-#   block  — safe to REFUSE a turn on. True only where the violation is a fact
-#            about the text, not a judgement about its content, and where the
-#            fix cannot be gamed by rewording around the check.
 #   advise — worth showing an agent as a recurring failure mode.
+#
+# NO `block` FIELD SINCE 2026-11-28. It said which detectors the forced
+# rewrite could refuse a reply on. Nothing has refused a reply since the
+# profile Stop hook retired (2026-11-24; ingest detection is log-only), and
+# the owner removed the dead switch with it (batch 2 item 9 = A, todo
+# 64a75ef8). The per-detector blocking evidence (rates, kill criteria) is in
+# git history at the commit before the removal.
 _DETECTOR_VALIDITY: dict[str, dict] = {
-    "show_ids":            {"block": True,  "advise": True},
-    "long_paragraph":      {"block": True,  "advise": True},
-    "items_per_level":     {"block": False, "advise": True},
-    # BLOCKING since 2026-09-09, and the precision fix came FIRST.
-    #
-    # It is the right SHAPE for a block: one regex over headings, a fact about
-    # the text, satisfiable by rewriting. Rate 0.18% over 30d (7 of 3,828) and
-    # 0.28% over 90d (15 of 5,381) — stable, and an order of magnitude rarer
-    # than reply_volume's 1.7%.
-    #
-    # BUT IT SCANNED RAW TEXT. `^#{1,6}\s*\d+[.)]\s` matches a Python comment
-    # inside a fence — `# 1. claim the task` — exactly as it matches `## 1. Foo`.
-    # Blocking it un-fixed would have refused a turn over a code sample: the
-    # same "penalise the desired output" failure this registry already records
-    # for the retired bare-hex show_ids arm and for long_paragraph counting
-    # ordered-list markers as sentences. The detector now reads
-    # `_strip_fences(last_text)`, sharing one fence definition with
-    # long_paragraph rather than re-deriving its own.
-    #
-    # KILL CRITERIA, same three as reply_volume: block rate > 5% over a rolling
-    # week · redrafts do not remove the numbering · a blocked reply was correct
-    # and the redraft lost structure.
-    "section_numbering":   {"block": True,  "advise": True},
-    # INVALIDATED AS A SIGNAL, not merely unsafe to block. The regex matches an
-    # OPENING WORD, so it fires on proof-announcing openers ("Measured:", "Let
-    # me check whether...") at a 0.8% base rate, and it fired ZERO times on all
-    # seven replies the user actually identified as failures. A detector that
-    # cannot see the failure it is named for must not be the headline an agent
-    # reads every turn — it trains avoidance of a word while the real defect
-    # (reply volume) goes unmeasured.
-    "avoid_preamble":      {"block": False, "advise": False,
+    "show_ids":            {"advise": True},
+    "long_paragraph":      {"advise": True},
+    "items_per_level":     {"advise": True},
+    # The detector reads `_strip_fences(last_text)`: on RAW text
+    # `^#{1,6}\s*\d+[.)]\s` matched a Python comment inside a fence
+    # (`# 1. claim the task`) exactly as it matched `## 1. Foo`.
+    "section_numbering":   {"advise": True},
+    # INVALIDATED AS A SIGNAL. The regex matches an OPENING WORD, so it fires
+    # on proof-announcing openers ("Measured:", "Let me check whether...") at a
+    # 0.8% base rate, and it fired ZERO times on all seven replies the user
+    # actually identified as failures. A detector that cannot see the failure
+    # it is named for must not be the headline an agent reads every turn — it
+    # trains avoidance of a word while the real defect (reply volume) goes
+    # unmeasured.
+    "avoid_preamble":      {"advise": False,
                             "why": "matches an opening word, not the failure; "
                                    "0 hits on the 7 labelled bad replies"},
-    "avoid_question_restatement": {"block": False, "advise": True},
-    "codebase_intel_bypass":      {"block": False, "advise": True},
-    # BLOCKING since 2026-09-09. Log-only from 2026-07-29 (WP5/I12) under a
-    # stated precondition: "block mode needs kill criteria and a week of logs
-    # before it can be trusted to refuse a turn." Both are now satisfied, and
-    # the evidence is measured rather than argued:
-    #
-    #   * SIX WEEKS of logs, not one. 3,825 evaluated turns in the last 30 days
-    #     alone.
-    #   * 66 hits in that window = 1.7%. A refusal rate that low is a
-    #     correction, not an obstacle course.
-    #   * THE THRESHOLD IS CALIBRATED TO THE USER'S OWN LABELS. It was derived
-    #     from seven replies the owner named as failures, whose prose ran
-    #     2,032-3,560 chars. Live violations run 2,004-3,202 (p50 2,273) —
-    #     entirely inside the band he labelled. The detector fires on the thing
-    #     it was built to catch, at the size he called too long.
-    #   * IT CANNOT PUNISH THE FORMAT HE ASKED FOR. `reply_volume` counts PROSE
-    #     chars, excluding code fences and table rows, so a table-heavy answer
-    #     is never penalised. That is the profile's own preference, enforced.
-    #
-    # KILL CRITERIA — the part that was missing, stated so a future session can
-    # act on it without re-deriving the argument. Revert to {"block": False} if
-    # ANY holds over a rolling week:
-    #   1. block rate > 5% of evaluated turns (currently 1.7%) — the threshold
-    #      has drifted from what the user considers long;
-    #   2. redrafts are not shorter than the reply they replaced — the block is
-    #      producing churn, not correction;
-    #   3. a blocked reply was correct as written and the redraft lost content
-    #      — precision failure, fix the threshold before re-enabling.
-    #
-    # Cost is bounded by the `stop_hook_active` loop guard: one redraft per
-    # turn, never two.
-    "reply_volume":        {"block": True, "advise": True},
+    "avoid_question_restatement": {"advise": True},
+    "codebase_intel_bypass":      {"advise": True},
+    # Counts PROSE chars (code fences and table rows excluded), so a
+    # table-heavy answer — the format the profile asks for — is never counted.
+    "reply_volume":        {"advise": True},
 }
 
 
 def detector_validity(bucket: str) -> dict:
-    """Validity record for a detector bucket. Unknown buckets advise, never block."""
-    return _DETECTOR_VALIDITY.get(bucket, {"block": False, "advise": True})
-
-
-def blockable_detectors() -> list[str]:
-    """Detectors safe to refuse a turn on — derived, never hand-listed."""
-    return [k for k, v in _DETECTOR_VALIDITY.items() if v.get("block")]
+    """Validity record for a detector bucket. Unknown buckets advise."""
+    return _DETECTOR_VALIDITY.get(bucket, {"advise": True})
 
 
 def _bucket_for_violation(violation: str) -> str:
@@ -258,9 +224,15 @@ def _recent_violation_counts(
                     continue
                 if rec_epoch < cutoff:
                     continue
-                # Every in-window record is one evaluated turn, whether or not
-                # it carried a violation.
-                counts["__turns__"] += 1
+                # Every in-window TURN record is one evaluated turn, whether or
+                # not it carried a violation. A record carrying "detector" is
+                # NOT a turn: it is one detector's finding on a turn another
+                # record already counted (the codebase-intel Stop hook logs only
+                # on a hit; ingest logs one when the profile hook already
+                # recorded the turn). Counting it as a turn inflated the
+                # denominator by one per finding.
+                if "detector" not in rec:
+                    counts["__turns__"] += 1
                 vlist = rec.get("violations")
                 if not isinstance(vlist, list):
                     continue
@@ -470,6 +442,32 @@ def response_budget(profile: dict | None = None) -> int:
     return DEFAULT_RESPONSE_BUDGET
 
 
+def presentation_directive(profile: dict | None) -> str:
+    """ONE positive line for the recurring channels (output style, per-turn
+    hook) from the owner's ``presentation`` — the full block lives in the
+    behavioural contract (sections.build_presentation_block). ``""`` when the
+    profile has none. Decisions shown by seeing win the line: that rule fires
+    at the moment a turn poses a choice, which is exactly when it is needed."""
+    try:
+        from okuro.sense.bootstrap.sections import owner_presentation
+        from okuro.peer.profile_v2 import registry as R
+    except Exception:
+        return ""
+    pres = owner_presentation((profile or {}).get("presentation")) if isinstance(
+        profile, dict) else {}
+    kinds = pres.get("decide_by_seeing") or []
+    if kinds:
+        named = [k for k in R.DECISION_KIND_VALUES if k in kinds]
+        listed = ", ".join(named[:-1]) + (" or " if len(named) > 1 else "") + named[-1]
+        return ("When asking the user to decide on " + listed + ": show each option as a "
+                "sample of its real outcome, side by side — the decided part hi-fi, the rest "
+                "a grey wireframe, plain everyday words")
+    modality = pres.get("modality")
+    if modality in R.PRESENTATION_MODALITY_LINES:
+        return R.PRESENTATION_MODALITY_LINES[modality].rstrip(".")
+    return ""
+
+
 def build_comm_directive(profile: dict | None = None) -> str:
     """Render the communication protocol as ONE positive imperative checklist.
 
@@ -538,22 +536,15 @@ def build_comm_directive(profile: dict | None = None) -> str:
         else:
             _add("Keep replies " + rl.strip())
 
+    # 4. Presentation — how to SHOW (the full block is in the contract).
+    pres_line = presentation_directive(profile)
+    if pres_line:
+        _add(pres_line)
+
     lines = ["Communication protocol — apply to EVERY reply:"]
     lines.extend(f"- {b}" for b in bullets)
     lines.append(COMM_DIRECTIVE_CLOSER)
     return "\n".join(lines)
-
-
-def _profile_enforces_rewrite(comm: dict | None) -> bool:
-    """Does the profile ask for a violation to REFUSE the answer?
-
-    Absent key means no. `communication.enforce_rewrite: true` is the only way
-    to arm it, so the setting is visible in the profile the user owns rather
-    than living in a shell variable only an agent can reach.
-    """
-    if not isinstance(comm, dict):
-        return False
-    return bool(comm.get("enforce_rewrite"))
 
 
 def extract_profile_compliance_rules() -> dict[str, Any]:
@@ -617,81 +608,15 @@ def extract_profile_compliance_rules() -> dict[str, Any]:
         ),
     )
 
-    # mode: "log" (default — append violations and exit clean) or "block"
-    # (emit decision:block / decision:deny so the provider re-invokes the
-    # agent with the violation reason as feedback). Opt-in via env var to
-    # avoid a profile-schema bump; the loop guard (stop_hook_active) caps
-    # redraft cost at one per turn.
-    raw_mode = (os.environ.get("OKURO_PROFILE_HOOK_MODE") or "log").strip().lower()
-    mode = raw_mode if raw_mode in ("log", "block") else "log"
-
-    # block_detectors: per-detector enforcement, independent of the global
-    # `mode`. A named detector blocks even while everything else only logs.
-    #
-    # WHY PER-DETECTOR AND NOT A GLOBAL FLIP (adversarial review, 2026-07-29).
-    # Blocking is only honest where the detector is MECHANICAL — where the
-    # violation is a fact about the text, not a judgement about its content.
-    # `show_ids` and `long_paragraph` qualify: a UUID is present or it is not,
-    # a paragraph is 5 sentences or it is not, and neither can be satisfied by
-    # rewording around the check.
-    #
-    # `avoid_preamble` is deliberately NOT a default: its regex matches an
-    # opening word, so blocking it teaches "open with a different word"
-    # rather than "lead with the answer" — enforcement on a proxy.
-    #
-    # The same reasoning killed a proposed `require_systemic_frame` detector
-    # (block a recommendation that lacks class-level language). The block
-    # reason is fed back to the model, which leaks the phrase list, so the
-    # cheapest way to pass is to sprinkle the phrases in. That converts a
-    # working measurement into a 100% pass rate and no behaviour change.
-    # Do not add content-judgement detectors to this list.
-    #
-    # DERIVED, not hand-listed, since 2026-07-29: the membership decision lives
-    # in _DETECTOR_VALIDITY so it reaches the advisory failure-modes block too.
-    # It reached only this consumer before, which is how `avoid_preamble` was
-    # excluded here and simultaneously promoted as the agent's top failure mode
-    # in every turn context.
-    # THE FORCED REWRITE IS OFF UNLESS THE PROFILE ASKS FOR IT.
-    #
-    # What this switch controls, precisely: whether a detected violation makes
-    # the Stop hook REFUSE the finished answer and demand a re-emit. The check
-    # and the violations log are unaffected either way -- only the refusal.
-    #
-    # The owner, 2026-09-09: "Answering then stoping then rewriting the answer
-    # via the stop-hook is stupid." and "Force rewrite needs to stay off."
-    #
-    # WHY IT IS A PROFILE FIELD AND NOT AN ENV VAR. It WAS an env var, and that
-    # made it unholdable: the variable exists only for the process that sets
-    # it, this function then writes the rules cache without it, and the next
-    # `install_hooks()` -- which the auto-deploy runs on every commit touching
-    # src/ -- regenerates the cache with blocking back ON. Measured the same
-    # day: the switch was set, a commit deployed, and the cache came back armed
-    # with no error and no log line. A switch a deploy silently reverses is the
-    # same silent-absence class as a gate rule that reaches one provider.
-    #
-    # The profile is the only store that survives a regeneration, because the
-    # regeneration reads FROM it.
-    #
-    # DEFAULT OFF is the deliberate choice, not an accident of an absent key.
-    # A refusal spends the user's turn and hands them a second answer they did
-    # not ask for; that cost needs an explicit yes. The budget is now STATED in
-    # the directive and in the per-turn block, so the rule is visible before
-    # drafting rather than enforced after it.
-    enforce = _profile_enforces_rewrite(comm)
-    raw_block = os.environ.get("OKURO_PROFILE_HOOK_BLOCK_DETECTORS")
-    if raw_block is not None:
-        block_detectors = [
-            part.strip() for part in raw_block.split(",") if part.strip()
-        ]
-    elif enforce:
-        block_detectors = list(blockable_detectors())
-    else:
-        block_detectors = []
-
+    # NO REFUSAL FIELDS. The rules carried `mode` (env OKURO_PROFILE_HOOK_MODE)
+    # and `block_detectors` (env OKURO_PROFILE_HOOK_BLOCK_DETECTORS, or the
+    # profile's `communication.enforce_rewrite`) for the forced rewrite: the
+    # Stop hook refusing a finished reply. That hook retired 2026-11-24 and
+    # nothing read either field since; the owner removed the switch
+    # 2026-11-28 (batch 2 item 9 = A, todo 64a75ef8). Detection and the
+    # violations log are unchanged.
     return {
         "enabled": True,
-        "mode": mode,
-        "block_detectors": block_detectors,
         "section_numbering": info.get("section_numbering"),
         "show_ids": info.get("show_ids"),
         "items_per_level": layout.get("items_per_level"),
@@ -703,9 +628,6 @@ def extract_profile_compliance_rules() -> dict[str, Any]:
         # Provisional, log-only. Derived from the one labelled session where
         # the user named seven replies as failures: their prose length ran
         # 2,032-3,560 chars and NO existing detector fired on any of them.
-        # Raising this to a block threshold needs kill criteria and a week of
-        # logs, and reply_volume is absent from blockable_detectors() so it
-        # cannot become a refusal by an env flip.
         # DERIVED from response_length, not hardcoded. The number the gate
         # counts against is now the same number the agent is told, so crossing
         # it is a mistake the agent can see coming instead of one it can only
@@ -727,7 +649,7 @@ _COMPACT_MAX_RULES = 5
 _COMPACT_MAX_CHARS = 620
 
 
-def build_comm_compact(profile: dict | None = None) -> str:
+def build_comm_compact(profile: dict | None = None, *, pointer: bool = True) -> str:
     """The COGNITIVE contract, compressed for the per-turn channel.
 
     WHY THIS EXISTS, measured 2026-09-09 by null test: ``build_comm_directive``
@@ -758,6 +680,12 @@ def build_comm_compact(profile: dict | None = None) -> str:
     A user with no ``cognitive_style`` gets the formatting rules alone; a user
     with a different neurotype gets different rules. Nothing here is written
     for one person, which is the test ``test_comm_compact_is_generic`` pins.
+
+    ``pointer`` — whether the closing line points at the full contract in the
+    bootstrap packet. A session that never bootstrapped (the chat page / side
+    panel, whose system prompt carries this block: ``chat_sessions``) passes
+    ``pointer=False``: a pointer at a packet the reader does not hold sends it
+    to fetch ~13k tokens it was spared. Default True = every other channel.
     """
     if profile is None:
         try:
@@ -836,9 +764,10 @@ def build_comm_compact(profile: dict | None = None) -> str:
         lines.append(f"- {rule}")
     if anger_line:
         lines.append(anger_line)
-    lines.append(
-        f"Full contract with reasoning: {COMM_ANCHOR} in your bootstrap packet."
-    )
+    if pointer:
+        lines.append(
+            f"Full contract with reasoning: {COMM_ANCHOR} in your bootstrap packet."
+        )
 
     out = "\n".join(lines)
     if len(out) > _COMPACT_MAX_CHARS:
@@ -846,8 +775,21 @@ def build_comm_compact(profile: dict | None = None) -> str:
     return out
 
 
-def build_profile_turn_context() -> str:
+#: The first line of the per-turn block. A caller that embeds the block once in
+#: a system prompt (the chat prompt) says "every reply", not "this turn".
+TURN_CONTEXT_HEADING = "Okuro user profile for this turn:"
+
+
+def build_profile_turn_context(
+    *, pointer: bool = True, heading: str = TURN_CONTEXT_HEADING
+) -> str:
     """Render concise per-turn profile guidance for prompt-injection hooks.
+
+    ``pointer`` / ``heading`` are for the one caller that is not a per-turn
+    hook: the chat page / side panel puts this exact block in its system prompt
+    at spawn (``chat_sessions.chat_system_prompt``) because those sessions do not
+    bootstrap. They change the framing only — never the rules, which still come
+    from the one set of builders below, so the two channels cannot drift.
 
     Splits the user's profile into two explicit blocks so anti-patterns
     (pet_peeves, avoid-rules, hates) cannot be misread as positive directives
@@ -915,7 +857,7 @@ def build_profile_turn_context() -> str:
     directive = build_comm_directive(profile)
 
     # The COGNITIVE half — who the reader is, not just how to format for them.
-    compact = build_comm_compact(profile)
+    compact = build_comm_compact(profile, pointer=pointer)
 
     # THE `Do:` BLOCK IS DROPPED WHEN THE DIRECTIVE IS PRESENT, because they
     # are the same content twice. Both read `communication.patterns` and
@@ -932,7 +874,7 @@ def build_profile_turn_context() -> str:
     if not do_bullets and not avoid_bullets and not directive and not compact:
         return ""
 
-    lines = ["Okuro user profile for this turn:"]
+    lines = [heading]
     if compact:
         lines.append(compact)
         lines.append("")
@@ -968,10 +910,226 @@ def build_profile_turn_context() -> str:
     # makes "first token = the answer" land. The output style keeps the full
     # directive — that channel has no compact block to duplicate.
     if compact:
-        context = context + "\n\n" + COMM_DIRECTIVE_CLOSER
+        # The presentation line rides with the closer (after the clamp, so it
+        # is never clipped): the compact block carries no presentation, and
+        # the directive that does is not sent on this path.
+        pres_line = presentation_directive(profile)
+        tail = ([f"- {pres_line}."] if pres_line else []) + [COMM_DIRECTIVE_CLOSER]
+        context = context + "\n\n" + "\n".join(tail)
     elif directive:
         context = context + "\n\n" + directive if context else directive
     return context
+
+
+# ---------------------------------------------------------------------------
+# The detectors themselves, importable — for trace ingest (every provider)
+# ---------------------------------------------------------------------------
+#
+# WHY A SECOND COPY EXISTS AT ALL. The Claude Stop hook (PROFILE_COMPLIANCE_HOOK
+# in claude.py) is a self-contained script by design: it runs under
+# /usr/bin/env python3 and imports nothing from okuro. So its detector body is
+# a string, and nothing outside Claude Code could run it. Trace ingest
+# (okuro.trace.detectors) runs the same detectors over every provider's stored
+# replies, and needs them as a function.
+#
+# THIS IS A TRANSCRIPTION, NOT A REDESIGN. Every rule below is the hook's rule,
+# in the hook's order, with the hook's strings (see _HOOK_FENCE_JOIN for the one
+# defect both carried until 2026-11-28). Two copies of one rule drift, so the copy is
+# pinned twice by tests/trace/test_ingest_detectors.py: a corpus parity test
+# runs the real hook script and this function over the same texts, and a hash
+# of the hook's detector section fails the moment the hook changes without
+# this function changing with it. The class fix — the hook delegating to this
+# function, as CODEBASE_INTEL_HOOK already delegates to _codebase_intel — is
+# a claude.py change and belongs to the hook-retirement step (WP5).
+
+_LIST_LINE_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\S")
+
+_UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+
+#: What the hook's ``_strip_fences`` joins kept lines with: a newline, so
+#: ``section_numbering``'s ``^…`` under re.M sees every line of the reply.
+#: Until 2026-11-28 both copies joined with a backslash and an ``n`` (the hook
+#: template is a RAW string, so its ``"\\n"`` was two characters): the stripped
+#: prose was ONE line and a numbered heading below line 1 was invisible
+#: (measured 2026-11-24: "Intro.\n\n## 1. Heading" logged no violation).
+#: Fixed in both at once (todo 1c0d5257); ingest is the writer since the hook's
+#: retirement (2026-11-24), the hook stays the reference it is pinned to.
+_HOOK_FENCE_JOIN = "\n"
+
+#: Escape hatches the hook honours before it logs anything — an escaped reply
+#: produces no record at all, clean or not.
+_ESCAPE_MARKERS = ("[verbose-ok]", "<no-compliance-check>")
+
+
+def _is_list_line(line: str) -> bool:
+    return bool(_LIST_LINE_RE.match(line))
+
+
+def _hook_strip_fences(text: str) -> str:
+    out: list[str] = []
+    fence = False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            fence = not fence
+            continue
+        if not fence:
+            out.append(line)
+    return _HOOK_FENCE_JOIN.join(out)
+
+
+def first_nonempty_line(text: str) -> str:
+    """The hook's ``first_line``: the first non-blank line, stripped."""
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if line:
+            return line
+    return ""
+
+
+def detect_profile_violations(text: str, rules: dict) -> list[str] | None:
+    """Run the Stop hook's profile detectors over one reply's text.
+
+    Returns the violation strings (``[]`` for a clean reply), or ``None`` when
+    the hook would not have evaluated the reply at all: no text, or an escape
+    marker. ``None`` means "write no record", which is what the hook does —
+    a clean record would add a turn the hook never counted.
+
+    ``rules`` is the rules cache (``profile-hook-rules.json``) exactly as the
+    hook reads it. Nothing here refuses a reply: a stored reply can no longer
+    be refused, and the forced-rewrite switch was removed 2026-11-28.
+    """
+    if not text or not text.strip():
+        return None
+    if not isinstance(rules, dict) or not rules.get("enabled", True):
+        return None
+    if any(marker in text for marker in _ESCAPE_MARKERS):
+        return None
+
+    violations: list[str] = []
+    first_line = first_nonempty_line(text)
+    prose_text = _hook_strip_fences(text)
+
+    # Numbered section headings ("## 1. Foo", "### 2) Bar").
+    if rules.get("section_numbering") is False:
+        if re.search(r"^#{1,6}\s*\d+[\.\)]\s", prose_text, re.M):
+            violations.append(
+                "section_numbering=false but heading like '## 1.' / '### 2)' detected"
+            )
+
+    # IDs in body — the UUID arm only (the bare-hex arm was retired 2026-07-19).
+    if rules.get("show_ids") is False:
+        if _UUID_RE.search(text):
+            violations.append("show_ids=false but UUID present in body")
+
+    # Contiguous list block longer than items_per_level.
+    ipl = rules.get("items_per_level")
+    if isinstance(ipl, int) and ipl > 0:
+        run = max_run = 0
+        for line in text.splitlines():
+            if _is_list_line(line):
+                run += 1
+                max_run = max(max_run, run)
+            else:
+                run = 0
+        if max_run > ipl:
+            violations.append(
+                "items_per_level=" + str(ipl) + " but list block has "
+                + str(max_run) + " items"
+            )
+
+    # Long prose paragraphs — prose is a property of a LINE (see the hook).
+    if rules.get("avoid_long_paragraphs"):
+        max_sentences = int(rules.get("max_sentences_per_paragraph", 4))
+        min_chars = int(rules.get("long_paragraph_min_chars", 400))
+        fence = False
+        for para in re.split(r"\n\s*\n", text):
+            kept: list[str] = []
+            in_list = False
+            for line in para.splitlines():
+                s = line.strip()
+                if s.startswith("```"):
+                    fence = not fence
+                    in_list = False
+                    continue
+                if fence or not s:
+                    continue
+                if _is_list_line(line):
+                    in_list = True
+                    continue
+                if in_list and line[:1] in " \t":
+                    continue
+                if s[0] in "|#>":
+                    continue
+                in_list = False
+                kept.append(s)
+            ps = " ".join(kept).strip()
+            if not ps:
+                continue
+            sentence_count = len(re.findall(r"[.!?](?:\s|$)", ps))
+            if sentence_count > max_sentences and len(ps) >= min_chars:
+                violations.append(
+                    "long_paragraph: " + str(sentence_count)
+                    + "-sentence prose paragraph (" + str(len(ps))
+                    + " chars; profile prefers tables/bullets)"
+                )
+                break
+
+    if rules.get("avoid_preamble"):
+        if re.match(
+            r"(?i)^(sure|certainly|absolutely|of course|happy to|i['’]?d be happy to|"
+            r"i can help|let me|great question|good question)\b",
+            first_line,
+        ):
+            violations.append(
+                "avoid_preamble=true but response starts with filler/preamble"
+            )
+
+    if rules.get("avoid_question_restatement"):
+        if re.match(
+            r"(?i)^(you asked|you want(?:ed)?|your request|the request|the question)\b",
+            first_line,
+        ):
+            violations.append(
+                "avoid_question_restatement=true but response opens by restating the request"
+            )
+
+    # Reply volume: PROSE chars, fences and table rows excluded.
+    rv_min = int(rules.get("reply_volume_min_chars", 0) or 0)
+    if rv_min > 0:
+        prose = 0
+        in_fence = False
+        for line in text.splitlines():
+            s = line.strip()
+            if s.startswith("```"):
+                in_fence = not in_fence
+                continue
+            if in_fence or s.startswith("|"):
+                continue
+            prose += len(s)
+        if prose >= rv_min:
+            violations.append(
+                "reply_volume: " + str(prose) + " prose chars (excl. code fences "
+                "and table rows; log-only threshold " + str(rv_min) + ")"
+            )
+
+    return violations
+
+
+def read_profile_hook_rules(path: str | None = None) -> dict | None:
+    """The rules cache as the hook reads it, or None when absent/unreadable.
+
+    The hook soft-fails on a missing cache (no record at all); a caller that
+    gets None must do the same rather than invent rules.
+    """
+    path = path or _rules_path()
+    try:
+        with open(path) as f:
+            rules = json.load(f)
+    except Exception:
+        return None
+    return rules if isinstance(rules, dict) else None
 
 
 def write_profile_hook_rules() -> str:
@@ -995,12 +1153,17 @@ def write_profile_turn_context() -> str:
 
 __all__ = [
     "COMM_DIRECTIVE_CLOSER",
+    "TURN_CONTEXT_HEADING",
     "atomic_write_json",
     "atomic_write_text",
     "build_comm_directive",
     "build_profile_turn_context",
     "build_recent_failure_modes_block",
+    "detect_profile_violations",
     "extract_profile_compliance_rules",
+    "first_nonempty_line",
+    "presentation_directive",
+    "read_profile_hook_rules",
     "write_profile_hook_rules",
     "write_profile_turn_context",
 ]

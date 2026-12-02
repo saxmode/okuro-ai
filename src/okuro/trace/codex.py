@@ -224,8 +224,12 @@ def _event_to_row(
     line_no: int,
     *,
     last_model: str | None,
+    own_agent_path: str | None = None,
 ) -> dict | None:
     """Transform one codex JSONL line into an ``agent_events`` row.
+
+    ``own_agent_path`` is this session's multi-agent path (``session_meta.agent_path``, e.g. ``/root/audit``); an
+    ``agent_message`` addressed to it is the task this agent was handed, and lands on the input side.
 
     Returns ``None`` for housekeeping/skip lines. Be tolerant: codex log
     format may change between CLI versions, so wrap field reads in
@@ -310,6 +314,15 @@ def _event_to_row(
             etype = "tool_result"
             role = "user"
             text = _output_text(ptype, payload)
+        elif ptype == "agent_message" and own_agent_path and payload.get("recipient") == own_agent_path:
+            # The task THIS agent was handed (Message Type: NEW_TASK / MESSAGE from its parent): its input, not
+            # furniture. Todo 68822b66 — typed `system`, a worker's whole task was invisible on the input channel
+            # (2 sessions with 16 and 12 tool calls read as "asked nothing"). Codex encrypts the payload itself
+            # (memory 33e11286): the header (type, task name, sender) is kept and the body shows as
+            # [encrypted_content], so no reader mistakes the header for the whole task.
+            etype = "user"
+            role = "user"
+            text = _flatten_content_items(payload.get("content"))
         elif ptype == "agent_message":
             # Inter-agent dispatch (author -> recipient), not a model turn.
             # Typed `system` so it is never counted as an assistant message:
@@ -430,6 +443,7 @@ def ingest_file(path: Path, *, force: bool = False) -> dict:
     cli_model: str | None = None
     last_model: str | None = None
     session_kind: str | None = None
+    agent_path: str | None = None
 
     for line_no, raw in _iter_lines(path):
         # Pull session metadata opportunistically — it should be the first line
@@ -441,6 +455,8 @@ def ingest_file(path: Path, *, force: bool = False) -> dict:
         if top_type == "session_meta":
             project_path = project_path or payload.get("cwd")
             session_kind = session_kind or _session_kind(payload)
+            ap = payload.get("agent_path")
+            agent_path = agent_path or (ap if isinstance(ap, str) and ap else None)
             git = payload.get("git") or {}
             if isinstance(git, dict):
                 git_branch = git_branch or git.get("branch")
@@ -450,7 +466,7 @@ def ingest_file(path: Path, *, force: bool = False) -> dict:
                 cli_model = f"codex/{mp}"
                 last_model = cli_model
         try:
-            row = _event_to_row(raw, session_id, line_no, last_model=last_model)
+            row = _event_to_row(raw, session_id, line_no, last_model=last_model, own_agent_path=agent_path)
         except Exception as e:  # pragma: no cover — defensive: never crash on a bad line
             logger.warning("codex: bad event in %s:%d (%s)", path, line_no, e)
             continue

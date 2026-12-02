@@ -107,7 +107,8 @@ export function LiveView() {
                 key={p.id}
                 className="rounded border border-border p-2 text-2xs"
               >
-                <span className="text-fg">{p.name}</span>
+                {/* A slug is one word; in a third of a phone it wraps rather than leave the tile. */}
+                <span className="break-words text-fg">{p.name}</span>
               </div>
             ))}
           </div>

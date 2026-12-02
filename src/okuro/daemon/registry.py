@@ -55,7 +55,15 @@ class DaemonTask:
     handler: str  # "okuro.module.sub:function"
     enabled: bool = True
     run_on_startup: bool = False
+    # Enforced by the scheduler: a run still going after this many seconds is
+    # killed (its whole process group) and recorded as status "timeout".
     timeout_seconds: int = 300
+    # Run the handler on a scheduler thread instead of in a child process. ONLY
+    # for a handler whose answer is about the daemon process itself — a child
+    # would answer about the child. Python cannot kill a thread, so for these
+    # the timeout is an exception raised into the handler at its next bytecode;
+    # a handler blocked inside a C call sees it only once that call returns.
+    in_process: bool = False
     # --- Execution classification (declared; verified by the drift alarm) ---
     kind: str = KIND_SCRIPT
     tier: str = ""      # bridge tier for kind in (llm, mixed); "" otherwise
@@ -63,6 +71,16 @@ class DaemonTask:
 
 
 BUILTIN_TASKS: list[DaemonTask] = [
+    # Pixel facts (assets/picture_facts) of pictures stored before they were
+    # read at registration: one bounded pass per run, never inside a request
+    # (review a33c82d6 S3: a Made listing must open no file). Silent when done.
+    DaemonTask(
+        id="picture-facts",
+        description="Read the pixel facts of stored pictures that have none yet (a two-tone picture fits a mask port). Silent when every picture has them.",
+        cron="*/10 * * * *",
+        handler="okuro.assets.picture_facts:backfill_task",
+        timeout_seconds=300,
+    ),
     DaemonTask(
         id="reminders",
         description="Evaluate due reminders and fire cascade steps",
@@ -81,6 +99,9 @@ BUILTIN_TASKS: list[DaemonTask] = [
         handler="okuro.daemon._handlers:code_drift_alarm",
         run_on_startup=True,
         timeout_seconds=30,
+        # It compares the code THIS process loaded at boot with HEAD. In a
+        # fresh child the loaded code is always HEAD, so it would never fire.
+        in_process=True,
     ),
     # The verify half of declare-then-verify: code-drift-alarm's sibling, for
     # the registry's own kind/tier claims. Cheap (reads one append-only JSONL),
@@ -91,7 +112,10 @@ BUILTIN_TASKS: list[DaemonTask] = [
         description="Warn when a daemon task ran a model its declared kind/tier says it shouldn't. Silent when declarations match reality.",
         cron="17 * * * *",
         handler="okuro.daemon._handlers:kind_drift_alarm",
-        timeout_seconds=60,
+        # Was 60. Measured 2026-10-04/05: 23 runs, 29 s rising to 83 s (the
+        # JSONL it reads is not rotated), 9 of them over 60 — harmless while
+        # the timeout was not enforced, killed on every run once it is.
+        timeout_seconds=300,
     ),
     # The full test suite, on a clock. It gated the DEPLOY for one day
     # (2026-08-10) and was moved off that trigger the same day: it charged every
@@ -100,12 +124,42 @@ BUILTIN_TASKS: list[DaemonTask] = [
     # pre-push leaves — pushes are rare here, so without a clock a regression
     # could sit unseen for days. 04:00 so the CPU burn never lands mid-work.
     # Silent when green or when only the known baseline fails.
+    # DISABLED by the owner 2026-10-27: "the full suite must only run, before
+    # push." Kept registered so its handler and records stay readable.
     DaemonTask(
         id="full-suite",
         description="Run the full test suite and warn when it fails beyond its known baseline. Silent when green.",
         cron="0 4 * * *",
         handler="okuro.daemon._handlers:full_suite",
+        enabled=False,
         timeout_seconds=3600,
+    ),
+    # The browser gates (tests/web/*_live.py), split out of full-suite
+    # 2026-09-24 and run under xvfb-run. Measured under xvfb: 1264 s; the
+    # timeout is ~1.9x that. Starts when full-suite's worst case ends, so the
+    # two never contend for CPU — these gates assert on frame timing.
+    # DISABLED with full-suite (owner 2026-10-27): the browser gates are the
+    # full suite's second pass, which runs before a push only.
+    DaemonTask(
+        id="browser-gates",
+        description="Run the browser gates (tests/web/*_live.py) under xvfb-run and warn when they fail beyond the baseline.",
+        cron="0 5 * * *",
+        handler="okuro.daemon._handlers:browser_gates",
+        enabled=False,
+        timeout_seconds=2400,
+    ),
+    # Watch after merge (owner ruling ccce091e, 2026-10-14; narrowed
+    # 2026-10-27): a cheap look at main's head; on a new one it starts a
+    # DETACHED run (transient systemd unit — a deploy restarts this daemon) of
+    # ONLY the tests directly affected by the merges since the last watched
+    # head, diffs it against the stored main-failure list and alerts each new
+    # red (bell + todo). Never the full suite: that runs before a push only.
+    DaemonTask(
+        id="watch-after-merge",
+        description="Notice a new okuro main head and run the tests directly affected by its merges; bell + todo per new red.",
+        cron="*/2 * * * *",
+        handler="okuro.daemon._handlers:watch_after_merge",
+        timeout_seconds=60,
     ),
     # MCP registration is the one agent-facing surface with no reconciler — the
     # daemon's refresh re-runs instructions + hooks but never re-writes MCP
@@ -180,11 +234,42 @@ BUILTIN_TASKS: list[DaemonTask] = [
         timeout_seconds=300,
     ),
     DaemonTask(
+        id="file-vec-backfill",
+        description="Embed uploaded-file units that have no vector yet (okuro.files). Ingest embeds best-effort, so a down okuro-embed leaves units findable only by substring — this heals them. No-op when nothing is missing.",
+        cron="*/10 * * * *",
+        handler="okuro.files.store:backfill_missing_vectors",
+        run_on_startup=True,
+        timeout_seconds=300,
+    ),
+    DaemonTask(
+        id="file-reread-failed",
+        description="Read failed uploaded files once more when the reader that failed them has changed (code, library or environment — okuro.files.extract.reader_stamp). Capped per run (files.reread_cap), audio/video left to an explicit sync. No-op when no failed file has a newer reader.",
+        cron="17 * * * *",
+        handler="okuro.files.store:daemon_reread_failed",
+        timeout_seconds=1800,
+    ),
+    DaemonTask(
         id="scheduler",
         description="Trigger overdue recurring orchestrator tasks",
         cron="*/5 * * * *",
         handler="okuro.orchestrator.scheduler:main",
         kind=KIND_ORCHESTRATOR,
+    ),
+    # Give the bundled SearXNG the manners the local text engines already
+    # have. It is started on demand by web_search and, before this task, only
+    # ever stopped by hand — ~90 MB RSS and a listening socket held until
+    # someone remembered. The tick stops it once no search has been served for
+    # the idle window (OKURO_SEARXNG_IDLE_STOP_S / web_search.searxng.
+    # idle_stop_min / 30 min, 0 = off) and does nothing else: the unit stays
+    # installed and still starts on demand, and `enable` is never touched, so
+    # boot behaviour is unchanged. Not installed, not running, or inside the
+    # window: returns immediately.
+    DaemonTask(
+        id="searxng-idle-stop",
+        description="Stop the bundled SearXNG once no search has been served for the idle window (default 30 min). It still starts on demand. Silent when it is not installed or not running.",
+        cron="* * * * *",
+        handler="okuro.websearch.searxng:idle_stop_task",
+        timeout_seconds=60,
     ),
     DaemonTask(
         id="engine-reconciler",
@@ -193,6 +278,21 @@ BUILTIN_TASKS: list[DaemonTask] = [
         handler="okuro.daemon._handlers:reconcile_orphaned_engines",
         run_on_startup=True,
         kind=KIND_ORCHESTRATOR,
+    ),
+    # Sibling of engine-reconciler for MODEL engines (that one heals
+    # orchestrator task engines). A pull or adopt stamps an LLM bundle
+    # `qualification.state = pending` and returns; this runs the activation —
+    # start, smoke chat, tool round trip, VRAM + tok/s, stop — once a servable
+    # GPU can admit it. Nothing pending, or no local GPU: returns at once.
+    # mixed: the only model calls are to the engine it just started, locally.
+    DaemonTask(
+        id="local-model-activation",
+        description="Activate downloaded local LLM bundles queued as pending (start, smoke-test chat + tools, measure, stop). Silent when nothing is pending.",
+        cron="*/2 * * * *",
+        handler="okuro.inference.activation:activation_task",
+        run_on_startup=True,
+        timeout_seconds=1800,
+        kind=KIND_MIXED,
     ),
     # Audience vectors go stale WITHOUT anyone touching target_groups: a
     # company + role_class group derives its membership from affiliations, so
@@ -211,19 +311,43 @@ BUILTIN_TASKS: list[DaemonTask] = [
         id="maintenance",
         description="Memory decay, thought cleanup, telemetry aggregation",
         cron="0 3 * * 0",
-        handler="okuro.sense.improvement:run_maintenance",
+        handler="okuro.sense.improvement:maintenance_task",
         kind=KIND_MIXED,   # fast-judge on <=5 sessions/run; deterministic otherwise
         tier=TIER_FAST,
         embeds=True,
     ),
     DaemonTask(
         id="model-suggestions",
-        description="Walk every wanted model category (text, text-abliterated, image, image-nsfw, video, video-nsfw, music, vision, 3d, embedding), gate each for quality, write the lineage relation to what is installed and the placement fit, and file the interesting ones as proactive suggestions",
-        cron="0 4 * * 1",  # Monday 04:00
-        handler="okuro.ai_models.suggest:run_suggestions",
+        description="Daily model feeds: one HF query family per input→output mode (new + trending), the HF org watchlist, recent ComfyUI templates, Civitai base-model diff + Newest/Day, the HF model tree for quants that fit; gate each candidate, write the lineage relation and placement fit, derive the chains it unlocks, then ONE judgement per candidate (T1 new family, T2 new mode, T3 upgrade, T4 chains, T5 a quant that fits): immediate notice for T1/T2/large T3, the rest to the morning-brief digest, upgrades to Can get better. Logs one cost/health line per source",
+        # Daily 06:45 — Discovery v2 D3 (requirement R2: daily, not weekly).
+        # After the 03:30–06:30 GPU quiet window and after the 04:30 store
+        # scan, so relations are judged against today's inventory. Its last
+        # step is the one judgement (D5a), which also feeds Can get better.
+        cron="45 6 * * *",
+        handler="okuro.ai_models.suggest:suggestions_task",
         timeout_seconds=600,
         kind=KIND_LLM,
         tier=TIER_STANDARD,
+    ),
+    DaemonTask(
+        id="model-digests",
+        description="Model-card digests for the discovery page: per listed model (interesting first), fetch its model card; an LLM writes what it does well, its limits, what the card says about use and the facts it states (steps, sound, uncensored, size, output, timings), every line and fact quote-checked against the card — the bridge within the daily budget (30) for interesting rows, the LOCAL card reader (Write's local engine) past it and for every hidden row (never a cloud model); without a reader or on an LLM failure the card's own limitation / licence sections are kept verbatim",
+        # Daily 08:15 — after the 06:45 discovery run judged today's rows, and
+        # outside the 03:30–06:30 GPU quiet window (the bridge may run local).
+        cron="15 8 * * *",
+        handler="okuro.ai_models.digest:digests_task",
+        timeout_seconds=3600,
+        kind=KIND_LLM,
+        tier=TIER_STANDARD,
+    ),
+    DaemonTask(
+        id="model-descriptions",
+        description="A description of every discovered model in its source's own words: the paragraph of its model card (or Civitai description) that says what it is, verbatim — no language model; one metadata request per new row, at most 400 a run",
+        # Daily 08:45 — after the 06:45 discovery run listed today's rows.
+        cron="45 8 * * *",
+        handler="okuro.ai_models.describe:descriptions_task",
+        timeout_seconds=1200,
+        kind=KIND_SCRIPT,
     ),
     # Hot stores every day, cold stores on Monday — the handler decides which
     # by the store's configured tier, so the cadence does not need two tasks.
@@ -234,8 +358,8 @@ BUILTIN_TASKS: list[DaemonTask] = [
     # A host with no `ai_models.model_stores` convention makes this a no-op.
     DaemonTask(
         id="model-store-scan",
-        description="Inventory the configured model stores at unit granularity (hot daily, cold Mondays), re-derive the consumer map from code, then parse lineage and compute the idle placement fit for new units",
-        cron="30 4 * * *",  # 04:30, after the Monday 04:00 discovery scan
+        description="Inventory every model store at unit granularity, daily and stat-only (hot, cold and read-only observe roots: HF cache, ComfyUI model dirs, docker model mounts; identity only for new or changed units; incomplete downloads flagged), re-derive the consumer map from code, parse lineage, compute the idle placement fit for new units, then reconcile the discovery list against what is on disk (content identity, both directions)",
+        cron="30 4 * * *",  # 04:30; the daily discovery scan follows at 06:45
         handler="okuro.ai_models.store_scan:scan_task",
         timeout_seconds=1800,
         kind=KIND_SCRIPT,  # os.stat + sha256 of 2 MiB per unit, no model call
@@ -246,6 +370,42 @@ BUILTIN_TASKS: list[DaemonTask] = [
         # added, and fit reads the params and quant lineage wrote. Separate
         # tasks could interleave in any order and would report freshly-arrived
         # models as dead refs, or place a model whose size is not parsed yet.
+    ),
+    # okuro-ai-abilities B10: "Let okuro remove engines unused for 90 days.
+    # You can get them back." A no-op unless the user turned the setting on
+    # (default OFF, stored beside the engines). It removes only what the remove
+    # path would: okuro's own copies and downloads no other tool uses.
+    DaemonTask(
+        id="engine-auto-remove",
+        description="Remove engines unused for 90 days, only when the user turned that on (Abilities tab); they stay listed as Can add again",
+        cron="10 7 * * *",
+        handler="okuro.ai_models.space:auto_remove_task",
+        timeout_seconds=600,
+        kind=KIND_SCRIPT,
+    ),
+    # "<Ability> can get better" (okuro-ai-abilities p6). Its weekly scan task
+    # (ability-upgrades-scan, Monday 07:20) is RETIRED by Discovery v2 D5a:
+    # the one judgement at the end of model-suggestions decides upgrades (T3)
+    # daily and refreshes the offers; this task only serves them.
+    # Daily: offers ignored for 14 days fade (a pre-test download is deleted),
+    # and — only when the user turned pre-tests on — one quiet pre-test step.
+    DaemonTask(
+        id="ability-upgrades",
+        description="Serve the Can-get-better offers the daily discovery judgement filed (T3 upgrades): fade offers ignored for 14 days (deleting a pre-test download); run one quiet pre-test only when pre-tests are turned on (default off)",
+        cron="30 7 * * *",
+        handler="okuro.ai_models.better:tick",
+        timeout_seconds=600,
+        kind=KIND_SCRIPT,
+    ),
+    # Models moved to the recycle bin ("No known use found" -> Move to recycle
+    # bin) are deleted for real 30 days later (ai_models/recycle.py).
+    DaemonTask(
+        id="model-recycle-expire",
+        description="Delete models that have been in okuro's recycle bin for 30 days",
+        cron="20 7 * * *",
+        handler="okuro.ai_models.recycle:expire_task",
+        timeout_seconds=900,
+        kind=KIND_SCRIPT,
     ),
     DaemonTask(
         id="refresh",
@@ -259,6 +419,12 @@ BUILTIN_TASKS: list[DaemonTask] = [
         description="Auto-generate AGENT_HEADERs and rebuild codebase index",
         cron="*/5 * * * *",
         handler="okuro.daemon._handlers:refresh_cortex",
+        # Was the 300 default. Measured 2026-10-05 with no enrich backlog:
+        # 93-119 s warm, 209 s on the first run after a restart. The LLM enrich
+        # step is capped separately (cortex.purpose.ENRICH_BUDGET_S), so a
+        # backlog can no longer stretch a run; 600 leaves room for a cold run
+        # plus that budget, at the cost of at most one skipped */5 tick.
+        timeout_seconds=600,
         kind=KIND_MIXED,   # fast-draft only for weak-purpose sidecars
         tier=TIER_FAST,
         embeds=True,
@@ -293,7 +459,8 @@ BUILTIN_TASKS: list[DaemonTask] = [
     # handlers run regardless of agent discipline.
     DaemonTask(
         id="session-hygiene",
-        description="Close orphaned sessions + aggregate provider compliance",
+        description="Close orphaned sessions + aggregate provider compliance + "
+                    "remove relay session rows idle > 30 days",
         cron="*/5 * * * *",
         handler="okuro.daemon._handlers:session_hygiene",
     ),
@@ -317,9 +484,25 @@ BUILTIN_TASKS: list[DaemonTask] = [
     ),
     DaemonTask(
         id="db-vacuum",
-        description="VACUUM okuro.db and truncate WAL",
+        description="Measure okuro.db slack; full VACUUM at >= 1 GiB / 10% (restic dump fresh), else chunked incremental_vacuum",
         cron="0 3 * * 0",
         handler="okuro.daemon._handlers:db_vacuum",
+        # Measured 2026-10-05 on a copy of the 10.2 GiB restic dump (WAL mode,
+        # NVMe): VACUUM 67.9 s, quick_check 31.0 s. Plus up to 60 s waiting for
+        # the write lock. 900 s is ~9x the measured run: a live database under
+        # contention has room, a stuck one is still killed the same night
+        # (killed = WAL frames discarded, DB unchanged, daemon-task-timeout).
+        timeout_seconds=900,
+    ),
+    DaemonTask(
+        id="secret-leak-alarm",
+        description="Nightly read-only sweep of okuro, Claude Code, Codex and Antigravity session stores for any keyring value or the planted leak canary; push names-only on a hit",
+        cron="40 3 * * *",
+        handler="okuro.keyring.leak_alarm:alarm_task",
+        # okuro DB dry-run measured 4 min on the 11.5 GB DB (scrub, 2026-10-14)
+        # plus the CLI stores; 1800 s leaves ~4x headroom.
+        timeout_seconds=1800,
+        kind=KIND_SCRIPT,
     ),
     DaemonTask(
         id="cortex-prune",
@@ -345,8 +528,15 @@ BUILTIN_TASKS: list[DaemonTask] = [
         id="trace-ingest",
         description="Ingest agent transcripts (claude-code etc.) into the raw-trace store",
         cron="*/10 * * * *",
-        handler="okuro.trace:ingest_all",
+        handler="okuro.trace:ingest_task",
         run_on_startup=True,
+    ),
+    DaemonTask(
+        id="quote-check",
+        description="Check each owner_quote against the owner's own messages in its "
+                    "conversation; mark found / not_found (okuro.sense.quote_check)",
+        cron="*/15 * * * *",
+        handler="okuro.daemon._handlers:quote_check",
     ),
     # --- interaction analysis pipeline -------------------------------------
     # Ordered so each stage runs after its input exists: bridge and scan are
@@ -402,7 +592,7 @@ BUILTIN_TASKS: list[DaemonTask] = [
     # interaction-analysis, cortex-reclaim, session-retros).
     DaemonTask(
         id="interaction-lifecycle",
-        description="Harvest raw-text extracts, re-tier traces by age, compact analyzed cool/cold sessions (input turns never compacted)",
+        description="Harvest raw-text extracts, re-tier traces by age, archive then compact analyzed sessions older than 30 days (input turns never compacted)",
         cron="15 2 * * 0",
         handler="okuro.sense.interaction.lifecycle:run_lifecycle",
         timeout_seconds=1800,
@@ -412,7 +602,7 @@ BUILTIN_TASKS: list[DaemonTask] = [
         id="session-retros",
         description="Weekly causal post-mortem: diff low-score vs high-score sessions, persist gotcha memories",
         cron="0 3 * * 0",
-        handler="okuro.sense.retros:run_retros",
+        handler="okuro.sense.retros:run_retros_task",
         timeout_seconds=600,
         kind=KIND_LLM,
         tier=TIER_STANDARD,  # hardcodes provider="claude" — bypasses the router
@@ -453,6 +643,42 @@ BUILTIN_TASKS: list[DaemonTask] = [
         tier=TIER_STANDARD,
     ),
     DaemonTask(
+        id="sources-poll",
+        description="Sources — list every due creator / link / collection (yt-dlp, Playwright for logged-in collections), record first-sight items, apply the liveness contract (dead/recovered → one signal each)",
+        cron="*/15 * * * *",
+        handler="okuro.daemon._handlers:sources_poll",
+        timeout_seconds=900,
+        kind=KIND_SCRIPT,
+    ),
+    DaemonTask(
+        id="sources-ingest",
+        description="Sources — transcribe new items (okuro recogniser, GPU-leased), file transcripts in the cortex-searchable sources library, extract one action via the bridge (agy), route gated actions to todos",
+        cron="*/10 * * * *",
+        handler="okuro.daemon._handlers:sources_ingest",
+        timeout_seconds=1500,
+        kind=KIND_MIXED,   # no backlog → no model call
+        tier=TIER_FAST,
+    ),
+    DaemonTask(
+        id="sources-briefing",
+        description="Sources — the daily email briefing: hourly check, sends once per local day at briefing send_at, styled in the configured design system, tagged 'Made with okuro'; watermark stamps items only after a real send",
+        cron="5 * * * *",
+        handler="okuro.daemon._handlers:sources_briefing",
+        timeout_seconds=600,
+        kind=KIND_SCRIPT,
+    ),
+    DaemonTask(
+        id="library-watch",
+        description="Library discover — run every library watch whose cron is due: search open-licence sources for the project's intents, brief new matches (one inbox signal + report) or, in auto mode, ingest the top ones within the watch's item/MB caps. No watch due → no-op.",
+        cron="0 * * * *",
+        handler="okuro.daemon._handlers:library_watch",
+        run_on_startup=False,
+        timeout_seconds=1800,
+        kind=KIND_MIXED,   # 1 LLM call only when a project's intents are stale
+        tier=TIER_STANDARD,
+        embeds=True,       # relevance + near-duplicate scoring
+    ),
+    DaemonTask(
         id="proactive-advisor",
         description="LLM continuation advisor — daily 06:30 cross-source scan of active projects for near-complete work; emits continuation signals via claude",
         cron="30 6 * * *",
@@ -478,6 +704,18 @@ BUILTIN_TASKS: list[DaemonTask] = [
         handler="okuro.daemon._handlers:inbox_heartbeat",
         run_on_startup=True,
     ),
+    # The human queue (runs parked on the owner, his open questions, agents
+    # waiting on his word) on its own short clock — see the handler for why 30
+    # minutes is too slow for the landing screen. Queue tables only.
+    DaemonTask(
+        id="human-queue-refresh",
+        description="Re-project only the human queue (gates, owner questions, waiting asks) into the inbox and shelve it, so NOW shows a parked or answered run within 5 minutes",
+        # Offset by 2 min: */5 would land on :00 and :30 with the full
+        # inbox-reduce, and two reduce passes would write at once.
+        cron="2-59/5 * * * *",
+        handler="okuro.daemon._handlers:human_queue_refresh",
+        timeout_seconds=120,
+    ),
     DaemonTask(
         id="commitment-infer",
         description="LLM-infer per-session implicit follow-ups from recent provider sessions; store as commitments (TTL 7d) surfaced via the inbox",
@@ -498,6 +736,7 @@ BUILTIN_TASKS: list[DaemonTask] = [
     #   03:30 Sun  cortex-reclaim, interaction-analysis
     #   04:00 *    full-suite             timeout 3600s -> can run until 05:00
     #   04:15 *    memory-recall-gate     -> until 04:25
+    #   05:00 *    browser-gates          timeout 2400s -> until 05:40
     #   05:00 Mon  interaction-improve    timeout 1800s -> until 05:30
     #   06:00 *    morning-brief
     #
@@ -566,6 +805,88 @@ BUILTIN_TASKS: list[DaemonTask] = [
         kind=KIND_MIXED,
         tier=TIER_QUALITY,   # one call per cluster WITH a corroborated finding
         embeds=True,         # one embedding per lesson, for dedup
+    ),
+    # The weekly decision batch (owner decision 2026-11-23, L1): five lesson
+    # candidates, one per distinct defect, into "Needs you". Monday morning,
+    # after Sunday's mining; on startup too, so a deploy mid-week still gives
+    # him this week's five. Idempotent per ISO week — it never refills.
+    DaemonTask(
+        id="lesson-review-batch",
+        description="Pick this week's five lesson candidates (one per distinct defect) for the owner's Needs you queue",
+        cron="0 7 * * 1",
+        handler="okuro.sense.distill.review_batch:pick_week",
+        run_on_startup=True,
+        timeout_seconds=120,
+        kind=KIND_SCRIPT,
+    ),
+    # Subscription budget of the cloud CLIs (claude, codex, antigravity):
+    # samples for the WORK › BRIDGE budget panel and reminders when a window
+    # nears its limit. Two small HTTPS reads + one file scan; no inference.
+    DaemonTask(
+        id="provider-quota",
+        description="Poll the claude / codex / antigravity subscription windows (used %, reset time), keep the history, remind before a window runs out",
+        cron="*/5 * * * *",
+        handler="okuro.bridge.quota:main",
+        run_on_startup=True,
+        timeout_seconds=180,
+    ),
+    # Retire cleanly merged worktrees of okuro's own repo (owner rule
+    # 2026-10-04). The post-merge hook prunes right after a merge; this sweep
+    # catches trees that became clean or idle later. Every check is in
+    # okuro.repos.worktree_prune — a dirty, locked, busy or unmerged tree stays.
+    DaemonTask(
+        id="worktree-prune",
+        description="Remove worktrees merged into main that are clean, unlocked and not in use (git worktree remove + branch -d); report what stayed and why",
+        cron="30 4 * * *",
+        handler="okuro.repos.worktree_prune:daemon_sweep",
+        timeout_seconds=600,
+    ),
+    # New person names in okuro memory (owner decisions 87d531b2, f40bc130,
+    # 5064ac04; okuro.peer.name_scan). Nightly, in a small batch, at background
+    # priority on the LOCAL model only (bridge capability local-only: refused,
+    # never rerouted); a busy-GPU night is skipped and the watermark resumes.
+    # Reads only the projects the owner ticked and keeps names + counts + memory
+    # ids, never text. MIXED: most memories need no model call (no project
+    # ticked, no capitalised word left), the rest one call each.
+    DaemonTask(
+        id="people-name-scan",
+        description="New names in okuro memory: read the memories written since the last run in the projects the owner ticked, on the LOCAL model only (refused = skipped, resumes next night); keep only the name, counts and memory ids, forgotten after 30 days. Silent until the owner ticks the project list, and when nothing is new",
+        cron="50 3 * * *",
+        handler="okuro.peer.name_scan:scan_task",
+        timeout_seconds=3600,
+        kind=KIND_MIXED,
+        tier=TIER_STANDARD,
+    ),
+    DaemonTask(
+        id="people-name-digest",
+        description="Weekly todo 'N new people okuro saw — add any?' (names nobody; N counts only names new since the last digest; none when N is 0) and forget name candidates past 30 days, on nights without a scan too. No model call",
+        cron="0 8 * * 1",
+        handler="okuro.peer.name_scan:digest_task",
+        timeout_seconds=300,
+    ),
+    # Working screenshots (okuro.sense.working_images): image files agents
+    # captured while working — session scratchpads, .playwright-mcp output,
+    # $OKURO_HOME/scratch — removed once older than working_images.max_age_days.
+    # An image an agent put in an artifact was COPIED into the permanent
+    # artifact store at write time, so no working copy is ever needed after.
+    DaemonTask(
+        id="working-image-sweep",
+        description="Remove agents' working screenshots older than working_images.max_age_days (artifact images live in their own store and are never touched)",
+        cron="45 4 * * *",
+        handler="okuro.sense.working_images:daemon_sweep",
+        timeout_seconds=900,
+    ),
+    # health_alerts answered "what is wrong" only to an open web UI: on
+    # 2026-10-05 a 10.5 h cortex run and a nightly backup failing went untold.
+    # This pushes each CAUSE once (new · resolved · daily reminder) through
+    # okuro.notify. Its own death is covered from outside: the
+    # okuro-health-watch timer reads the heartbeat this writes.
+    DaemonTask(
+        id="health-push",
+        description="Push okuro's health causes to the owner's phone: once when one appears, once when it clears, a reminder a day while it stays. Silent when healthy.",
+        cron="*/5 * * * *",
+        handler="okuro.system.health_push:evaluate",
+        timeout_seconds=120,
     ),
     DaemonTask(
         id="inbox-hygiene",

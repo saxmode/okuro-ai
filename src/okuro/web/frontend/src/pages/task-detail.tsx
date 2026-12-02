@@ -7,7 +7,7 @@ import {
   useRef,
 } from "react";
 import { useParams, useNavigate } from "react-router";
-import { ChevronDown, ChevronUp, Square, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronUp, PanelRightClose, PanelRightOpen, Square, Trash2 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useTaskState, useTaskSnapshot, useActivity } from "@/hooks/use-tasks";
 import { useTaskReview } from "@/hooks/use-review";
@@ -26,17 +26,24 @@ import type {
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { PipelineView } from "@/components/task/pipeline-view";
+import { PipelineStatusLine } from "@/components/task/pipeline-status-line";
+import { ReplanToggle } from "@/components/task/replan-toggle";
 import { MobileProcessView } from "@/components/task/mobile-process-view";
+import { ProcessView } from "@/components/task/process/process-view";
+import { QuestionDeck } from "@/components/task/question-deck";
+import { partIsLive } from "@/lib/process";
+import { Segmented } from "@/components/ui/segmented";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { WaterfallTrace } from "@/components/task/waterfall-trace";
 import { LogStream } from "@/components/task/log-stream";
 import { ActivityFeed } from "@/components/task/activity-feed";
 import { AgentPanel } from "@/components/task/agent-panel";
-import { ApprovalBanner } from "@/components/task/approval-banner";
 import { DeliberationPanel } from "@/components/task/deliberation-panel";
 import { useCapabilityGap, useAllRoles } from "@/hooks/use-deliberation";
 import { BlockerCard } from "@/components/task/BlockerCard";
 import { FailureBanner, type SubtaskFailure } from "@/components/task/failure-banner";
+import { CancelledBanner } from "@/components/task/cancelled-banner";
+import { headerFacts, intelligenceLabel, partNamesOf } from "@/lib/projection";
 import { EngineStalenessChip } from "@/components/task/engine-staleness-chip";
 import { LivenessBanner } from "@/components/task/liveness-banner";
 import { DecomposerActivityPanel } from "@/components/task/decomposer-activity-panel";
@@ -51,7 +58,11 @@ import { toast } from "@/components/ui/toast";
 import { signalThinking, signalIdle } from "@/hooks/use-orchestrator-state";
 import { STEP, stepLabel } from "@/lib/nouns";
 import { useDetailTitle } from "@/shell/components/PageTitle";
+import { LEAF_SCOPES, usePublishViewContext } from "@/shell/chat/view-context";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
+import { CoMark } from "@/shell/components/CoMark";
 import { leafSlugs, pathFor } from "@/shell/routes";
+import { DOCK_SURFACE, DockSurfaceProvider, useDockSurfaceRoot } from "@/components/ui/dock-surface";
 
 /** Resolved from the declared list, never a pinned index — the back arrow
  *  must keep pointing at the RUN LIST if a leaf is inserted above it. It is
@@ -59,6 +70,13 @@ import { leafSlugs, pathFor } from "@/shell/routes";
  *  the old back link used: a topic root is REPLACE-canonicalised, which is
  *  the non-animated switch path (memory 994c9109). */
 const TASKS_LEAF = leafSlugs("work").indexOf("tasks");
+
+/** sessionStorage key for the side panel's open/closed choice (per tab). */
+const SIDE_PANEL_KEY = "okuro.task.sidePanel";
+
+type PhonePanelTab = "detail" | "activity" | "documents";
+
+type TaskView = "pipeline" | "process" | "trace";
 
 // Per-subtask buffer cap. Group events by `subtask_id` (events without one
 // land under "_global"), keep at most `perBucket` events per bucket, then
@@ -84,10 +102,20 @@ export function TaskDetailPage({
   // Test-mode short-circuit. Renders only the snapshot-driven surfaces
   // so the C10 tests can assert against header / blocker / pipeline
   // without standing up an HTTP mock for every secondary hook.
+  //
+  // THIS WRAPPER CALLS NO HOOKS, AND THAT IS THE WHOLE POINT. The branch
+  // used to sit above ~50 hook calls in one body, so the hook ORDER of this
+  // component depended on a prop — a real rules-of-hooks violation that
+  // never fired only because each call site passes the prop consistently
+  // (tests always, production never). Splitting the live page out means the
+  // branch is hook-free and every hook below runs unconditionally.
   if (snapshotOverride) {
     return <TaskDetailSnapshotOnly snapshot={snapshotOverride} />;
   }
+  return <TaskDetailLive />;
+}
 
+function TaskDetailLive() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -203,14 +231,17 @@ export function TaskDetailPage({
     [state?.phases, selectedId],
   );
 
-  // Find subtask waiting approval
-  const awaitingApproval = useMemo(
-    () =>
-      state?.phases
-        .flatMap((p) => p.subtasks)
-        .find((s) => s.status === "waiting_approval"),
-    [state?.phases],
-  );
+  // THE CHAT'S VIEW (packet v2, owner ruling 3): which task, which subtask,
+  // which phase — ids and titles only. A task has no name; its id is it.
+  usePublishViewContext(LEAF_SCOPES.tasks, id ? {
+    tasks: {
+      task: { id },
+      ...(selectedSubtask ? { subtask: { id: selectedSubtask.id, title: selectedSubtask.role } } : {}),
+      ...(snapshot?.lifecycle.current_phase ? { phase: String(snapshot.lifecycle.current_phase) } : {}),
+    },
+    focus: { kind: "task", id, rel: "open" },
+  } : null);
+
 
   // Failed subtasks carrying an error — drives the top-of-detail
   // FailureBanner. Deduped by error string so a halt that flips N
@@ -249,6 +280,32 @@ export function TaskDetailPage({
   const [logCollapsed, setLogCollapsed] = useState(true);
   const toggleLogCollapsed = useCallback(() => setLogCollapsed((v) => !v), []);
 
+  // THE MAIN VIEW IS THE PIPELINE (owner decision 90083d8f); the process
+  // view is a secondary tab. "Show in process" on a deck card switches the
+  // tab and hands the process view the anchor to land on.
+  const [view, setView] = useState<TaskView>("pipeline");
+  const [processJump, setProcessJump] = useState("");
+  const showInProcess = useCallback((anchor: string) => {
+    setView("process");
+    setProcessJump(`${anchor}@${Date.now()}`);
+  }, []);
+
+  // KEEP THE ACTIVE NODE IN VIEW when the pipeline's box changes — the deck
+  // docked below it opens, folds or grows with a new question, and the
+  // scroll area shrinks from the bottom, which is exactly where the running
+  // node sits. The active node: the first live part (partIsLive — job steps
+  // included), else the first part that waits on the owner.
+  const activeNodeId = useMemo(() => {
+    const parts = (snapshot?.phases ?? []).flatMap((p) => p.subtasks ?? []);
+    return (
+      parts.find((s) => partIsLive(s))?.id ??
+      parts.find((s) => s.status === "waiting_approval" || s.status === "waiting_job")?.id ??
+      // A question parks the run before a step: its first part.
+      (snapshot?.phases ?? []).find((p) => p.id === snapshot?.lifecycle.current_phase)?.subtasks?.[0]?.id ??
+      ""
+    );
+  }, [snapshot?.phases, snapshot?.lifecycle.current_phase]);
+
   // Scroll the pipeline panel to the bottom on initial load so the user
   // lands on the most recent / current phase rather than the first one.
   // One-shot per task: gated by a ref so subsequent re-renders (live
@@ -256,18 +313,41 @@ export function TaskDetailPage({
   const pipelineScrollRef = useRef<HTMLDivElement>(null);
   const didInitialScrollRef = useRef(false);
   useEffect(() => {
-    if (didInitialScrollRef.current) return;
+    if (didInitialScrollRef.current || view !== "pipeline") return;
     if (!state || !state.phases || state.phases.length === 0) return;
     const el = pipelineScrollRef.current;
     if (!el) return;
     // Defer one frame so the pipeline children have laid out and
     // scrollHeight reflects the real document height.
     const raf = requestAnimationFrame(() => {
-      el.scrollTop = el.scrollHeight;
+      // The active node when there is one (a live part, a part waiting on
+      // the owner, the step a question parks) — else the latest step.
+      const active = activeNodeId
+        ? el.querySelector(`[data-subtask-id="${CSS.escape(activeNodeId)}"]`)
+        : null;
+      if (active) active.scrollIntoView({ block: "center" });
+      else el.scrollTop = el.scrollHeight;
       didInitialScrollRef.current = true;
     });
     return () => cancelAnimationFrame(raf);
-  }, [state]);
+  }, [state, view, activeNodeId]);
+
+  // KEEP THE ACTIVE NODE IN VIEW when the pipeline's box changes (see the
+  // activeNodeId note above the first-load landing).
+  useEffect(() => {
+    const el = pipelineScrollRef.current;
+    if (!el || !activeNodeId || view !== "pipeline" || typeof ResizeObserver === "undefined") return;
+    let last = el.clientHeight;
+    const ro = new ResizeObserver(() => {
+      if (el.clientHeight === last) return;
+      last = el.clientHeight;
+      el.querySelector(`[data-subtask-id="${CSS.escape(activeNodeId)}"]`)?.scrollIntoView({
+        block: "nearest",
+      });
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [activeNodeId, view]);
 
   // Reset the initial-scroll gate when navigating to a different task so
   // the new task also lands at the bottom on its first paint.
@@ -275,6 +355,36 @@ export function TaskDetailPage({
     didInitialScrollRef.current = false;
   }, [id]);
 
+
+  // THE SIDE PANEL (details / activity / documents) folds away; open by
+  // default (the pipeline is the main view again, decision 90083d8f) and
+  // the owner's own open/close is remembered for this browser tab.
+  const [panelPref, setPanelPref] = useState<string | null>(() => {
+    try {
+      return sessionStorage.getItem(SIDE_PANEL_KEY);
+    } catch {
+      return null;
+    }
+  });
+  const panelOpen = panelPref ? panelPref === "open" : true;
+  const setPanelOpen = useCallback((open: boolean) => {
+    const v = open ? "open" : "closed";
+    setPanelPref(v);
+    try {
+      sessionStorage.setItem(SIDE_PANEL_KEY, v);
+    } catch {
+      // Private window / blocked storage: the choice lasts this page only.
+    }
+  }, []);
+  const [phonePanel, setPhonePanel] = useState<PhonePanelTab | null>(null);
+  const selectPart = useCallback(
+    (sid: string) => {
+      setSelectedId(sid);
+      if (isMobile) setPhonePanel("detail");
+      else setPanelOpen(true);
+    },
+    [setPanelOpen, isMobile],
+  );
   /* The prompt is body copy with a 2-line clamp. It was briefly deleted
      with the `<h2>` it used to be; the RANK was the defect, never the text,
      so the block returned as a plain paragraph and this state with it. */
@@ -388,6 +498,15 @@ export function TaskDetailPage({
     });
   };
 
+  const handleAutoReplan = async () => {
+    if (!id) return;
+    const next = !(snapshot?.auto_replan ?? true);
+    await runMutation(() => taskApi.setAutoReplan(id, next), {
+      thinkerLabel: next ? "Plan changes: apply on their own…" : "Plan changes: ask me first…",
+      onError: (e) => `Plan-change setting failed: ${e.message}`,
+    });
+  };
+
   const handleModelOverride = useCallback(
     async (subtaskId: string, model: string) => {
       if (!id) return;
@@ -415,48 +534,6 @@ export function TaskDetailPage({
           thinkerLabel: "Deleting queued prompt…",
           onSuccess: () => toast.success("Queued prompt deleted"),
           onError: (e) => `Delete failed: ${e.message}`,
-        },
-      );
-    },
-    [id, runMutation],
-  );
-
-  const handleApprove = useCallback(
-    async (subtaskId: string) => {
-      if (!id) return;
-      await runMutation(
-        () => taskApi.approve(id, subtaskId, "approve"),
-        {
-          thinkerLabel: `Approving ${subtaskId}…`,
-          onError: (e) => `Approve failed: ${e.message}`,
-        },
-      );
-    },
-    [id, runMutation],
-  );
-
-  const handleSkip = useCallback(
-    async (subtaskId: string) => {
-      if (!id) return;
-      await runMutation(
-        () => taskApi.approve(id, subtaskId, "skip"),
-        {
-          thinkerLabel: `Skipping ${subtaskId}…`,
-          onError: (e) => `Skip failed: ${e.message}`,
-        },
-      );
-    },
-    [id, runMutation],
-  );
-
-  const handleReject = useCallback(
-    async (subtaskId: string) => {
-      if (!id) return;
-      await runMutation(
-        () => taskApi.approve(id, subtaskId, "reject"),
-        {
-          thinkerLabel: `Rejecting ${subtaskId}…`,
-          onError: (e) => `Reject failed: ${e.message}`,
         },
       );
     },
@@ -584,13 +661,31 @@ export function TaskDetailPage({
      over `id`, `confirming` and `state.intelligence`, and all three ARE
      listed, so the closure is refreshed whenever it could behave
      differently. */
+  // CO-PRESENCE: the run itself (`task:<id>`, on its prompt) and the controls
+  // okuro can SHOW here (ui_point targets). Above the loading guard: hooks.
+  const coTaskKey = `task:${id ?? ""}`;
+  const { ref: coTaskRef } = useCopresenceTarget(coTaskKey);
+  const { ref: coModeRef } = useCopresenceTarget("ui:task.mode", "Ask at every decision (MAX)");
+  const { ref: coStopRef } = useCopresenceTarget("ui:task.stop", "Stop this run");
+  const { ref: coDeleteRef } = useCopresenceTarget("ui:task.delete", "Delete this run");
+  const { ref: coFollowUpRef } = useCopresenceTarget("ui:task.follow-up", "Follow up on this run");
   const detailSlot = useMemo(() => {
     if (!state) return null;
     const v = deriveTaskView(snapshot, state);
-    const label = snapshot ? snapshot.lifecycle.label : state.status.toUpperCase();
-    const tone = snapshot
-      ? TONE_TEXT[snapshot.lifecycle.color_class]
-      : "text-tertiary";
+    // B6 feed first: the owner word ("Needs you") and its tone; the
+    // lifecycle label only for older backends without the feed.
+    const hf = headerFacts(snapshot?.projection);
+    const label = hf
+      ? hf.word
+      : snapshot
+        ? snapshot.lifecycle.label
+        : state.status.toUpperCase();
+    const tone = hf
+      ? TONE_TEXT[hf.role]
+      : snapshot
+        ? TONE_TEXT[snapshot.lifecycle.color_class]
+        : "text-tertiary";
+    const feedProgress = hf?.progressText || undefined;
     return {
       /* THE NAME ALONE. The description is BODY COPY and lives on the page
          below (`.td-prompt`), because a title that is also the only copy of
@@ -613,22 +708,55 @@ export function TaskDetailPage({
       ),
       meta: (
         <>
-          {STEP} {v.currentPhase}/{v.totalPhases} &middot; {v.progressPercent}%
+          {/* One progress figure (RQ7): the feed's "Step 2 of 4"; the old
+              "step 2/4 · 66%" pair only without the feed. */}
+          {feedProgress ?? (
+            <>
+              {STEP} {v.currentPhase}/{v.totalPhases} &middot; {v.progressPercent}%
+            </>
+          )}
           {v.totalDuration > 0 ? ` \u00b7 ${formatDuration(v.totalDuration)}` : ""}
+          {/* B5 (P06) — the drawn workflow and the version this run is
+              pinned to; why edits do not reach it unasked, on hover. */}
+          {/* Phone (O-A = A): the Pipeline status block states it instead. */}
+          {hf?.workflowText && (
+            <span data-testid="task-workflow-version" className="hidden md:inline" title={hf.workflowWhy}>
+              {` \u00b7 ${hf.workflowText}`}
+            </span>
+          )}
+          {/* The owner's Try permission (P1 = A): in force for this run;
+              what it covers, on hover. Feed words only. */}
+          {/* Phone (O1 = B): the Pipeline status block states it instead. */}
+          {hf?.permissionText && (
+            <span data-testid="task-permission" className="hidden md:inline" title={hf.permissionWhy}>
+              {` \u00b7 ${hf.permissionText}`}
+            </span>
+          )}
         </>
       ),
       actions: (
         <>
           <button
+            ref={coModeRef}
             onClick={handleIntelligence}
-            className={`rounded px-2 py-0.5 text-3xs font-bold case-label tracking-wider ${
+            className={`rounded px-2 py-0.5 text-3xs font-bold ${
               v.intelligence === "max"
                 ? "bg-accent text-inverse"
                 : "text-disabled hover:text-fg-muted"
             }`}
+            title={
+              v.intelligence === "max"
+                ? "The run stops at its decision questions and uses the strongest models. Click to ask only when needed."
+                : "Only questions that need you are asked. Click to be asked at every decision, with the strongest models."
+            }
           >
-            {v.intelligence === "max" ? "MAX" : "STD"}
+            {intelligenceLabel(v.intelligence)}
           </button>
+          <ReplanToggle
+            autoReplan={snapshot?.auto_replan ?? true}
+            onToggle={handleAutoReplan}
+            disabled={!!pendingAction}
+          />
           {/* Optimistic ack — rendered from local state set on click, so it
               appears in the same frame whether the socket is up or down. */}
           {pendingAction && (
@@ -636,36 +764,48 @@ export function TaskDetailPage({
               {pendingAction}
             </span>
           )}
-          {v.isWorking && (
+          {/* canStop, not isWorking: a task parked on a human is `isTerminal`
+              (the ENGINE settled) and used to hide Stop, which is the one
+              state where a person most wants to abandon the run. */}
+          {v.canStop && (
             <Button
+              ref={coStopRef}
               variant="outline"
               size="sm"
               onClick={handleStop}
+              aria-label={confirming === "stop" ? "Confirm stop" : "Stop task"}
               disabled={!!pendingAction}
               className={confirming === "stop" ? "border-error text-error" : ""}
             >
-              <Square className="mr-1" />
-              {confirming === "stop" ? "Confirm" : "Stop"}
+              <Square className="mr-1 max-md:mr-0" />
+              {confirming === "stop" ? "Confirm" : <span className="max-md:sr-only">Stop</span>}
             </Button>
           )}
           <Button
+            ref={coDeleteRef}
             variant="outline"
             size="sm"
             onClick={handleDelete}
+            aria-label={confirming === "delete" ? "Confirm delete" : "Delete task"}
             disabled={!!pendingAction}
             className={confirming === "delete" ? "border-error text-error" : ""}
           >
-            <Trash2 className="mr-1" />
-            {confirming === "delete" ? "Confirm" : "Delete"}
+            {/* PHONE: the glyph alone until it is armed — a full-width
+                "Delete" was the loudest control in the header, one tap from
+                the confirm. The confirm itself always spells its word. */}
+            <Trash2 className="mr-1 max-md:mr-0" />
+            {confirming === "delete" ? "Confirm" : <span className="max-md:sr-only">Delete</span>}
           </Button>
         </>
       ),
       onBack: () => navigate(pathFor("work", TASKS_LEAF < 0 ? 0 : TASKS_LEAF)),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state, snapshot, id, confirming, pendingAction, navigate]);
+  }, [state, snapshot, id, confirming, pendingAction, navigate, coModeRef, coStopRef, coDeleteRef]);
   useDetailTitle(detailSlot);
 
+  // ONE selection for every list on the page (components/ui/dock-surface: two hooks on one surface fight)
+  const dockRoot = useDockSurfaceRoot();
   if (isLoading || !state) {
     return (
       <div className="flex h-full items-center justify-center text-sm text-tertiary">
@@ -706,6 +846,12 @@ export function TaskDetailPage({
     isTerminal,
     isFailed,
   } = deriveTaskView(snapshot, state);
+  // The bar shows finished steps of the counted ones (feed: replaced steps
+  // never count, skipped ones count as covered) — the same figure the
+  // status line words; the old percent only without the feed.
+  const barPercent = headerFacts(snapshot?.projection)?.barPercent ?? progressPercent;
+  // Feed names of the parts for the Activity panel (no ids, no role slugs).
+  const feedPartNames = partNamesOf(snapshot?.projection);
   // The follow-up / retry / resume bar is reachable in every continuable
   // terminal state (done/failed/blocked/halted/waiting_user).
   const isDone = isTerminal;
@@ -735,6 +881,56 @@ export function TaskDetailPage({
   // the same duplication the panel_confirmation→suppressProposal path avoids.
   const deliberationResolverVisible =
     mode === "deliberate" && totalPhases === 0 && !hasResolvedDiscussion;
+
+  // THE PROCESS — the secondary tab (owner decision 90083d8f); "Show in
+  // process" on a deck card lands it on the question's step.
+  const processTab = (
+    <ProcessView
+      taskId={id!}
+      snapshot={snapshot}
+      artifacts={filteredArtifacts}
+      selectedPart={selectedId}
+      onSelectPart={selectPart}
+      jumpTo={processJump}
+    />
+  );
+
+  // PHONE: the side panel is a section UNDER the process, folded by default.
+  // A sheet over the process is what the owner ruled out (db6aae01), and a
+  // second scroller traps the thumb (phone.css, C4) — so it flows.
+  const phoneSidePanel = (
+    <section className="mt-4 border-t border-border pt-3" data-testid="phone-side-panel">
+      <Segmented<PhonePanelTab | null>
+        ariaLabel="Details, activity and documents"
+        value={phonePanel}
+        onChange={(v) => setPhonePanel(v === phonePanel ? null : v)}
+        options={[
+          { label: "Detail", value: "detail" },
+          { label: "Activity", value: "activity" },
+          { label: "Documents", value: "documents", count: filteredArtifacts.length },
+        ]}
+      />
+      {phonePanel === "detail" && <AgentPanel subtask={selectedSubtask} taskId={id} />}
+      {phonePanel === "activity" && (
+        <ActivityFeed
+          events={allActivity}
+          selectedSubtaskId={selectedId}
+          hiddenOlder={activityHiddenOlder}
+          reviewVerdicts={reviewData?.verdicts}
+          partNames={feedPartNames}
+        />
+      )}
+      {phonePanel === "documents" && (
+        <ArtifactsViewer
+          taskId={id!}
+          artifacts={filteredArtifacts}
+          selectedSubtaskId={selectedId}
+          onClearSubtaskFilter={clearSubtaskFilter}
+          project={state?.project}
+        />
+      )}
+    </section>
+  );
 
   return (
     /* THE PAGE CARRIES NO GUTTER OF ITS OWN — the shell's content container
@@ -776,10 +972,15 @@ export function TaskDetailPage({
        Scoped to THIS page deliberately. Giving every pane a height is the
        larger fix and it touches the code R2 argued for, across 31 leaves;
        that is a separate decision with its own measurement. */
-    <div
-      className="flex flex-col"
-      style={{ height: "calc(100dvh - var(--sh-plate-h))" }}
-    >
+    /* ON A PHONE IT FLOWS. `.sh-bounded` is this height on the desktop plane
+       and `auto` in the phone frame (phone.css), where `.ph-main` is the one
+       scroller: bounded here, the pipeline scrolled in a 346px box inside a
+       page that itself scrolled 120px (measured 2026-09-27, C4). */
+    // fills the frame to the window's bottom: the pipeline scrolls under the
+    // corner actions and ends above them (globals.css, data-fills-frame)
+    // the Dock surface of every item on the page — parts, prompts, documents, questions (components/ui/dock-surface)
+    <DockSurfaceProvider value={dockRoot.value}>
+    <div ref={dockRoot.ref} className="sh-bounded relative flex flex-col" data-fills-frame="" {...DOCK_SURFACE}>
       {/* THE HEADER IS ON THE PLATE NOW, NOT UNDER IT.
 
           The owner, 2026-09-17: *"Section titles need to be on top. so as the
@@ -800,7 +1001,7 @@ export function TaskDetailPage({
             className={`h-full rounded-full transition-[width] duration-500 ${
               isFailed ? "bg-error" : "bg-accent"
             }`}
-            style={{ width: `${progressPercent}%` }}
+            style={{ width: `${barPercent}%` }}
           />
         </div>
 
@@ -815,7 +1016,7 @@ export function TaskDetailPage({
             defect, never the text: it is a paragraph now, at the same size
             it always rendered, with the same 2-line clamp and the same
             expander. */}
-        <div className="mt-3 flex items-start gap-2">
+        <div ref={coTaskRef} className="mt-3 flex items-start gap-2">
           <p
             ref={promptRef}
             className={`prose-width flex-1 text-xl font-semibold tracking-tight text-fg ${
@@ -824,6 +1025,7 @@ export function TaskDetailPage({
           >
             {description}
           </p>
+          <CoMark entity={coTaskKey} />
           {(promptHasOverflow || promptExpanded) && (
             <button
               type="button"
@@ -857,23 +1059,23 @@ export function TaskDetailPage({
         onRetry={handleRetry}
       />
 
+      {/* F3 — a cancelled task is closed: no Retry/Resume/Continue, only a
+          fresh start when it came from an onboarding request. */}
+      {lifecycleState === "cancelled" && (
+        <CancelledBanner
+          startAgain={snapshot?.start_again}
+          onStarted={(res) =>
+            toast.success(
+              res.reused ? "A run for this model is already open" : "Started again — queued",
+            )
+          }
+        />
+      )}
+
       {/* Liveness banner — engine wedged/recovering while the task still
           reads "running". Pinned above the work surface so a stalled or
           respawning engine never looks like a working one. */}
       <LivenessBanner engineState={snapshot?.engine_state} />
-            {/* P4.6 — sits beside liveness because both answer "is the thing
-                running the thing I think it is?". Self-hides when the shas agree. */}
-            <EngineStalenessChip staleness={snapshot?.engine_staleness} />
-
-      {/* Approval banner */}
-      {awaitingApproval && (
-        <ApprovalBanner
-          subtask={awaitingApproval}
-          onApprove={handleApprove}
-          onSkip={handleSkip}
-          onReject={handleReject}
-        />
-      )}
 
       {/* Role-creation banner — always-on global signal that Phase 0
           (role-researcher → role-designer) is running. Stays visible on
@@ -886,15 +1088,17 @@ export function TaskDetailPage({
         {/* Left column (full-width single column on mobile) */}
         <div
           className="flex w-full flex-col border-border md:border-r"
-          style={isMobile ? undefined : { width: `${leftWidth}%` }}
+          style={isMobile || !panelOpen ? undefined : { width: `${leftWidth}%` }}
         >
-          {/* Pipeline / Trace / Deliberation — wrapped in a relative box so
-              the BlockerCard can float as a bottom-pinned toast (below)
-              that overlays the pipeline instead of scrolling with it. */}
-          <div className="relative flex flex-1 min-h-0 flex-col">
+          {/* THE PIPELINE KEEPS ROOM (measured 2026-11-06, 1280x720 with the
+              chat panel open: a 172 px column, the proposed next steps
+              stacked to 330 px and the pipeline's scroller got 0 px — no step
+              was on screen for the user, or for okuro to read). It keeps 45 %
+              of the column; the blocks under it scroll in the rest. */}
+          <div className="relative flex flex-1 min-h-[45%] flex-col">
           <div
             ref={pipelineScrollRef}
-            className="flex-1 overflow-y-auto [scrollbar-gutter:stable]"
+            className="sh-bounded-scroll flex-1 overflow-y-auto [scrollbar-gutter:stable]"
           >
             {/* Decomposer activity surface — replaces the silent
                 "Decomposing council into execution phases…" period
@@ -903,9 +1107,8 @@ export function TaskDetailPage({
             {id && <DecomposerActivityPanel taskId={id} />}
             {deliberationResolverVisible ? (
               // Pre-decompose: only deliberation panel exists. Pipeline has nothing to render.
-              // Suppress the in-flow proposal when the floating panel_confirmation
-              // BlockerCard already owns the proposed-role picker — otherwise both
-              // render the same panel and overlap (visible bleed-through on mobile).
+              // The deck owns the panel_confirmation picker — the in-flow
+              // proposal is suppressed so the two never render the same panel.
               <DeliberationPanel
                 taskId={id!}
                 suppressProposal={
@@ -914,69 +1117,40 @@ export function TaskDetailPage({
                 }
               />
             ) : isMobile ? (
-              // Mobile: single-column hybrid IA — accordion phases + drill-in
-              // subtask detail — instead of the desktop pipeline/trace split and
-              // side-by-side detail column (which cramped to a %-width sliver).
-              <MobileProcessView
-                snapshot={snapshot}
-                activity={allActivity}
-                taskId={id!}
-                artifacts={filteredArtifacts}
-              />
-            ) : mode === "deliberate" &&
-              (totalPhases > 0 || hasResolvedDiscussion) ? (
-              // Post-decompose (or decompose-in-flight): pipeline is primary.
-              // Deliberation history collapses into a header above the pipeline.
-              // When phases is still empty because decompose_task is running,
-              // InlineThinker fills the slot so the user sees the orchestrator
-              // is working instead of a static deliberation panel.
-              <Tabs defaultValue="pipeline">
-                <div className="relative">
-                  <TabsList className="data-[orientation=horizontal]:border-b-0">
-                    <TabsTrigger value="pipeline">Pipeline</TabsTrigger>
-                    <TabsTrigger value="trace">Trace</TabsTrigger>
-                  </TabsList>
-                  <div
-                    className="pointer-events-none absolute inset-x-10 bottom-0 h-px bg-border"
-                    aria-hidden="true"
+              // PHONE: the pipeline (accordion + drill-in) is the main view
+              // again; the process view one tap away.
+              <>
+                <div className="py-2">
+                  <Segmented<TaskView>
+                    ariaLabel="Task view"
+                    value={view}
+                    onChange={setView}
+                    options={[
+                      { label: "Pipeline", value: "pipeline" },
+                      { label: "Process", value: "process" },
+                    ]}
                   />
                 </div>
-                <TabsContent value="pipeline" className="mt-0">
-                  <CollapsibleDeliberation taskId={id!} />
-                  {/* Always-on activity indicator — surfaces reviewer +
-                      retry + decompose work that previously left the
-                      pipeline silent for minutes at a time. The thinker
-                      self-hides when state=idle so it never adds noise. */}
-                  {id && <InlineThinker taskId={id} slot="top" terminal={isTerminal} />}
-                  {/* Phase 2 — pipeline roster + parallel marker read the
-                      snapshot (PipelineView prefers snapshot.phases /
-                      snapshot.parallel_phases). The old state.phases /
-                      state.parallel_phases props overrode it and lagged. */}
-                  <PipelineView
+                {view === "process" ? (
+                  <>
+                    {processTab}
+                    {phoneSidePanel}
+                  </>
+                ) : (
+                  <MobileProcessView
                     snapshot={snapshot}
-                    interventions={state.interventions}
-                    selectedSubtask={selectedId}
-                    onSelectSubtask={setSelectedId}
-                    onModelOverride={handleModelOverride}
-                    onDeleteIntervention={handleDeleteIntervention}
+                    activity={allActivity}
+                    taskId={id!}
+                    artifacts={filteredArtifacts}
                   />
-                </TabsContent>
-                <TabsContent value="trace" className="mt-0">
-                  <WaterfallTrace
-                    phases={state.phases}
-                    selectedSubtask={selectedId}
-                    onSelectSubtask={setSelectedId}
-                  />
-                </TabsContent>
-              </Tabs>
+                )}
+              </>
             ) : (
-              <Tabs defaultValue="pipeline">
-                {/* Shared TabsList has `border-b`; we replace it with an
-                    inset separator so the hairline starts at the gutter
-                    instead of the raw column edge. */}
+              <Tabs value={view} onValueChange={(v) => setView(v as TaskView)}>
                 <div className="relative">
                   <TabsList className="data-[orientation=horizontal]:border-b-0">
                     <TabsTrigger value="pipeline">Pipeline</TabsTrigger>
+                    <TabsTrigger value="process">Process</TabsTrigger>
                     <TabsTrigger value="trace">Trace</TabsTrigger>
                   </TabsList>
                   <div
@@ -985,92 +1159,66 @@ export function TaskDetailPage({
                   />
                 </div>
                 <TabsContent value="pipeline" className="mt-0">
-                  {/* Top slot — activity indicator for NEW tasks where the
-                      first phase doesn't exist yet (planning/decomposing). */}
-                  {(lifecycleState === "planning" || totalPhases === 0) && id && (
+                  <PipelineStatusLine projection={snapshot?.projection} />
+                  {mode === "deliberate" && <CollapsibleDeliberation taskId={id!} />}
+                  {(mode === "deliberate" || lifecycleState === "planning" || totalPhases === 0) && id && (
                     <InlineThinker taskId={id} slot="top" terminal={isTerminal} />
                   )}
                   <PipelineView
                     snapshot={snapshot}
                     interventions={state.interventions}
                     selectedSubtask={selectedId}
-                    onSelectSubtask={setSelectedId}
+                    onSelectSubtask={selectPart}
                     onModelOverride={handleModelOverride}
                     onDeleteIntervention={handleDeleteIntervention}
                   />
-                  {/* Bottom slot — activity indicator where the NEXT node
-                      would appear (follow-up subtask, continuation suggestions,
-                      retry). Hidden when planning because the top slot owns
-                      that state. */}
-                  {totalPhases > 0 && lifecycleState !== "planning" && id && (
+                  {mode !== "deliberate" && totalPhases > 0 && lifecycleState !== "planning" && id && (
                     <InlineThinker taskId={id} slot="bottom" terminal={isTerminal} />
                   )}
+                </TabsContent>
+                <TabsContent value="process" className="mt-0">
+                  {processTab}
                 </TabsContent>
                 <TabsContent value="trace" className="mt-0">
                   <WaterfallTrace
                     phases={state.phases}
                     selectedSubtask={selectedId}
-                    onSelectSubtask={setSelectedId}
+                    onSelectSubtask={selectPart}
                   />
                 </TabsContent>
               </Tabs>
             )}
           </div>
-            {/* C10 — single BlockerCard dispatcher (replaces the previous
-                AwaitingCard + GatePanel pair (D13) and the deliberation-
-                panel-gated CapabilityGapCard (D14)). Floated as a
-                non-closable toast pinned to the BOTTOM of the process
-                section: absolute over the pipeline so it stays visible
-                regardless of scroll position, sits above the pipeline
-                (z-40) but below modals (z-50). Only mounted when a blocker
-                exists so it reserves no space / blocks no clicks when idle;
-                BlockerCard itself also self-hides on null.
-
-                Phase 3 — mount on `snapshot.blocker` PRESENCE, not on
-                lifecycle.state === "waiting_user". The BE sets a blocker
-                for every awaiting kind AND synthesizes one for a phase
-                parked in blocked_review — but that case derives
-                lifecycle.state = "blocked_review", NOT waiting_user, so the
-                old double-gate hid an actionable card and dead-ended the
-                user. Blocker presence is the single authoritative signal
-                that the engine needs the human. */}
-            {snapshot?.blocker &&
-              !(
-                deliberationResolverVisible &&
-                snapshot.blocker.kind === "discussion_proceed"
-              ) &&
-              !(
-                Boolean(awaitingApproval) &&
-                snapshot.blocker.kind === "subtask_approval"
-              ) && (
-              // Mobile: a viewport-fixed bottom sheet so the input is always
-              // reachable regardless of the cramped %-width column. Desktop:
-              // the original in-column toast pinned above the pipeline.
-              // Also suppressed for subtask_approval while ApprovalBanner is
-              // mounted: engine wait_for_approval writes BOTH state fields for
-              // ONE gate — plan.yaml subtask.status="waiting_approval" (drives
-              // ApprovalBanner) and task.yaml awaiting.kind="subtask_approval"
-              // (drives this card). Two readers, one gate → the user saw the
-              // same approval twice. Worse, "subtask_approval" is absent from
-              // BlockerCard's KNOWN_KINDS, so this card fell to GenericBlocker
-              // whose single Continue button POSTs "{}" to /approve — which
-              // requires subtask_id AND action, so it 422s every time. The
-              // banner owns this gate; it is the surface that can resolve it.
-              // Suppressed for discussion_proceed while the inline resolver is
-              // visible — its own Proceed button owns the action there.
-              <div className="pointer-events-none fixed inset-x-0 bottom-0 z-50 md:absolute md:inset-x-4 md:bottom-4 md:z-40">
-                <div className="pointer-events-auto max-h-[85vh] overflow-y-auto rounded-t-xl border border-border bg-surface-elevated p-4 shadow-2xl md:max-h-none md:overflow-visible md:rounded-lg">
-                  <BlockerCard blocker={snapshot.blocker} taskId={id!} />
-                </div>
-              </div>
-            )}
           </div>
 
-          {/* Continue bar (when done/failed/blocked) — above the log */}
-          {isDone && (
-            <>
+          {/* THE QUESTION DECK (decisions 90083d8f + the E2E fix of
+              task-20261004-185550) — DOCKED AT THE BOTTOM. Desktop: the last
+              block of this column, so the pipeline's scroll area ends above it
+              and nothing is drawn over the pipeline. Phone: a bottom sheet
+              above the shell's foot, with a spacer so the last nodes scroll
+              clear. Hidden on the process tab, which answers inline. */}
+          {view !== "process" && id && (
+            <QuestionDeck
+              taskId={id}
+              snapshot={snapshot}
+              onShowInProcess={showInProcess}
+              hideKinds={deliberationResolverVisible ? ["discussion_proceed"] : undefined}
+              phone={isMobile}
+            />
+          )}
+
+          {/* Continue bar (when done/failed/blocked) — above the log. Not
+              while the run waits on a question: the deck carries every
+              action then, and the bar's room goes to the pipeline. */}
+          {isDone && !snapshot?.blocker && (
+            <div className="min-h-0 overflow-y-auto" data-testid="task-done-blocks">
               <div className="h-px shrink-0 bg-border" aria-hidden="true" />
-              <ContinueBar
+              {/* F3 — every action here is refused on a cancelled task. */}
+              {lifecycleState !== "cancelled" && <div ref={coFollowUpRef}><ContinueBar
+                taskId={id}
+                foldSuggestions={(snapshot?.projection?.questions ?? []).some(
+                  (q) => q.kind === "owner_question" && q.status === "open",
+                )}
                 taskStatus={state.status}
                 suggestions={state.continuation_suggestions ?? []}
                 onContinue={handleContinue}
@@ -1078,7 +1226,7 @@ export function TaskDetailPage({
                 onRetry={handleRetry}
                 onSuggest={handleSuggest}
                 suggesting={suggesting}
-              />
+              /></div>}
               {/* F3 — post-flow rating + forward note (learning loop) */}
               {id && (
                 <div>
@@ -1088,11 +1236,15 @@ export function TaskDetailPage({
                   <FlowFeedbackCard key={id} taskId={id} />
                 </div>
               )}
-            </>
+            </div>
           )}
 
           {/* Log stream — minimized by default, below proposed next steps */}
           <div className="h-px shrink-0 bg-border" aria-hidden="true" />
+          {/* P4.6 — engine vs API code version is operator information
+              (table 34fa088f row 21): it lives with the log, folded by
+              default, not as a banner over the Pipeline. */}
+          {!logCollapsed && <EngineStalenessChip staleness={snapshot?.engine_staleness} />}
           <div className={`${logCollapsed ? "" : "h-[200px]"} shrink-0`}>
             <LogStream
               logs={allLogs}
@@ -1103,14 +1255,31 @@ export function TaskDetailPage({
           </div>
         </div>
 
-        {/* Resize handle + right column — desktop only. On mobile the subtask
-            detail opens full-screen via drill-in, so there's no side pane. */}
-        {!isMobile && (
+        {/* Side panel — desktop only (the phone shows the same content as a
+            section under the process). Collapsible: closed, it is one slim
+            rail with the way back in; open, the old resizable column. */}
+        {!isMobile && !panelOpen && (
+          <button
+            type="button"
+            onClick={() => setPanelOpen(true)}
+            aria-label="Show details, activity and documents"
+            aria-expanded={false}
+            className="flex w-9 shrink-0 flex-col items-center gap-3 border-l border-border pt-3 text-tertiary transition-colors hover:bg-surface-subtle hover:text-fg"
+            data-testid="side-panel-open"
+          >
+            <PanelRightOpen className="h-4 w-4" aria-hidden />
+            <span className="text-3xs case-label tracking-wider [writing-mode:vertical-rl]">
+              Details · Activity · Documents
+            </span>
+          </button>
+        )}
+        {!isMobile && panelOpen && (
           <>
         <ResizeHandle onResize={setLeftWidth} />
 
         {/* Right column — resizable vertical stack */}
         <RightColumn
+          onClose={() => setPanelOpen(false)}
           hasArtifacts={state.artifacts.length > 0}
           agent={<AgentPanel subtask={selectedSubtask} taskId={id} />}
           activity={
@@ -1119,6 +1288,7 @@ export function TaskDetailPage({
               selectedSubtaskId={selectedId}
               hiddenOlder={activityHiddenOlder}
               reviewVerdicts={reviewData?.verdicts}
+              partNames={feedPartNames}
             />
           }
           artifacts={
@@ -1152,6 +1322,7 @@ export function TaskDetailPage({
         )}
       </div>
     </div>
+    </DockSurfaceProvider>
   );
 }
 
@@ -1307,12 +1478,14 @@ const clamp = (v: number, lo: number, hi: number) =>
   Math.max(lo, Math.min(hi, v));
 
 function RightColumn({
+  onClose,
   hasArtifacts,
   agent,
   activity,
   artifacts,
   footer,
 }: {
+  onClose: () => void;
   hasArtifacts: boolean;
   agent: React.ReactNode;
   activity: React.ReactNode;
@@ -1354,7 +1527,21 @@ function RightColumn({
   }, []);
 
   return (
-    <div className="flex flex-1 flex-col min-w-0">
+    <div className="flex flex-1 flex-col min-w-0" data-testid="side-panel">
+      <div className="flex shrink-0 items-center justify-between border-b border-border px-3 py-1.5">
+        <span className="text-3xs case-label tracking-wider text-tertiary">
+          Details · Activity · Documents
+        </span>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Hide the side panel"
+          aria-expanded
+          className="rounded p-1 text-tertiary hover:bg-surface-subtle hover:text-fg"
+        >
+          <PanelRightClose className="h-4 w-4" />
+        </button>
+      </div>
       <div className="flex flex-1 flex-col min-h-0">
         <div
           className="overflow-y-auto [scrollbar-gutter:stable]"
@@ -1382,7 +1569,12 @@ function RightColumn({
         )}
       </div>
       {footer && (
-        <div className="shrink-0 border-t border-border bg-surface p-3">
+        <div
+          className="shrink-0 border-t border-border bg-surface p-3"
+          // the column's bottom bar clears the corner actions now that the
+          // leaf fills the frame (shell.css `--sh-canvas-foot`)
+          style={{ paddingBottom: "calc(var(--spacing) * 3 + var(--sh-canvas-foot, 0px))" }}
+        >
           {footer}
         </div>
       )}

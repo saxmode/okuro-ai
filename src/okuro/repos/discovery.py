@@ -60,10 +60,15 @@ def _host_of(url: str) -> str:
     return urlparse(url).netloc.lower() if "://" in (url or "") else ""
 
 
-def _token(token_key: str) -> str:
-    from okuro.keyring.storage import KeyringStorage
+def _token(token_key: str, api: str) -> str:
+    """The token for a call to ``api`` — only if ``api``'s host is the
+    token's (okuro.keyring.scope)."""
+    from okuro.keyring.refs import SecretRefError, resolve_for
 
-    tok = KeyringStorage().get_key(token_key)
+    try:
+        tok = resolve_for(token_key, api)
+    except SecretRefError as exc:
+        raise RuntimeError(f"token_key '{token_key}' refused: {exc.reason}") from None
     if not tok:
         raise RuntimeError(f"token_key '{token_key}' resolved to an empty keyring entry")
     return tok
@@ -157,7 +162,7 @@ def _get_json(url: str, auth: tuple[str, str] | None, headers: dict | None = Non
 
 def _bitbucket(workspace: str, token_key: str, account: str) -> list[dict]:
     """List one workspace. The global listing is deprecated — see module docstring."""
-    tok = _token(token_key)
+    tok = _token(token_key, "https://api.bitbucket.org/")
     out: list[dict] = []
     url = (
         f"https://api.bitbucket.org/2.0/repositories/{workspace}"
@@ -194,7 +199,7 @@ def _bitbucket(workspace: str, token_key: str, account: str) -> list[dict]:
 
 
 def _github(token_key: str, account: str | None = None) -> list[dict]:
-    tok = _token(token_key)
+    tok = _token(token_key, "https://api.github.com/")
     out: list[dict] = []
     headers = {"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"}
     for page in range(1, _MAX_PAGES + 1):
@@ -223,7 +228,7 @@ def _github(token_key: str, account: str | None = None) -> list[dict]:
 
 
 def _gitlab(token_key: str, account: str | None = None) -> list[dict]:
-    tok = _token(token_key)
+    tok = _token(token_key, "https://gitlab.com/")
     out: list[dict] = []
     headers = {"PRIVATE-TOKEN": tok}
     for page in range(1, _MAX_PAGES + 1):

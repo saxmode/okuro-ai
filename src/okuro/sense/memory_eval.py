@@ -195,6 +195,12 @@ _JUNK_FLOOR = 0.70
 # cheap to run and expensive to misread, so the caveat travels WITH the
 # numbers rather than living in a doc nobody opens.
 _NOISY_BELOW = 100
+# Fewer queries than this measure nothing: a fresh install has no memory
+# long enough to sample, so the eval scored 0 queries as MRR 0 and the daily
+# memory-recall-gate failed on every new install once its embed service ran
+# (3.3.0 release spend gate, 2026-11-30). Below it the verdict is "could not
+# run" (ok None) — the gate skips — never a regression.
+_MIN_SAMPLED = 20
 
 
 def evaluate_recall(sample: int = 120, k: int = 10, seed: int = 7) -> dict:
@@ -215,6 +221,11 @@ def evaluate_recall(sample: int = 120, k: int = 10, seed: int = 7) -> dict:
         r = run_eval(sample=sample, k=k, seed=seed)
     except Exception as exc:  # noqa: BLE001 — report, never raise
         return {"ok": None, "error": str(exc), "sample_requested": sample}
+
+    if r.get("sampled", 0) < _MIN_SAMPLED:
+        return {**r, "ok": None, "sample_requested": sample,
+                "error": (f"nothing to measure: {r.get('sampled', 0)} queries from "
+                          f"{r.get('pool', 0)} memories (< {_MIN_SAMPLED})")}
 
     mrr = r.get("mrr", 0.0)
     recall = r.get(f"recall_at_{k}", 0.0)

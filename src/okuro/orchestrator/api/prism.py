@@ -25,6 +25,8 @@ import logging
 
 from fastapi import APIRouter, HTTPException, Response
 
+from okuro.peer.profile_v2.reader_ops import REFUSALS, naming_opted_in
+
 logger = logging.getLogger("okuro.orchestrator.api.prism")
 
 router = APIRouter(prefix="/api/prism", tags=["prism"])
@@ -60,6 +62,18 @@ def _seal_engine_a(route: str) -> None:
             "override.",
             route=route,
         )
+    except PrismStrictError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+def _seal_compiler(door: str) -> None:
+    """Refuse a deck2 build through the retired compiler while ``prism.strict``
+    is on (P1.6 = B): a 409 naming the workflow path, raised before a job
+    exists. ``door`` is the route's ``prism.config.COMPILER_DOORS`` key."""
+    from okuro.prism.config import PrismStrictError, seal_compiler_build
+
+    try:
+        seal_compiler_build(door)
     except PrismStrictError as exc:
         raise HTTPException(409, str(exc)) from exc
 
@@ -214,13 +228,18 @@ def list_deck2() -> dict:
 
 @router.get("/deck2/{deck_id}")
 def get_deck2(deck_id: str) -> dict:
-    """Fetch a compiled DeckDoc by id (the /prism/deck?id= viewer fetch)."""
+    """Fetch a compiled DeckDoc by id (the /prism/deck?id= viewer fetch).
+
+    Every route that hands the viewer a DeckDoc returns it through
+    ``prism.depth.for_viewer``: the viewer reads the entry rung only in its own
+    level dialect, translated there, and never parses ``entry_rung`` itself."""
     from okuro.prism.compiler.deck_store import get_deck
+    from okuro.prism.depth import for_viewer
 
     doc = get_deck(deck_id)
     if doc is None:
         raise HTTPException(404, f"deck '{deck_id}' not found")
-    return doc
+    return for_viewer(doc)
 
 
 @router.post("/deck2/{deck_id}/pick")
@@ -228,6 +247,7 @@ def pick_deck2(deck_id: str, payload: dict) -> dict:
     """Persist an A/B pick on a cell. Body: {row: 'hero'|'L0'|'L1'|'L2', col:int,
     pick:int}. Returns the updated DeckDoc."""
     from okuro.prism.compiler.deck_store import apply_pick
+    from okuro.prism.depth import for_viewer
 
     row = (payload.get("row") or "").strip()
     col = int(payload.get("col") or 0)
@@ -235,19 +255,24 @@ def pick_deck2(deck_id: str, payload: dict) -> dict:
     doc = apply_pick(deck_id, row, col, pick)
     if doc is None:
         raise HTTPException(404, f"deck '{deck_id}' not found")
-    return doc
+    return for_viewer(doc)
 
 
 @router.post("/deck2/compile")
 def compile_deck2(payload: dict) -> dict:
     """Compile a kit-first DeckDoc from an okuro artifact for named recipients and
-    store it. Body: {artifact_id, recipients:[name], brand?, brand_pins?}. Async —
+    store it. Body: {artifact_id, recipients:[name], brand?, brand_pins?,
+    mention_audience_members?}. ``mention_audience_members`` is D-P1's per-deck
+    toggle, default false: the deck names no reader unless it is set. Async —
     returns a ``job_id``; poll /generate/jobs. On success the DeckDoc lands in the
-    deck2 store under the artifact id (fetch via /deck2/{id})."""
+    deck2 store under the artifact id (fetch via /deck2/{id}).
+
+    SEALED under ``prism.strict`` — see :func:`_seal_compiler`."""
     import threading
 
     from okuro.prism import jobs
 
+    _seal_compiler("okuro.orchestrator.api.prism.compile_deck2")
     artifact_id = (payload.get("artifact_id") or "").strip()
     if not artifact_id:
         raise HTTPException(400, "artifact_id required")
@@ -256,6 +281,7 @@ def compile_deck2(payload: dict) -> dict:
         raise HTTPException(400, "at least one recipient required")
     brand = (payload.get("brand") or "").strip()
     brand_pins = payload.get("brand_pins") if isinstance(payload.get("brand_pins"), dict) else None
+    mention = naming_opted_in(payload.get("mention_audience_members"))
     job_id = jobs.create_job(f"deck2:{artifact_id}", brand_id=brand or None)
 
     def _run() -> None:
@@ -267,7 +293,8 @@ def compile_deck2(payload: dict) -> dict:
             # v4 W5: compile through the authoring engine (resolution ladder + gate
             # + accuracy), not the legacy plan/compose tail.
             doc = PrismCompiler(artifact_id, recipients, brand=brand,
-                                brand_pins=brand_pins).compile_authored_deck_doc()
+                                brand_pins=brand_pins).compile_authored_deck_doc(
+                                    mention_audience_members=mention)
             # Record the source so the viewer's Retailor control can re-run the
             # compile for a different audience (entry-point reuse; W5 owns the
             # full audience-rewrite). Extra key — ignored by the A4 renderer.
@@ -288,6 +315,7 @@ def set_deck2_brand(deck_id: str, payload: dict) -> dict:
     """Live restyle: switch a deck's brand (VISUALS only — no regeneration). The
     voice follows the audience; retailor to change wording. Body: {brand}."""
     from okuro.prism.compiler.deck_store import set_brand
+    from okuro.prism.depth import for_viewer
 
     try:
         doc = set_brand(deck_id, str(payload.get("brand") or ""))
@@ -295,7 +323,35 @@ def set_deck2_brand(deck_id: str, payload: dict) -> dict:
         raise HTTPException(400, str(exc))
     if doc is None:
         raise HTTPException(404, f"deck '{deck_id}' not found")
-    return doc
+    return for_viewer(doc)
+
+
+@router.post("/deck2/{deck_id}/kit")
+def set_deck2_kit(deck_id: str, payload: dict) -> dict:
+    """Re-bake a deck's PAINT in another design-engine kit (VISUALS only — no
+    regeneration). Body: {kit, appearance?}. The server resolves the kit
+    (``prism.theme.deck_paint``) and writes ``kit`` + ``theme`` onto the deck;
+    an unknown kit is a 400, never a silent okuro repaint.
+
+    The composed slides keep the heights they were measured at. A kit with a
+    different typeface can need a recompile to re-measure them."""
+    from okuro.prism.compiler.deck_store import get_deck, save_deck
+    from okuro.prism.depth import for_viewer
+    from okuro.prism.theme import ResolveError, deck_paint
+
+    kit = str(payload.get("kit") or "").strip()
+    if not kit:
+        raise HTTPException(400, "kit is required")
+    try:
+        paint = deck_paint(kit, str(payload.get("appearance") or "").strip() or None)
+    except ResolveError as exc:
+        raise HTTPException(400, str(exc))
+    doc = get_deck(deck_id)
+    if doc is None:
+        raise HTTPException(404, f"deck '{deck_id}' not found")
+    doc.update(paint)
+    save_deck(doc)
+    return for_viewer(doc)
 
 
 @router.post("/deck2/{deck_id}/retailor")
@@ -303,12 +359,16 @@ def retailor_deck2(deck_id: str, payload: dict) -> dict:
     """Re-tailor a deck to another audience by re-running the compile pipeline for
     a new recipient (entry-point reuse of the EXISTING compile path — the full
     audience-rewrite is W5). Requires the deck to carry `source` (set at compile).
-    Body: {recipient, brand?}. Async — returns a job_id."""
+    Body: {recipient, brand?}. Async — returns a job_id.
+
+    SEALED under ``prism.strict`` — see :func:`_seal_compiler`. The viewer shows
+    the 409's message as a refusal, not as a failure."""
     import threading
 
     from okuro.prism import jobs
     from okuro.prism.compiler.deck_store import get_deck
 
+    _seal_compiler("okuro.orchestrator.api.prism.retailor_deck2")
     deck = get_deck(deck_id)
     if deck is None:
         raise HTTPException(404, f"deck '{deck_id}' not found")
@@ -351,6 +411,17 @@ def delete_deck2(deck_id: str) -> dict:
     return {"deleted": delete_deck(deck_id)}
 
 
+def _export_chrome_css() -> str:
+    """The viewer chrome's stylesheet for an offline export — exactly what
+    /engine.css serves the live viewer (R4: chrome is the app's own design
+    system, content is the deck's baked kit). Without it the exported viewer's
+    buttons and bars read engine names that nothing declares."""
+    from okuro.design_engine.api import engine_css
+
+    body = engine_css().body
+    return body.decode("utf-8") if isinstance(body, (bytes, bytearray)) else str(body)
+
+
 @router.get("/deck2/{deck_id}/export")
 def export_deck2(deck_id: str) -> Response:
     """Render a deck2 DeckDoc as a single self-contained HTML file (R33).
@@ -363,11 +434,14 @@ def export_deck2(deck_id: str) -> Response:
     import json
     import re
 
-    from okuro.prism.compiler.deck_store import get_deck
+    from okuro.prism.compiler.deck_store import for_share, get_deck
 
     doc = get_deck(deck_id)
     if doc is None:
         raise HTTPException(404, f"deck '{deck_id}' not found")
+    # The export is a file that travels: it must not carry who the deck was
+    # built for (D-P1). The stored deck keeps it for re-tailoring.
+    doc = for_share(doc)
 
     from okuro.web.app import DIST_DIR
 
@@ -380,7 +454,9 @@ def export_deck2(deck_id: str) -> Response:
             "deck export template missing — run `pnpm build:export-deck` in web/frontend",
         )
 
-    payload = {"deck": doc}
+    from okuro.prism.depth import for_viewer
+
+    payload = {"deck": for_viewer(doc), "chrome": _export_chrome_css()}
     payload_js = json.dumps(payload).replace("<", "\\u003c")
     html = template.replace("/*__PRISM_DECK_PAYLOAD__*/ null", payload_js)
 
@@ -620,7 +696,7 @@ def apply_prism_ops(payload: dict) -> dict:
 def retailor_prism_doc(payload: dict) -> dict:
     """Re-tailor a doc to a recipient + density/jargon/language/depth_override
     axes. Body: {doc_id, person_id?, depth_override?, density?, jargon?,
-    language?, as_variant?}. Text-only edit via scoped ops (facet ids + tree
+    language?, as_variant?, mention_audience_members?}. Text-only edit via scoped ops (facet ids + tree
     shape stable). as_variant (default true) saves a NEW linked variant; false
     edits in place. Returns the saved doc detail."""
     from okuro.prism.retailor import retailor_facets
@@ -638,7 +714,10 @@ def retailor_prism_doc(payload: dict) -> dict:
             language=(payload.get("language") or "").strip() or None,
             reselect_modules=bool(payload.get("reselect_modules", False)),
             as_variant=bool(payload.get("as_variant", True)),
+            mention_audience_members=naming_opted_in(payload.get("mention_audience_members")),
         )
+    except REFUSALS as exc:  # a refusal is not "not found" (both are ValueErrors)
+        raise HTTPException(409, str(exc))
     except ValueError as exc:
         raise HTTPException(404, str(exc))
     except Exception as exc:  # noqa: BLE001

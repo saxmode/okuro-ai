@@ -43,10 +43,13 @@ import logging
 import uuid
 from typing import Any, Callable
 
+from okuro.system import attempt_backoff
 from okuro.sense.notes_extract.extractor import (
     MIN_BODY_LEN,
     BridgeUnavailable,
     ExtractedItem,
+    SpendDeferred,
+    UnparseableOutput,
     extract_items,
     item_key,
     verified_span,
@@ -341,10 +344,16 @@ def extract_once(max_notes: int = DEFAULT_MAX_NOTES_PER_RUN) -> dict:
           "errors": {note_id: "msg", ...},
         }
 
-    A note's watermark advances only after its items are routed. A bridge
-    failure leaves the watermark untouched so the next tick retries; every
-    other exception is logged per-note and never escapes into the daemon.
+    A note's watermark advances only after ALL its items are routed. A
+    bridge failure, an unreadable model answer or an item that failed to
+    route leaves the watermark untouched so the next tick retries (items
+    already routed are in the ledger and are not routed twice). Per-note
+    exceptions never escape mid-run; the run ENDS through
+    ``okuro.system.job_status.finish`` — any failed note makes it partial,
+    none done makes it skipped (e.g. bridge down), never "ok".
     """
+    from okuro.system.job_status import finish
+
     from okuro.db import get_db
 
     db = get_db()
@@ -356,17 +365,40 @@ def extract_once(max_notes: int = DEFAULT_MAX_NOTES_PER_RUN) -> dict:
     skipped_low_conf = 0
     skipped_span_overlap = 0
     extracted = 0
+    deferred = 0
 
-    for note in notes:
+    from okuro.bridge import spend_guard
+
+    for i, note in enumerate(notes):
+        if spend_guard.exhausted():
+            # Every later call would be refused: the rest is the next tick's.
+            deferred += len(notes) - i
+            break
         note_id = note["id"]
         body = note.get("body") or ""
 
+        # A note whose unchanged text was answered unreadably waits (1 h /
+        # 4 h / 24 h) instead of costing a call every 15 minutes; an edit is a
+        # new key and runs at once.
+        backoff_job, backoff_key = f"notes-extract:{note_id}", _body_hash(body)
+        if not attempt_backoff.may_try(backoff_job, backoff_key):
+            continue
         try:
             items = extract_items(
                 title=note.get("title") or "",
                 body=body,
                 project=note.get("project"),
             )
+        except UnparseableOutput as exc:
+            log.warning("notes_extract: unreadable answer for note %s: %s", note_id, exc)
+            attempt_backoff.record(backoff_job, backoff_key, productive=False)
+            errors[note_id] = str(exc)
+            continue
+        except SpendDeferred as exc:
+            # The spend bound, not the provider: deferred, not an error.
+            log.info("notes_extract: deferred from note %s on: %s", note_id, exc)
+            deferred += len(notes) - i
+            break
         except BridgeUnavailable as exc:
             # Watermark deliberately NOT advanced — retry next tick.
             log.warning("notes_extract: bridge down for note %s: %s", note_id, exc)
@@ -381,6 +413,7 @@ def extract_once(max_notes: int = DEFAULT_MAX_NOTES_PER_RUN) -> dict:
         known = _known_keys(db, note_id)
         known_spans = _known_spans(db, note_id)
         routed_count = 0
+        item_failed = False
 
         for item in items:
             # Anchored to the note's own words where the model quoted them
@@ -428,6 +461,7 @@ def extract_once(max_notes: int = DEFAULT_MAX_NOTES_PER_RUN) -> dict:
                 # One bad item must not cost the rest of the note.
                 log.exception("notes_extract: routing failed for %s", item.text[:60])
                 errors[note_id] = str(exc)
+                item_failed = True
                 continue
 
             known.add(key)
@@ -436,7 +470,11 @@ def extract_once(max_notes: int = DEFAULT_MAX_NOTES_PER_RUN) -> dict:
             routed[routed_to] += 1
             routed_count += 1
 
+        if item_failed:
+            # Not watermarked: the failed item must be tried again.
+            continue
         _mark_extracted(db, note_id, _body_hash(body), routed_count)
+        attempt_backoff.record(backoff_job, backoff_key, productive=True)
 
     log.info(
         "notes_extract: scanned=%d extracted=%d routed=%s skipped_known=%d "
@@ -444,6 +482,9 @@ def extract_once(max_notes: int = DEFAULT_MAX_NOTES_PER_RUN) -> dict:
         len(notes), extracted, routed, skipped_known, skipped_span_overlap,
         skipped_low_conf, len(errors),
     )
+    first = next(iter(errors.values()), "")
+    finish(len(notes) - len(errors) - deferred, len(errors), "notes", why=first[:200],
+           deferred=deferred)
 
     return {
         "notes_scanned": len(notes),

@@ -160,7 +160,7 @@ def scan_once(max_signals: int = DEFAULT_MAX_SIGNALS_PER_SCAN) -> dict:
         cap_hit, per_scanner, errors,
     )
 
-    return {
+    result = {
         "written": written,
         "skipped_dedupe": skipped_dedupe,
         "retracted": retracted,
@@ -171,6 +171,21 @@ def scan_once(max_signals: int = DEFAULT_MAX_SIGNALS_PER_SCAN) -> dict:
         "errors": errors,
         "cap_hit": cap_hit,
     }
+    if errors:
+        # A scanner that could not look (or could not file what it saw) did
+        # not do its work: the run is partial — or skipped when none got
+        # through (okuro.system.job_status). The summary rides on the
+        # exception as ``.result``.
+        from okuro.system.job_status import JobSkipped, finish
+
+        first = next(iter(errors.items()))
+        try:
+            finish(len(per_scanner) - len(errors), len(errors), "scanners",
+                   why=f"{first[0]}: {first[1]}"[:200])
+        except JobSkipped as exc:
+            exc.result = result
+            raise
+    return result
 
 
 def _retract_resolved(db, observed: dict[str, set[str]], complete: set[str]) -> int:
@@ -180,7 +195,7 @@ def _retract_resolved(db, observed: dict[str, set[str]], complete: set[str]) -> 
     emitting when it clears — nothing ever closed the signal it left behind.
     Measured 2026-07-15 on the live DB: six open disk signals, up to 57 days
     old, every one about a condition that had already resolved. The worst was a
-    `crit` for "/mnt/win11iso at 100% — 0.0 GB free" on a path that is no
+    `crit` for "/mnt/iso at 100% — 0.0 GB free" on a path that is no
     longer even a mountpoint; meanwhile no mount was above 85%. The user's
     only crit-severity alert was pure fiction.
 

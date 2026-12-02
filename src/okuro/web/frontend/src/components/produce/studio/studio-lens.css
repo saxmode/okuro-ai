@@ -1,0 +1,979 @@
+/* THE LENS NODE — studio-lens.tsx (owner, 2026-11-20: "A with okuro-ds, start
+ * building the Lens node"; hi-fi spec artifact 677b565b, node system 02e3f82e).
+ *
+ * EVERY VALUE COMES FROM THE DESIGN ENGINE. This sheet decides layout only:
+ *   widths S · M        --field-sm · --field-md
+ *   thumbs · Make       .ds-container-size (a class, per rung)
+ *   ports               .ds-icon-size-smaller (a class, per rung)
+ *   chips · pills       --row-dense
+ *   glass               .ds-blur-background + .ds-elevated-blurred (the engine's
+ *                       over-media contract, live on main 1928a683a): PRIMARY INK
+ *                       ONLY on glass — `.lens-ink` below enforces it for children
+ *   scrims              --color-scrim · media colours --category-N
+ *   motion              --motion-1/2/3 + --motion-easing; reduced motion respected
+ * No font size, family, colour or radius literal (tests/web/test_studio_lens_gates.py).
+ *
+ * GEOMETRY. The node box at rest is the medium's own shape (aspect-ratio, capped
+ * at the canvas height). `.lens-rail` is a SIBLING of the box with the same rest
+ * geometry, so the ports inside it sit at the same heights open or closed: an
+ * open lens may grow taller than a short medium, its wires never move. No native
+ * scroll bar anywhere inside a node (owner rule 2026-11-20): fade masks and a
+ * slim thumb in the kit's secondary ink. */
+
+.lens {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  width: var(--field-md);
+  /* the engine draws the focus ring (its universal [tabindex]:focus-visible rule);
+     the root's own corners make it follow the medium's shape */
+  border-radius: var(--radius-lg);
+  container-type: inline-size;
+  container-name: lens;
+  -webkit-tap-highlight-color: transparent;
+}
+.lens[data-size="s"],
+.lens[data-size="row"] { width: var(--field-sm); }
+.lens,
+.lens * { scrollbar-width: none; }
+.lens ::-webkit-scrollbar { display: none; width: 0; height: 0; }
+
+/* the name, whispered above the node on hover (canvas ground, not glass) */
+.lens-whisper {
+  position: absolute;
+  left: 0;
+  bottom: 100%;
+  max-width: 100%;
+  margin-bottom: var(--spacing-xs);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-fg-secondary);
+  opacity: 0;
+  transform: translateY(var(--spacing-xs));
+  transition: opacity var(--motion-1) var(--motion-easing), transform var(--motion-1) var(--motion-easing);
+  cursor: grab;
+}
+.lens:hover .lens-whisper,
+.lens:focus-visible .lens-whisper { opacity: 1; transform: none; }
+.lens[data-open] .lens-whisper,
+.lens[data-empty] .lens-whisper { opacity: 0; pointer-events: none; }
+
+/* ---------------- the box: the medium is the hero ---------------- */
+.lens-box,
+.lens-face,
+.lens-rail { grid-area: 1 / 1; }
+.lens-box {
+  position: relative;
+  min-height: 0;
+  overflow: hidden;
+  isolation: isolate;
+  align-self: stretch;
+  border-radius: var(--radius-lg);
+  background: var(--color-surface-subtle);
+  transition: box-shadow var(--motion-1) var(--motion-easing);
+}
+.lens[data-open] .lens-box,
+.react-flow__node.selected .lens .lens-box {
+  box-shadow: 0 0 0 var(--border-width-thin) var(--color-background-base),
+    0 0 0 calc(var(--border-width-thin) * 2) var(--color-accent);
+}
+.lens[data-size="row"] .lens-box { height: var(--row-spacious); }
+
+/* attention at rest: one dot in the corner, the reason is inside the lens */
+.lens[data-att] .lens-box::after {
+  content: "";
+  position: absolute;
+  z-index: 6;
+  top: var(--spacing-sm);
+  right: var(--spacing-sm);
+  width: var(--spacing-sm);
+  height: var(--spacing-sm);
+  border-radius: var(--radius-full);
+  box-shadow: 0 0 0 var(--border-width-thin) var(--color-background-base);
+  transition: opacity var(--motion-1) var(--motion-easing);
+}
+.lens[data-att="warn"] .lens-box::after { background: var(--color-status-warning); }
+.lens[data-att="error"] .lens-box::after { background: var(--color-status-error); }
+.lens[data-open][data-att] .lens-box::after,
+.lens[data-empty][data-att] .lens-box::after { opacity: 0; }
+
+/* ---------------- the medium ---------------- */
+.lens-medium { position: absolute; inset: 0; z-index: 0; }
+.lens-take {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  opacity: 0;
+  transform: scale(1.02) translateX(var(--lens-tx, 0));
+  transition: opacity var(--motion-2) var(--motion-easing), transform var(--motion-3) var(--motion-easing);
+}
+.lens-take[data-from="left"] { --lens-tx: var(--spacing-sm); }
+.lens-take[data-from="right"] { --lens-tx: calc(-1 * var(--spacing-sm)); }
+.lens-take[data-on] { opacity: 1; transform: none; }
+.lens[data-open] .lens-take[data-on] { transform: scale(1.035); }
+.lens[data-empty] .lens-medium { opacity: 0; }
+.lens-placeholder {
+  position: absolute;
+  inset: 0 0 30% 0;
+  display: grid;
+  place-items: center;
+  color: var(--color-fg-disabled);
+  opacity: 0;
+  transition: opacity var(--motion-2) var(--motion-easing);
+}
+.lens[data-empty] .lens-placeholder { opacity: 0.6; }
+.lens-placeholder svg { width: var(--row-dense); height: var(--row-dense); }
+
+.lens-fill { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+
+/* words as a medium (a Text node, a See answer): the words themselves */
+.lens-words-medium {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: var(--spacing-md);
+  border: 0;
+  resize: none;
+  background: transparent;
+  color: var(--color-fg-primary);
+  font: inherit;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  outline: none;
+}
+textarea.lens-words-medium { cursor: text; }
+/* typed words keep out of the strip their ports sit on (a port is centred on the node's
+   edge: F3, its dot lay over the field) — the words themselves stay where they were */
+textarea.lens-words-medium { inset: 0 var(--spacing-sm); width: auto; padding-inline: calc(var(--spacing-md) - var(--spacing-sm)); }
+.lens-words-medium::placeholder { color: var(--color-fg-tertiary); }
+/* more words than the frame holds (useMore): typed words fade at the bottom (they scroll
+   where they are typed); a medium shows the whole lines that fit, ending in "…" — never a
+   line cut through its glyphs (the whole text stays in the page for a screen reader, and
+   Made shows it in full) */
+textarea.lens-words-medium[data-more] {
+  -webkit-mask-image: linear-gradient(to bottom, currentColor 70%, transparent);
+  mask-image: linear-gradient(to bottom, currentColor 70%, transparent);
+}
+div.lens-words-medium[data-more] {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: var(--lens-lines, 3);
+  line-clamp: var(--lens-lines, 3);
+  overflow: hidden;
+  /* the box ends at the clamp, with no padding below it: a box held to the full frame
+     (inset 0) — or its bottom padding — still paints the line after the "…" (measured:
+     "shore beside a …", then "misty lake" half shown in the padding) */
+  bottom: auto;
+  height: auto;
+  max-height: 100%;
+  padding-bottom: 0;
+}
+.lens[data-open] .lens-words-medium { -webkit-mask-image: none; mask-image: none; }
+/* open, the face reads the words in full (OpenText) — or shows More: the words under it
+   step aside (F3: under More's glass they lay behind its text) */
+.lens[data-open] div.lens-words-medium { visibility: hidden; }
+
+/* sound: its bars, a play button in the middle */
+.lens-sound { position: absolute; inset: 0; display: grid; place-items: center; padding: 0 var(--spacing-md); color: var(--lens-c); }
+.lens-sound svg { width: 100%; height: 56%; overflow: visible; }
+.lens-sound > svg.lucide { width: var(--row-spacious); height: var(--row-spacious); opacity: 0.6; }
+.lens-sound rect { fill: currentColor; opacity: 0.45; transition: opacity var(--motion-1) var(--motion-easing); }
+.lens-sound rect[data-on] { opacity: 1; }
+.lens-len { position: absolute; right: var(--spacing-sm); bottom: var(--spacing-sm); }
+.lens-play {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  display: grid;
+  place-items: center;
+  width: var(--row-spacious);
+  height: var(--row-spacious);
+  border: 0;
+  border-radius: var(--radius-full);
+  transform: translate(-50%, -50%) scale(0.85);
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity var(--motion-1) var(--motion-easing), transform var(--motion-1) var(--motion-easing);
+}
+.lens-play svg { width: var(--spacing-md); height: var(--spacing-md); }
+.lens:not([data-open]):hover .lens-play,
+.lens-play[aria-pressed="true"],
+.lens-play:focus-visible { opacity: 1; transform: translate(-50%, -50%); }
+
+/* mask on a checkerboard; mask and depth: a split line follows the pointer */
+.lens-check {
+  position: absolute;
+  inset: 0;
+  background-color: var(--color-background-subtle);
+  background-image: conic-gradient(var(--color-border-subtle) 25%, transparent 0 50%, var(--color-border-subtle) 0 75%, transparent 0);
+  background-size: var(--spacing-md) var(--spacing-md);
+}
+.lens-split { position: absolute; inset: 0; clip-path: inset(0 calc(100% - var(--lens-x, 0%)) 0 0); transition: clip-path var(--motion-1) var(--motion-easing); }
+.lens-split img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.lens-split::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--lens-x, 0%);
+  width: var(--border-width-thin);
+  background: var(--color-fg-primary);
+  transform: translateX(-50%);
+}
+.lens:not([data-open]):hover .lens-split { --lens-x: var(--lens-px, 50%); }
+
+/* ---------------- scrims: edges darken, the middle stays visible ---------------- */
+.lens-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--motion-2) var(--motion-easing);
+  background:
+    linear-gradient(to bottom, var(--color-scrim) 0, transparent 26%),
+    linear-gradient(to top, var(--color-scrim) 0, transparent 58%),
+    linear-gradient(to right, var(--color-scrim) 0, transparent 30%);
+}
+.lens[data-open] .lens-scrim { opacity: 1; }
+.lens[data-editing] .lens-scrim,
+.lens[data-more] .lens-scrim {
+  background:
+    linear-gradient(to bottom, var(--color-scrim) 0, transparent 26%),
+    linear-gradient(to top, var(--color-scrim) 0, var(--color-scrim) 55%, transparent 85%),
+    linear-gradient(to right, var(--color-scrim) 0, transparent 30%);
+}
+.lens[data-medium="words"] .lens-scrim { display: none; }
+
+/* ---------------- the glass: PRIMARY INK ONLY ---------------- */
+/* `.ds-blur-background` sets the ground's primary ink; nothing inside may
+ * override it — a child's secondary or tertiary ink falls under 4.5:1 over a
+ * picture (over-media contract). State is never carried by colour alone: a
+ * dot or a word says it. */
+.lens-ink * { color: inherit !important; }
+.lens-glass { border-radius: var(--radius-md); box-shadow: inset 0 0 0 var(--border-width-hair) var(--color-border), var(--shadow-xs); }
+.lens-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-xs);
+  min-width: 0;
+  height: var(--row-dense);
+  padding: 0 var(--spacing-sm);
+  white-space: nowrap;
+}
+
+/* ---------------- the face (open lens; the recipe when there is no medium) ----------------
+ * A SIBLING of the box, over it in the same grid cell. At rest it is out of
+ * flow (absolute, hidden), so the node is exactly the medium's height; open or
+ * empty it is in flow and the box stretches to it. */
+.lens-face {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  z-index: 2;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  /* the bottom (a step's words, its Make) takes its height first, but never more than the
+     face's room: at the cap it shrinks and its words scroll (.lens-words-scroll) */
+  grid-template-rows: auto auto minmax(0, 1fr) minmax(0, auto);
+  gap: var(--spacing-sm);
+  min-height: 100%;
+  padding: var(--spacing-sm);
+  opacity: 0;
+  transition: opacity var(--motion-1) var(--motion-easing);
+}
+.lens:not([data-open]):not([data-empty]) .lens-face { visibility: hidden; transition: opacity var(--motion-1) var(--motion-easing), visibility 0s linear var(--motion-1); }
+.lens[data-open] .lens-face,
+.lens[data-empty] .lens-face { position: relative; inset: auto; overflow: visible; opacity: 1; transition-duration: var(--motion-2); }
+.lens[data-running] .lens-face { opacity: 0; pointer-events: none; }
+.lens[data-size="row"] .lens-face { display: none; }
+
+/* THE TITLE TAKES THE ROW (owner rule 1, 2026-11-23): the node's name runs from the left up
+   to the end icons (⋯ More, ×) and wraps on whole words — never cut, never capped. What sat
+   beside it (a step's model chip) has its own line under it (.lens-top-sub). The end icons
+   stay at the top right whatever the name's height. */
+.lens-top {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: minmax(0, max-content) auto;
+  justify-content: space-between;
+  align-items: start;
+  gap: var(--spacing-xs);
+  min-width: 0;
+}
+.lens-top > .lens-name { grid-column: 1; grid-row: 1; justify-self: start; max-width: 100%; }
+.lens-top-sub { grid-column: 1 / -1; grid-row: 2; display: flex; align-items: center; gap: var(--spacing-xs); min-width: 0; }
+.lens-top-sub:empty { display: none; }
+.lens-top-sub > .lens-model { flex: 0 1 auto; }
+.lens-name { display: inline-flex; align-items: center; gap: var(--spacing-xs); min-width: 0; min-height: var(--row-dense); padding: var(--spacing-xs) var(--spacing-sm); }
+.lens-name > b { font-weight: inherit; white-space: normal; overflow-wrap: break-word; min-width: 0; }
+.lens-model {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-xs);
+  min-width: 0;
+  height: var(--row-dense);
+  padding: 0 var(--spacing-xs) 0 var(--spacing-sm);
+  border: 0;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.lens-model > span { overflow: hidden; text-overflow: ellipsis; }
+.lens-model[data-warn] { box-shadow: inset 0 0 0 var(--border-width-hair) var(--color-status-warning), var(--shadow-xs); }
+.lens-warm {
+  flex: none;
+  width: var(--spacing-sm);
+  height: var(--spacing-sm);
+  border-radius: var(--radius-full);
+  background: var(--color-status-success);
+}
+.lens-warm[data-cold] { background: transparent; box-shadow: inset 0 0 0 var(--border-width-thin) currentColor; }
+.lens-top-end { grid-column: 2; grid-row: 1; justify-self: end; display: inline-flex; align-items: center; gap: var(--spacing-xs); }
+.lens-top-end:empty { display: none; }
+.lens-top:has(> .lens-top-end:empty) { grid-template-columns: minmax(0, max-content); }
+.lens-takes { display: inline-flex; align-items: center; height: var(--row-dense); padding: 0 var(--spacing-xs); white-space: nowrap; }
+.lens-takes button,
+.lens-icon-btn {
+  display: inline-grid;
+  place-items: center;
+  height: var(--row-dense);
+  min-width: var(--row-dense);
+  padding: 0 var(--spacing-xs);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.lens-takes button:disabled,
+.lens-icon-btn:disabled { opacity: 0.4; cursor: default; }
+/* A NODE'S ACTIONS: icon buttons on ONE line (owner rule 4, 2026-11-23) — never a second
+   row; each says its words as its tooltip and its name */
+.lens-actions { position: relative; display: flex; flex-wrap: nowrap; align-items: center; gap: var(--spacing-xs); min-width: 0; }
+.lens-actions > * { flex: none; }
+.lens-actions-group { display: inline-flex; align-items: center; gap: var(--spacing-xs); }
+.lens-icon-btn svg,
+.lens-model svg,
+.lens-quality svg { width: var(--spacing-md); height: var(--spacing-md); flex: none; }
+
+.lens-note { grid-column: 2; display: flex; align-items: center; gap: var(--spacing-xs); min-width: 0; padding: var(--spacing-xs) var(--spacing-sm); }
+.lens-note > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lens-note { flex-wrap: wrap; }
+.lens-note[data-tone="error"] { --lens-nc: var(--color-status-error); }
+.lens-note[data-tone="success"] { --lens-nc: var(--color-status-success); }
+.lens-note > i { flex: none; width: var(--spacing-sm); height: var(--spacing-sm); border-radius: var(--radius-full); background: var(--lens-nc, var(--color-status-warning)); }
+.lens-note > button { margin-left: auto; flex: none; }
+
+/* the rail's ghost: the face's first column is as wide as one input thumb */
+.lens-ghost { grid-column: 1; grid-row: 2 / span 3; aspect-ratio: 1; align-self: start; visibility: hidden; }
+
+/* OPEN, A TEXT MEDIUM IS READ IN FULL (owner, 2026-11-22, A): its words in the middle of
+   the open face, and the node grows to them. Past the node's cap (the face's max-height:
+   never taller than the canvas) the whole lines that fit, ending in "…", and Read all
+   under them. No scroll bar: the box clips, the clamp ends it at its last whole line. */
+.lens-read {
+  grid-column: 2;
+  grid-row: 3;
+  min-height: 0;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  gap: var(--spacing-xs);
+}
+.lens-read-text { min-height: 0; overflow: hidden; padding: 0 var(--spacing-sm); white-space: pre-wrap; overflow-wrap: anywhere; }
+.lens-read-text[data-more] {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: var(--lens-lines, 3);
+  line-clamp: var(--lens-lines, 3);
+  /* the box ends at the clamp: a taller box would paint the line after the "…" */
+  align-self: start;
+  max-height: 100%;
+}
+.lens-read-all { justify-self: start; margin-left: var(--spacing-sm); }
+
+/* NO CONTROL RUNS PAST ITS NODE (F3, 2026-11-22: at S "Make it live…", "Find a model…",
+   "Lock this take", "Another take" and "Remove …" ran past the node's right edge — the
+   engine's button never shrinks and never wraps). A button in a lens is at most as wide
+   as its room; a longer label wraps onto another line, never cut, never past the edge.
+   One line keeps the size's height. Icon sizes keep their square. */
+.lens [data-slot="button"]:is([data-size="xs"], [data-size="sm"], [data-size="default"], [data-size="lg"]) {
+  max-width: 100%;
+  min-width: 0;
+  flex-shrink: 1;
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.lens [data-slot="button"][data-size="xs"] { min-height: calc(var(--spacing) * 6); }
+.lens [data-slot="button"][data-size="sm"] { min-height: calc(var(--spacing) * 8); }
+.lens [data-slot="button"][data-size="default"] { min-height: calc(var(--spacing) * 9); }
+.lens [data-slot="button"][data-size="lg"] { min-height: calc(var(--spacing) * 10); }
+
+/* the scrolling middle (more: roles, the plan, the model's words, takes, holds) */
+.lens-more { grid-column: 2; grid-row: 3; min-height: 0; }
+.lens:not([data-more]) .lens-more:not(.lens-more-always) { display: none; }
+.lens-more { align-content: start; }
+.lens-more.lens-more-always { grid-column: 1 / -1; grid-row: 3 / span 2; }
+/* A TASK TAKES THE NODE (owner rule 5, 2026-11-23): while a chooser opened in the node is
+   open (LensTask, data-task), everything on the face but the title row steps aside — kept
+   in the page, so it returns exactly as it was — and the task takes the rows under the
+   title. The face grows to the task up to its room (the face's max-height: the free area);
+   past it the task scrolls inside, without a native bar. The rail is a sibling of the face:
+   its ports never move. */
+.lens-task-slot { display: none; }
+.lens[data-task] .lens-face { grid-template-rows: auto minmax(0, 1fr); }
+.lens[data-task] .lens-face > :not(.lens-top):not(.lens-task-slot):not(.lens-ghost) { display: none; }
+.lens[data-task] .lens-ghost { grid-row: 2; }
+.lens[data-task] .lens-task-slot { grid-column: 2; grid-row: 2; position: relative; display: flex; flex-direction: column; min-height: 0; }
+.lens[data-task] .lens-top-end > :not(.lens-close),
+.lens[data-task] .lens-top-sub { display: none; }
+.lens-task { flex: 0 1 auto; min-height: 0; display: flex; flex-direction: column; }
+/* a chooser whose own list scrolls and pages (Made) has no height of its own: it takes the
+   node's whole room (--lens-room: the free area, set on the face by the Lens) */
+.lens[data-task] .lens-face:has(.lens-task-fill) { height: var(--lens-room, auto); }
+.lens-task.lens-task-fill { flex: 1 1 auto; }
+.lens-task > * { flex: none; }
+/* Made as a chooser: its own list scrolls (it pages as it scrolls), as tall as the task's room */
+.lens-task > .slib { flex: 1 1 auto; min-height: 0; }
+.lens-task .slib-list.slib-compact { flex: 1 1 auto; height: auto; min-height: calc(3 * var(--row-default)); }
+.lens-task-takes { display: grid; grid-template-columns: repeat(auto-fill, minmax(var(--row-spacious), 1fr)); gap: var(--spacing-xs); }
+.lens-scroll {
+  position: relative;
+  min-height: 0;
+  max-height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.lens-scroll[data-up] { -webkit-mask-image: linear-gradient(to bottom, transparent, currentColor var(--spacing-md)); mask-image: linear-gradient(to bottom, transparent, currentColor var(--spacing-md)); }
+.lens-scroll[data-down] { -webkit-mask-image: linear-gradient(to top, transparent, currentColor var(--spacing-md)); mask-image: linear-gradient(to top, transparent, currentColor var(--spacing-md)); }
+.lens-scroll[data-up][data-down] {
+  -webkit-mask-image: linear-gradient(to bottom, transparent, currentColor var(--spacing-md), currentColor calc(100% - var(--spacing-md)), transparent);
+  mask-image: linear-gradient(to bottom, transparent, currentColor var(--spacing-md), currentColor calc(100% - var(--spacing-md)), transparent);
+}
+.lens-thumb {
+  position: absolute;
+  z-index: 3;
+  width: var(--border-width-thin);
+  height: 0;
+  margin-left: calc(var(--spacing-xs) / 2);
+  border-radius: var(--radius-full);
+  background: var(--color-fg-secondary);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--motion-1) var(--motion-easing);
+}
+.lens-scroll:hover + .lens-thumb[data-can],
+.lens-thumb[data-can][data-scrolling] { opacity: 0.8; }
+.lens-sheet { padding: var(--spacing-sm); display: grid; gap: var(--spacing-sm); }
+
+/* the bottom: words with their input chips, quality, time, Make */
+.lens-bottom { grid-column: 2; grid-row: 4; display: flex; flex-direction: column; gap: var(--spacing-xs); min-width: 0; min-height: 0; max-height: 100%; align-self: end; }
+.lens-bottom > * { flex: none; }
+.lens-words { position: relative; padding: var(--spacing-xs) var(--spacing-sm); display: grid; gap: var(--spacing-xs); }
+/* THE STEP'S WORDS SCROLL ONLY AT ITS CAP (defect 2 of the Prompt slot review): the words'
+   glass is the one part of the bottom that gives way when the face reaches its room —
+   no fixed height of its own (owner: the cap is the free area); the edge that holds more
+   fades (ScrollBox), never a native bar */
+.lens-bottom > .lens-words { flex: 0 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.lens-words > .lens-scroll.lens-words-scroll { flex: 0 1 auto; min-height: 0; max-height: none; display: grid; gap: var(--spacing-xs); }
+/* NO TEXT IN A NODE IS CUT (F2, 2026-11-22: the hint was cut through its last line,
+   and a fade over words that fit read as cut). The field is as tall as its words —
+   or its hint, which always gets the room it needs — up to 3 lines at rest (8 while
+   typing); it fades its bottom only when it holds MORE (data-more, set by useMore: the
+   Prompt slot's field, studio-prompt SlotField). */
+.lens-words textarea {
+  display: block;
+  width: 100%;
+  field-sizing: content;
+  min-height: calc(1 * var(--type-small-line) * 1em);
+  max-height: calc(3 * var(--type-small-line) * 1em);
+  padding: 0;
+  border: 0;
+  resize: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  outline: none;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+.lens-words textarea::-webkit-scrollbar { display: none; }
+.lens-words textarea:placeholder-shown { max-height: none; }
+.lens-words textarea[data-more] {
+  -webkit-mask-image: linear-gradient(to bottom, currentColor 62%, transparent);
+  mask-image: linear-gradient(to bottom, currentColor 62%, transparent);
+}
+.lens[data-editing] .lens-words textarea {
+  max-height: calc(8 * var(--type-small-line) * 1em);
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+/* an engine without field-sizing: room for a hint of five lines */
+@supports not (field-sizing: content) {
+  .lens-words textarea:placeholder-shown { min-height: calc(5 * var(--type-small-line) * 1em); }
+}
+.lens-words textarea::placeholder { color: inherit; opacity: 0.8; }
+
+/* S3 · THE PROMPT SLOT and THE REFERENCE SLOT: one place for a step's words, one for the
+   parts okuro read that it uses. A slot is a labelled block on the words' glass. */
+.lens-slot { position: relative; display: grid; gap: var(--spacing-xs); min-width: 0; }
+.lens-slot-head { display: flex; align-items: center; gap: var(--spacing-xs); min-width: 0; color: var(--color-fg-secondary); }
+.lens-slot-head > span:first-child { flex: none; }
+.lens-slot-src { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lens-slot-head > .lens-chip { margin-left: auto; flex: none; }
+.lens-chip > svg { flex: none; width: var(--spacing-md); height: var(--spacing-md); }
+/* held by a wire: the wired words, read-only and dimmed — never a field. NO TEXT IS CUT
+   (owner rule, F2): words that fit are shown as they are; MORE than three lines (data-more,
+   useMore) end in whole lines and "…" — the full words are in its title and on their source */
+.lens-slot-locked {
+  margin: 0;
+  max-height: calc(3 * var(--type-small-line) * 1em);
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--color-fg-secondary);
+}
+.lens-slot-locked[data-more] {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: var(--lens-lines, 3);
+  line-clamp: var(--lens-lines, 3);
+}
+/* the field and its mirror share one cell: the mirror marks the chips where the words stand */
+.lens-slot-field { position: relative; display: grid; min-width: 0; }
+.lens-slot-field > textarea,
+.lens-slot-field > .lens-slot-mirror,
+.lens-slot-field > .lens-slot-ghost { grid-area: 1 / 1; }
+/* the hint's own lines, never painted and never read: the cell is at least as tall as the
+   hint, so the field keeps its size once words replace it (it only grows for more words) */
+.lens-slot-ghost { visibility: hidden; pointer-events: none; white-space: pre-wrap; overflow-wrap: break-word; }
+.lens-slot-field > textarea { align-self: stretch; }
+/* sized like its field (1 line up to 3 at rest, 8 typing); it fades with the field, only
+   while the words hold MORE (data-more, copied from the field's useMore) */
+.lens-slot-mirror {
+  min-height: calc(1 * var(--type-small-line) * 1em);
+  max-height: calc(3 * var(--type-small-line) * 1em);
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  color: transparent;
+  pointer-events: none;
+}
+/* the mirror's words are NEVER painted (the field's own words are the ones read): the glass's
+   ink rule (`.lens-ink * { color: inherit !important }`) painted them too, a second copy of
+   the words under the field's, cut at the mirror's edge (measured 2026-11-22, lens-text-fits) */
+.lens-ink .lens-slot-mirror,
+.lens-ink .lens-slot-mirror * { color: transparent !important; }
+.lens-slot-mirror[data-more] {
+  -webkit-mask-image: linear-gradient(to bottom, currentColor 62%, transparent);
+  mask-image: linear-gradient(to bottom, currentColor 62%, transparent);
+}
+.lens[data-editing] .lens-slot-mirror {
+  max-height: calc(8 * var(--type-small-line) * 1em);
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+.lens-slot-field > textarea { position: relative; white-space: pre-wrap; overflow-wrap: break-word; }
+.lens-slot-chip {
+  color: transparent;
+  background: var(--color-accent-subtle);
+  border-radius: var(--radius-sm);
+  box-shadow: 0 0 0 var(--border-width-thin) var(--color-accent);
+}
+/* what "@" offers: inside the step, under the field (no popup over the canvas) */
+.lens-slot-list {
+  display: grid;
+  gap: var(--spacing-xs);
+  margin: 0;
+  padding: var(--spacing-xs);
+  list-style: none;
+  max-height: calc(5 * var(--row-dense) + 6 * var(--spacing-xs));
+  overflow-y: auto;
+  border-radius: var(--radius-sm);
+  box-shadow: inset 0 0 0 var(--border-width-thin) var(--color-border);
+}
+.lens-slot-list > .lens-chip { justify-content: flex-start; width: 100%; }
+.lens-slot-list > .lens-chip[data-on] { box-shadow: inset 0 0 0 var(--border-width-thin) var(--color-accent); }
+.lens-refs { display: grid; gap: var(--spacing-xs); margin: 0; padding: 0; list-style: none; min-width: 0; }
+.lens-ask { display: grid; gap: var(--spacing-xs); }
+.lens-ask > p { margin: 0; display: flex; align-items: center; gap: var(--spacing-xs); }
+.lens-ask > p > svg, .lens-chip-on > svg { flex: none; width: var(--spacing-md); height: var(--spacing-md); }
+.lens-ref { display: grid; gap: var(--spacing-xs); min-width: 0; }
+/* A REFERENCE'S NAME IS NEVER CUT (Prompt slot review 2026-11-22, defect 3: "the wo…" in
+   its row, and at S nothing of it): the row wraps, so a name that does not fit beside its
+   chip and badge takes the next line — and a longer one whole lines of its own */
+.lens-ref > .lens-row { flex-wrap: wrap; }
+.lens-ref-src { flex: 1 1 auto; min-width: 0; white-space: normal; overflow-wrap: anywhere; color: var(--color-fg-secondary); }
+.lens-slot[data-lit] { box-shadow: inset 0 0 0 var(--border-width-thin) var(--color-accent); border-radius: var(--radius-sm); padding: var(--spacing-xs); }
+.lens-sentence { display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-xs); }
+.lens-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-xs);
+  max-width: 100%;
+  height: var(--row-dense);
+  padding: 0 var(--spacing-xs);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  box-shadow: inset 0 0 0 var(--border-width-thin) var(--lens-c, var(--color-border));
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.lens-chip > img,
+.lens-chip > .lens-chip-dot {
+  flex: none;
+  width: var(--spacing-md);
+  height: var(--spacing-md);
+  border-radius: var(--radius-full);
+  object-fit: cover;
+  background: var(--lens-c, var(--color-border));
+}
+.lens-chip > span { overflow: hidden; text-overflow: ellipsis; }
+.lens-row { display: flex; align-items: center; gap: var(--spacing-xs); min-width: 0; }
+.lens-chip-on { box-shadow: inset 0 0 0 var(--border-width-thin) var(--color-accent); }
+.lens-sheet [role="listbox"] .lens-chip { justify-content: flex-start; width: 100%; }
+.lens-words .lens-sentence { padding-bottom: var(--spacing-xs); }
+.lens-words > .lens-scroll { max-height: calc(8 * var(--type-small-line) * 1em); }
+.lens-quality { flex: none; border: 0; cursor: pointer; }
+.lens-meta { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 var(--spacing-xs); }
+.lens-meta kbd { font: inherit; }
+/* the key hint drops whole when the time and it do not both fit (useMetaFit) */
+.lens-meta[data-tight] kbd { display: none; }
+.lens-make {
+  margin-left: auto;
+  flex: none;
+  aspect-ratio: 1;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: var(--color-accent);
+  color: var(--color-accent-foreground);
+  box-shadow: var(--shadow-md);
+  cursor: pointer;
+  transform: scale(0.7);
+  transition: transform var(--motion-2) var(--motion-easing);
+}
+.lens-make svg { width: var(--spacing-md); height: var(--spacing-md); }
+.lens-make:disabled { background: var(--color-surface-subtle); color: var(--color-fg-disabled); box-shadow: inset 0 0 0 var(--border-width-hair) var(--color-border); cursor: default; }
+.lens[data-open] .lens-make,
+.lens[data-empty] .lens-make { transform: none; transition-delay: var(--motion-1); }
+/* a clip's or a sound's time: a thin line in a row tall enough to grab — the one place to scrub */
+.lens-timeline { position: relative; height: var(--row-dense); cursor: pointer; touch-action: none; }
+.lens-timeline::before,
+.lens-timeline > i {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  height: var(--border-width-thin);
+  transform: translateY(-50%);
+  border-radius: var(--radius-full);
+}
+.lens-timeline::before { right: 0; background: var(--color-border); }
+.lens-timeline > i { width: var(--lens-tp, 0%); background: var(--color-fg-primary); }
+.lens-src { padding: var(--spacing-xs) var(--spacing-sm); display: grid; gap: var(--spacing-xs); }
+
+/* ---------------- the rail (inputs, centred on the wire side) and the ports ---------------- */
+.lens-rail {
+  position: relative;
+  z-index: 3;
+  align-self: start;
+  width: 100%;
+  aspect-ratio: 1;
+  /* THE REST SHAPE IS THE MEDIUM'S, NEVER THE PORT STACK'S: without this, an
+     aspect-ratio box grows to fit its content (its automatic minimum size), so a
+     step with many ports at S was taller than its picture (measured 2026-11-20:
+     Edit at S, frame 167 x 182 for a square picture). The ports shrink instead. */
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: flex-start;
+  gap: var(--spacing-sm);
+  padding-left: var(--spacing-sm);
+  pointer-events: none;
+}
+.lens[data-size="row"] .lens-rail { aspect-ratio: auto; height: var(--row-spacious); gap: 0; }
+.lens-in { position: relative; display: grid; place-items: center; flex: 0 1 auto; min-height: 0; pointer-events: auto; }
+.lens-in[data-big] { aspect-ratio: 1; }
+.lens-in-thumb {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  border-radius: var(--radius-md);
+  background: var(--color-surface-subtle);
+  color: var(--lens-c);
+  box-shadow: 0 0 0 var(--border-width-thin) var(--color-background-base),
+    0 0 0 calc(var(--border-width-thin) * 2) var(--lens-c);
+  opacity: 0;
+  transform: translateX(calc(-1 * var(--spacing-sm)));
+  transition: opacity var(--motion-2) var(--motion-easing), transform var(--motion-2) var(--motion-easing);
+}
+.lens-in-thumb img,
+.lens-in-thumb video { width: 100%; height: 100%; object-fit: cover; display: block; }
+.lens-in-thumb svg { width: 60%; height: 60%; }
+.lens-in[data-missing] .lens-in-thumb {
+  background: transparent;
+  box-shadow: 0 0 0 var(--border-width-thin) var(--color-background-base),
+    0 0 0 calc(var(--border-width-thin) * 2) var(--color-status-warning);
+  outline: var(--border-width-thin) dashed var(--color-status-warning);
+  outline-offset: calc(-2 * var(--border-width-thin));
+}
+.lens[data-open] .lens-in-thumb,
+.lens[data-empty] .lens-in-thumb { opacity: 1; transform: none; }
+.lens[data-running] .lens-in-thumb { opacity: 0; }
+.lens-in:hover .lens-in-thumb,
+.lens-in:focus-within .lens-in-thumb { transform: scale(1.08); }
+/* AN INPUT'S ROLE, ON ITS HOVER OR FOCUS — on the canvas ground LEFT of its port, like the
+   whisper above the node: never over the node's content (F3, 2026-11-22: inside the node
+   "NEEDS WORDS" / "NEEDS PICTURE" lay over the words, the model chip, "Make it live…" and
+   each other, at S and at 100 %). A missing input says so in the step's own words (its
+   note: "Needs words and picture") and by its dashed thumbnail; its tag no longer stays. */
+.lens-tag {
+  position: absolute;
+  /* past the port's dot, which is centred on the node's edge (.lens-in > .lens-pin) */
+  right: calc(100% + 2 * var(--spacing-sm) + var(--spacing-xs));
+  top: 50%;
+  z-index: 4;
+  width: max-content;
+  transform: translate(var(--spacing-xs), -50%);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--motion-1) var(--motion-easing), transform var(--motion-1) var(--motion-easing);
+}
+.lens[data-open] .lens-in:hover .lens-tag,
+.lens[data-empty] .lens-in:hover .lens-tag,
+.lens[data-open] .lens-in:focus-within .lens-tag,
+.lens[data-empty] .lens-in:focus-within .lens-tag { opacity: 1; transform: translate(0, -50%); }
+
+/* the ports: React Flow handles, coloured by their medium. SIZED BY THE ENGINE:
+ * the PIN carries .ds-icon-size-smaller and the handle fills it — a handle may
+ * never size itself (`width: auto` left 4 x 4 px of border, live 2026-11-21; an
+ * unset width is React Flow's own 6 px). The pin is centred on the node's edge
+ * and stacked over the input's thumbnail, so the pointer at a port's centre is
+ * the port; its ring of --spacing-xs more is grab area too. */
+.lens-pin {
+  position: absolute;
+  top: 50%;
+  z-index: 2;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+.lens-in > .lens-pin { left: calc(-1 * var(--spacing-sm)); }
+.lens-out { left: 100%; }
+/* a Thing's chip: inside its row's right end (a scrolling sheet clips past its edge), always shown.
+   Its rows never grow wider than the sheet: a grid item's automatic minimum is its content's
+   width, so a row with a long label ran past the sheet and took its port out of sight */
+.lens-more-always > * { min-width: 0; }
+.lens-more-always :has(> .lens-chip-port) { padding-right: calc(var(--spacing-md) + var(--spacing-sm)); }
+.lens-pin.lens-chip-port { left: auto; right: 0; transform: translateY(-50%); }
+.lens .lens-pin.lens-chip-port > .react-flow__handle.lens-port { opacity: 1; }
+/* an input's DROP ZONE (LensIn): from its pin across its row and thumbnail; it takes the pointer
+   only while a wire is drawn, and a wire dropped anywhere on it lands on that input */
+.lens .lens-in > .react-flow__handle.lens-drop {
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  bottom: 0;
+  left: calc(-1 * var(--spacing-sm));
+  right: 0;
+  width: auto;
+  height: auto;
+  min-width: 0;
+  min-height: 0;
+  transform: none;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+}
+/* a wire being drawn shows each input it can land on, its thumbnail too (even at rest) */
+.lens-in[data-ok] .lens-in-thumb { opacity: 1; transform: none; }
+.lens .lens-pin > .react-flow__handle.lens-port {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  transform: none;
+  border: var(--border-width-thin) solid currentColor;
+  border-radius: var(--radius-full);
+  background: var(--color-background-base);
+  opacity: 0;
+  transition: opacity var(--motion-1) var(--motion-easing);
+}
+.lens .lens-pin > .react-flow__handle.lens-port::after {
+  content: "";
+  position: absolute;
+  inset: calc(-1 * var(--spacing-xs) - var(--border-width-thin));
+  border-radius: inherit;
+}
+.lens .lens-out > .react-flow__handle.lens-port { background: currentColor; }
+/* shown: on the node's hover or focus, when it is selected or open (its output), and
+   — wherever it is — every port a wire being drawn can land on (LensWiring) */
+.lens:hover .react-flow__handle.lens-port,
+.lens:focus-within .react-flow__handle.lens-port,
+.lens[data-open] .lens-out > .react-flow__handle.lens-port,
+.react-flow__node.selected .lens .react-flow__handle.lens-port,
+.react-flow__handle.lens-port.connectingto,
+.react-flow__handle.lens-port.connectingfrom { opacity: 1; }
+/* a port that carries nothing yet says why (Port `why`): above it, inside the node, on its
+   hover and while a wire is dragged from it — the canvas refuses the drop and says it too */
+.lens-why {
+  position: absolute;
+  z-index: 5;
+  right: 0;
+  bottom: calc(100% + var(--spacing-xs));
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(var(--spacing-xs));
+  transition: opacity var(--motion-1) var(--motion-easing), transform var(--motion-1) var(--motion-easing);
+}
+.lens-pin:hover > .lens-why,
+.lens-pin > .react-flow__handle.connectingfrom ~ .lens-why { opacity: 1; transform: none; }
+
+/* open or with its recipe as its face, an input's thumbnail stands for its port
+   (0,5,0 — over the hover rules above; the two rules after it win back by order) */
+.lens[data-open] .lens-in[data-big] .lens-port,
+.lens[data-empty] .lens-in[data-big] .lens-port { opacity: 0; }
+.lens .lens-in .react-flow__handle.lens-port:hover,
+.lens .lens-pin .react-flow__handle.lens-port[data-ok] { opacity: 1; }
+
+/* a remove, said over the canvas with its Undo (studio-tab): bottom left, clear of the controls */
+.lens-undo {
+  position: absolute;
+  z-index: 6;
+  left: var(--spacing-sm);
+  bottom: var(--spacing-sm);
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm);
+  max-width: calc(100% - 2 * var(--spacing-sm));
+  padding: var(--spacing-xs) var(--spacing-xs) var(--spacing-xs) var(--spacing-sm);
+}
+.lens-undo > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---------------- hover extras ---------------- */
+.lens-hint {
+  position: absolute;
+  z-index: 5;
+  left: 50%;
+  bottom: var(--spacing-sm);
+  transform: translate(-50%, var(--spacing-xs));
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--motion-1) var(--motion-easing), transform var(--motion-1) var(--motion-easing);
+}
+.lens:not([data-open]):not([data-empty]):not([data-running]):hover .lens-hint { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
+
+
+/* ---------------- making: shimmer, percent, progress line ---------------- */
+.lens-veil {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--motion-2) var(--motion-easing);
+  background:
+    linear-gradient(100deg, transparent 20%, color-mix(in srgb, var(--color-fg-primary) 16%, transparent) 50%, transparent 80%) 0 0 / 250% 100% no-repeat,
+    color-mix(in srgb, var(--color-scrim) 50%, transparent);
+}
+.lens[data-running] .lens-veil { opacity: 1; animation: lens-shimmer var(--motion-5) linear infinite; }
+.lens[data-state="waiting"] .lens-veil { animation: none; }
+@keyframes lens-shimmer { from { background-position: 150% 0, 0 0; } to { background-position: -100% 0, 0 0; } }
+.lens-pct {
+  position: absolute;
+  z-index: 4;
+  left: 50%;
+  top: 50%;
+  display: grid;
+  justify-items: center;
+  gap: var(--spacing-xs);
+  padding: var(--spacing-xs) var(--spacing-md);
+  transform: translate(-50%, -50%) scale(0.9);
+  opacity: 0;
+  pointer-events: none;
+  text-align: center;
+  white-space: nowrap;
+  transition: opacity var(--motion-2) var(--motion-easing), transform var(--motion-2) var(--motion-easing);
+}
+.lens[data-running] .lens-pct { opacity: 1; transform: translate(-50%, -50%); }
+.lens-bar {
+  position: absolute;
+  z-index: 4;
+  left: 0;
+  bottom: 0;
+  height: var(--border-width-thin);
+  width: 0;
+  background: var(--color-accent);
+  transition: width var(--motion-1) linear;
+}
+.lens[data-state="running"] .lens-bar { width: var(--lens-p, 0%); }
+.lens[data-state="running"][data-loading] .lens-bar { width: 30%; animation: lens-slide var(--motion-5) var(--motion-easing) infinite; }
+@keyframes lens-slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+
+/* a wire into a step that is making: it flows */
+.react-flow__edge.lens-flow path.react-flow__edge-path {
+  stroke-dasharray: var(--spacing-sm) var(--spacing-sm);
+  animation: lens-dash var(--motion-4) linear infinite;
+}
+@keyframes lens-dash { to { stroke-dashoffset: calc(-4 * var(--spacing-sm)); } }
+
+/* ---------------- collapsed row (far zoom) ---------------- */
+.lens-rowview { display: none; }
+.lens[data-size="row"] .lens-rowview {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm);
+  padding: 0 var(--spacing-sm);
+}
+.lens[data-size="row"] .lens-medium { right: auto; width: var(--row-spacious); }
+.lens[data-size="row"] .lens-rowview { padding-left: calc(var(--row-spacious) + var(--spacing-sm)); }
+/* the collapsed row keeps ONE PORT PER INPUT, one under the other, centred on the row and
+   overflowing it evenly — never one point for all (live 2026-11-21: every port stacked there) */
+.lens[data-size="row"] .lens-in { display: block; width: 0; height: auto; min-height: 0; aspect-ratio: auto; flex: none; }
+.lens[data-size="row"] .lens-in > .lens-pin { display: block; position: relative; top: auto; transform: translateX(-50%); }
+/* there the ports touch: each one's own box is its grab area — a ring would take the
+   neighbour's lower half (measured: a drop 1 px below an input's centre landed on the next) */
+.lens[data-size="row"] .lens-pin > .react-flow__handle.lens-port::after { inset: 0; }
+.lens[data-size="row"] .lens-in > .lens-in-thumb,
+.lens[data-size="row"] .lens-in > .lens-tag,
+.lens[data-size="row"] .lens-scrim,
+.lens[data-size="row"] .lens-hint,
+.lens[data-size="row"] .lens-pct,
+.lens[data-size="row"] .lens-play,
+.lens[data-size="row"] .lens-len,
+.lens[data-size="row"] .lens-whisper { display: none; }
+.lens[data-size="row"] .lens-rowview > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---------------- small nodes (container queries on the box) ---------------- */
+@container lens (max-width: 300px) {
+  .lens-model > span { max-width: 13ch; }
+}
+@container lens (max-width: 250px) {
+  .lens-takes { display: none; }
+  .lens-meta { display: none; }
+  .lens-model > span { max-width: 9ch; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lens *,
+  .react-flow__edge.lens-flow path { animation: none !important; transition-duration: 1ms !important; }
+}

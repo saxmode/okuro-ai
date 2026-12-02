@@ -198,7 +198,9 @@ def _i005_terminal_task_with_dispatchable_work(task, shipped) -> list[Violation]
     Distinct from I002: this fires for any terminal status, and is the check
     that would have caught phases 5-6 sitting dispatchable-but-dead.
     """
-    if (task.status or "") not in ("done", "failed", "halted", "completed_partial"):
+    from okuro.orchestrator.state import TERMINAL_TASK_STATUSES
+
+    if (task.status or "") not in TERMINAL_TASK_STATUSES:
         return []
     by_id = {st.id: st for ph in task.phases for st in ph.subtasks}
     out = []

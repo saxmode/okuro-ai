@@ -2,11 +2,11 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: okuro·prism compiler LLM stage helper — a thin, schema-validated wrapper
-#   over okuro.bridge.invoke.invoke used by every LLM stage (mine/project/outline/
-#   author/compose). Does exactly one thing well: invoke -> lenient JSON extract ->
+#   over okuro.bridge.isolated.invoke_isolated used by every LLM stage (mine/project/
+#   outline/author/compose). Does exactly one thing well: invoke -> lenient JSON extract ->
 #   jsonschema validate -> BOUNDED RE-ASK on failure (feed the validation error
 #   back). No new client, no styling, no provider assumptions.
-# index: LLMError | call_json | _validate
+# index: LLMError | _isolated_call | call_json | _validate
 # AGENT_HEADER_END -->
 """Schema-validated LLM call with bounded re-ask.
 
@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -46,6 +45,17 @@ def _validate(data: Any, schema: dict[str, Any]) -> Optional[str]:
     e = errors[0]
     loc = "/".join(str(p) for p in e.path) or "<root>"
     return f"at {loc}: {e.message}"
+
+
+def _isolated_call(thinking_tokens: Optional[int]) -> Callable[..., Any]:
+    """The default model call. Every prism stage writes for a deck's audience,
+    so it renders isolated from the owner's Claude harness (bridge.isolated),
+    with this stage's thinking budget (off when None)."""
+    from okuro.bridge.isolated import invoke_isolated
+
+    def call(*, prompt: str, **kw: Any) -> Any:
+        return invoke_isolated(prompt, thinking_tokens=thinking_tokens, **kw)
+    return call
 
 
 def call_json(
@@ -75,58 +85,52 @@ def call_json(
     with a scripted model instead of the live bridge.
     """
     if invoke_fn is None:
-        from okuro.bridge.invoke import invoke as invoke_fn  # type: ignore
+        invoke_fn = _isolated_call(thinking_tokens)
     from okuro.prism.generate import _extract_json_span, _lenient_json_loads
 
     prompt = user_prompt
     last_err = "no attempt made"
 
-    _prev = os.environ.get("MAX_THINKING_TOKENS")
-    if thinking_tokens is not None:
-        os.environ["MAX_THINKING_TOKENS"] = str(thinking_tokens)
-    try:
-        for attempt in range(max_retries + 1):
-            res = invoke_fn(
-                prompt=prompt, system_prompt=system_prompt, provider=provider,
-                capability=capability, timeout=timeout, response_format="json",
-            )
-            if not (isinstance(res, dict) and res.get("success")):
-                # Bridge/provider failure. A TRANSIENT one (socket drop, provider
-                # hiccup) is fixed by simply calling again — measured live on
-                # task-20260727-005417, where a one-shot raise here lost a whole
-                # understand chunk and 45% of a book-length source. A PERMANENT
-                # failure (no provider configured) just fails the remaining
-                # attempts in seconds — retrying costs nothing. Re-invoke with the
-                # ORIGINAL prompt: the model never saw anything, a re-ask would lie.
-                last_err = (f"invoke failed: "
-                            f"{(res or {}).get('error') if isinstance(res, dict) else res}")
-                logger.warning("%s: attempt %d %s", stage, attempt + 1, last_err)
-                prompt = user_prompt
-                continue
-            raw = res.get("output") or ""
-            try:
-                data = _lenient_json_loads(_extract_json_span(raw, open_ch, close_ch))
-            except (ValueError, KeyError) as exc:
-                last_err = f"not valid JSON ({exc})"
-                logger.warning("%s: attempt %d parse failed: %s", stage, attempt + 1, last_err)
-                prompt = _reask(user_prompt, last_err, reask_example)
-                continue
-            if postprocess is not None:
-                data = postprocess(data)
-            err = _validate(data, schema)
-            if err is None:
-                if attempt:
-                    logger.info("%s: validated on re-ask attempt %d", stage, attempt + 1)
-                return data
-            last_err = err
-            logger.warning("%s: attempt %d schema-invalid: %s", stage, attempt + 1, err)
-            prompt = _reask(user_prompt, err, reask_example)
-    finally:
-        if thinking_tokens is not None:
-            if _prev is None:
-                os.environ.pop("MAX_THINKING_TOKENS", None)
-            else:
-                os.environ["MAX_THINKING_TOKENS"] = _prev
+    for attempt in range(max_retries + 1):
+        res = invoke_fn(
+            prompt=prompt, system_prompt=system_prompt, provider=provider,
+            capability=capability, timeout=timeout, response_format="json",
+        )
+        if isinstance(res, dict) and res.get("budget_refused"):
+            # The bridge's spend guard refused the call: asking again is
+            # refused again. Not a transient failure.
+            raise LLMError(f"{stage}: {res.get('error')}")
+        if not (isinstance(res, dict) and res.get("success")):
+            # Bridge/provider failure. A TRANSIENT one (socket drop, provider
+            # hiccup) is fixed by simply calling again — measured live on
+            # task-20260727-005417, where a one-shot raise here lost a whole
+            # understand chunk and 45% of a book-length source. A PERMANENT
+            # failure (no provider configured) just fails the remaining
+            # attempts in seconds — retrying costs nothing. Re-invoke with the
+            # ORIGINAL prompt: the model never saw anything, a re-ask would lie.
+            last_err = (f"invoke failed: "
+                        f"{(res or {}).get('error') if isinstance(res, dict) else res}")
+            logger.warning("%s: attempt %d %s", stage, attempt + 1, last_err)
+            prompt = user_prompt
+            continue
+        raw = res.get("output") or ""
+        try:
+            data = _lenient_json_loads(_extract_json_span(raw, open_ch, close_ch))
+        except (ValueError, KeyError) as exc:
+            last_err = f"not valid JSON ({exc})"
+            logger.warning("%s: attempt %d parse failed: %s", stage, attempt + 1, last_err)
+            prompt = _reask(user_prompt, last_err, reask_example)
+            continue
+        if postprocess is not None:
+            data = postprocess(data)
+        err = _validate(data, schema)
+        if err is None:
+            if attempt:
+                logger.info("%s: validated on re-ask attempt %d", stage, attempt + 1)
+            return data
+        last_err = err
+        logger.warning("%s: attempt %d schema-invalid: %s", stage, attempt + 1, err)
+        prompt = _reask(user_prompt, err, reask_example)
 
     raise LLMError(f"{stage}: no valid response after {max_retries + 1} attempts "
                    f"(last error: {last_err})")

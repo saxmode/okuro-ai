@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # <!-- AGENT_HEADER
 # role: code
-# purpose: Task-to-project resolver — maps task hints to project slugs.
-# index: def resolve_project | def resolve_role
+# purpose: Task-to-project resolver — maps task hints to project slugs. Every
+#   decision (rule, candidates, choice) is logged via telemetry.match_log.
+# index: _GENERIC_SLUGS / _NOT_WORK_KINDS / _ABS_PATH_RE | def _compound_heads | def resolve_project | def _resolve | def resolve_role
 # AGENT_HEADER_END -->
 """Task-to-project resolver — maps task hints to project slugs."""
 
@@ -105,7 +106,20 @@ _PROJECT_QUERY_INSTRUCTION = (
 # project cue. Derived from the live table (2026-07-19): of 12 single-word
 # slugs, these three are common nouns; the rest are distinctive names and bind
 # normally.
-_GENERIC_SLUGS = frozenset({"system", "personal", "explorer"})
+#
+# home / tools / general joined 2026-11-29 (todo e298b340): single-word slugs
+# that are common nouns too ("redesign the home page" is not the `home`
+# project). Measured on the match-decision log: 4 of 44 project decisions bound
+# `home` from the hint "/home/<user>".
+_GENERIC_SLUGS = frozenset({"system", "personal", "explorer", "home", "tools", "general"})
+#: Project kinds that are not work (projects.kind, migration 092): a feed is a
+#: scrape bucket ("Scouting feed, NOT a project"). A fuzzy tier never binds
+#: one; naming it (tier 1) still does.
+_NOT_WORK_KINDS = frozenset({"feed"})
+#: An absolute path in a hint (``/home/<user>/okuro/...``, ``~/x``). Its
+#: segments are directory names, not project names: tier 3 binds the project
+#: whose tree it is in, tier 1 does not read "home" out of "/home/<user>".
+_ABS_PATH_RE = re.compile(r"(?:(?<=\s)|^|(?<=[\"'`(]))(?:~/|/)[^\s\"'`()]*")
 # A leading slug segment shorter than this is too weak to bind on ("tm", "acme"
 # would over-match). 6 keeps "kestrel", "meridian", "orchestrator".
 _MIN_SEGMENT_LEN = 6
@@ -175,6 +189,7 @@ def _describable(rows: list) -> list:
         if r.get("description")
         and not _is_placeholder_description(r["description"])
         and not _is_retired_description(r["description"])
+        and (r.get("kind") or "") not in _NOT_WORK_KINDS
     ]
 
 
@@ -187,30 +202,64 @@ def _mentions(needle: str, haystack: str) -> bool:
     return re.search(rf"(?<![\w-]){re.escape(needle)}(?![\w-])", haystack) is not None
 
 
+#: A hint token joined by hyphens — "okuro-action-bar", "meridian-vs-northwind".
+_COMPOUND_RE = re.compile(r"(?<![\w-])[\w·.]+(?:-[\w·.]+)+(?![\w-])")
+
+
+def _compound_heads(task_lower: str) -> set[str]:
+    """Every proper hyphen-prefix of every compound token in the hint.
+
+    People name a feature after its project: "implement okuro-action-bar" is
+    work on `okuro`, "okuro-studio-canvas" on `okuro-studio`. The whole-token
+    rule (``_mentions``) treats '-' as part of the word, so neither named a
+    project (measured 2026-11-27: "implement okuro-action-bar" bound nothing).
+    """
+    heads: set[str] = set()
+    for m in _COMPOUND_RE.finditer(task_lower):
+        parts = m.group(0).split("-")
+        for i in range(1, len(parts)):
+            heads.add("-".join(parts[:i]))
+    return heads
+
+
 def resolve_project(task_hint: str) -> str | None:
     """Resolve a task hint to a project slug.
 
     Resolution order:
-    1. Exact slug match
+    1. Named project — the slug or name as a whole token, or as the head of a
+       hyphenated token ("okuro-action-bar" → okuro); only when none is named,
+       a project's distinctive leading slug segment ("kestrel" → kestrel-studio)
     2. URL match
     3. Path match
     4. Keyword match in description
     5. Semantic match (embedding similarity) — only if 1-4 fail
+
+    Each decision — rule, candidates with scores, choice, or why it declined —
+    is one line in the match-decision log (``okuro.telemetry.match_log``).
     """
     if not task_hint:
         return None
+    slug, rule, candidates, extra = _resolve(task_hint)
+    from okuro.telemetry import match_log
 
+    match_log.record("project", task_hint, slug, rule=rule,
+                     candidates=candidates, **extra)
+    return slug
+
+
+def _resolve(task_hint: str) -> tuple[str | None, str | None, list[dict], dict]:
+    """:func:`resolve_project`'s decision: ``(slug, rule, candidates, extra)``."""
     from okuro.db import get_db
 
     task_lower = task_hint.lower()
     db = get_db()
 
     rows = db.fetchall(
-        "SELECT id, name, path, url, description, roles "
+        "SELECT id, name, path, url, description, roles, kind "
         "FROM projects WHERE active = 1"
     )
     if not rows:
-        return None
+        return None, None, [], {"declined": "no active projects"}
 
     # 1. Exact slug or name match — anchored, longest-match-wins.
     #
@@ -224,15 +273,31 @@ def resolve_project(task_hint: str) -> str | None:
     # The damage was not an empty packet: every downstream section rendered
     # correctly FOR THE WRONG PROJECT, with no score and no disclosure. A
     # confidently-presented wrong charter is worse than no charter.
+    #
+    # Two strengths, measured on 40 labelled real hints (2026-11-28, report
+    # "B agents — B6 B7 B13 B22"): a NAMED project — its full slug or name as a
+    # token, or as the head of a hyphenated token — always beats a project
+    # whose leading SEGMENT merely appears. Length-only ranking let the segment
+    # rule win ties and outbid names: "Meridian maturity research" bound
+    # meridian-web-2 (head "meridian") over the project `meridian`, and
+    # "analyze document meridian-vs-northwind" bound document-engine on the
+    # English word "document" (real slugs in the report; demo names here).
+    # Within a strength the longest needle wins.
     has_cue = any(cue in task_lower for cue in _PROJECT_CUES)
-    matches: list[tuple[int, str]] = []
+    # Names are read from the hint WITHOUT its absolute paths (tier 3 reads those).
+    named_in = _ABS_PATH_RE.sub(" ", task_lower)
+    heads = _compound_heads(named_in)
+    named: list[tuple[int, str, str]] = []
+    matches: list[tuple[int, str, str]] = []
     for r in rows:
         if r["id"] in _GENERIC_SLUGS and not has_cue:
             # Ordinary English word, no explicit project cue — not evidence.
             continue
         for needle in (r["id"], (r["name"] or "").lower()):
-            if needle and _mentions(needle, task_lower):
-                matches.append((len(needle), r["id"]))
+            if needle and _mentions(needle, named_in):
+                named.append((len(needle), r["id"], "slug"))
+            elif needle and needle in heads:
+                named.append((len(needle), r["id"], "compound-head"))
         # Leading-segment match: people name a project by its distinctive head,
         # not its full slug — "the kestrel gallery" means
         # `kestrel-studio`. Anchoring on the WHOLE slug fixed
@@ -246,22 +311,35 @@ def resolve_project(task_hint: str) -> str | None:
             and head != r["id"]
             and len(head) >= _MIN_SEGMENT_LEN
             and head not in _GENERIC_SLUGS
-            and _mentions(head, task_lower)
+            and _mentions(head, named_in)
         ):
-            matches.append((len(head), r["id"]))
-    if matches:
+            matches.append((len(head), r["id"], "slug-head"))
+    pool = named or matches
+    if pool:
         # Longest matched token wins: 'acme-end2end' beats 'acme'.
-        return max(matches)[1]
+        best = max(pool)
+        cands = [{"id": pid, "score": n, "rule": how} for n, pid, how in sorted(pool, reverse=True)]
+        return best[1], best[2], cands, {}
 
     # 2. URL match
     for r in rows:
         if r.get("url") and r["url"] in task_lower:
-            return r["id"]
+            return r["id"], "url", [{"id": r["id"], "score": 1}], {}
 
-    # 3. Path match
-    for r in rows:
-        if r.get("path") and r["path"].lower() in task_lower:
-            return r["id"]
+    # 3. Path match — the project whose TREE holds a path in the hint: its path
+    # followed by '/' or the end of the path, never a prefix of a longer name
+    # (/home/<user>/okuro is not /home/<user>/okuro-old). The longest wins,
+    # so row order decides nothing (todo e298b340: tier 1 now leaves absolute
+    # paths to this tier).
+    in_tree = sorted(
+        ((len(r["path"]), r["id"]) for r in rows
+         if r.get("path") and re.search(
+             re.escape(r["path"].lower().rstrip("/")) + r"(?=/|$|[\s\"'`),;:])", task_lower)),
+        reverse=True,
+    )
+    if in_tree:
+        return (in_tree[0][1], "path",
+                [{"id": pid, "score": n} for n, pid in in_tree], {})
 
     # 4. Keyword match in description — scored, not first-row-wins.
     #
@@ -276,6 +354,7 @@ def resolve_project(task_hint: str) -> str | None:
     # for nothing, and the winner must beat the runner-up.
     describable = _describable(rows)
     task_words = _content_words(task_lower)
+    keyword_tie: list[dict] = []
     if task_words and describable:
         doc_words = [_content_words(r["description"]) for r in describable]
         df: dict[str, int] = {}
@@ -294,7 +373,10 @@ def resolve_project(task_hint: str) -> str | None:
             keyword_scored.sort(reverse=True)
             runner_up = keyword_scored[1][0] if len(keyword_scored) > 1 else 0
             if keyword_scored[0][0] - runner_up >= _KEYWORD_MARGIN:
-                return keyword_scored[0][1]
+                return (keyword_scored[0][1], "keyword",
+                        [{"id": pid, "score": n} for n, pid in keyword_scored],
+                        {"margin": _KEYWORD_MARGIN})
+            keyword_tie = [{"id": pid, "score": n} for n, pid in keyword_scored]
             log.debug(
                 "resolve_project: keyword tie (%d vs %d) — falling through",
                 keyword_scored[0][0], runner_up,
@@ -313,6 +395,7 @@ def resolve_project(task_hint: str) -> str | None:
     #      descriptions. Now passes an explicit project-matching instruction.
     #   c) first-over-threshold won. Now the top score must clear the runner-up
     #      by a margin, so a tie returns None instead of an arbitrary row.
+    declined = {"keyword_tie": keyword_tie} if keyword_tie else {}
     try:
         from okuro.embed.client import embed_one, embed_query
 
@@ -341,20 +424,25 @@ def resolve_project(task_hint: str) -> str | None:
                 len(describable), len(rows),
             )
 
+        bars = {"floor": _SEMANTIC_FLOOR, "margin": _SEMANTIC_MARGIN,
+                "corpus": len(describable)}
         if scored:
             scored.sort(reverse=True)
             runner_up = scored[1][0] if len(scored) > 1 else 0.0
+            cands = [{"id": pid, "score": round(sim, 4)} for sim, pid in scored]
             if scored[0][0] - runner_up >= _SEMANTIC_MARGIN:
-                return scored[0][1]
+                return scored[0][1], "semantic", cands, bars
             # Ambiguous — an unscoped packet beats a confidently wrong one.
             log.debug(
                 "resolve_project: semantic tie (%.3f vs %.3f) — returning None",
                 scored[0][0], runner_up,
             )
+            return None, None, cands, {**bars, **declined, "declined": "semantic tie"}
+        return None, None, [], {**bars, **declined, "declined": "nothing over the floor"}
     except Exception:
         log.warning("resolve_project: semantic tier failed", exc_info=True)
 
-    return None
+    return None, None, [], {"declined": "semantic tier failed", **declined}
 
 
 def resolve_role(task_hint: str, project_roles: list[str] | None) -> str | None:

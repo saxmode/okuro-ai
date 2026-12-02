@@ -134,9 +134,8 @@ def _translate_doc_blocks(
     body/callouts wording pass handles prose; this completes the bilingual variant
     so tables, stats, graphs, and lens tabs aren't left in the source language."""
     import json
-    import os
 
-    from okuro.bridge.invoke import invoke
+    from okuro.bridge.isolated import invoke_isolated
     from okuro.prism.generate import _extract_json_span, _lenient_json_loads
 
     lang = (language or "").strip()
@@ -155,18 +154,10 @@ def _translate_doc_blocks(
                 f"{json.dumps(blocks, ensure_ascii=False)}\n\n"
                 "Return ONLY the translated JSON array."
             )
-            _prev = os.environ.get("MAX_THINKING_TOKENS")
-            os.environ["MAX_THINKING_TOKENS"] = "0"
-            try:
-                res = invoke(
-                    prompt=user, system_prompt=_BLOCK_TRANSLATE_SYSTEM,
-                    provider=provider, capability="standard", timeout=240,
-                )
-            finally:
-                if _prev is None:
-                    os.environ.pop("MAX_THINKING_TOKENS", None)
-                else:
-                    os.environ["MAX_THINKING_TOKENS"] = _prev
+            res = invoke_isolated(
+                user, system_prompt=_BLOCK_TRANSLATE_SYSTEM, thinking_tokens=0,
+                provider=provider, capability="standard", timeout=240,
+            )
             if not (isinstance(res, dict) and res.get("success")):
                 continue
             try:
@@ -184,15 +175,16 @@ def _translate_doc_blocks(
 
 def build_retailor_instruction(
     *,
-    recipient_ident: str = "",
-    lens: str = "",
+    reader: str = "",
     density: Optional[str] = None,
     jargon: Optional[str] = None,
     language: Optional[str] = None,
 ) -> str:
     """Compose the natural-language re-tailor instruction handed to the edit
     agent. Always pins the edit to text-only ``set_rung`` ops with stable
-    facet ids/tree shape, then layers the recipient lens and explicit axes."""
+    facet ids/tree shape, then layers the reader block (peer.profile_v2
+    .reader_ops — registry text, plus the name only on the owner's opt-in) and
+    the explicit axes."""
     parts: list[str] = [
         "RE-TAILOR this facet tree for a different audience. This is a "
         "WORDING pass, NOT a redesign: adjust ONLY rung bodies (and their "
@@ -200,13 +192,8 @@ def build_retailor_instruction(
         "reparent facets; do NOT change facet ids, kinds, or tree shape.",
     ]
 
-    if recipient_ident or lens:
-        recip = "RECIPIENT (tune wording, framing, and depth emphasis to them):"
-        if recipient_ident:
-            recip += f"\n  {recipient_ident}"
-        if lens:
-            recip += f"\n{lens}"
-        parts.append(recip.strip())
+    if reader.strip():
+        parts.append(reader.strip())
 
     parts.extend(_axis_directives(density, jargon, language))
 
@@ -228,12 +215,18 @@ def retailor_facets(
     reselect_modules: bool = False,
     as_variant: bool = True,
     verify: bool = True,
+    mention_audience_members: bool = False,
     provider: Optional[str] = None,
 ) -> dict[str, Any]:
     """Re-tailor an existing doc to a recipient + density/jargon/language/
     depth_override axes.
 
-    Builds a re-tailor instruction (recipient lens + explicit axes) and runs
+    The reader reaches the model only as peer.profile_v2.reader_ops guidance;
+    their name only with ``mention_audience_members`` (D-P1, default off). The
+    entry rung comes from ``depth_override`` alone — the v1-slider default
+    (resolve_depth_default) is no longer read here.
+
+    Builds a re-tailor instruction (reader block + explicit axes) and runs
     it through the shared scoped-ops edit path (``set_rung`` only — facet ids
     and tree shape stay stable). With ``as_variant`` the result is saved as a
     NEW doc linked to the source via ``variant_of``; otherwise the doc is
@@ -256,30 +249,37 @@ def retailor_facets(
         )
 
     resolved_rung = depth_override
-    if resolved_rung is None and person_id:
-        from okuro.prism.generate import resolve_depth_default
 
-        resolved_rung = resolve_depth_default(person_id)
-
-    ident, lens = "", ""
+    # The reader, through the people seam (raises one of reader_ops.REFUSALS:
+    # an unhonourable constraint or an unreadable record — fail closed). The
+    # name — and a variant title naming them — only on the owner's opt-in.
+    guidance = {"block": "", "text": "", "lines": 0, "presentation_lines": 0, "named": ""}
     if person_id:
-        from okuro.prism.generate import _recipient_identity
+        from okuro.peer.profile_v2.reader_ops import reader_guidance, skip_reason
 
-        ident = _recipient_identity(person_id)
-        try:
-            from okuro.peer.persons import person_lens
-
-            lens = person_lens(person_id, context=existing.title) or ""
-        except Exception as exc:  # noqa: BLE001
-            logger.info("person_lens failed for %s: %s", person_id, exc)
+        # Two passes of different capability (review fbdb307a M1): the WORDING
+        # pass patches text and gets ``text`` only; module re-selection picks
+        # visual modules, so it alone may receive the reader's presentation.
+        guidance = reader_guidance(person_id, can_draw=reselect_modules,
+                                   mention_audience_members=mention_audience_members,
+                                   surface="prism retailor")
+        # Nothing to act on: a wording pass would be a paid call that re-words
+        # for nobody, and a variant would claim a tailoring that never happened.
+        if not guidance["block"] and not (density or jargon or language or depth_override):
+            detail = existing.to_detail()
+            detail.update(op_errors=[], ops_applied=0, as_variant=False,
+                          applied={"person_id": person_id, "reader_guidance": 0},
+                          skipped=skip_reason(guidance))
+            return detail
+    reader, drawing, named = guidance["text"], guidance["block"], guidance["named"]
 
     new_doc, op_errors, ops_applied = (existing.doc, [], 0)
     entailment_redo = False
-    wants_wording_pass = bool(person_id or density or jargon or language)
+    # The person counts only through what the seam says about them.
+    wants_wording_pass = bool(reader or density or jargon or language)
     if wants_wording_pass:
         instruction = build_retailor_instruction(
-            recipient_ident=ident,
-            lens=lens,
+            reader=reader,
             density=density,
             jargon=jargon,
             language=language,
@@ -288,7 +288,7 @@ def retailor_facets(
         from okuro.prism.generate import run_ops_instruction
 
         new_doc, op_errors, ops_applied = run_ops_instruction(
-            existing.doc, instruction, provider=provider
+            existing.doc, instruction, provider=provider, variant=bool(existing.variant_of)
         )
 
         # Orthogonality invariant — RE-VERIFY after adaptation. The re-worded deck
@@ -310,7 +310,7 @@ def retailor_facets(
                         len(chk["added"]), added,
                     )
                     redo = build_retailor_instruction(
-                        recipient_ident=ident, lens=lens,
+                        reader=reader,
                         density=density, jargon=jargon, language=language,
                     ) + (
                         "\n\nFIDELITY — your previous re-tailor INVENTED facts the source "
@@ -318,7 +318,8 @@ def retailor_facets(
                         "re-wording ONLY; state no number, name, or claim the source lacks."
                     )
                     new_doc, op_errors, ops_applied = run_ops_instruction(
-                        existing.doc, redo, provider=provider
+                        existing.doc, redo, provider=provider,
+                        variant=bool(existing.variant_of),
                     )
                     entailment_redo = True
             except Exception as exc:  # noqa: BLE001 — the gate never blocks a retailor
@@ -327,20 +328,18 @@ def retailor_facets(
     new_doc = dict(new_doc)
 
     # Module/layout RE-SELECTION: beyond re-wording, re-pick WHICH visual modules
-    # each rung uses for the new recipient's cognition (an engineer meets code/
-    # graph where a CEO meets stat/timeline). Re-runs generation's pass-2 block
-    # enrichment with the recipient's audience policy; layout recomposes on save.
+    # each rung uses for the new reader. Re-runs generation's pass-2 block
+    # enrichment with the drawing block (v2 guidance — e.g. visuals, numbers —
+    # plus the reader's presentation); layout recomposes on save.
     reselected = False
-    if reselect_modules and person_id:
+    if reselect_modules and drawing:
         try:
-            from okuro.peer.cognitive_profile import cognitive_profile_for_llm
-            from okuro.prism.audience import module_policy, policy_prompt_clause
-            from okuro.prism.generate import _enrich_blocks
+            from okuro.prism.generate import _enrich_blocks, model_title
 
-            policy_clause = policy_prompt_clause(module_policy(cognitive_profile_for_llm(person_id)))
             n = _enrich_blocks(
-                new_doc, existing.title, provider=provider,
-                policy_clause=policy_clause, capability="standard",
+                new_doc, model_title(existing.title, variant=bool(existing.variant_of)),
+                provider=provider,
+                policy_clause=drawing, capability="standard",
             )
             reselected = n > 0
             logger.info("retailor re-selected modules for %s: %d blocks", person_id, n)
@@ -368,6 +367,10 @@ def retailor_facets(
         "jargon": (jargon or None),
         "language": (language or None),
         "reselect_modules": reselected,
+        "reader_guidance": guidance["lines"],
+        # Counted apart from the text lines, and only when a pass that can act
+        # on them ran.
+        "reader_presentation": guidance["presentation_lines"] if reselected else 0,
         "blocks_translated": blocks_translated,
         "entailment_redo": entailment_redo,
     }
@@ -375,7 +378,9 @@ def retailor_facets(
     from okuro.prism import save_doc
 
     if as_variant:
-        suffix = ident or person_id or language or density or jargon or depth_override or "variant"
+        # The title is doc content a later edit sends to a model: it names the
+        # reader only when the owner chose to name them.
+        suffix = named or language or density or jargon or depth_override or "variant"
         title = f"{existing.title} — {suffix}"
         new_doc.pop("id", None)
         saved = save_doc(

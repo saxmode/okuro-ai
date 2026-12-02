@@ -1,0 +1,35 @@
+# The weekly measurement run — every pre-registered measurement that is due.
+#
+# A `kind: command` definition: the scheduler runs the program below and
+# judges it by its exit code. No model is spawned, because nothing in it is a
+# judgement — each measurement's method, windows and decision rule are pinned
+# in its pre-registration artifact and in okuro/measure/definitions.py.
+#
+# WHY IT EXISTS. On 2026-09-21 five instruments were found built and never
+# run; the one with a reminder was six days overdue. A reminder asks a person
+# to rebuild a run by hand. This runs it. Blocked measurements are reported
+# in the summary with their reasons and do not fail the schedule; a failed or
+# refused run does (exit 1 / 3).
+#
+# Each run writes one evidence artifact under the report its measurement
+# names. `okuro measure status` and the doctor probe read those rows and
+# nothing else.
+#
+# `{python}` is replaced with okuro's own interpreter at load time. Once
+# installed this file is YOURS: the scheduler writes last_run_at, run_count,
+# next_run_at and outcome_history into it, and a reinstall never overwrites it.
+#
+# `status: requires-schema-2` is the tripwire against an older loader that
+# would read this as an LLM task — see structure-watch.yaml. Do not "fix" it.
+schema_version: 2
+title: Measurements — weekly run of every due measurement
+description: >
+  Run every recurring pre-registered measurement whose newest evidence is
+  older than its cadence or which has never run, write one evidence artifact
+  per run, and report blocked measurements with the reason they wait.
+kind: command
+command: "{python} -m okuro.measure"
+scheduler: "0 5 * * 1"
+status: requires-schema-2
+timeout_seconds: 900
+role: ""

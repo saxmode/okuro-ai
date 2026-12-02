@@ -33,11 +33,15 @@ id space from ``agent_sessions.session_id`` (0 overlap). We scan
 
 Robustness contract (mirrors the continuation advisor):
 - bounded: cap sessions/run (``max_sessions``) + per-call timeout.
-- never crashes the daemon: provider/transport failures are caught and
-  returned, never raised.
-- watermark: every PROCESSED session writes a ``commitment_scans`` row
-  (even on provider failure, with ``n_emitted=0``) so the expensive LLM
-  pass never re-runs on it.
+- never crashes the daemon: provider/transport failures are caught per
+  session; the run then ends skipped/partial (okuro.system.job_status),
+  never "ok".
+- watermark: every JUDGED session writes a ``commitment_scans`` row so the
+  expensive LLM pass never re-runs on it. A session the provider could not
+  judge is NOT watermarked — it stays a candidate for the next run (until it
+  leaves the ``_WINDOW_DAYS`` window, which bounds a session that always
+  fails). Before 2026-10-05 it was watermarked with ``n_emitted=0``: a
+  provider outage silently dropped every session it touched, for good.
 """
 
 from __future__ import annotations
@@ -57,6 +61,7 @@ _MAX_PER_SESSION = 2       # keep only the most important follow-ups per session
 _TTL_DAYS = 3              # commitments are ephemeral — short shelf life
 _MAX_OPEN = 200            # global ceiling — expire oldest open beyond this
 _MIN_EVENTS = 6            # skip trivial sessions (status checks, tiny runs)
+_PROVIDER_DOWN_AFTER = 2   # provider failures in a row that end the run
 
 # A session must be QUIET for this long before it is judged. Nothing in
 # agent_sessions says whether a session ended — the table carries only
@@ -124,10 +129,14 @@ def infer_recent(
         {"scanned": n, "emitted": m, "expired": k,
          "skipped_no_provider": x}
 
-    Never raises on provider failure — a failed session is recorded as a
-    watermark with ``n_emitted=0`` and counted under
-    ``skipped_no_provider``.
+    A session the provider failed on is NOT watermarked (it is retried next
+    run) and is counted under ``skipped_no_provider``; after
+    ``_PROVIDER_DOWN_AFTER`` failures in a row the run stops — the provider is
+    down, the remaining sessions wait. Any such failure ends the run through
+    ``job_status.finish``: some judged = partial, none = skipped.
     """
+    from okuro.system.job_status import finish
+
     from okuro.db import get_db
 
     db = get_db()
@@ -140,6 +149,10 @@ def infer_recent(
     scanned = 0
     emitted = 0
     skipped_no_provider = 0
+    bundle_failed = 0
+    in_a_row = 0
+    first_error = ""
+    deferred = 0
 
     for sess in sessions:
         sid = sess["session_id"]
@@ -148,9 +161,12 @@ def infer_recent(
         try:
             bundle = _build_bundle(db, sid)
         except Exception as exc:  # bundle assembly must never crash the run
+            # Watermarked anyway: a bundle that cannot be built fails the same
+            # way every run. Counted, so the run is not "ok".
             log.exception("commitments: bundle failed for %s: %s", sid, exc)
             _write_scan(db, sid, 0)
-            scanned += 1
+            bundle_failed += 1
+            first_error = first_error or f"bundle: {exc}"
             continue
 
         n_emitted = 0
@@ -162,13 +178,26 @@ def infer_recent(
 
         try:
             raw = _ask_llm(bundle, provider=provider, timeout=per_call_timeout)
+        except _SpendDeferred as exc:
+            # NOT watermarked, like a provider failure — but not one: every
+            # later call is refused too, so the rest is the next run's.
+            log.info("commitments: spend bound reached — %s", exc)
+            deferred = len(sessions) - scanned - bundle_failed - skipped_no_provider
+            break
         except Exception as exc:
-            # Provider/transport failure — graceful skip + watermark.
+            # Provider/transport failure — NOT watermarked: the session was
+            # not judged, so it stays a candidate for the next run.
             log.warning("commitments: provider failed for %s: %s", sid, exc)
-            _write_scan(db, sid, 0)
-            scanned += 1
             skipped_no_provider += 1
+            in_a_row += 1
+            first_error = first_error or f"provider: {exc}"
+            if in_a_row >= _PROVIDER_DOWN_AFTER:
+                log.warning("commitments: provider down — %d session(s) left for "
+                            "the next run", len(sessions) - scanned - bundle_failed
+                            - skipped_no_provider)
+                break
             continue
+        in_a_row = 0
 
         items = _parse_commitments(raw)
         if items:
@@ -179,6 +208,8 @@ def infer_recent(
         emitted += n_emitted
 
     expired = _sweep_expired(db)
+    finish(scanned, skipped_no_provider + bundle_failed, "sessions",
+           why=first_error[:200], deferred=deferred)
 
     log.info(
         "commitments: scanned=%d emitted=%d expired=%d skipped_no_provider=%d",
@@ -291,14 +322,14 @@ def _build_bundle(db, session_id: str) -> str:
 
 
 def _resolve_project(db, project_path: str | None) -> str | None:
-    """Map agent_sessions.project_path → projects.id, else None."""
-    if not project_path:
-        return None
-    row = db.fetchone(
-        "SELECT id FROM projects WHERE path = ? LIMIT 1",
-        (project_path,),
-    )
-    return row["id"] if row else None
+    """Map agent_sessions.project_path → projects.id, else None.
+
+    The one resolver (okuro.sense.projects.project_for_path, owner ruling
+    2026-10-29): a session in ``<repo>/sub`` belongs to the repo's project;
+    an observer never captures it."""
+    from okuro.sense.projects import project_for_path
+
+    return project_for_path(project_path, db=db)
 
 
 # ── LLM call + parse ───────────────────────────────────────────────
@@ -316,9 +347,18 @@ def _ask_llm(bundle: str, *, provider: str, timeout: int) -> str:
     )
     if not isinstance(result, dict):
         raise RuntimeError(f"unexpected invoke return type: {type(result)}")
+    from okuro.bridge import spend_guard
+
+    if spend_guard.refused(result):
+        raise _SpendDeferred(result.get("error") or "background spend guard")
     if not result.get("success"):
         raise RuntimeError(result.get("error") or "invoke returned success=False")
     return str(result.get("output") or "")
+
+
+class _SpendDeferred(RuntimeError):
+    """The bridge spend guard refused the call: the run's bound, not the
+    provider — the rest of the sessions are deferred, never failed."""
 
 
 def _parse_commitments(raw: str) -> list[dict]:

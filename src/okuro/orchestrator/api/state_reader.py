@@ -51,7 +51,9 @@ from okuro.orchestrator.api.models import (
     LogEntry, ArtifactInfo, TaskState
 )
 from okuro.orchestrator.state import (
+    IN_FLIGHT_STATUSES,
     derive_current_phase,
+    waiting_on,
     load_task,
     phase_aggregate_state,
 )
@@ -86,7 +88,7 @@ _SUMMARY_CACHE: dict[str, tuple] = {}
 # canonical resolver so in-flight phase display stays exact.
 _TERMINAL_TASK_STATUSES: frozenset[str] = frozenset(
     {"done", "failed", "halted", "blocked", "cancelled", "skipped",
-     "completed_partial"}
+     "completed_partial", "stopped"}
 )
 
 _PHASE_TOUCHED_STATES: frozenset[str] = frozenset(
@@ -309,10 +311,25 @@ def read_task_summary(task_dir: Path) -> Optional[TaskSummary]:
         current_phase = _resolve_current_phase(task_dir, bool(plan_phases))
 
     awaiting_present = bool(isinstance(task_data.get("awaiting"), dict) and task_data["awaiting"].get("kind"))
-    if awaiting_present:
+    if _is_cancelled(task_data):
+        # F3 — before awaiting: a revive could leave a cancelled task parked
+        # (task-20261004-090903 read "Waiting on you" while its request said
+        # cancelled). The cancel is the truth; the park is the artefact.
+        lifecycle_state = "cancelled"
+    elif awaiting_present and waiting_on(task_data["awaiting"]) == "machine":
+        # A job step runs: nothing is asked of the user (same rule as the
+        # snapshot's _derive_lifecycle_state — waiting_on is the one test).
+        lifecycle_state = "waiting_job"
+    elif awaiting_present:
         lifecycle_state = "waiting_user"
     else:
         lifecycle_state = status_val
+    label = _label_for(_LIFECYCLE_LABEL, lifecycle_state)
+    if lifecycle_state == "waiting_job":
+        label = machine_wait_label(
+            st.get("job_run") for ph in plan_phases for st in (ph.get("subtasks") or [])
+            if st.get("status") == "waiting_job"
+        )
     summary = TaskSummary(
         id=task_data.get("id", task_dir.name),
         title=task_data.get("title") or "",
@@ -326,11 +343,31 @@ def read_task_summary(task_dir: Path) -> Optional[TaskSummary]:
         task_type=task_data.get("task_type", ""),
         recurring_def_id=task_data.get("recurring_def_id", ""),
         intelligence=task_data.get("intelligence", ""),
-        color_class=_color_for(_LIFECYCLE_COLOR, lifecycle_state),
-        label=_label_for(_LIFECYCLE_LABEL, lifecycle_state),
+        color_class=(
+            _job_role(
+                st.get("job_run") for ph in plan_phases for st in (ph.get("subtasks") or [])
+                if st.get("status") == "waiting_job"
+            )
+            if lifecycle_state == "waiting_job"
+            else _color_for(_LIFECYCLE_COLOR, lifecycle_state)
+        ),
+        label=label,
+        **_summary_state(task_data, plan_phases),
     )
     _SUMMARY_CACHE[cache_key] = (sig, summary)
     return summary
+
+
+def _summary_state(task_data: dict, plan_phases: list) -> dict:
+    """B6 — the list row's owner state (projection.summary_state); never
+    fails the row."""
+    try:
+        from okuro.orchestrator.api.projection import summary_state
+
+        return summary_state(task_data, plan_phases)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("summary state failed: %r", exc)
+        return {}
 
 
 def read_task_detail(task_dir: Path) -> Optional[TaskDetail]:
@@ -603,6 +640,12 @@ def read_task_artifacts(task_dir: Path) -> List[ArtifactInfo]:
                 supersedes=row.get("supersedes"),
                 audience=row.get("audience") or "user",
                 created_by=row.get("created_by"),
+                # partial | final — a row from before the column reads final
+                # (the migration's DEFAULT), so no row arrives without one.
+                status=row.get("status") or "final",
+                authority=row.get("authority"),
+                owner_quote=row.get("owner_quote"),
+                quote_status=row.get("quote_status"),
             ))
     except Exception as e:
         logger.warning(f"Failed to list brain artifacts for {task_id}: {e}")
@@ -639,7 +682,8 @@ def read_task_artifacts(task_dir: Path) -> List[ArtifactInfo]:
 def _resolve_project_slug(project_path: str | None) -> str:
     """Map a filesystem project_path → projects.id (slug), else "".
 
-    Mirrors okuro.sense.commitments._resolve_project. The inbox table keys
+    Delegates to okuro.sense.projects.project_for_path, as does
+    okuro.sense.commitments._resolve_project. The inbox table keys
     rows by this slug, so resolving it here lets the task-detail UI scope a
     project-filtered inbox strip without re-deriving the slug client-side.
     Tolerant — any DB error yields "" (no slug, strip hidden).
@@ -647,13 +691,11 @@ def _resolve_project_slug(project_path: str | None) -> str:
     if not project_path:
         return ""
     try:
-        from okuro.db import get_db
+        # The one resolver (owner ruling 2026-10-29): the project whose path
+        # is the longest ancestor of project_path, never an observer.
+        from okuro.sense.projects import project_for_path
 
-        row = get_db().fetchone(
-            "SELECT id FROM projects WHERE path = ? LIMIT 1",
-            (project_path,),
-        )
-        return row["id"] if row else ""
+        return project_for_path(project_path) or ""
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("project slug resolution failed for %s: %s", project_path, exc)
         return ""
@@ -673,6 +715,7 @@ def read_task_state(task_dir: Path) -> Optional[TaskState]:
     links = []
     intelligence = ""
     mode = ""
+    run_policy: dict = {}
     continuation_suggestion = ""
     continuation_suggestions = []
     interventions: list[dict] = []
@@ -684,6 +727,13 @@ def read_task_state(task_dir: Path) -> Optional[TaskState]:
         links = td.get("links", []) or []
         intelligence = td.get("intelligence", "") or ""
         mode = td.get("mode", "") or ""
+        run_policy = {
+            "fast_track": bool(td.get("fast_track") or False),
+            "gates_enabled": bool(td.get("gates_enabled") or False),
+            "review_trigger": td.get("review_trigger") or "",
+            "autopilot": td.get("autopilot"),
+            "auto_approve_risk": td.get("auto_approve_risk") or "none",
+        }
         aw = td.get("awaiting")
         if isinstance(aw, dict) and aw.get("kind"):
             awaiting_raw = {
@@ -716,14 +766,19 @@ def read_task_state(task_dir: Path) -> Optional[TaskState]:
                     continue
                 kind = entry.get("kind", "continuation")
                 default_source = "initial" if kind == "initial" else "user_typed"
-                interventions.append({
+                row = {
                     "id": entry["id"],
                     "ts": entry.get("ts", ""),
                     "kind": kind,
                     "text": entry["text"],
                     "before_phase_id": int(entry.get("before_phase_id", 1)),
                     "source": entry.get("source") or default_source,
-                })
+                }
+                # Re-plan primitive — a signal's record rides along (the
+                # normalized owner view is the snapshot's `replans`).
+                if kind == "replan" and isinstance(entry.get("replan"), dict):
+                    row["replan"] = dict(entry["replan"])
+                interventions.append(row)
         # Legacy backfill: any task created before interventions existed
         # gets a synthetic initial intervention from its description so
         # the flow chart is never empty of prompt nodes. Stable id derived
@@ -817,9 +872,14 @@ def read_task_state(task_dir: Path) -> Optional[TaskState]:
     # loop publishes one row per (subtask, attempt) carrying the ACTUAL verdict,
     # so this is the truth for the tile: a subtask that LOOPED but whose latest
     # attempt PASSED must NOT read "reviewer fail" just because retries>0, and a
-    # done+passed subtask must read PASS. Latest attempt wins. Falls back to the
+    # done+passed subtask must read PASS. The LATEST ROW wins (seq order), not
+    # the highest attempt number: ``attempt`` restarts at 1 on every dispatch,
+    # so a re-dispatched part's NEEDS_USER at attempt 1 used to lose to the
+    # previous dispatch's PASS at attempt 2 (MEASURED task-rec-20261012-080000:
+    # the feed said PASS, the last review said NEEDS_USER). Falls back to the
     # retries/status heuristic below only when no telemetry exists.
     review_by_subtask: dict[str, tuple[int, str]] = {}
+    review_ts_by_subtask: dict[str, str] = {}
     try:
         from okuro.sense.task_events import list_events as _list_events
         for _e in _list_events(
@@ -830,10 +890,8 @@ def read_task_state(task_dir: Path) -> Optional[TaskState]:
             _v = str(_b.get("verdict") or "")
             if not _sid or not _v:
                 continue
-            _att = int(_b.get("attempt") or 0)
-            _prev = review_by_subtask.get(_sid)
-            if _prev is None or _att >= _prev[0]:
-                review_by_subtask[_sid] = (_att, _v)
+            review_by_subtask[_sid] = (int(_b.get("attempt") or 0), _v)
+            review_ts_by_subtask[_sid] = str(_b.get("ts") or "")
     except Exception:
         pass
 
@@ -872,7 +930,15 @@ def read_task_state(task_dir: Path) -> Optional[TaskState]:
                 # is STALE and must NOT show (else a 'pending' tile reads
                 # "reviewed 2× · PASS"). Surface a verdict only for done (final)
                 # or while a review is actively running.
-                _reviewed = st.review_in_progress or st.status == "done"
+                # U3 r2 — and a running part whose check of THIS run already
+                # came back (the session loop: a failed check the same AI is
+                # fixing now — MEASURED 26.3, 15:05:46 → 15:06:50 — showed no
+                # review text at all). "This run" = verdict at/after its start.
+                _started = str(getattr(st, "started_at", "") or "")
+                _this_run = bool(
+                    st.status == "running" and _real is not None and _started
+                    and review_ts_by_subtask.get(st.id, "") >= _started)
+                _reviewed = st.review_in_progress or st.status == "done" or _this_run
                 if _reviewed:
                     st.review_max_attempts = _REVIEW_MAX_ATTEMPTS
                     if st.review_in_progress:
@@ -890,9 +956,10 @@ def read_task_state(task_dir: Path) -> Optional[TaskState]:
                             st.review_verdict = "FAIL"
                         else:
                             st.review_verdict = "PASS"
-                # Done-but-reviewer-rejected → warning, not success.
+                # Done, reviewer judging it now → in flight (owner ruling
+                # 2026-10-05: an agent working is accent, not "needs you").
                 if st.review_in_progress and st.status == "done":
-                    st.color_class = "warning"
+                    st.color_class = "accent"
                     st.label = "Reviewing — awaiting verdict"
                 elif (
                     phase_is_blocked and st.status == "done" and (st.retries or 0) > 0
@@ -906,6 +973,9 @@ def read_task_state(task_dir: Path) -> Optional[TaskState]:
                 elif st.blocked_by_gate:
                     st.color_class = "warning"
                     st.label = "Waiting on ADR decision"
+                elif st.status == "waiting_job":
+                    st.color_class = _job_role([getattr(st, "job_run", None) or {}])
+                    st.label = _label_for(_SUBTASK_LABEL, st.status)
                 else:
                     st.color_class = _color_for(_SUBTASK_COLOR, st.status)
                     st.label = _label_for(_SUBTASK_LABEL, st.status)
@@ -915,7 +985,7 @@ def read_task_state(task_dir: Path) -> Optional[TaskState]:
     parallel_phases = [
         ph.id for ph in detail.phases
         if (ph.state == "running") or (ph.state == "" and any(
-            s.status in ("running", "approved", "waiting_approval")
+            s.status in IN_FLIGHT_STATUSES
             for s in ph.subtasks
         ))
     ]
@@ -934,6 +1004,7 @@ def read_task_state(task_dir: Path) -> Optional[TaskState]:
         links=links,
         warnings=warnings,
         intelligence=intelligence,
+        run_policy=run_policy,
         project_path=detail.project_path,
         project=_resolve_project_slug(detail.project_path),
         continuation_suggestion=continuation_suggestion,
@@ -958,7 +1029,15 @@ def read_task_state(task_dir: Path) -> Optional[TaskState]:
 # color_class — closed enum the FE switches on. BE decides which colour every
 # status maps to; FE renders it as-is. Adding a new BE state value means
 # adding a row here, NOT touching FE code.
-# Values: neutral | info | warning | error | success
+# Values: neutral | accent | info | warning | error | success
+#
+# ROLE RULING (owner, 2026-10-05) — one meaning per role, every map below:
+#   accent  = in flight: an agent or the engine is doing the work now
+#   info    = waiting on the SYSTEM: queued, approved, parked on a job
+#   warning = waiting on a HUMAN: a gate, an approval, a decision
+#   success = done · error = failed · neutral = not started / closed
+# The kit decides what each role looks like (design engine); this file only
+# decides which role a state plays.
 # ---------------------------------------------------------------------------
 
 # ROCK-SOLID v5 P1.3 — "a gate is open, needs your decision" had 13 distinct
@@ -974,8 +1053,8 @@ _NEEDS_YOUR_CALL = "Needs your call"
 
 _PHASE_COLOR: dict[str, str] = {
     "pending": "neutral",
-    "running": "info",
-    "active": "info",
+    "running": "accent",
+    "active": "accent",
     "done": "success",
     "failed": "error",
     "skipped": "neutral",
@@ -990,19 +1069,23 @@ _PHASE_LABEL: dict[str, str] = {
     "done": "Done",
     "failed": "Failed",
     "skipped": "Skipped",
+    # B4 — closed phases say how they closed (state.CLOSED_PHASE_STATUSES).
+    "replaced": "Replaced",
+    "stopped": "Stopped",
     "blocked_review": _NEEDS_YOUR_CALL,
     "awaiting_decision": "Waiting on decision",
 }
 
 _SUBTASK_COLOR: dict[str, str] = {
     "pending": "neutral",
-    "running": "info",
+    "running": "accent",
     "done": "success",
     "failed": "error",
     "skipped": "neutral",
     "approved": "info",
     "waiting_approval": "warning",
     "superseded": "neutral",
+    "waiting_job": "info",
 }
 
 _SUBTASK_LABEL: dict[str, str] = {
@@ -1014,20 +1097,30 @@ _SUBTASK_LABEL: dict[str, str] = {
     "approved": "Approved · queued",
     "waiting_approval": "Awaiting approval",
     "superseded": "Superseded",
+    # Refined per job state by _job_part_label (running / queued / GPU wait).
+    "waiting_job": "Running · job",
 }
 
 _LIFECYCLE_COLOR: dict[str, str] = {
     "pending": "neutral",
-    "planning": "info",
-    "deliberating": "info",
-    "active": "info",
-    "executing": "info",
-    "reviewing": "warning",
+    "planning": "accent",
+    "deliberating": "accent",
+    "active": "accent",
+    "executing": "accent",
+    # The reviewer agent is working — in flight, not waiting on anyone.
+    "reviewing": "accent",
     "awaiting_decision": "warning",
     "waiting_user": "warning",
+    # O5 — parked on a durable job: nothing for the user to do, no engine
+    # expected (so NOT in _ACTIVE_LIFECYCLES — a parked engine is not wedged).
+    "waiting_job": "info",
     "blocked_review": "warning",
     "blocked": "warning",
     "halted": "warning",
+    # F3 — a human closed it. Not a fault, not waiting on anyone.
+    "cancelled": "neutral",
+    # B4 — the owner stopped it by an answer (D6 / W1 = A).
+    "stopped": "neutral",
     "done": "success",
     "failed": "error",
 }
@@ -1041,9 +1134,14 @@ _LIFECYCLE_LABEL: dict[str, str] = {
     "reviewing": "Reviewing",
     "awaiting_decision": "Waiting on decision",
     "waiting_user": "Waiting on you",
+    # Refined by machine_wait_label: "okuro is working" while a job runs,
+    # "Waiting on the machine" while every job waits for its turn.
+    "waiting_job": "okuro is working",
     "blocked_review": _NEEDS_YOUR_CALL,
     "blocked": "Blocked",
     "halted": "Halted",
+    "cancelled": "Cancelled",
+    "stopped": "Stopped",
     "done": "Done",
     "failed": "Failed",
 }
@@ -1111,6 +1209,89 @@ def _label_for(table: dict[str, str], key: str) -> str:
     return table.get(key, key.replace("_", " ").title())
 
 
+#: job states (okuro.jobs.store) in which a job waits for its turn — the
+#: machine is busy (GPU), the quiet window holds it, or a retry is due later.
+_JOB_TURN_STATES = frozenset({"queued", "requeued", "waiting_gpu"})
+
+
+def machine_wait_label(job_runs) -> str:
+    """Lifecycle label of a task parked on job steps: ``okuro is working``
+    while any job runs (or just finished and is being settled), ``Waiting on
+    the machine`` while every one waits for its turn. Never "on you"."""
+    states = [str((r or {}).get("state") or "") for r in job_runs if isinstance(r, dict)]
+    if states and all(s in _JOB_TURN_STATES for s in states):
+        return "Waiting for its turn"
+    return "okuro is working"
+
+
+def _job_role(job_runs) -> str:
+    """The ROLE of a part / task parked on job steps — the colour twin of
+    ``machine_wait_label``, with the same test: ``info`` (waiting on the
+    system) while every job waits for its turn, ``accent`` (in flight) while
+    any one runs. Mirrors the FE's ``partIsLive`` (lib/process.ts), so a job
+    step's node, edge and pulse agree."""
+    states = [str((r or {}).get("state") or "") for r in job_runs if isinstance(r, dict)]
+    if states and all(s in _JOB_TURN_STATES for s in states):
+        return "info"
+    return "accent"
+
+
+def _job_part_label(run: dict) -> str:
+    """A job step's own badge, from its job's state."""
+    state = str(run.get("state") or "")
+    kind = str(run.get("kind") or "") or "job"
+    reason = str(run.get("reason") or "").strip()
+    if state == "waiting_gpu":
+        return "Waiting for the GPU"
+    if state in ("queued", "requeued"):
+        return f"Queued — {reason}"[:90] if reason else "Queued"
+    if state == "done":
+        return "Finishing"
+    return f"Running · {kind} job"
+
+
+def _job_view(st) -> dict:
+    """O5 — what the snapshot shows for a job step (persisted, so cached
+    snapshots stay right: job_step writes ``job_run`` on every change)."""
+    spec = dict(getattr(st, "job", None) or {})
+    run = dict(getattr(st, "job_run", None) or {})
+    return {
+        "id": run.get("id", ""),
+        "kind": run.get("kind") or spec.get("kind", ""),
+        "state": run.get("state", "") or ("not_started" if spec else ""),
+        "since": run.get("since", ""),
+        "reason": run.get("reason") or "",
+        "not_before": run.get("not_before") or "",
+        "exit_code": run.get("exit_code"),
+        "result_path": run.get("result_path") or "",
+        "waiting": getattr(st, "status", "") == "waiting_job",
+        # How far the job got, when its kind records it (test_batch: runs
+        # and variants; pull: bytes); None = state + elapsed only.
+        "progress": _job_progress(run),
+    }
+
+
+def _job_progress(run: dict) -> Optional[dict]:
+    """Through the kind's own reader (okuro.jobs.progress — one interface)."""
+    from okuro.jobs.progress import read
+
+    return read(str(run.get("kind") or ""), str(run.get("id") or ""))
+
+
+def _job_progress_moved(snap: dict) -> bool:
+    """A job a part waits on reports a different progress than ``snap`` holds.
+
+    The progress lives in the job's own file (a pull rewrites it every 5 s),
+    which the cache signature (task.yaml + plan.yaml) never sees — a cached
+    read re-reads it through the kind for every part still waiting on a job."""
+    for ph in snap.get("phases") or []:
+        for st in ph.get("subtasks") or []:
+            job = st.get("job") or {}
+            if job.get("waiting") and job.get("id") and _job_progress(job) != job.get("progress"):
+                return True
+    return False
+
+
 def _phase_lifecycle(phase) -> dict:
     """Compute phase aggregate state + counts — presentation adapter.
 
@@ -1121,7 +1302,7 @@ def _phase_lifecycle(phase) -> dict:
     """
     subtasks = list(getattr(phase, "subtasks", []) or [])
     total = len(subtasks)
-    running = sum(1 for s in subtasks if s.status in ("running", "approved", "waiting_approval"))
+    running = sum(1 for s in subtasks if s.status in IN_FLIGHT_STATUSES)
     done = sum(1 for s in subtasks if s.status in ("done", "skipped", "superseded"))
     failed = sum(1 for s in subtasks if s.status == "failed")
     pending = total - running - done - failed
@@ -1169,8 +1350,36 @@ _API_VERSION_CACHE: Optional[str] = None
 # {executing, blocked_review, waiting_user} when the phase aggregate offers
 # more specific information than the persisted status alone.
 _TERMINAL_LIFECYCLE_STATUSES: frozenset[str] = frozenset(
-    {"done", "failed", "halted", "blocked"}
+    {"done", "failed", "halted", "blocked", "cancelled", "stopped"}
 )
+
+
+def _start_again_offer(lifecycle_state: str, task_obj) -> Optional[dict]:
+    """The "Start again" action for a cancelled task that came from an
+    onboarding request — a NEW request from the same request data (served by
+    the web app, ``POST /api/models/requests/{id}/start-again``). None for
+    every other task: a cancelled task without a request has no source to
+    start over from, and is started fresh like any task.
+
+    The request comes from the task's onboarding binding (P4:
+    ``onboarding_binding.request_id_of`` — a planned run's
+    ``onboarding_request_id``, or a retired drawn run's request param)."""
+    if lifecycle_state != "cancelled" or task_obj is None:
+        return None
+    from okuro.orchestrator.onboarding_binding import request_id_of
+
+    rid = request_id_of(task_obj)
+    if not rid:
+        return None
+    return {"kind": "onboarding_request", "request_id": rid,
+            "label": "Start again",
+            "endpoint": f"/api/models/requests/{rid}/start-again", "method": "POST"}
+
+
+def _is_cancelled(task_data: dict) -> bool:
+    from okuro.orchestrator.state import is_cancelled
+
+    return is_cancelled(task_data)
 
 
 # Liveness (Phase 1). engine_state is meaningful only while the engine is
@@ -1205,6 +1414,19 @@ def _read_engine_lease_expiry(task_dir: Path) -> Optional[float]:
         return float(body.get("expires_at", 0)) or None
     except Exception:
         return None
+
+
+def _replan_snapshot(task_obj) -> dict:
+    empty = {"replans": [], "replan_reviews": [], "auto_replan": True, "invariants": []}
+    if task_obj is None:
+        return empty
+    try:
+        from okuro.orchestrator.replan import snapshot_view
+
+        return snapshot_view(task_obj)
+    except Exception as exc:  # noqa: BLE001 — a view, never the snapshot's failure
+        logger.warning("replan snapshot view failed: %r", exc)
+        return empty
 
 
 def _derive_engine_state(
@@ -1297,7 +1519,7 @@ def _gate_basis_moved(gate) -> bool:
 
 
 def _derive_lifecycle_state(
-    task_status: str, awaiting, phases_out: list[dict]
+    task_status: str, awaiting, phases_out: list[dict], halt_reason: str = "",
 ) -> str:
     """Project the persisted `task.status` (set by state.derive_task_status)
     into the snapshot's `lifecycle.state` FE label.
@@ -1307,8 +1529,16 @@ def _derive_lifecycle_state(
     adds {executing, blocked_review} when the phase roster carries more
     specific information than the persisted status. C2 — there is exactly
     one place that picks the FE label; both BE and FE consume it.
+
+    F3 — a cancelled task (``halt_reason == "cancelled"``) reads
+    ``cancelled`` whatever else is on it; ``state.is_cancelled`` is the rule.
     """
+    if _is_cancelled({"status": task_status, "halt_reason": halt_reason}):
+        return "cancelled"
     if awaiting is not None:
+        # O5 — a job wait is not a wait on the user: it settles on its own.
+        if waiting_on(awaiting) == "machine":
+            return "waiting_job"
         return "waiting_user"
     if task_status in _TERMINAL_LIFECYCLE_STATUSES:
         return task_status
@@ -1356,13 +1586,9 @@ def _api_version() -> str:
 
     sha = "unknown"
     try:
-        r = _sp.run(
-            ["git", "-C", str(Path(__file__).resolve().parent), "rev-parse",
-             "--short", "HEAD"],
-            capture_output=True, text=True, timeout=2,
-        )
-        if r.returncode == 0:
-            sha = r.stdout.strip() or "unknown"
+        from okuro.system.serving import code_sha
+
+        sha = code_sha(short=True) or "unknown"
     except Exception:
         pass
     _API_VERSION_CACHE = sha
@@ -1481,6 +1707,13 @@ def _content_hash(snapshot: dict) -> str:
     """
     try:
         body = {k: v for k, v in snapshot.items() if k != "content_hash"}
+        proj = body.get("projection")
+        if isinstance(proj, dict) and isinstance(proj.get("heartbeat"), dict):
+            # B6 — the heartbeat AGE moves every second; it would make the
+            # hash change on every read. Its threshold crossing (no_news and
+            # the motion it stops) stays in, so that flip still applies.
+            body["projection"] = {**proj, "heartbeat": {
+                k: v for k, v in proj["heartbeat"].items() if k != "age_s"}}
         return hashlib.blake2b(
             json.dumps(body, sort_keys=True, default=str).encode(),
             digest_size=8,
@@ -1635,7 +1868,7 @@ def read_task_snapshot(task_dir: Path, *, use_cache: bool = True) -> Optional[di
     )
     if use_cache:
         cached = _SNAPSHOT_CACHE.get(cache_key)
-        if cached is not None and cached[0] == sig:
+        if cached is not None and cached[0] == sig and not _job_progress_moved(cached[1]):
             snap = cached[1]
             # Liveness is NOT part of the cache signature (the lease ticks
             # every 3s without touching task.yaml/plan.yaml) — recompute it
@@ -1644,6 +1877,17 @@ def read_task_snapshot(task_dir: Path, *, use_cache: bool = True) -> Optional[di
                 task_dir, snap.get("lifecycle", {}).get("state", ""),
                 snap.get("last_updated"),
             )
+            # B6 — clock-derived projection fields (heartbeat age, "No news
+            # for N min" and the motion it stops) are re-derived on every read
+            # like engine_state; the hash follows when the threshold flips.
+            _proj = snap.get("projection")
+            if isinstance(_proj, dict) and "heartbeat" in _proj:
+                from okuro.orchestrator.api.projection import refresh_live_fields
+
+                _before = (_proj["heartbeat"].get("no_news"), _proj["state"].get("motion"))
+                refresh_live_fields(_proj)
+                if (_proj["heartbeat"].get("no_news"), _proj["state"].get("motion")) != _before:
+                    snap["content_hash"] = _content_hash(snap)
             return snap
 
     state = read_task_state(task_dir)
@@ -1670,6 +1914,14 @@ def read_task_snapshot(task_dir: Path, *, use_cache: bool = True) -> Optional[di
         if getattr(p, "decision_gate", None) is not None
     }
 
+    # O5 — job steps: the persisted run projection, keyed by subtask id.
+    _jobs_by_subtask = {
+        st.id: _job_view(st)
+        for p in (getattr(task_obj, "phases", None) or [])
+        for st in (getattr(p, "subtasks", None) or [])
+        if getattr(st, "job", None) or getattr(st, "job_run", None)
+    }
+
     phases_out: list[dict] = []
     parallel_running: list[int] = []
     for phase in (state.phases or []):
@@ -1688,6 +1940,8 @@ def read_task_snapshot(task_dir: Path, *, use_cache: bool = True) -> Optional[di
                 return "warning"
             if getattr(s, "blocked_by_gate", False):
                 return "warning"
+            if s.status == "waiting_job":
+                return _job_role([_jobs_by_subtask.get(s.id) or {}])
             return base
 
         def _sub_label(s) -> str:
@@ -1695,6 +1949,8 @@ def read_task_snapshot(task_dir: Path, *, use_cache: bool = True) -> Optional[di
                 return f"Reviewer rejected (after {s.retries} retries)"
             if getattr(s, "blocked_by_gate", False):
                 return "Waiting on ADR decision"
+            if s.status == "waiting_job":
+                return _job_part_label(_jobs_by_subtask.get(s.id) or {})
             return _label_for(_SUBTASK_LABEL, s.status)
 
         phases_out.append({
@@ -1758,6 +2014,9 @@ def read_task_snapshot(task_dir: Path, *, use_cache: bool = True) -> Optional[di
                     "review_verdict": getattr(s, "review_verdict", "") or "",
                     "review_attempt": int(getattr(s, "review_attempt", 0) or 0),
                     "review_max_attempts": int(getattr(s, "review_max_attempts", 0) or 0),
+                    # O5 — {kind, state, since, reason, ...} for a job step;
+                    # None for an agent subtask.
+                    "job": _jobs_by_subtask.get(s.id),
                 }
                 for s in (phase.subtasks or [])
             ],
@@ -1770,10 +2029,30 @@ def read_task_snapshot(task_dir: Path, *, use_cache: bool = True) -> Optional[di
 
     # Lifecycle block — what is the engine doing right now.
     awaiting = state.awaiting
-    lifecycle_state = _derive_lifecycle_state(state.status, awaiting, phases_out)
+    lifecycle_state = _derive_lifecycle_state(
+        state.status, awaiting, phases_out,
+        halt_reason=(getattr(task_obj, "halt_reason", "") or "") if task_obj is not None else "",
+    )
+
+    if lifecycle_state == "cancelled":
+        # F3 — a phase the cancel froze mid-question keeps its state (the
+        # record of where the run stopped) but not its call to action.
+        for ph in phases_out:
+            if ph["state"] in ("blocked_review", "awaiting_decision"):
+                ph["label"] = "Stopped — task cancelled"
+                ph["color_class"] = "neutral"
 
     blocker: Optional[dict] = None
-    if awaiting is not None:
+    if lifecycle_state == "cancelled":
+        # F3 — nothing is asked of anyone on a closed task. Every blocker
+        # action (retry, override, approve, answer) is refused on it, so a
+        # card offering one would be a button that can only fail.
+        pass
+    elif awaiting is not None and waiting_on(awaiting) == "machine":
+        # O5 — no blocker card: nothing is asked of the user. The waiting
+        # jobs ride in `job_wait` below; the API's job watcher resumes the run.
+        pass
+    elif awaiting is not None:
         blocker = {
             "kind": awaiting.kind,
             "label": _label_for(_BLOCKER_KIND_LABEL, awaiting.kind),
@@ -1817,6 +2096,8 @@ def read_task_snapshot(task_dir: Path, *, use_cache: bool = True) -> Optional[di
         "description": state.description,
         "mode": state.mode,
         "intelligence": state.intelligence,
+        # R13 — the rest of the run policy, alongside mode and intelligence.
+        **(state.run_policy or {}),
         "project_path": state.project_path,
         "created_at": state.created_at,
         "current_phase": state.current_phase,
@@ -1824,8 +2105,16 @@ def read_task_snapshot(task_dir: Path, *, use_cache: bool = True) -> Optional[di
         "phases_total": len(phases_out),
         "lifecycle": {
             "state": lifecycle_state,
-            "label": _label_for(_LIFECYCLE_LABEL, lifecycle_state),
-            "color_class": _color_for(_LIFECYCLE_COLOR, lifecycle_state),
+            "label": (
+                machine_wait_label(j for j in (_jobs_by_subtask.values()) if j.get("waiting"))
+                if lifecycle_state == "waiting_job"
+                else _label_for(_LIFECYCLE_LABEL, lifecycle_state)
+            ),
+            "color_class": (
+                _job_role(j for j in (_jobs_by_subtask.values()) if j.get("waiting"))
+                if lifecycle_state == "waiting_job"
+                else _color_for(_LIFECYCLE_COLOR, lifecycle_state)
+            ),
             "progress_percent": state.progress_percent,
             "current_phase": state.current_phase,
             # Why it halted, in the halter's own words. The 2026-08-03 sweep
@@ -1838,6 +2127,16 @@ def read_task_snapshot(task_dir: Path, *, use_cache: bool = True) -> Optional[di
             ) if task_obj is not None else "",
         },
         "blocker": blocker,
+        # F3 — how to start a cancelled run over (None otherwise). A
+        # cancelled task is never revived; this names the fresh start.
+        "start_again": _start_again_offer(lifecycle_state, task_obj),
+        # O5 — the job steps this task is parked on (empty list when none):
+        # [{subtask_id, id, kind, state, since, reason, not_before}].
+        "job_wait": [
+            {"subtask_id": sid, **view}
+            for sid, view in _jobs_by_subtask.items()
+            if view.get("waiting")
+        ],
         # Liveness as a first-class rendered fact (Phase 1): {live,
         # recovering, wedged, idle}. Derived from the engine lease at read
         # time so a crashed/wedged engine no longer renders identically to a
@@ -1850,6 +2149,11 @@ def read_task_snapshot(task_dir: Path, *, use_cache: bool = True) -> Optional[di
         "interventions": [i.model_dump() if hasattr(i, "model_dump") else dict(i) for i in (state.interventions or [])],
         "warnings": list(state.warnings or []),
         "continuation_suggestions": list(state.continuation_suggestions or []),
+        # Re-plan primitive — replans[] (one owner view per signal: reason,
+        # quoted finding, outcome, diff, gate), replan_reviews[] (one per
+        # reviewed phase), auto_replan, invariants. Empty/default when the
+        # task never re-planned or could not be loaded.
+        **_replan_snapshot(task_obj),
         # Same source as `seq` below, and for the same reason: nothing
         # persists last_updated, so reading it off TaskState returned
         # utcnow() — a timestamp that said "just now" for a task untouched
@@ -1882,6 +2186,21 @@ def read_task_snapshot(task_dir: Path, *, use_cache: bool = True) -> Optional[di
         # so the FE renders nothing rather than a permanent chip.
         "engine_staleness": _engine_staleness(task_dir),
     }
+    # B6 — the shared status feed: honest states from one word table, the
+    # real model per part, documents per part, questions with answers, now +
+    # heartbeat, what okuro needs; owner vs operator level per field. Additive
+    # — every key above keeps its shape. A projection that cannot be built
+    # never fails the snapshot.
+    snapshot["projection"] = None
+    if task_obj is not None:
+        try:
+            from okuro.orchestrator.api.projection import build_projection
+
+            snapshot["projection"] = build_projection(
+                snapshot, task_obj, task_dir, state.artifacts)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("projection failed for %s: %r", task_dir.name, exc)
+
     # Computed last, over the finished snapshot, so no field can be forgotten
     # — the failure mode of a hand-listed digest is exactly the per-field
     # exemption this replaces. sort_keys makes it order-independent; default=str

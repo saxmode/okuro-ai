@@ -78,6 +78,41 @@ PROSE_MAX = "72ch"
 """The measure. `ch` is font-relative and therefore already correct under any
 root: it is a count of characters, not a length."""
 
+RHYTHM: dict[str, float] = {
+    "item": 0.25,
+    "near": 0.5,
+    "paragraph": 0.75,
+    "block": 1.0,
+    "subsection": 1.5,
+    "section": 2.5,
+}
+"""THE VERTICAL RHYTHM OF RUNNING TEXT, as ratios of ONE number: the body
+text's own line height. Owner ruling 2026-11-13: what belongs together is
+nearer -- in relations, not pixels -- and the relations belong to the design
+system, not to one renderer.
+
+Published UNITLESS on purpose. A ratio is the design decision; the line it
+multiplies is a fact of the text it sits in (a reader measures it as `1lh`
+where it sets its body type, so a raised font size or another brand's type
+moves every gap and no relation). The ladder is ordered by proximity -- each
+level of grouping is further apart than the one inside it:
+
+    item -> item                       0.25   (a label to what it labels too)
+    a heading -> what it opens         0.5    (title -> summary -> meta)
+    paragraph -> paragraph             0.75
+    table / code / quote <-> text      1.0
+    above a subsection                 1.5
+    above a section; head -> body      2.5
+
+The same practice as vertical rhythm in typesetting, Tailwind Typography
+(every gap relative to a 28 px line) and Material (paragraph gap 0.75-1.25 x
+the type size). Brand- and rung-invariant like `--prose-max`: a density rung
+re-bases sizes, and the line these multiply already carries that."""
+
+RHYTHM_COMPACT = 0.6
+"""The whole ladder, scaled for text inside chrome (sidebars, chat, rows): one
+factor, so the order cannot break in the dense form either."""
+
 SCRIM_ANCHOR = 0.60
 """The scrim's darkening anchor, in the SHAPE of his two shadow anchors.
 
@@ -93,6 +128,24 @@ comes from. AUTHORED, not measured -- it is an extension, and it is listed as on
 
 
 
+FAMILY_BAND: dict[str, str] = {"label": "paragraphs"}
+"""App roles whose TYPEFACE comes from another band than their size, weight and case.
+
+THE OWNER'S RULING OF 2026-11-25 (option 1): labels wear the COPY face. `label`
+reads the headings band for case, weight and tracking (ruling of 2026-11-21,
+"sentence text, caps titles"), and on a kit with a display face on headings
+that put the display face on every 12px label — field labels, column heads,
+list group heads, status words. Only the face moves: labels keep the headings
+band's caps, weight and tracking. On a one-typeface kit both bands are the same
+family, so nothing changes there.
+"""
+
+
+def family_band(role: str) -> str:
+    """The band an app role takes its TYPEFACE from (usually its own band)."""
+    return FAMILY_BAND.get(role, TYPE_ROLES[role][1])
+
+
 def line_for(role: str) -> str:
     """The line height of an app type role, out of the engine's own table.
 
@@ -105,19 +158,38 @@ def line_for(role: str) -> str:
 
 TYPE_ROLES: dict[str, tuple[str, str]] = {
     # app role -> (engine text style, engine weight role)
-    "display": ("H6", "titles"),
-    "title": ("N1", "titles"),
-    "subtitle": ("N3", "headings"),
-    "lead": ("N4", "leads"),
+    # ROLES SKIP A STEP (owner ruling 2026-11-21) — see the docstring.
+    "display": ("H5", "titles"),
+    "title": ("H6", "titles"),
+    "subtitle": ("N1", "headings"),
+    "lead": ("N3", "leads"),
     "body": ("N5", "paragraphs"),
-    "small": ("N6", "paragraphs"),
-    "label": ("N7", "leads"),
+    "small": ("N7", "paragraphs"),
+    "label": ("N8", "headings"),
 }
-"""Which engine cell each app type role reads, FITTED against the parsed oracle.
+"""Which engine cell each app type role reads.
 
-Every size is EXACT at rung L against what the app renders today: display 28 =
-H6, title 24 = N1, subtitle 20 = N3, lead 18 = N4, body 16 = N5, small 14 = N6,
-label 12 = N7. Nothing here was authored from the names -- `bridge.py`'s `--type-*`
+ROLES SKIP A STEP — the owner's ruling of 2026-11-21. His authored table moves
+in 2px steps around body size (…28 24 22 20 18 16 14 12…), so neighbouring
+cells are only 1.10–1.14x apart, and the engine's hierarchy lint
+(`usage.hierarchy_lint`) measured two pairs that touch on every page as
+separating on ONE axis: row title / body (lead / body) and body / help text
+(body / small). He chose to keep his table and both of its authored invariants
+(every cell on one master sequence; each rung slides one step) and to have the
+ROLES read cells two steps apart instead: at XL title 32 · subtitle 28 · lead
+22 · body 18 · small 14 · label 12, all touching pairs >= 1.2x on both kits at
+XL and L. Raw `text-*` utilities read `FONT_SIZE_STEPS`, which did not move.
+Before/after: the owner's research page `okuro-text-ladder-2026-11-21`.
+
+LABEL READS THE HEADINGS BAND (owner ruling 2026-11-21, "sentence text, caps
+titles"): a kit sets case per band, and lead and label shared `leads`, so
+sentence-case leads would have lowered the labels too. On `headings` the label
+keeps caps and weight 700 in `standard` (lint: zero weak pairs on both kits).
+
+UNTIL THEN the mapping was FITTED against the parsed oracle — every size EXACT
+at rung L against what the app rendered: display 28 = H6, title 24 = N1,
+subtitle 20 = N3, lead 18 = N4, body 16 = N5, small 14 = N6, label 12 = N7.
+Nothing there was authored from the names -- `bridge.py`'s `--type-*`
 table was authored from the names and came out wrong by up to 2x (artifact
 375d6ba3); it was repaired by fitting against a parsed, browser-confirmed oracle,
 and that is the method used here.
@@ -295,6 +367,35 @@ def _radius(brand: Brand, rung: str) -> str:
     return "9999px" if outer >= scale.MAX_SENTINEL else scale.rem(outer)
 
 
+#: The corner at or below which a kit is SQUARE for `--radius-full` — a
+#: hairline. The owner, 2026-10-13; see `_radius_full`.
+HAIRLINE_PX = 1.0
+
+
+def _radius_full(brand: Brand) -> str:
+    """`--radius-full`: THE PILL, AS FAR AS THE KIT ROUNDS AT ALL.
+
+    RULED BY THE OWNER 2026-10-13 (option B, following R4 of 2026-09-17, which
+    bridged the shell's radius literals to the kit and accepted the visible
+    change): the engine emits `--radius-full` FROM THE KIT. A kit that rounds
+    gets the pill; a square kit gets its own corner, so its chips, alert count
+    and floating button stay square instead of borrowing a shape it never drew.
+
+    THE LINE IS A HAIRLINE, AND IT IS HIS (2026-10-13): a kit rounds when its
+    largest corner, rung L, is GREATER THAN 1px — anything above a hairline.
+    A 1px corner is a square kit's edge, not a rounding, so that kit's full
+    radius is that same L corner. Among the shipped and stored kits only
+    `standard` (1px on every rung) is square; a 3px ladder already rounds. MAX stays
+    what register rule 10 says it is, the pill SENTINEL; this only decides
+    whether a kit reaches for it.
+
+    Before this, the app read `var(--radius-full, 999px)` at three sites and the
+    engine emitted nothing, so every kit rendered a pill through the fallback.
+    """
+    largest = brand.radius.outer("L")
+    return _radius(brand, "MAX") if largest > HAIRLINE_PX else scale.rem(largest)
+
+
 def _utility_weights(brand: Brand) -> dict[str, int]:
     """The framework's weight rungs a brand can actually SPELL, and no others.
 
@@ -324,11 +425,16 @@ def _utility_weights(brand: Brand) -> dict[str, int]:
     """
     offered = [value for _name, value in brand.font.offered_weights()]
     if not offered:
+        # THE MAIN FAMILY'S bands only: a utility class sets a weight on text in
+        # `--font-family-base`, so a band that wears the second family has no
+        # say in which numbers that family can spell.
         offered = sorted(
             {
-                brand.font.numeric(getattr(brand.weights, band))
+                brand.band_weight(band)
                 for band in schema.TYPE_BANDS
+                if brand.family_of(band) is brand.font
             }
+            or {brand.font.numeric(getattr(brand.weights, band)) for band in schema.TYPE_BANDS}
         )
 
     rungs = sorted(UTILITY_WEIGHTS.values())
@@ -350,9 +456,21 @@ def _chart_colours(brand: Brand, palette: Palette) -> list[str]:
     `getattr` because the field does not exist yet -- his ruling is a day old and
     the schema lands with the page work. When it arrives this needs no edit.
     """
-    additional = list(getattr(brand.brand, "additional", None) or ())
+    # The VALUES, not the entries: `additional` holds `AdditionalColour` models,
+    # and handing those through emitted `--chart-N: AdditionalColour(...)` on any
+    # kit that authored one (found 2026-10-05; the old test faked the field with
+    # bare strings, so it never saw a model).
+    additional = [entry.value for entry in brand.brand.additional]
     if additional:
         return [additional[i % len(additional)] for i in range(6)]
+    if brand.charts.base == "accent":
+        # Shades of the accent: the same rungs, of the branded figure instead of
+        # the foreground, composited onto THIS ground so every rung is a literal
+        # that is right here (owner ruling 2026-10-05).
+        accent = palette.highlight_branded_background
+        ground = palette.background
+        assert ground is not None, "an image ground has no literal palette (P0 q7)"
+        return [c.composite(accent, percent / 100.0, ground) for percent in CHART_LADDER_STEPS]
     return [_step(palette, percent) for percent in CHART_LADDER_STEPS]
 
 
@@ -629,7 +747,6 @@ def system_declarations(brand: Brand, rung: str) -> dict[str, str]:
     grid units`. So 16px is 2rem, not 1rem -- which is also the whole content of
     the x2 compensation the app-side scales need (see globals.css).
     """
-    font = brand.font
     motion = brand.motion
     # THE CONFIGURED DESKTOP RUNG, HANDED IN. It used to be read off the brand
     # (`brand.defaults.rung.desktop`) and that field no longer exists: his ruling
@@ -648,9 +765,20 @@ def system_declarations(brand: Brand, rung: str) -> dict[str, str]:
     # must not be duplicated here.
     default_rung = rung
 
+    # THE BASE FACE IS THE COPY FACE — the paragraphs band's family, not the
+    # main one. Measured 2026-11-25 on a two-family kit (main = a display face on
+    # titles + headings, second = a text face on leads + paragraphs): the app's
+    # `body` reads `--font-mono`, the shell's `--sh-font` reads
+    # `--font-family-base`, and 93 sites in 26 files read one of the three — so
+    # every piece of text without a type role (quotes, separators, table cells,
+    # controls) rendered in the DISPLAY face: 638 of 1155 text nodes. The
+    # engine's own `body` rule already said paragraphs; this makes the names
+    # every consumer reads agree with it. One family: paragraphs IS main, so
+    # nothing changes for a one-family kit.
+    base_face = brand.band_family_css("paragraphs")
     out: dict[str, str] = {
-        "--font-family-base": f'"{font.family}", {font.stack}',
-        "--font-mono": f'"{font.family}", {font.stack}',
+        "--font-family-base": base_face,
+        "--font-mono": base_face,
         "--radius-sm": _radius(brand, "S"),
         "--radius-md": _radius(brand, "M"),
         "--radius-lg": _radius(brand, "L"),
@@ -679,6 +807,9 @@ def system_declarations(brand: Brand, rung: str) -> dict[str, str]:
         "--radius-2xl": _radius(brand, "L"),
         "--radius-3xl": _radius(brand, "L"),
         "--radius-4xl": _radius(brand, "L"),
+        # The pill, or the kit's own corner when the kit is square — the rule
+        # and the ruling live in `_radius_full`.
+        "--radius-full": _radius_full(brand),
         # THE BRAND'S FOUR AUTHORED BORDER WEIGHTS, published as names.
         #
         # A brand AUTHORS these -- "every brand needs to be able to define their
@@ -706,6 +837,8 @@ def system_declarations(brand: Brand, rung: str) -> dict[str, str]:
         },
         "--max-width": MAX_WIDTH,
         "--prose-max": PROSE_MAX,
+        **{f"--rhythm-{name}": f"{ratio:g}" for name, ratio in RHYTHM.items()},
+        "--rhythm-compact": f"{RHYTHM_COMPACT:g}",
         "--motion-easing": motion.curve(motion.default_curve),
     }
 
@@ -745,9 +878,12 @@ def system_declarations(brand: Brand, rung: str) -> dict[str, str]:
         out[f"--type-{role}-size"] = scale.rem(
             sizing.text_size(brand, default_rung, style)
         )
-        out[f"--type-{role}-weight"] = str(
-            font.numeric(getattr(brand.weights, weight_role))
-        )
+        out[f"--type-{role}-weight"] = str(brand.band_weight(weight_role))
+        # THE FAMILY, PER ROLE (owner, 2026-11-25): the band's own typeface,
+        # through the same band key as weight, case and tracking. On a
+        # one-family brand every role publishes the main family, which is what
+        # each one already inherited.
+        out[f"--type-{role}-family"] = brand.band_family_css(family_band(role))
         out[f"--type-{role}-line"] = line_for(role)
         # TRACKING, AUTHORED PER BAND since his 2026-09-07 ruling. It used to be
         # `TYPE_TRACKING[role]` -- seven values in this file, which the docstring
@@ -774,6 +910,14 @@ def system_declarations(brand: Brand, rung: str) -> dict[str, str]:
         out[f"--motion-{i}"] = f"{motion.speeds[name]}ms"
     for name in ("fast", "medium", "slow"):
         out[f"--motion-{name}"] = f"{motion.speeds[name]}ms"
+    # THE DOCK'S OWN MOTION (owner A4A, 2026-11-26): his artifact's numbers, read by
+    # components/ui/dock.css only — never a rung of the ladder above
+    dock = motion.dock
+    out["--motion-dock-fly"] = f"{dock.fly}ms"
+    out["--motion-dock-in"] = f"{dock.enter}ms"
+    out["--motion-dock-out"] = f"{dock.leave}ms"
+    out["--motion-dock-stagger"] = f"{dock.stagger}ms"
+    out["--motion-dock-easing"] = dock.curve
 
     return out
 

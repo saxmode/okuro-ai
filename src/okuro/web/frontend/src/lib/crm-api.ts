@@ -65,6 +65,26 @@ export type AffiliationInput = {
   status?: string;
 };
 
+/** One role suggestion a role-class change moves (`from`/`to` null = no suggestion). */
+export type RoleSuggestionChange = { lens: string; key: string; from: number | null; to: number | null };
+/** One channel through the hat whose role-requirement lines change (role class key, or null = none). */
+export type RoleChannelChange = { channel_id: string; label: string; from: string | null; to: string | null };
+export type AudienceRef = { id: string; name: string };
+
+/**
+ * What a role-class change would change (PUT …?dry_run=1) — nothing is
+ * written. The three consumers of a hat's role class, as the server's own
+ * readers compute them (critique H3).
+ */
+export type RoleClassEffects = {
+  person_id: string;
+  affiliation_id: string;
+  role_class: { from: string | null; to: string | null };
+  suggestions: RoleSuggestionChange[];
+  audiences: { join: AudienceRef[]; leave: AudienceRef[] };
+  channels: RoleChannelChange[];
+};
+
 export type ConnectionInput = {
   connection_type: string;
   context?: string;
@@ -74,7 +94,8 @@ export type ConnectionInput = {
 
 export type EngagementInput = {
   project_slug: string;
-  affiliation_id?: string;
+  /** null = "No hat" (clears a stored hat); omitted = keep the stored hat. */
+  affiliation_id?: string | null;
   company_id?: string;
   notes?: string;
 };
@@ -117,6 +138,25 @@ export const crmApi = {
     api<{ message: string; affiliations: Affiliation[] }>(
       `/api/crm/people/${enc(personId)}/affiliations/${enc(affiliationId)}/primary`,
       { method: "PUT" },
+    ),
+  /**
+   * The role classes a hat can be given — the server's one catalog — and each
+   * class's sender voice: the stance line an OWNER hat of that class gives its
+   * channels (peer/sender.py, W3b), null when none is defined.
+   */
+  listRoleClasses: () =>
+    api<{ role_classes: string[]; voices?: Record<string, string | null> }>("/api/crm/role-classes"),
+  /** Owner level: the effects of a role-class change; nothing is written. */
+  previewRoleClass: (personId: string, affiliationId: string, roleClass: string | null) =>
+    api<{ effects: RoleClassEffects }>(
+      `/api/crm/people/${enc(personId)}/affiliations/${enc(affiliationId)}?dry_run=1`,
+      { method: "PUT", body: JSON.stringify({ role_class: roleClass }) },
+    ),
+  /** Set (or with null clear) a hat's role class. Writes no profile value. */
+  setRoleClass: (personId: string, affiliationId: string, roleClass: string | null) =>
+    api<{ message: string; affiliations: Affiliation[] }>(
+      `/api/crm/people/${enc(personId)}/affiliations/${enc(affiliationId)}`,
+      { method: "PUT", body: JSON.stringify({ role_class: roleClass }) },
     ),
   removeAffiliation: (personId: string, affiliationId: string) =>
     api<{ message: string; affiliations: Affiliation[] }>(

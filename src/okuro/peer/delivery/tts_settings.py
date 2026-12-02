@@ -9,9 +9,9 @@
 #   (narrator/host_a = okuro's gender, host_b = the other), never configured.
 #   Defaults: qwen (pro) sohee/aiden, kokoro (air+advanced) af_heart/am_michael,
 #   okuro_gender=female, 1.0x pace (no robotic time-stretch).
-# index: QWEN_VOICE_CATALOGUE | KOKORO_* | VOICE_FX | dataclass TTSSettings
+# index: QWEN_VOICE_CATALOGUE | KOKORO_* | VOICE_FX | LEXICON | dataclass TTSSettings
 #   | config_path | voice_pair | role_gender | role_speaker | is_okuro_role
-#   | _fx | load | write | current | PRO_VOICE_CATALOGUE | source_wav
+#   | _fx | _lexicon | load | write | current | lexicon | PRO_VOICE_CATALOGUE | source_wav
 # AGENT_HEADER_END -->
 """User-configurable voice settings for the delivery audio pipeline.
 
@@ -193,6 +193,13 @@ VOICE_DRONE = {
     "breath": 0.15,
 }
 
+# okuro's pronunciation lexicon — written form -> what the engine is given to
+# read, applied at the tts synth seam (``tts.speakable``) for EVERY engine, whole
+# words, case-blind. Only entries verified by a speech-to-text round trip ship
+# here (each names its run). ~/.okuro/tts-config.yaml `lexicon` adds or
+# overrides entries; the shipped ones stay live under a user's additions.
+LEXICON: dict[str, str] = {}
+
 # Kokoro pace/speed clamp (shared with pro). Below 0.5 / above 2.0 the stretch
 # artefacts dominate regardless of algorithm.
 SPEED_MIN = 0.5
@@ -235,6 +242,10 @@ class TTSSettings:
     kokoro_female: str = "af_heart"
     kokoro_male: str = "am_michael"
     kokoro_speed: float = 1.0
+
+    # The USER's lexicon entries only (word -> spoken form); :func:`lexicon`
+    # lays them over the shipped LEXICON, so a save never freezes the defaults.
+    lexicon: dict = field(default_factory=dict)
 
     updated_at: str = ""
 
@@ -353,6 +364,16 @@ def _fx(raw: dict[str, Any]) -> dict[str, Any]:
     return fx
 
 
+def _lexicon(raw: dict[str, Any]) -> dict[str, str]:
+    """The YAML ``lexicon`` block as clean ``{word: spoken}`` strings; anything
+    that is not a mapping of non-empty strings is dropped, never raised."""
+    got = raw.get("lexicon")
+    if not isinstance(got, dict):
+        return {}
+    return {str(k).strip(): str(v).strip() for k, v in got.items()
+            if str(k or "").strip() and str(v or "").strip()}
+
+
 def _validate(raw: dict[str, Any]) -> TTSSettings:
     d = TTSSettings()  # defaults
     female = str(raw.get("pro_female_ref", d.pro_female_ref))
@@ -395,6 +416,7 @@ def _validate(raw: dict[str, Any]) -> TTSSettings:
         kokoro_female=kokoro_female,
         kokoro_male=kokoro_male,
         kokoro_speed=_clamp_speed(raw.get("kokoro_speed"), d.kokoro_speed),
+        lexicon=_lexicon(raw),
         updated_at=str(raw.get("updated_at", "")),
     )
 
@@ -420,6 +442,16 @@ def current(path: Optional[Path] = None) -> TTSSettings:
     """
     got = load(path)
     return got if got is not None else TTSSettings()
+
+
+def lexicon(settings: Optional[TTSSettings] = None) -> dict[str, str]:
+    """The effective pronunciation lexicon: shipped :data:`LEXICON` with the
+    user's ``lexicon`` entries laid over it (case-blind keys; the user wins)."""
+    s = settings if settings is not None else current()
+    user = {k.lower(): k for k in (s.lexicon or {})}
+    merged = {k: v for k, v in LEXICON.items() if k.lower() not in user}
+    merged.update(s.lexicon or {})
+    return merged
 
 
 def write(settings: TTSSettings, *, path: Optional[Path] = None) -> Path:

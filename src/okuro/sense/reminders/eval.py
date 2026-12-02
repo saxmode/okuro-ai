@@ -21,14 +21,25 @@ log = logging.getLogger("okuro.sense.reminders.eval")
 
 
 def main():
-    try:
-        from .engine import evaluate_due
-        result = evaluate_due()
-        sent = result.get("sent", 0) if isinstance(result, dict) else 0
-        if sent:
-            log.info("Fired %d cascade steps", sent)
-    except Exception as e:
-        log.error("Eval loop failed: %s", e)
+    # A failed eval RAISES: it is recorded as a failed run (it used to be
+    # logged and the run read "ok"). Steps whose every channel failed stay
+    # pending and are retried, but the run is partial (okuro.system.job_status).
+    from okuro.system.job_status import finish
+
+    from .engine import evaluate_due
+    result = evaluate_due()
+    result = result if isinstance(result, dict) else {}
+    sent = result.get("sent", 0)
+    if sent:
+        log.info("Fired %d cascade steps", sent)
+    failed = int(result.get("failed") or 0)
+    escalation_error = result.get("escalation_error")
+    if failed or escalation_error:
+        why = "; ".join(filter(None, [
+            f"{failed} step(s) not delivered on any channel" if failed else "",
+            f"escalation failed: {escalation_error}" if escalation_error else "",
+        ]))
+        finish(sent, failed + (1 if escalation_error else 0), "reminder steps", why=why)
 
     # Reminder-suggestion auto-generation is OFF, on the user's own behaviour
     # (DP07 observe-not-ask). Measured 2026-07-15 over the full history:

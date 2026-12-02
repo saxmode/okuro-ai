@@ -1,0 +1,58 @@
+{
+ "_doc": "Anchorable blocks: flow_designer/links.py parse_blocks lists them with their 0-based line; the reader stamps the markdown node that starts on that line. Both test suites read this file.",
+ "markdown": "# Report\n\nIntro under the title: the H1 owns it.\n\n## 3. Pitfalls\n\nPrio: P1 blocks many.\n\n### Stage 1 \u2014 seat\n\n| ID | Pitfall | Prio |\n|---|---|---|\n| P07 | Two orgs, one name | P1 |\n| **P08** | Google vs email link | P1 |\n| P07 | a repeated key | P3 |\n\nA closing paragraph,\nover two lines.\n\n## 4d. Migration\n\n1. Accept the invite.\n2. Move your own content:\n   - Projects: copy.\n   - Memory: copy it out.\n3. Owner runs an export.\n\n- a second list continues the numbering\n\n```\n| not | a table |\n- not an item\n```\n\n> a quote is not a paragraph block\n\nLast paragraph.\n",
+ "blocks": [
+  {
+   "ref": "report/p:1",
+   "line": 2
+  },
+  {
+   "ref": "3-pitfalls/p:1",
+   "line": 6
+  },
+  {
+   "ref": "stage-1-seat/row:p07",
+   "line": 12
+  },
+  {
+   "ref": "stage-1-seat/row:p08",
+   "line": 13
+  },
+  {
+   "ref": "stage-1-seat/row:p07-1",
+   "line": 14
+  },
+  {
+   "ref": "stage-1-seat/p:1",
+   "line": 16
+  },
+  {
+   "ref": "4d-migration/item:1",
+   "line": 21
+  },
+  {
+   "ref": "4d-migration/item:2",
+   "line": 22
+  },
+  {
+   "ref": "4d-migration/item:2.1",
+   "line": 23
+  },
+  {
+   "ref": "4d-migration/item:2.2",
+   "line": 24
+  },
+  {
+   "ref": "4d-migration/item:3",
+   "line": 25
+  },
+  {
+   "ref": "4d-migration/item:4",
+   "line": 27
+  },
+  {
+   "ref": "4d-migration/p:1",
+   "line": 36
+  }
+ ]
+}

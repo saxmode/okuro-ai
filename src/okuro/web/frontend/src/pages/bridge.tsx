@@ -1,10 +1,19 @@
 import { useMemo, useState } from "react";
-import { useQuery, useMutation } from "@tanstack/react-query";
+import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Loader2, Play, RefreshCw, Zap } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { SectionLabel } from "@/components/ui/section-label";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
 import { EmptyState } from "@/components/ui/empty-state";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { FieldLabel } from "@/components/ui/form-primitives";
@@ -16,6 +25,8 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { toast } from "@/components/ui/toast";
+import { toastError } from "@/lib/error-toast";
+import { fetchFeatures, setFeature } from "@/lib/features-api";
 import { usePaneInterval } from "@/lib/pane-active";
 import { cn } from "@/lib/utils";
 import { useSectionTitle } from "@/shell/components/PageTitle";
@@ -24,6 +35,8 @@ import {
   type ProviderStatus,
   type InvokeResponse,
 } from "@/lib/bridge-api";
+import { quotaApi } from "@/lib/quota-api";
+import { BudgetPanel } from "@/components/bridge/budget-panel";
 
 /**
  * /bridge — surfaces the okuro.bridge subsystem.
@@ -42,6 +55,10 @@ import {
 const ANY_VALUE = "__any__";
 
 export function BridgePage() {
+  // CO-PRESENCE: the sections okuro's guide reads out, one by one.
+  const { ref: coBudgetRef } = useCopresenceTarget("ui:bridge.budget", "Budget");
+  const { ref: coProvidersRef } = useCopresenceTarget("ui:bridge.providers", "Providers");
+  const { ref: coRoutingRef } = useCopresenceTarget("ui:bridge.routing", "Routing");
   const {
     data: status,
     refetch: refetchStatus,
@@ -63,6 +80,19 @@ export function BridgePage() {
   const { data: usage } = useQuery({
     queryKey: ["bridge", "usage", "week"],
     queryFn: () => bridgeApi.usage("week"),
+  });
+
+  // The daemon polls the providers every 5 min; the page re-reads that
+  // store, it never polls the providers itself.
+  const { data: quota } = useQuery({
+    queryKey: ["quota", "now"],
+    queryFn: () => quotaApi.now(),
+    refetchInterval: usePaneInterval(60_000),
+  });
+  const { data: quotaHistory } = useQuery({
+    queryKey: ["quota", "history"],
+    queryFn: () => quotaApi.history(168),
+    refetchInterval: usePaneInterval(300_000),
   });
 
   /* REFRESH IS THE LEAF'S ONE CHROME ACTION, so it goes to the plate. */
@@ -102,7 +132,21 @@ export function BridgePage() {
         LLM router — which provider handles each type of request.
       </p>
 
-      <section className="space-y-3">
+      <section ref={coBudgetRef} className="space-y-3" aria-label="Subscription budget">
+        <div className="flex items-center justify-between">
+          <SectionLabel>Budget</SectionLabel>
+          <span className="text-2xs text-tertiary">plan windows · used and reset</span>
+        </div>
+        {quota && (
+          <BudgetPanel
+            providers={quota.providers}
+            series={quotaHistory?.series ?? []}
+            now={quota.at}
+          />
+        )}
+      </section>
+
+      <section ref={coProvidersRef} className="space-y-3">
         <div className="flex items-center justify-between">
           <SectionLabel>Providers</SectionLabel>
           <span className="text-2xs text-tertiary">
@@ -135,7 +179,7 @@ export function BridgePage() {
         )}
       </section>
 
-      <section className="space-y-3">
+      <section ref={coRoutingRef} className="space-y-3">
         <SectionLabel>Routing</SectionLabel>
         {routing && Object.keys(routing.routing).length > 0 ? (
           <div className="overflow-hidden rounded-md border border-border-subtle">
@@ -194,13 +238,16 @@ function ProviderCard({
   provider: ProviderStatus;
   invocations?: number;
 }) {
-  const tone = provider.available ? "success" : "error";
+  // "off" = installed and switched off on purpose (antigravity — Google's
+  // terms): a choice, not a failure, so it is neither red nor DOWN.
+  const off = !provider.available && provider.state === "off";
+  const tone = provider.available ? "success" : off ? "neutral" : "error";
   const modelCount = Object.keys(provider.models ?? {}).length;
   return (
     <div
       className={cn(
         "flex flex-col gap-2 rounded-md border bg-surface-elevated p-3",
-        provider.available
+        provider.available || off
           ? "border-border-subtle"
           : "border-error/30 bg-error/5",
       )}
@@ -217,7 +264,7 @@ function ProviderCard({
         </span>
         <StatusBadge
           tone={tone}
-          label={provider.available ? "UP" : "DOWN"}
+          label={provider.available ? "UP" : off ? "OFF" : "DOWN"}
           showDot
         />
       </div>
@@ -240,7 +287,99 @@ function ProviderCard({
           <> · {invocations} calls/7d</>
         )}
       </div>
+      {provider.switch && <ProviderSwitch provider={provider} feature={provider.switch} />}
     </div>
+  );
+}
+
+/**
+ * The install-wide switch of a provider okuro ships OFF (antigravity — Google's
+ * terms forbid using it "in connection with products not provided by us").
+ * Turning it ON shows the server's own warning and needs "Turn it on";
+ * turning it OFF never asks. The choice is recorded server-side with who and
+ * when (okuro.features.set_feature); the same switch is
+ * `okuro features enable|disable <name>` in a terminal.
+ */
+export function ProviderSwitch({ provider, feature }: { provider: ProviderStatus; feature: string }) {
+  const { ref: coSwitchRef } = useCopresenceTarget("ui:bridge.provider-switch", "Switch on or off");
+  const qc = useQueryClient();
+  const [asking, setAsking] = useState(false);
+  // Same key as the shell's FeaturesProvider, so this reads its cache.
+  const { data: features } = useQuery({ queryKey: ["features"], queryFn: fetchFeatures });
+  const info = features?.features?.[feature];
+  const on = Boolean(provider.switched_on);
+
+  const flip = useMutation({
+    mutationFn: (v: { enabled: boolean; confirm: boolean }) => setFeature(feature, v.enabled, v.confirm),
+    onSuccess: (r) => {
+      setAsking(false);
+      void qc.invalidateQueries({ queryKey: ["bridge"] });
+      void qc.invalidateQueries({ queryKey: ["features"] });
+      toast.success(r.enabled ? `${provider.id} is on` : `${provider.id} is off`);
+    },
+    onError: (e: unknown) => toastError(`${provider.id} was not switched`, e),
+  });
+
+  const since = info?.choice?.at ? info.choice.at.slice(0, 10) : null;
+  return (
+    <div className="flex items-center justify-between gap-2 border-t border-border-subtle pt-2">
+      <span className="type-small min-w-0 text-tertiary">
+        {on ? (since ? `switched on ${since}` : "switched on") : (provider.detail ?? "switched off")}
+      </span>
+      <Button
+        ref={coSwitchRef}
+        variant="outline"
+        size="sm"
+        disabled={flip.isPending}
+        onClick={() => (on ? flip.mutate({ enabled: false, confirm: false }) : setAsking(true))}
+      >
+        {on ? "Turn off" : "Turn on…"}
+      </Button>
+      {asking && (
+        <SwitchWarningDialog
+          provider={provider.id}
+          warning={info?.warning}
+          pending={flip.isPending}
+          onConfirm={() => flip.mutate({ enabled: true, confirm: true })}
+          onClose={() => setAsking(false)}
+        />
+      )}
+    </div>
+  );
+}
+
+function SwitchWarningDialog({
+  provider,
+  warning,
+  pending,
+  onConfirm,
+  onClose,
+}: {
+  provider: string;
+  warning?: string;
+  pending: boolean;
+  onConfirm: () => void;
+  onClose: () => void;
+}) {
+  const { ref: coConfirmRef } = useCopresenceTarget("ui:bridge.provider-switch-confirm", "Turn it on");
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Turn on {provider}?</DialogTitle>
+          <DialogDescription>Read this first: it is why {provider} ships switched off.</DialogDescription>
+        </DialogHeader>
+        <p className="type-body whitespace-pre-wrap text-fg-muted">{warning ?? "Loading the warning…"}</p>
+        <DialogFooter>
+          <Button data-okuro-skip variant="outline" onClick={onClose}>Keep it off</Button>
+          {/* Disabled until the server's warning is on screen: the yes is to those words. */}
+          <Button ref={coConfirmRef} onClick={onConfirm} disabled={!warning || pending}>
+            {pending ? <Loader2 className="animate-spin" aria-hidden="true" /> : null}
+            Turn it on
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -258,6 +397,9 @@ function TryItOut({
     return Array.from(keys).sort();
   }, [routing]);
 
+  // CO-PRESENCE: the prompt and Send are steps of okuro's guide — Send asks a real provider, the user presses it.
+  const { ref: coPromptRef } = useCopresenceTarget("ui:bridge.prompt", "Prompt");
+  const { ref: coSendRef } = useCopresenceTarget("ui:bridge.send", "Send");
   const [prompt, setPrompt] = useState("say hi in 3 words");
   const [capability, setCapability] = useState<string>(ANY_VALUE);
   const [provider, setProvider] = useState<string>(ANY_VALUE);
@@ -295,6 +437,7 @@ function TryItOut({
         <div>
           <FieldLabel>Prompt</FieldLabel>
           <Input
+            ref={coPromptRef}
             id="bridge-prompt"
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
@@ -331,7 +474,7 @@ function TryItOut({
               {providers.map((p) => (
                 <SelectItem key={p.id} value={p.id} disabled={!p.available}>
                   {p.id}
-                  {!p.available && " (down)"}
+                  {!p.available && (p.state === "off" ? " (off)" : " (down)")}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -339,7 +482,7 @@ function TryItOut({
         </div>
       </div>
       <div className="flex items-center gap-2">
-        <Button onClick={() => mutation.mutate()} disabled={!canSubmit}>
+        <Button ref={coSendRef} onClick={() => mutation.mutate()} disabled={!canSubmit}>
           {mutation.isPending ? (
             <Loader2 className="mr-1 h-4 w-4 animate-spin" aria-hidden="true" />
           ) : (

@@ -15,7 +15,9 @@
 #   def _require_localhost_kr
 #   def _purge_expired
 #   def _require_unlocked
+#   def open_session
 #   def get_status
+#   def _unlock_help
 #   def unlock
 #   def lock
 #   def list_secrets
@@ -30,8 +32,10 @@ The encrypted vault at ``~/.okuro/keyring/keys.enc`` must never be
 exposed as a stateless HTTP surface — anyone on localhost would be
 able to read every secret. Instead:
 
-1. Frontend calls ``POST /api/keyring/unlock`` with the master password.
-2. Backend decrypts once, caches the ``KeyringStorage`` instance in
+1. Frontend calls ``POST /api/keyring/unlock`` with the master password —
+   or, on a vault whose key is machine-bound and whose password the user
+   therefore never had, the code from ``okuro keys unlock-code``.
+2. Backend verifies that proof, decrypts once, caches the ``KeyringStorage`` in
    ``_sessions`` keyed by a random session token, returns that token.
 3. Subsequent CRUD calls include ``Authorization: Bearer <token>`` —
    but the *keyring* bearer token is separate from the main API token.
@@ -114,11 +118,29 @@ def _require_unlocked(request: Request):
         return store
 
 
+def open_session(store: object) -> tuple[str, float]:
+    """Cache an already-decrypting ``store`` under a fresh session token.
+
+    The single place a session starts: ``unlock`` after verifying the
+    caller's proof, and onboarding's vault CREATION — whose caller chose (or
+    had okuro generate) that password moments ago, so it is the same proof.
+    Creation is gated on the vault not existing yet, so it cannot be replayed
+    against a vault someone else owns.
+    """
+    token = _secrets.token_urlsafe(32)
+    expires_at = time.time() + _SESSION_TTL
+    with _sessions_lock:
+        _sessions[token] = (store, expires_at)
+    return token, expires_at
+
+
 # ── Request/response models ──────────────────────────────────────────
 
 
 class UnlockRequest(BaseModel):
-    password: str = Field(..., min_length=1)
+    # No min_length: an absent or empty proof is an AUTH failure (401), not a
+    # request-shape failure (422). The gate, not pydantic, decides.
+    password: str = Field(default="")
 
 
 class UnlockResponse(BaseModel):
@@ -185,9 +207,36 @@ def get_status(request: Request) -> KeyringStatus:
     return KeyringStatus(initialized=initialized, unlocked=unlocked, count=count)
 
 
+def _unlock_help(vault_mode: str) -> str:
+    """How this particular vault is unlocked legitimately.
+
+    A refusal that does not say what WOULD work is how a user ends up
+    believing the vault is broken — on the recommended onboarding path they
+    have no password to try, because okuro generated one and never showed it.
+    """
+    code_hint = (
+        "run `okuro keys unlock-code` on this machine and paste the code it prints"
+    )
+    if vault_mode == "machine-bound":
+        return (
+            "Unlock failed. This vault has no master password — its key is "
+            f"derived from this machine. To unlock, {code_hint}."
+        )
+    return (
+        "Unlock failed. Enter the keyring master password. If okuro generated "
+        f"it during onboarding and never showed it to you, {code_hint} instead."
+    )
+
+
 @router.post("/unlock", response_model=UnlockResponse)
 def unlock(body: UnlockRequest, request: Request) -> UnlockResponse:
-    """Verify the master password and open a decryption session.
+    """Verify the caller's proof and open a decryption session.
+
+    The proof is the master password OR the vault's unlock code — see
+    ``KeyringStorage.verify_unlock_secret``. It is checked BEFORE a session
+    exists, and never by asking whether the vault happens to decrypt: on a
+    machine-bound vault it decrypts for every process on the host, which is
+    exactly how this route used to accept any password at all.
 
     Returns a random session token the client must echo via
     ``X-Keyring-Session`` on subsequent calls. The token is the ONLY
@@ -196,13 +245,31 @@ def unlock(body: UnlockRequest, request: Request) -> UnlockResponse:
     _require_localhost_kr(request)
 
     from okuro.keyring import KeyringStorage
-    if not KeyringStorage().is_initialized:
+    probe = KeyringStorage()
+    if not probe.is_initialized:
         raise HTTPException(400, "Keyring not initialized — use /api/onboarding/keyring first")
 
-    # Build a fresh storage scoped to this password. Trigger a decrypt
-    # to validate — list_keys() goes through the Fernet path.
     try:
-        store = KeyringStorage(master_password=body.password)
+        proof = probe.verify_unlock_secret(body.password)
+        mode = probe.vault_mode
+    except Exception as exc:
+        logger.exception("unlock verification failed")
+        raise HTTPException(500, f"Unlock failed: {type(exc).__name__}")
+
+    if proof is None:
+        # Never log the attempted secret, and never echo it back.
+        logger.warning("keyring unlock refused (vault_mode=%s)", mode)
+        raise HTTPException(401, _unlock_help(mode))
+
+    # Proof accepted — now open the vault. The password is passed through
+    # only when it WAS the password; an unlock code is not key material and
+    # would send the master-password path deriving a wrong key.
+    try:
+        store = (
+            KeyringStorage(master_password=body.password)
+            if proof == KeyringStorage.PROOF_PASSWORD
+            else KeyringStorage()
+        )
         store.list_keys()
     except ValueError as exc:
         raise HTTPException(401, f"Unlock failed: {exc}")
@@ -210,10 +277,7 @@ def unlock(body: UnlockRequest, request: Request) -> UnlockResponse:
         logger.exception("unlock failed")
         raise HTTPException(500, f"Unlock failed: {exc}")
 
-    token = _secrets.token_urlsafe(32)
-    expires_at = time.time() + _SESSION_TTL
-    with _sessions_lock:
-        _sessions[token] = (store, expires_at)
+    token, expires_at = open_session(store)
 
     return UnlockResponse(
         session_token=token,

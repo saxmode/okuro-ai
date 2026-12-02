@@ -17,6 +17,8 @@ import json
 
 from mcp.types import TextContent, Tool
 
+from okuro.peer.profile_v2.reader_ops import naming_opted_in
+
 _ORIGIN = "agent"
 
 #: SEALED 2026-07-27 — the legacy facet engine's write verbs. They are absent
@@ -75,9 +77,11 @@ def get_tools() -> list[Tool]:
                 "built ONLY from the source, nothing invented. Use this (not "
                 "prism_generate) when you HAVE the content and need it presented. "
                 "Async — returns a job_id immediately; the ~15-25min run streams to "
-                "the job registry and lands at /prism/deck on completion. NOTE: this "
-                "is the COMPILER path; the recipient-driven build is the "
-                "prism_deck_* workflow."
+                "the job registry and lands at /prism/deck on completion. SEALED "
+                "under prism.strict (the default): this is the retired COMPILER "
+                "path and it refuses. Build with the prism-deck workflow instead — "
+                "prism_deck_open -> understand -> recipient -> topics -> gather -> "
+                "author -> prism_deck_assemble."
             ),
             inputSchema={
                 "type": "object",
@@ -88,6 +92,16 @@ def get_tools() -> list[Tool]:
                     "note_id": {"type": "string", "description": "load the root from an okuro note."},
                     "title": {"type": "string"},
                     "brand_id": {"type": "string"},
+                    "mention_audience_members": {
+                        "type": "boolean",
+                        "description": (
+                            "Default FALSE. Tailoring steers the deck SILENTLY and "
+                            "content never names a reader, because naming one and "
+                            "getting their view wrong is a reputational hazard. Set "
+                            "true ONLY when the deck's owner has judged that naming "
+                            "this audience is safe; persona chips then carry real names."
+                        ),
+                    },
                     # target_group_id / person_id are GONE, not hidden. Both were
                     # declared here and read by NOTHING in the handler — a promise
                     # the tool could not keep. target_group_id's own description
@@ -185,6 +199,7 @@ def get_tools() -> list[Tool]:
 
 async def handle_tool(name: str, arguments: dict) -> list[TextContent]:
     from okuro.prism import get_doc, list_docs
+    from okuro.prism.config import PrismStrictError
 
     try:
         if name == "prism_list":
@@ -214,9 +229,15 @@ async def handle_tool(name: str, arguments: dict) -> list[TextContent]:
             # Artifact id resolves CROSS-PROJECT (artifact_get is keyed by id alone,
             # via the compiler mine stage). person×brand ambiguity surfaces as a
             # job failure carrying the options — the pipeline never guesses a brand.
+            #
+            # SEALED under prism.strict (P1.6 = B): that compiler is retired. The
+            # seal fires before a job exists, so a refusal leaves nothing to poll.
             import threading
 
             from okuro.prism import jobs
+            from okuro.prism.config import seal_compiler_build
+
+            seal_compiler_build("okuro.prism.mcp_tools.handle_tool")
 
             target = (arguments.get("target") or "").strip()
             artifact_id = (arguments.get("artifact_id") or "").strip()
@@ -229,15 +250,18 @@ async def handle_tool(name: str, arguments: dict) -> list[TextContent]:
 
             title = (arguments.get("title") or "").strip() or None
             brand_id = (arguments.get("brand_id") or "").strip()
+            mention = naming_opted_in(arguments.get("mention_audience_members"))
             job_id = jobs.create_job(title or target, brand_id=brand_id or None)
 
-            def _run(_aid=artifact_id, _target=target, _title=title, _brand=brand_id, _jid=job_id) -> None:
+            def _run(_aid=artifact_id, _target=target, _title=title, _brand=brand_id, _jid=job_id,
+                     _mention=mention) -> None:
                 from okuro.prism.compiler.deck_store import save_deck
                 from okuro.prism.compiler.pipeline import PrismCompiler
                 from okuro.prism.compiler.profile import NeedsDisambiguation
                 try:
                     jobs.set_phase(_jid, "compiling")
-                    doc = PrismCompiler(_aid, [_target], brand=_brand).compile_authored_deck_doc()
+                    doc = PrismCompiler(_aid, [_target], brand=_brand).compile_authored_deck_doc(
+                        mention_audience_members=_mention)
                     doc["source"] = {"artifact_id": _aid, "recipients": [_target],
                                      "brand": _brand or None}
                     if _title:
@@ -291,6 +315,9 @@ async def handle_tool(name: str, arguments: dict) -> list[TextContent]:
         else:
             result = {"error": f"unknown tool '{name}'"}
 
+    except PrismStrictError as exc:
+        # A strict refusal is an answer with a stable code, not a crash.
+        result = {"error": str(exc), "code": exc.code}
     except Exception as exc:  # noqa: BLE001
         result = {"error": str(exc)}
 

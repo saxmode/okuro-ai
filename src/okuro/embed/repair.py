@@ -8,7 +8,9 @@
 #   const SPECS
 #   def _current_dim
 #   def _row_text_*
+#   def vec_tables | def _served_dim | def _realign_cortex
 #   def ensure_vec_dims
+#   def realign_after_tier_change
 #   def main
 # AGENT_HEADER_END -->
 """Realign vec_* tables with the active embedding tier dimension AND metric.
@@ -55,6 +57,27 @@ Behaviour: idempotent. For each spec, compares the live column dim against
 
 Run via ``python -m okuro.embed.repair`` (live) or ``--dry-run`` to preview.
 Survives tier switches because the target dim is read from config each call.
+
+EVERY vec0 TABLE, FROM THE SCHEMA (3.3.0 fix round 5). This module realigned
+the SPECS tables only, and vec_cortex had its own realign inside the Settings
+switch (orchestrator/api/embed.py). The tier move-down F4 added
+(``embed.config.ensure_runnable``, run by ``okuro migrate``) went through
+neither, so after a 3.1.1 → 3.3.0 update that moved high (1024d) → low (768d)
+update.sh's heal fixed vec_roles and left vec_cortex at 1024d: every cortex
+insert and search raised "Dimension mismatch … Expected 1024 dimensions but
+received 768" while doctor said ✓ (probe L2, report 8fd34a21). Now
+``vec_tables`` lists every vec0 table from ``sqlite_master``; each one has an
+owner here — SPECS re-embed from source, vec_cortex re-indexes
+(``cortex.vectorstore.realign_vec_cortex``) — and one without an owner is
+reported, never silently skipped. Every trigger runs this one step: the
+move-down (``realign_after_tier_change``), the Settings switch, update.sh and
+the deploy hook (``python -m okuro.embed.repair``).
+
+A POPULATED table is dropped only when its dim differs from the configured
+tier's AND the running okuro-embed — when it answers — serves that dim too.
+The config can be wrong (a false "model not on disk" moves an auto tier down
+while the service keeps serving the old one); the vectors the service
+produces are what every insert and query must match.
 """
 
 from __future__ import annotations
@@ -87,24 +110,13 @@ def _row_text_memory(row: dict) -> Optional[str]:
 
 
 def _row_text_persons(row: dict) -> Optional[str]:
-    parts = [row.get("display_name") or ""]
-    for col in ("organization", "role"):
-        v = row.get(col)
-        if v:
-            parts.append(str(v))
-    tags = row.get("tags")
-    if isinstance(tags, str) and tags:
-        try:
-            tag_list = json.loads(tags)
-            if isinstance(tag_list, list) and tag_list:
-                parts.append(" ".join(str(t) for t in tag_list))
-        except (TypeError, ValueError):
-            pass
-    notes = row.get("notes")
-    if notes:
-        parts.append(str(notes)[:200])
-    text = " | ".join(p for p in parts if p)
-    return text or None
+    # ONE definition of a person's embedding text: name + active hats, the
+    # agent level (G1). Role prose, tags, organization and notes are owner
+    # level; embedding them made the vector index an oracle for them.
+    from okuro.db import get_db
+    from okuro.peer.agent_view import person_embed_text
+
+    return person_embed_text(get_db(), row["id"]) or None
 
 
 def _row_text_roles(row: dict) -> Optional[str]:
@@ -214,6 +226,13 @@ def _row_text_deliveries(row: dict) -> Optional[str]:
     if not parts:
         return None
     return "\n\n".join(parts)
+
+
+def _row_text_file_units(row: dict) -> Optional[str]:
+    # file_units rows are one page / slide / speech window, already chunked to
+    # one embed window by okuro.files.store._units_for.
+    text = (row.get("text") or "").strip()
+    return text or None
 
 
 def _row_text_note_chunks(row: dict) -> Optional[str]:
@@ -429,7 +448,7 @@ SPECS: list[VecSpec] = [
     ),
     VecSpec(
         "vec_persons",
-        "SELECT id, display_name, organization, role, tags, notes FROM persons",
+        "SELECT id FROM persons",
         _row_text_persons,
     ),
     VecSpec(
@@ -487,6 +506,15 @@ SPECS: list[VecSpec] = [
         "SELECT id, text FROM note_chunks",
         _row_text_note_chunks,
     ),
+    # Partitioned on project like vec_memory / vec_artifacts: a file belongs to
+    # one project and file_search scopes to it; project cardinality is bounded.
+    VecSpec(
+        "vec_file_units",
+        "SELECT u.id AS id, u.text AS text, f.project AS project "
+        "FROM file_units u JOIN files f ON f.id = u.file_id",
+        _row_text_file_units,
+        partition="project",
+    ),
     VecSpec(
         "vec_target_groups",
         "SELECT id FROM target_groups WHERE active = 1",
@@ -542,6 +570,102 @@ def _current_dim(db, vec_table: str) -> Optional[int]:
         return None
 
 
+#: vec0 tables realigned by another owner than a SPECS re-embed. vec_cortex is
+#: refilled by the cortex index pass (its source is files on disk, not a row),
+#: so its realign drops it at the new dim and queues every file instead.
+CORTEX_TABLE = "vec_cortex"
+
+
+def vec_tables(db) -> list[str]:
+    """Every vec0 virtual table in this store, read off ``sqlite_master``.
+
+    THE SCHEMA IS THE LIST. A hand-kept list is how vec_cortex fell out of the
+    realign (it was never in SPECS). vec0's shadow tables (``<t>_chunks``,
+    ``<t>_rowids`` …) are ordinary tables and never match ``USING vec0``.
+    """
+    rows = db.fetchall(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL"
+    )
+    return sorted(
+        r["name"] for r in rows
+        if "using vec0" in " ".join((r["sql"] or "").lower().split())
+    )
+
+
+def _served_dim() -> Optional[int]:
+    """The dimension the running okuro-embed produces, or None when it does
+    not answer (stopped during ``okuro migrate``, still loading, absent).
+
+    The interlock before dropping a POPULATED table: when the service answers
+    with another dim than the config's, the config is the thing that is
+    wrong, and realigning would turn queryable vectors into an empty table
+    that every write then misses too.
+    """
+    try:
+        import urllib.request
+
+        from okuro.system.port_registry import embed_url
+
+        with urllib.request.urlopen(f"{embed_url().rstrip('/')}/health", timeout=2) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        if not payload.get("loaded"):
+            return None
+        dim = payload.get("dimensions")
+        return int(dim) if dim else None
+    except Exception:  # noqa: BLE001 — unreachable / older service: no claim
+        return None
+
+
+def _refuse_populated_drop(entry: dict, cur, target_dim: int, rows: int,
+                           check_service: bool) -> bool:
+    """True (and the entry says why) when a populated table must stay as is."""
+    if not check_service or rows == 0:
+        return False
+    served = _served_dim()
+    if served is None or served == target_dim:
+        return False
+    entry["action"] = (
+        f"refuse ({cur}→{target_dim}, {rows} rows): okuro-embed serves "
+        f"{served}d, not the configured {target_dim}d — fix the tier first "
+        "(Settings › Embedding model, or `okuro service install okuro-embed`)"
+    )
+    entry["error"] = entry["action"]
+    return True
+
+
+def _realign_cortex(db, target_dim: int, tier: str, dry_run: bool,
+                    check_service: bool) -> Optional[dict]:
+    """The vec_cortex entry: drop + recreate at the target dim, re-index queued.
+
+    Not deferred by ``empty_only``: nothing is re-embedded here (the cortex
+    index pass does that, with the service up), and the vectors at another dim
+    can be neither queried nor extended, so dropping them loses nothing usable.
+    """
+    cur = _current_dim(db, CORTEX_TABLE)
+    if cur is None:
+        return None  # created at the active dim by the first VectorStore()
+    entry: dict = {"vec_table": CORTEX_TABLE, "current_dim": cur,
+                   "current_metric": _current_metric(db, CORTEX_TABLE)}
+    rows = db.fetchone(f"SELECT COUNT(*) AS n FROM {CORTEX_TABLE}")["n"]
+    entry["source_rows"] = rows
+    if cur == target_dim:
+        entry["action"] = "skip (already aligned)"
+        return entry
+    if _refuse_populated_drop(entry, cur, target_dim, rows, check_service):
+        return entry
+    entry["action"] = (
+        f"drop+recreate ({cur}→{target_dim}) + re-index {rows} vectors on "
+        "the next cortex refresh"
+    )
+    if dry_run:
+        return entry
+    from okuro.cortex.vectorstore import realign_vec_cortex
+
+    entry["dropped"] = realign_vec_cortex(db, target_dim, tier)
+    entry["reindex_queued"] = True
+    return entry
+
+
 def _current_metric(db, vec_table: str) -> Optional[str]:
     """Return the declared distance metric of vec_table.
 
@@ -568,8 +692,21 @@ def _current_metric(db, vec_table: str) -> Optional[str]:
     return metric or "l2"
 
 
-def ensure_vec_dims(dry_run: bool = False, empty_only: bool = False) -> dict:
-    """Realign all vec_* tables with EmbedConfig.dim + the cosine metric.
+#: Depth of ensure_vec_dims runs in this process. Its own ``load_or_init`` can
+#: move the tier down (``ensure_runnable``), whose hook must not start a second
+#: realign inside the first — the running one realigns with the moved-down
+#: config it just got back.
+_RUNNING = 0
+
+
+def ensure_vec_dims(
+    dry_run: bool = False,
+    empty_only: bool = False,
+    *,
+    cfg=None,
+    check_service: bool = True,
+) -> dict:
+    """Realign EVERY vec0 table with EmbedConfig.dim + the cosine metric.
 
     ``empty_only=True`` is the safe mode used by the migration runner: only
     re-embed tables whose source table is empty (fresh install). Mismatched
@@ -579,12 +716,28 @@ def ensure_vec_dims(dry_run: bool = False, empty_only: bool = False) -> dict:
     ``empty_only`` bounds RE-EMBEDS, not repairs. A metric-only fix copies
     existing vectors and never calls the embed service, so it is applied even
     with rows present — deferring it would leave recall broken for exactly
-    the installs that have data to recall.
+    the installs that have data to recall. vec_cortex re-embeds through the
+    cortex index pass, never here, so it is realigned in either mode.
+
+    ``cfg`` — the tier to align to (default: ``load_or_init()``); the tier
+    move-down passes the config it just wrote. ``check_service=False`` skips
+    the served-dim interlock — only for a person's explicit tier switch, whose
+    service restart follows.
     """
+    global _RUNNING
+    _RUNNING += 1
+    try:
+        return _ensure_vec_dims(dry_run, empty_only, cfg, check_service)
+    finally:
+        _RUNNING -= 1
+
+
+def _ensure_vec_dims(dry_run: bool, empty_only: bool, cfg, check_service: bool) -> dict:
     from okuro.db import get_db
     from okuro.embed.config import load_or_init
 
-    cfg = load_or_init()
+    if cfg is None:
+        cfg = load_or_init()
     target_dim = cfg.dim
     db = get_db()
 
@@ -687,8 +840,15 @@ def ensure_vec_dims(dry_run: bool = False, empty_only: bool = False) -> dict:
                 f"defer ({cur}→{target_dim}, {src_n} rows — run "
                 f"`python -m okuro.embed.repair` when embed service is up)"
             )
+            entry["deferred"] = True
             summary["tables"].append(entry)
             continue
+
+        if cur is not None:
+            held = db.fetchone(f"SELECT COUNT(*) AS n FROM {spec.vec_table}")["n"]
+            if _refuse_populated_drop(entry, cur, target_dim, held, check_service):
+                summary["tables"].append(entry)
+                continue
 
         entry["action"] = (
             f"drop+recreate ({cur}→{target_dim}, metric {cur_metric}→"
@@ -757,7 +917,83 @@ def ensure_vec_dims(dry_run: bool = False, empty_only: bool = False) -> dict:
         entry["backfilled"] = wrote
         entry["skipped"] = skipped
 
+    cortex = _realign_cortex(db, target_dim, cfg.tier, dry_run, check_service)
+    if cortex is not None:
+        summary["tables"].append(cortex)
+
+    # A vec0 table nobody here owns cannot be realigned — it would keep its
+    # dim through every tier change. Say so; ``okuro doctor`` rates it.
+    owned = {s.vec_table for s in SPECS} | {CORTEX_TABLE}
+    for name in vec_tables(db):
+        if name in owned:
+            continue
+        cur = _current_dim(db, name)
+        entry = {"vec_table": name, "current_dim": cur,
+                 "current_metric": _current_metric(db, name)}
+        if cur == target_dim:
+            entry["action"] = "skip (aligned; no realign owner)"
+        else:
+            entry["action"] = "unowned — no realign owner in okuro.embed.repair"
+            entry["error"] = (
+                f"{name} is {cur}d, the tier is {target_dim}d, and no realign "
+                "step owns it"
+            )
+        summary["tables"].append(entry)
+
     return summary
+
+
+def _store_present() -> bool:
+    """True when this install's database exists (or is already open here).
+
+    The tier move-down runs in config lookups too, some before ``okuro
+    migrate`` ever created a store. Opening one there would create an empty,
+    unmigrated okuro.db as a side effect of reading a YAML file.
+    """
+    from pathlib import Path
+
+    import okuro.db as _okdb
+    from okuro.db import engine
+
+    configured = (engine._load_config().get("database") or {}).get("path")
+    fallback = engine.DEFAULT_DB_PATH or engine.default_db_path()
+    expected = Path(str(configured or fallback)).expanduser()
+    if not expected.is_file():
+        return False
+    # A store already open in this process must be THIS install's — the one
+    # beside the config that just changed — or the realign would land in it.
+    open_path = getattr(getattr(_okdb, "_instance", None), "_path", None)
+    if open_path is None:
+        return True
+    try:
+        return Path(open_path).resolve() == expected.resolve()
+    except OSError:
+        return False
+
+
+def realign_after_tier_change(cfg) -> Optional[dict]:
+    """The tier move-down's trigger (``embed.config.ensure_runnable``).
+
+    Runs the one realign step in its service-independent form
+    (``empty_only``): vec_cortex and empty tables land at the new dim now;
+    populated SPECS tables keep their old dim — the mismatch IS their queue
+    entry — until a full ``ensure_vec_dims`` runs with the service up
+    (update.sh, the deploy hook, the Settings switch, or by hand), and
+    ``okuro doctor`` rates every one still pending. Never raises: the tier
+    decision stands whatever happens to the tables.
+    """
+    if _RUNNING:
+        return None  # the running realign continues with this cfg
+    try:
+        if not _store_present():
+            return None
+        return ensure_vec_dims(empty_only=True, cfg=cfg)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "vector realign after the tier change to %r failed (%s) — run "
+            "`python -m okuro.embed.repair`", getattr(cfg, "tier", "?"), exc,
+        )
+        return None
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -797,6 +1033,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             note = f"  [+{t['backfilled']} -{t['skipped']}]"
         elif "copied" in t:
             note = f"  [copied {t['copied']}]"
+        elif t.get("reindex_queued"):
+            note = f"  [dropped {t.get('dropped', 0)}, re-index queued]"
         print(
             f"{t['vec_table']:<26} "
             f"{cur if cur is not None else '-':>5} "

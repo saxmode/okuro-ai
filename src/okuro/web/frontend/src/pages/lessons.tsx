@@ -1,4 +1,5 @@
-import { useState, useMemo } from "react";
+import { useCallback, useEffect, useRef, useState, useMemo } from "react";
+import { useSearchParams } from "react-router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronRight,
@@ -11,6 +12,7 @@ import {
   Layers,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Dock, dockRow, useDockSelection, type DockSelection } from "@/components/ui/dock";
 import { Badge } from "@/components/ui/badge";
 import { EmptyState } from "@/components/ui/empty-state";
 import { SectionLabel } from "@/components/ui/section-label";
@@ -30,6 +32,7 @@ import { sectionSlugs } from "@/shell/views/sections";
 import type { LeafViewProps } from "@/shell/views/registry";
 import { formatAge } from "@/lib/format";
 import { useSectionTitle } from "@/shell/components/PageTitle";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
 
 /**
  * /lessons — the human half of the self-improvement loop.
@@ -77,6 +80,8 @@ type Lesson = {
   target_ref: string | null;
   cluster_id: number | null;
   corroboration_count: number;
+  /** What the queue ranks on: one fan-out run counts once, however many sessions it spawned. */
+  independent_runs: number;
   markers: string[];
   status: LessonStatus;
   created_at: string | null;
@@ -156,28 +161,43 @@ function RoutingBadge({ routing }: { routing: Routing }) {
 
 // ── One lesson ───────────────────────────────────────────────────────
 
+/** One lesson. A candidate is an element of the page's Dock (element mode, owner 2026-11-27): a
+ *  click still opens it (the defect, the fix, the evidence) AND picks it — Approve · Reject are the
+ *  Dock's line under (or over) it, never buttons on the row; j / k walks the queue (Q1 A). */
 function LessonRow({
   lesson,
-  onApprove,
-  onReject,
-  busy,
+  highlighted = false,
 }: {
   lesson: Lesson;
-  onApprove?: (l: Lesson) => void;
-  onReject?: (l: Lesson) => void;
-  busy: boolean;
+  /** The lesson a "Needs you" row's Decide link names (`?lesson=<id>`):
+   *  opened, scrolled to and ringed — the parked-model pattern. */
+  highlighted?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(highlighted);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!highlighted) return;
+    setOpen(true);
+    ref.current?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+  }, [highlighted]);
   const decidable = lesson.status === "candidate";
   const hiddenEvidence = lesson.evidence_session_count - lesson.evidence.length;
 
   return (
-    <div className="flex flex-col px-4 py-3">
+    <div
+      ref={ref}
+      data-lesson-id={lesson.id}
+      // a named group: it holds its own expand button, which a widget role would swallow
+      {...(decidable ? dockRow(`lesson:${lesson.id}`, { shape: "group", label: `Lesson #${lesson.id}` }) : {})}
+      className={cn("flex flex-col px-4 py-3", highlighted && "ring-2 ring-accent")}
+    >
       <div className="flex flex-wrap items-start gap-x-4 gap-y-2">
         <button
           type="button"
           onClick={() => setOpen((v) => !v)}
           aria-expanded={open}
+          data-okuro-member="ui:lessons.list"
+          data-okuro-value={`#${lesson.id}`}
           className="flex min-w-0 flex-1 items-start gap-2 text-left focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
         >
           <ChevronRight
@@ -205,10 +225,10 @@ function LessonRow({
               </span>
               <span
                 className="inline-flex items-center gap-1"
-                title="Distinct sessions that asserted this defect"
+                title={`Independent runs that asserted this defect (${lesson.corroboration_count} sessions)`}
               >
                 <Layers className="size-3" />
-                {lesson.corroboration_count}×
+                {lesson.independent_runs}×
               </span>
               {lesson.cluster_id !== null && (
                 <span>cluster {lesson.cluster_id}</span>
@@ -217,31 +237,6 @@ function LessonRow({
             </div>
           </div>
         </button>
-
-        {decidable && (
-          <div className="flex shrink-0 items-center gap-1">
-            <Button
-              variant="ghost"
-              size="sm"
-              className="gap-1 text-accent hover:bg-accent/10"
-              disabled={busy}
-              onClick={() => onApprove?.(lesson)}
-              title="Approve — records your decision; activation still needs corroboration and the dwell clock"
-            >
-              <Check className="size-4" /> Approve
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              className="gap-1 text-error hover:bg-error/10"
-              disabled={busy}
-              onClick={() => onReject?.(lesson)}
-              title="Reject — retires it, with your reason on the row"
-            >
-              <X className="size-4" /> Reject
-            </Button>
-          </div>
-        )}
       </div>
 
       {open && (
@@ -342,6 +337,7 @@ function Queue({
   busy,
   onApprove,
   onReject,
+  dock,
 }: {
   status: LessonStatus;
   description: string;
@@ -350,6 +346,8 @@ function Queue({
   busy: boolean;
   onApprove: (l: Lesson) => void;
   onReject: (l: Lesson) => void;
+  /** the page's Dock: its surface (the page) and its selection */
+  dock: { sel: ReturnType<typeof useDockSelection>; surfaceRef: React.RefObject<HTMLDivElement | null> };
 }) {
   const { data, isLoading } = useQuery({
     queryKey: ["lessons", status],
@@ -357,6 +355,29 @@ function Queue({
     enabled: selected,
   });
   const lessons = data?.lessons ?? [];
+  const [params] = useSearchParams();
+  const focus = Number(params.get("lesson") ?? NaN);
+  // CO-PRESENCE: the candidates (a click reads one) are the list's; their Approve is the Dock's
+  // (the bar at a picked candidate, its Approve marked data-okuro-member). Approving is the user's;
+  // okuro only points at it.
+  const { ref: coListRef } = useCopresenceTarget("ui:lessons.list", "The lessons");
+  const { ref: coApproveRef } = useCopresenceTarget("ui:lessons.approve", "Approve a lesson");
+  const { sel } = dock;
+  const picked = sel.selected?.key.startsWith("lesson:")
+    ? lessons.find((l) => `lesson:${l.id}` === sel.selected!.key && l.status === "candidate")
+    : undefined;
+  const dockSelection: DockSelection | null = sel.selected && picked
+    ? { key: sel.selected.key, element: sel.selected.element, onClear: (how) => sel.clear(how), items: [
+      { id: "el:reject", icon: X, disabled: busy, label: `Reject #${picked.id} — retires it, with your reason on the row`,
+        onSelect: () => { sel.clear("Reject"); onReject(picked); } },
+      { id: "el:approve", icon: Check, primary: true, disabled: busy, member: "ui:lessons.approve",
+        label: `Approve #${picked.id} — records your decision; activation still needs corroboration and the dwell clock`,
+        onSelect: () => { sel.clear("Approve"); onApprove(picked); } },
+    ] }
+    : null;
+  // the line's co-presence target only while a line shows (at home the bar is empty and inert)
+  const showing = !!dockSelection;
+  const dockRoot = useCallback((el: HTMLElement | null) => (showing ? coApproveRef(el) : undefined), [coApproveRef, showing]);
   if (!selected) return null;
 
   return (
@@ -381,18 +402,15 @@ function Queue({
           description={description}
         />
       ) : (
-        <div className="flex flex-col divide-y divide-border rounded-lg border border-border">
+        <div ref={coListRef} className="flex flex-col divide-y divide-border rounded-lg border border-border">
           {lessons.map((l) => (
-            <LessonRow
-              key={l.id}
-              lesson={l}
-              busy={busy}
-              onApprove={onApprove}
-              onReject={onReject}
-            />
+            <LessonRow key={l.id} lesson={l} highlighted={focus === l.id} />
           ))}
         </div>
       )}
+      {/* the page's Dock at a picked candidate (the page is its surface; this section is not positioned) */}
+              <Dock id="lessons" label="Lesson answers" containerRef={dock.surfaceRef} groups={[]}
+          selection={dockSelection} rootRef={dockRoot} />
     </section>
   );
 }
@@ -462,6 +480,10 @@ export function LessonsPage({ view, onSelectView }: Partial<LeafViewProps> = {})
   });
 
   const busy = approveMut.isPending || rejectMut.isPending;
+  // the page's Dock: the page is its surface; a candidate picked = Reject · Approve at it
+  const pageRef = useRef<HTMLDivElement | null>(null);
+  const sel = useDockSelection(pageRef);
+  const dock = { sel, surfaceRef: pageRef };
 
   /* THE QUEUE SWITCHER IS ON THE PLATE — the leaf's one filter control.
      `selectQueue` closes over `onSelectView`, so the prop is a dep even
@@ -487,7 +509,8 @@ export function LessonsPage({ view, onSelectView }: Partial<LeafViewProps> = {})
   useSectionTitle(header);
 
   return (
-    <div className="page-shell space-y-8">
+    // the page is the Dock's surface
+    <div ref={pageRef} className="page-shell relative space-y-8">
       {/* R1 (86b8f1f0) — the shell renders `<h1 class="c-title">Lessons</h1>`
           above this pane. The subtitle stays as the lead, and it is the one
           sentence that says what approval MEANS on this leaf. */}
@@ -504,6 +527,7 @@ export function LessonsPage({ view, onSelectView }: Partial<LeafViewProps> = {})
         busy={busy}
         onApprove={setApproving}
         onReject={setRejecting}
+        dock={dock}
       />
       <Queue
         status="active"
@@ -513,6 +537,7 @@ export function LessonsPage({ view, onSelectView }: Partial<LeafViewProps> = {})
         busy={busy}
         onApprove={setApproving}
         onReject={setRejecting}
+        dock={dock}
       />
       <Queue
         status="retired"
@@ -522,6 +547,7 @@ export function LessonsPage({ view, onSelectView }: Partial<LeafViewProps> = {})
         busy={busy}
         onApprove={setApproving}
         onReject={setRejecting}
+        dock={dock}
       />
 
       <ApproveDialog
@@ -581,6 +607,9 @@ function ApproveDialog({
   submitting: boolean;
   onConfirm: (approvedBy: string) => void;
 }) {
+  // CO-PRESENCE: the approver's name and the confirm are the user's — okuro's guide points, never answers.
+  const { ref: coApproverRef } = useCopresenceTarget("ui:lessons.approver", "Who is approving?");
+  const { ref: coConfirmRef } = useCopresenceTarget("ui:lessons.approve-confirm", "Approve");
   const [approvedBy, setApprovedBy] = useState("");
 
   return (
@@ -605,6 +634,7 @@ function ApproveDialog({
                 <span className="text-fg-muted">A person, not a daemon.</span>
               </span>
               <input
+                ref={coApproverRef}
                 className={FIELD}
                 value={approvedBy}
                 onChange={(e) => setApprovedBy(e.target.value)}
@@ -619,6 +649,7 @@ function ApproveDialog({
             Cancel
           </Button>
           <Button
+            ref={coConfirmRef}
             onClick={() => onConfirm(approvedBy)}
             disabled={submitting || !approvedBy.trim()}
             className="gap-2"

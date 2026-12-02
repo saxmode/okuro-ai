@@ -60,15 +60,82 @@ function isUnknown(d: Date): boolean {
   return Number.isNaN(d.getTime());
 }
 
-/** Format ISO timestamp to relative age string. */
-export function formatAge(iso: string): string {
-  const d = parseApiDate(iso);
-  if (isUnknown(d)) return UNKNOWN_TIME;
-  const diff = (Date.now() - d.getTime()) / 1000;
-  if (diff < 60) return "just now";
-  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-  return `${Math.floor(diff / 86400)}d ago`;
+/** What an age under a minute reads as, in both forms below. */
+export const JUST_NOW = "just now";
+
+/**
+ * The moment an age or a duration is measured from. A STRING is an okuro API
+ * timestamp (naive UTC or with an offset — `parseApiDate` reads both); a NUMBER
+ * is epoch SECONDS, the unit the quota, keyring and GPU APIs send; a Date is
+ * itself. `now`, where a helper takes one, follows the same rule.
+ */
+export type AgeInput = string | number | Date;
+
+/** Epoch milliseconds of an AgeInput; NaN when there is nothing to read. */
+function epochMs(at: AgeInput | null | undefined): number {
+  if (at === null || at === undefined) return NaN;
+  if (at instanceof Date) return at.getTime();
+  if (typeof at === "number") return at * 1000;
+  return parseApiDate(at).getTime();
+}
+
+const nowMs = (now?: number | Date) => (now === undefined ? Date.now() : epochMs(now));
+
+/**
+ * A moment's age as a bare count — "5m", "3h", "19d", "2mo" — for a place that
+ * prints the age on its own (a card foot, a line's age column). Under a minute
+ * it is "just now", which takes no "ago".
+ *
+ * THE ONE AGE WORDING (todo 44285297). Ten pages used to build their own, so
+ * one moment read "5m ago", "5 min ago", "0s ago" or "2mo ago" depending on the
+ * page. The rungs are minutes, hours, days, then 30-day months: four of the ten
+ * had the month rung, and "143d ago" on an old flow or project is a number the
+ * reader has to divide. Every rung floors, so "1h" means a full hour has passed.
+ *
+ * Callers used to get the bare count by cutting " ago" off `formatAge`. "just
+ * now" has no " ago" to cut, so a caller that cut it and then wrote " ago" back
+ * printed "just now ago" on every fresh inbox row (seen 2026-11-23, START ›
+ * Inbox). Both forms come from here, so nobody re-assembles the phrase —
+ * src/__tests__/correctness/relative-ages.test.ts refuses a private builder.
+ */
+export function formatAgeShort(at: AgeInput | null | undefined, now?: number | Date): string {
+  const t = epochMs(at);
+  if (!Number.isFinite(t)) return UNKNOWN_TIME;
+  const diff = (nowMs(now) - t) / 1000;
+  if (diff < 60) return JUST_NOW;
+  if (diff < 3600) return `${Math.floor(diff / 60)}m`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
+  const days = Math.floor(diff / 86400);
+  if (days < 30) return `${days}d`;
+  return `${Math.floor(days / 30)}mo`;
+}
+
+/** The same age as a phrase: "5m ago", "just now", or the dash when unknown. */
+export function formatAge(at: AgeInput | null | undefined, now?: number | Date): string {
+  const short = formatAgeShort(at, now);
+  return short === JUST_NOW || short === UNKNOWN_TIME ? short : `${short} ago`;
+}
+
+/**
+ * How long something has been going on — "waiting 2h 15m", "for 5m" — as a
+ * DURATION, not an age: no "ago", and two units once past an hour, because
+ * "waiting 2h" hides the 59 minutes that tell a reader whether it is stuck.
+ * Minute resolution: the line is not a ticking clock, so seconds would only
+ * be stale precision. Under a minute it is "under a minute".
+ *
+ * `formatDuration` above is the other duration: a measured length in seconds
+ * ("5m 12s"), for a run that has a start and an end.
+ */
+export function formatElapsedSince(since: AgeInput | null | undefined, now?: number | Date): string {
+  const t = epochMs(since);
+  if (!Number.isFinite(t)) return UNKNOWN_TIME;
+  const mins = Math.floor(Math.max(0, nowMs(now) - t) / 60000);
+  if (mins < 1) return "under a minute";
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return mins % 60 ? `${hrs}h ${mins % 60}m` : `${hrs}h`;
+  const days = Math.floor(hrs / 24);
+  return hrs % 24 ? `${days}d ${hrs % 24}h` : `${days}d`;
 }
 
 /** Format ISO timestamp to short time (HH:MM:SS) in the user's locale. */

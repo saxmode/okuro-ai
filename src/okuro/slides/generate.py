@@ -13,7 +13,8 @@
 
 Given a topic (+ optional recipient person + brand), assemble:
   - brand design tokens  (resolve_brand → design_profile: colours, type)
-  - recipient lens        (person_lens → flight level + cognitive profile)
+  - reader guidance       (peer.profile_v2.reader_ops — v2 registry text only;
+                            the reader's name only on mention_audience_members)
   - grounded facts        (gather_context over okuro's brain)
 …then ask the LLM to emit a scene-IR Deck (the same JSON the frontend renders +
 animates). The deck is normalised and saved via okuro.slides. One LLM call,
@@ -184,12 +185,7 @@ def _deck_system(design: dict[str, Any]) -> str:
 def _deck_user(topic: str, lens: str, context: str) -> str:
     parts = [f"TOPIC for the deck:\n{topic}\n"]
     if lens.strip():
-        parts.append(
-            "RECIPIENT LENS — write at THIS person's flight level and in THEIR "
-            "cognitive style (wording, abstraction, what they care about):\n"
-            + lens.strip()[:2500]
-            + "\n"
-        )
+        parts.append(lens.strip()[:2500] + "\n")
     if context.strip():
         parts.append(
             "GROUNDED FACTS from okuro's brain (use these; do not invent okuro "
@@ -412,42 +408,13 @@ def _normalize(raw: dict[str, Any], *, topic: str) -> dict[str, Any]:
     }
 
 
-def _recipient_identity(person_id: str) -> str:
-    """Public identity for the deck (name · role · org). Deliberately scoped to
-    this user-owned, user-intended slides use — separate from person_lens's PII
-    firewall (which anonymizes the cognitive projection for arbitrary prompts)."""
-    try:
-        from okuro.db import get_db
-
-        row = get_db().fetchone(
-            "SELECT display_name, role, organization FROM persons "
-            "WHERE (id = ? OR LOWER(display_name) LIKE ?) AND active = 1 LIMIT 1",
-            (person_id, f"%{person_id.lower()}%"),
-        )
-        if not row:
-            return ""
-        tail = " · ".join([b for b in (row.get("role"), row.get("organization")) if b])
-        name = row.get("display_name") or person_id
-        return f"{name}{f' ({tail})' if tail else ''}"
-    except Exception:
-        return ""
-
-
 def _invoke(prompt: str, system: str, *, thinking: int, provider: Optional[str], timeout: int = 150) -> str:
-    """invoke() with an explicit thinking budget (env, restored after)."""
-    import os as _os
+    """invoke_isolated() with an explicit thinking budget — a number on the call,
+    never the process environment."""
+    from okuro.bridge.isolated import invoke_isolated
 
-    from okuro.bridge.invoke import invoke
-
-    prev = _os.environ.get("MAX_THINKING_TOKENS")
-    _os.environ["MAX_THINKING_TOKENS"] = str(thinking)
-    try:
-        res = invoke(prompt=prompt, system_prompt=system, provider=provider, capability="standard", timeout=timeout)
-    finally:
-        if prev is None:
-            _os.environ.pop("MAX_THINKING_TOKENS", None)
-        else:
-            _os.environ["MAX_THINKING_TOKENS"] = prev
+    res = invoke_isolated(prompt, system_prompt=system, provider=provider, capability="standard",
+                          timeout=timeout, thinking_tokens=thinking)
     if not (isinstance(res, dict) and res.get("success")):
         raise RuntimeError((res or {}).get("error") if isinstance(res, dict) else "invoke failed")
     return res.get("output") or ""
@@ -468,6 +435,8 @@ def generate_deck_events(
     topic: str,
     *,
     person_id: Optional[str] = None,
+    target_group_id: Optional[str] = None,
+    mention_audience_members: bool = False,
     brand_id: str = _DEFAULT_BRAND,
     mode: str = "fast",
     provider: Optional[str] = None,
@@ -475,7 +444,12 @@ def generate_deck_events(
     """Stream generation as activity events, ending with {type:done, deck}.
 
     mode 'fast'  → one-shot, thinking off (seconds, no reasoning).
-    mode 'quality' → outline (thinking ON, a visible plan) then layout (thinking off)."""
+    mode 'quality' → outline (thinking ON, a visible plan) then layout (thinking off).
+
+    The reader (a person, or a target group merged by people) reaches the
+    model only as peer.profile_v2.reader_ops guidance. Their name, role and
+    brand go along only with ``mention_audience_members`` — the owner's
+    per-deck choice, default off (D-P1)."""
     topic = (topic or "").strip()
     if not topic:
         yield {"type": "error", "error": "topic required"}
@@ -484,16 +458,18 @@ def generate_deck_events(
     yield _act("resolving brand design system…")
     design = _brand_design(brand_id)
 
-    ident, lens = "", ""
-    if person_id:
+    recipient = ""
+    if person_id or target_group_id:
         yield _act("loading recipient profile…")
-        ident = _recipient_identity(person_id)
-        try:
-            from okuro.peer.persons import person_lens
+        from okuro.peer.profile_v2.reader_ops import reader_block
 
-            lens = person_lens(person_id, context=topic) or ""
-        except Exception as exc:
-            logger.info("person_lens failed for %s: %s", person_id, exc)
+        # A refusal (reader_ops.REFUSALS) RAISES, before any model call: the
+        # sync caller gets the exception (HTTP 409), the SSE route turns it
+        # into its error event.
+        # Generation lays out every slide: it draws, so presentation applies.
+        recipient = reader_block(person_id, group_id=target_group_id, can_draw=True,
+                                 mention_audience_members=mention_audience_members,
+                                 surface="slides")
 
     yield _act("grounding in okuro's brain…")
     context, src_labels = "", []
@@ -503,8 +479,6 @@ def generate_deck_events(
         context, src_labels = gather_context(topic, budget=6000)
     except Exception:
         context = ""
-
-    recipient = f"RECIPIENT (address them where natural): {ident}\n{lens}".strip() if (ident or lens) else ""
 
     try:
         if mode == "quality":
@@ -654,13 +628,17 @@ def generate_deck(
     topic: str,
     *,
     person_id: Optional[str] = None,
+    target_group_id: Optional[str] = None,
+    mention_audience_members: bool = False,
     brand_id: str = _DEFAULT_BRAND,
     mode: str = "fast",
     provider: Optional[str] = None,
 ) -> dict[str, Any]:
     """Sync wrapper (MCP / non-streaming callers): drain the event stream."""
     last_error = "generation produced no deck"
-    for ev in generate_deck_events(topic, person_id=person_id, brand_id=brand_id, mode=mode, provider=provider):
+    for ev in generate_deck_events(topic, person_id=person_id, target_group_id=target_group_id,
+                                   mention_audience_members=mention_audience_members,
+                                   brand_id=brand_id, mode=mode, provider=provider):
         if ev.get("type") == "done":
             return ev["deck"]
         if ev.get("type") == "error":
@@ -693,6 +671,24 @@ _EDIT_SYSTEM = (
 )
 
 
+#: Deck keys that can name the reader — owner-facing metadata, never model
+#: input. ``id`` and ``variantOf`` are slugs of titles, and a retailor variant's
+#: title ended in "— Name (role · org)" before the people seam (and still does
+#: on the owner's naming opt-in).
+_OWNER_ONLY_KEYS = frozenset({"recipient", "variantMeta", "id", "variantOf"})
+#: How a retailor variant's title is built: "<source title> — <suffix>".
+VARIANT_SEP = " — "
+
+
+def model_view(deck: dict[str, Any]) -> dict[str, Any]:
+    """The deck as the edit model sees it: no reader marks. The owner-facing
+    deck (title included) is untouched; only this copy loses them."""
+    shown = {k: v for k, v in deck.items() if k not in _OWNER_ONLY_KEYS}
+    if deck.get("variantOf") and isinstance(shown.get("title"), str):
+        shown["title"] = shown["title"].split(VARIANT_SEP)[0]
+    return shown
+
+
 def run_ops_instruction(
     deck: dict[str, Any], instruction: str, *, provider: Optional[str] = None
 ) -> tuple[dict[str, Any], list[str], int]:
@@ -705,25 +701,18 @@ def run_ops_instruction(
     if not instruction:
         raise ValueError("instruction required")
 
+    # The deck JSON keeps who it was made for (owner-facing): a person id, and
+    # on a variant a title that may name them. Neither travels to the model.
+    shown = model_view(deck)
     user = (
-        f"Current deck (JSON):\n{json.dumps(deck, separators=(',', ':'))[:9000]}\n\n"
+        f"Current deck (JSON):\n{json.dumps(shown, separators=(',', ':'))[:9000]}\n\n"
         f"Edit request:\n{instruction}\n\n"
         "Return ONLY the JSON array of ops."
     )
 
-    import os as _os
+    from okuro.bridge.isolated import invoke_isolated
 
-    from okuro.bridge.invoke import invoke
-
-    _prev = _os.environ.get("MAX_THINKING_TOKENS")
-    _os.environ["MAX_THINKING_TOKENS"] = "0"
-    try:
-        res = invoke(prompt=user, system_prompt=_EDIT_SYSTEM, provider=provider, capability="standard", timeout=120)
-    finally:
-        if _prev is None:
-            _os.environ.pop("MAX_THINKING_TOKENS", None)
-        else:
-            _os.environ["MAX_THINKING_TOKENS"] = _prev
+    res = invoke_isolated(user, system_prompt=_EDIT_SYSTEM, provider=provider, capability="standard", timeout=120)
 
     if not (isinstance(res, dict) and res.get("success")):
         raise RuntimeError((res or {}).get("error") if isinstance(res, dict) else "invoke failed")

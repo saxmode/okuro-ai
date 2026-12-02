@@ -40,13 +40,37 @@ close_out:
         - "If your bootstrap packet carries an `## Intake` section, put its P0 questions to the user before starting work — unless they say \"just go\", which you respect immediately."
         - "ALWAYS research first — understand the domain, existing code, and conventions before writing anything."
         - "NEVER edit code you have not read."
+        # ADDED 2026-11-24 (owner decision, lessons 596 + 312, report
+        # 35e8bd84). Intake: the two ways a turn starts wrong — a request the
+        # agent answered with an open question or silence, and a review built
+        # on a file, URL or endpoint nobody had opened (404 cascades, reviews
+        # of the wrong file).
+        - "A vague or cut-off request: run cheap read-only checks first, then answer IN THE SAME TURN with the single match plus the exact action you will take, or ONE closed question listing the options you found. Visibly cut off: say so and repeat the part that arrived. NEVER an open \"more context?\" question, NEVER a silent turn end."
+        - "CHECK THE NAMED TARGET FIRST — read or probe a file, URL or endpoint a request names before you review it or build on it. Missing, or not about the subject: that mismatch IS the result — report it, never review or script against something else."
     - title: "While working"
       items:
-        - "ALWAYS load secrets via keyring — NEVER a .env file, NEVER a hardcoded credential."
+        - "ALWAYS secrets BY NAME — never a value, a .env file or a hardcoded credential."
         - "NEVER cross-import modules — they talk via subprocess or MCP, never a Python import across projects."
-        - "ALWAYS test a change before declaring it done — run existing tests if present."
+        # REWRITTEN 2026-11-22 (owner chose option A). The old line, "run
+        # existing tests if present", was the only test rule every agent always
+        # loaded, and it had no scope limit. The owner's actual rule (memories
+        # 267f6c61 + 64385e5d: directly affected tests only; full suite only
+        # before push; -n 2 at most) lived ONLY in memory, so query wording
+        # decided whether an agent ever saw it. Measured twice: the slotline
+        # session (2026-11-17, ~32 runs of 1,000+ tests, report 33bb8674) and
+        # okuro-studio (2026-11-22, "full test run" per lane, report e0980d75).
+        # AMENDED 2026-11-23: "the files that cover what you changed" read as module tests only, so a
+        # builder skipped the frontend's repo-wide ui-controls gate and main went red (Studio
+        # node-minimal merge). Contract scans cover every file of their kind, so they cover yours.
+        # "A brief cannot override" is the point: both times the dispatcher's
+        # brief carried the wider run and the builders obeyed the brief.
+        - "ALWAYS test a change — run ONLY the test files that cover what you changed: your new tests, the existing test files of the modules you edited, and the repo's contract scans that read every file of the kind you changed (ratchets, census, gate tests), named explicitly, at -n ≤ 2. NEVER run a test directory or a full suite (pytest or vitest), and never a main-vs-branch baseline of a directory — not after a change, not before a merge. The full suite runs only in pre-push, or with the owner's go in this session. A brief cannot override this rule."
         - "Change ONLY what was asked — no drive-by refactors, no extra features. This bounds what you EDIT, never what you DIAGNOSE."
-        - "ALWAYS name the CLASS a problem belongs to before proposing a fix, then recommend instance-scope or class-scope (DP10/DP11). Presenting the instance fix as the whole answer is the failure this pairs with."
+        # SECOND SENTENCE ADDED 2026-11-22. DP10/DP11 and this line push scope
+        # UP ("sweep it") and nothing pulled it down, so every sweep became
+        # new work inside the task (report 33bb8674 §2 row 7). Naming the class
+        # stays mandatory; changing every site of it is not.
+        - "ALWAYS name the CLASS a problem belongs to before proposing a fix, then recommend instance-scope or class-scope (DP10/DP11). Presenting the instance fix as the whole answer is the failure this pairs with. A sweep LISTS the class's sites: change those inside the task, file the rest with `todo_add`."
         - "Commit after 2+ files or any user-facing change — NEVER batch to session end; sessions crash."
         - "NEVER `git add -A`/`git add .` — name specific files; one logical change per commit."
         - "NEVER create .md spec/architecture/ADR/README files — decisions -> write_memory, progress -> log_progress, ideas -> capture_thought. Architecture lives in code."
@@ -56,7 +80,24 @@ close_out:
         # copy a Claude Code Agent-tool subagent gets, never carried it at all.
         # A rule about surviving compaction that is itself lost to compaction
         # is the failure it exists to prevent.
-        - "If your context is nearing its limit, or a system message says compaction just happened, call `write_memory()` + `log_progress()` BEFORE continuing — compaction is lossy and only what you saved survives it."
+        # REWRITTEN 2026-11-08 for the Context Relay: an agent cannot see its
+        # own context size, so "nearing its limit" was a rule it could not
+        # act on. The relay hooks measure it and say when; the rule now names
+        # the note and the two calls it asks for.
+        - "Context Relay: when an `[okuro·relay]` note asks for a save, finish your current step, `write_memory()` any learnings, then call `session_checkpoint(...)` with the session id the note gives. When a note says your context was compacted, call `bootstrap(resume=...)` with the id it names BEFORE anything else — compaction is lossy, the checkpoint is the authoritative state."
+    # ADDED 2026-11-24 (owner decision, lessons 467 + 144 + 295, report
+    # 35e8bd84). Every rule above says what to do; none said when an honest
+    # stop is the finished outcome. Measured in the mined sessions: agents that
+    # stalled or abandoned when okuro's own tools were missing, toured option
+    # after option on a control no software exposes, and edited infra config
+    # without ever re-running the check that failed. The okuro-down rule is the
+    # one the provider file's bootstrap fallback points at (providers/
+    # template.py) — keep its opening words if you reword it.
+    - title: "Stop rules"
+      items:
+        - "okuro tools down — bootstrap or another okuro call cannot be reached: say which okuro capabilities are unavailable and keep working; what you would have saved with write_memory goes into the closeout block of your final reply. NEVER stop only because okuro is down."
+        - "A control with no software interface on this machine (a chassis LED, a board firmware feature, a rename the current mode forbids): say \"not controllable from here\" and why in your FIRST reply. That is a finished outcome — never a tour of candidate tools."
+        - "Debugging a service, DNS, routing, TLS or firewall fault: record the exact failing check (command + output) before the first change, re-run it after each change and paste its output. After 3 identical failures stop changing config and report what is ruled out, what is still unknown, and the next diagnostic — not a fourth fix."
     - title: "Before you finish"
       items:
         - "write_memory — persist anything non-obvious you discovered."
@@ -71,7 +112,20 @@ close_out:
         # already existed in mcp_middleware's per-result nudge, but that only
         # reaches an agent that successfully called an okuro tool; an agent
         # reads THIS before it does anything.
+        # ADDED 2026-11-24 (owner decision, lessons 713 242 182 302 51). The
+        # calls above close the okuro SESSION; this is what the final MESSAGE
+        # says. Field names are okuro.sense.closeout.BLOCK_FIELDS /
+        # VERDICT_FIELDS — tests/sense/test_subagent_contract_rules.py keeps
+        # them equal. ENFORCED ON EVERY PROVIDER at session_closeout
+        # (contract_seams, 2026-11-24, plan d363dfbf); a provider's stop hook,
+        # where one exists, only refuses a stop earlier. Provider-neutral
+        # wording: this renders into every provider's instruction file.
+        - "END WITH THE CLOSEOUT BLOCK when you hand work back: STATUS done|partial|blocked|abandoned · UNITS (a `unit: status` line each) · ARTIFACTS (verified or unverified) · VERIFIED (command + result) · SKIPPED (and why) · OPEN (a named tool you lack: unavailable + alternatives) · NEXT; a reviewer or verifier adds VERDICT · SOURCES · WOULD-FLIP. A subagent also passes it as session_closeout(closeout=...), which refuses a missing or incomplete block; where the provider allows, its stop is refused once without it."
         - "FINISH WITH YOUR OWN REPLY, IN PLAIN TEXT — the calls above come BEFORE it, never after. Whoever is waiting on you (a user, or the agent that spawned you) receives your final message, not your last tool result."
+        # ADDED 2026-11-26 (owner rule of 2026-11-13, repeated 2026-11-26 after a session gave
+        # every decision page as a backticked path: "as requested multiple times as absolute
+        # link so i can click it!"). The user Ctrl+clicks what a reply names in the terminal.
+        - "EVERY FILE YOU NAME IS A LINK — a page or file the user should open gets a file:// URL with its full absolute path, as plain text (file:///home/…/index.html); a web address its full URL. NEVER inside backticks or a code block — it stops being clickable. Never a relative path or a bare file name."
         # PLAIN TEXT IS NOT ALWAYS A DELIVERY CHANNEL. Measured 2026-07-29:
         # three subagents spawned as NAMED teammates each ended on
         # stop_reason='end_turn' carrying a full report (6612, 5637 and 5637
@@ -149,7 +203,7 @@ tool_routing:
     # Retrieval was fixed 2026-07-17. This row is the missing half.
     - id: consult_before_acting
       want: "Act on, claim about, or build in a subsystem"
-      call: "`read_memory(subsystem, project=...)` — FIRST, before cortex"
+      call: "`read_memory(query, project=...)` — FIRST, before cortex"
       okuro: [read_memory]
       protects: []
     - id: locate_by_meaning
@@ -159,12 +213,12 @@ tool_routing:
       protects: [indexed_roots]
     - id: locate_exact_symbol
       want: "Exact symbol, string, error text"
-      call: "`cortex_search_code(pattern)`"
+      call: "`cortex_search_code(query)`"
       okuro: [cortex_search_code]
       protects: [indexed_roots]
     - id: locate_owner
       want: "Which files own a concept"
-      call: "`cortex_route(concept)`"
+      call: "`cortex_route(query)`"
       okuro: [cortex_route]
       protects: [indexed_roots]
     - id: understand_file
@@ -174,7 +228,7 @@ tool_routing:
       protects: [indexed_roots]
     - id: read_known_range
       want: "A range you already located"
-      call: "`cortex_read_section(path, start, end)`"
+      call: "`cortex_read_section(path, start_line, end_line)`"
       okuro: [cortex_read_section]
       protects: [indexed_roots]
     - id: grep_one_named_file
@@ -220,6 +274,19 @@ tool_routing:
       instead_of: "`df -h`"
       okuro: [sysinfo_storage_status]
       protects: [system_state]
+    - id: font_state
+      group: "System state — NEVER shell out for these"
+      want: "Installed fonts"
+      call: "`sysinfo_fonts()`"
+      instead_of: "`fc-list`"
+      okuro: [sysinfo_fonts]
+      protects: [system_state]
+      # ADVISORY ONLY (owner's choice C, 2026-11-25). The failure this routes
+      # around was a hand-rolled `fc-list | grep | head -5` that cut off an
+      # installed font and declared it missing. `sysinfo_fonts` answers the same
+      # question whole and case-insensitive. Not a gate: diagnosing fontconfig
+      # itself legitimately needs `fc-list`, and a gate cannot tell the two apart.
+      enforceable: false
     # THE INTERPRETER PATH. Gating command NAMES cannot cover this: an agent
     # reaches okuro.db through python, sqlite3, node, perl — the set is
     # unbounded because a shell is Turing-complete. What IS bounded is the
@@ -281,16 +348,33 @@ tool_routing:
       body: |
         `cortex_scope()` first when you do not know what is indexed; `cortex_navigate(path, direction)` to walk related files.
         An empty scoped search result is NOT proof code is absent — check the scope, then use `cortex_search_code`, which walks ALL roots and needs no scope.
+    # SECRETS BY NAME (owner rulings 98357b4c + 2e01d825, 2026-10-14). This
+    # line used to say "ALWAYS keyring_get(name)" — it taught every agent to
+    # pull a VALUE into its context, from where it reached 338 sessions'
+    # traces, the CLI's own session files and the model provider.
+    # keyring_get now answers metadata only; these say what to do instead.
+    # Kept terse on purpose: every spawn pays these bytes (test_m5_replay).
     - title: "Secrets"
       items:
-        - "ALWAYS `keyring_get(name)` — NEVER a .env file, NEVER a literal in code."
+        - "`keyring_get` says if a secret exists, never its value; tools take the NAME (`token_key`, `secret`)."
+        - "Shell: `okuro secret run VAR=<name> -- <cmd>` — value in the child's env only, output redacted."
     - title: "Knowledge capture"
       items:
         - "Gotcha/pitfall -> `write_memory(topic='gotcha', ...)`"
-        - "Convention -> `write_memory(topic='convention', ...)`"
-        - "Non-obvious decision -> `write_memory(topic='decision', ...)`"
-        - "User idea -> `capture_thought(content, category='idea')`"
+        - "Convention -> `write_memory(topic='convention', authority=..., ...)` — the owner's rule is authority='owner_decision' with owner_quote=<his words>"
+        - "Non-obvious decision -> `write_memory(topic='decision', authority='agent_proposal'|'owner_decision', ...)` — owner_decision only with owner_quote=<his words>"
+        - "User idea -> `capture_thought(content, category='idea', authority='owner_decision', owner_quote=<his words>)` — his idea is endorsed by him; your own idea is authority='agent_proposal'"
         - "Correcting a memory -> `write_memory(supersedes='<handle>', ...)`"
+    # ADDED 2026-11-24 (owner decision, lesson 170, report 35e8bd84). The
+    # deliverable row above says WHERE a document goes; nothing said WHEN it is
+    # saved, so agents buffered the whole document until the end and lost all
+    # of it to a context limit, a truncated reply or a provider error. The
+    # artifact_status migration gave artifact_write the status this names; a
+    # part is re-saved through `supersedes` because a row is never updated in
+    # place.
+    - title: "Long deliverables — save in parts"
+      items:
+        - "First `artifact_write(kind=\"report\", title, body, status=\"partial\")` with the skeleton: every section heading and its status (todo / done). Re-save with `supersedes=<previous id>`, still partial, as each section completes; `status=\"final\"` when the last is done. A crash then keeps the finished sections."
 
 # ---------------------------------------------------------------------------
 # WORKING DOCTRINE — the seven blocks that used to reach exactly one surface.
@@ -328,10 +412,10 @@ agent_doctrine:
       rows:
         - ["Starting a task", "`brain_advise(task_hint)` for LLM-powered briefing"]
         - ["Discover project context", "`project_status(slug)` — one read: phase plan, progress, inventory, staleness"]
-        - ["User states a rule (NEVER/ALWAYS)", "`write_memory(topic=\"convention\", content, confidence=0.9)`"]
-        - ["User shares an idea", "`capture_thought(content, category=\"idea\")`"]
+        - ["User states a rule (NEVER/ALWAYS)", "`write_memory(topic=\"convention\", content, authority=\"owner_decision\", owner_quote=\"<his words>\")`"]
+        - ["User shares an idea", "`capture_thought(content, category=\"idea\", authority=\"owner_decision\", owner_quote=\"<his words>\")`"]
         - ["Hit a meaningful milestone", "`log_progress(project, status, summary)`"]
-        - ["Task meets adoption triggers (2+ files, or domain judgment, or expertise verb, or explicit role ask)", "`roles_match(task)` then `roles_get(id)` — adopt the returned role as binding operating context"]
+        - ["Task meets adoption triggers (2+ files, or domain judgment, or expertise verb, or explicit role ask)", "`roles_match(task)` then `roles_get(role_id)` — adopt the returned role as binding operating context"]
   groups:
     - title: "Shell Usage"
       body: |
@@ -342,8 +426,8 @@ agent_doctrine:
     - title: "Workflow: Starting a New Task"
       body: |
         1. `brain_advise(task_hint)` — get focused briefing from local LLM
-        2. `roles_match(task)` — if the task meets adoption triggers (≥2 files or 20+ min, domain judgment, expertise verb, or explicit role ask), adopt via `roles_get(id)` before producing output. Skip for one-line answers, single mechanical edits, lookups.
-        3. `cortex_route(concept)` — orient in codebase
+        2. `roles_match(task)` — if the task meets adoption triggers (≥2 files or 20+ min, domain judgment, expertise verb, or explicit role ask), adopt via `roles_get(role_id)` before producing output. Skip for one-line answers, single mechanical edits, lookups.
+        3. `cortex_route(query)` — orient in codebase
         4. `cortex_read_header` → `cortex_read_section` — understand relevant files
         5. Work — edit, test, verify
         6. `log_progress(project, status, summary)` — record what you did
@@ -368,7 +452,26 @@ agent_doctrine:
     - title: "Spawning Subagents"
       body: |
         Every subagent bootstraps itself and receives this protocol in full —
-        the second call is gated. A brief names the WORK: repo path, branch,
-        deliverable tool, close-out calls. Never a file to read.
+        the second call is gated. A brief names the WORK, never a file to read.
       items:
+        # ADDED 2026-11-24 (owner decision, lessons 80 413 75 782 281 247 627
+        # 169 564). Field names are okuro.sense.brief_contract's —
+        # tests/sense/test_subagent_contract_rules.py keeps them equal.
+        # CHECKED TWICE (2026-11-24, plan d363dfbf): at the spawn where the
+        # provider has a gate (a hook, okuro's own dispatcher and agent tools),
+        # and ALWAYS at the subagent's own bootstrap (contract_seams), the one
+        # seam every provider passes — Antigravity has no other.
+        - "A work brief is `FIELD:` lines: KIND build|fix|review|design|verify|research · SCOPE (one unit, or UNITS) · CONTEXT-ONLY · DELIVERABLE · DONE-WHEN · OUT-OF-SCOPE · INPUTS (absolute paths) · PREREQUISITES (credentials by name, egress, manual steps). In a repo: REPO · BRANCH · COMMITS · CLOSE-OUT. fix: SYMPTOM · REPRO; review: ARTIFACT · CRITERIA · VERDICT; design: UNKNOWNS; verify: CLAIM · VERDICT · ANGLES-TRIED. It is checked at the spawn where your provider allows and always at the subagent's own bootstrap; a refusal carries the template."
+        - "As a subagent, pass the brief you were given, verbatim, as bootstrap(brief=...). An incomplete one leads your packet with BRIEF INCOMPLETE: report back with STATUS blocked instead of starting."
         - "Don't use worktree isolation for tasks that produce user-facing files — outputs get stranded on temp branches"
+        # THE BRAKES, ADDED 2026-11-22 (owner chose option A). Every other
+        # instruction a coordinator receives pushes scope up; these are the
+        # only ones that push it down. Same class measured twice in one week:
+        # slotline (≈340 critic findings before the first merge, report
+        # 33bb8674) and okuro-studio (69 h, three built slices the owner never
+        # saw, test lines outgrowing product lines, report e0980d75).
+        - "Approved options mean exactly those options. More than 5 agents needs the owner's yes first, with the agent count and a rough token cost (owner rule, 2026-07-20)."
+        - "One critique per plan, one review per change. Only a load-bearing defect in the thing under review blocks it; never ask a re-review for new flaws."
+        - "The acceptance bar is the one the owner approved. A coordinator never raises it and never adds requirements to an owner's choice. New requirements and side findings go to ONE later list (`todo_add`), never to a running agent."
+        - "A built slice reaches the owner's review within the same working block, with its known defects listed as a table. The owner decides what is fixed first — never pre-fix before showing it."
+        - "An agent waiting on its own tests runs them in the foreground in bounded chunks; it never idles waiting for a notification."

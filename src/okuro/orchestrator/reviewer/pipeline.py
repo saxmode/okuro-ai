@@ -28,7 +28,9 @@ from typing import Any, Optional
 from okuro.orchestrator.reviewer.deterministic import (
     Check, CheckResult, generate_checks, run_checks, summarize,
 )
-from okuro.orchestrator.write_intent import undeclared_write_intent
+from okuro.orchestrator.write_intent import (
+    undeclared_write_intent, writes_outside_workspace,
+)
 
 log = logging.getLogger(__name__)
 
@@ -142,6 +144,11 @@ def _cap_with_marker(body: str, cap: int) -> str:
     )
 
 
+# Author of user-facing renderings (orchestrator/tailor.py); the reviewer
+# judges the original the tailor archived, not the rendering.
+_TAILOR_AUTHOR = "tailor"
+
+
 def _collect_deliverables_text(
     checks: list[Check],
     *,
@@ -197,12 +204,26 @@ def _collect_deliverables_text(
                     task_id=task_id, subtask_id=st_id,
                     limit=20, include_superseded=False,
                 )
+                # R10 — the REVIEWER view. The tailor rewrites a deliverable
+                # for the user and keeps the reviewer-shaped original under
+                # "<id>#src". The review judges that original: after tailoring
+                # the phase gate used to read the user rendering, with the
+                # AC evidence gone from it, contradicting tailor.py's promise.
+                rows += artifact_list(
+                    task_id=task_id, subtask_id=f"{st_id}#src",
+                    limit=20, include_superseded=False,
+                )
             except Exception as exc:
                 log.warning("reviewer: artifact_list(%s,%s) failed: %s", task_id, st_id, exc)
                 rows = []
             for row in rows:
                 aid = row.get("id") or ""
                 if not aid:
+                    continue
+                # Skip the tailor's user RENDERING (real subtask id); keep its
+                # archived original (subtask "<id>#src", same author).
+                if (row.get("created_by") == _TAILOR_AUTHOR
+                        and row.get("subtask_id") == st_id):
                     continue
                 try:
                     full = artifact_get(aid, include_body=True) or {}
@@ -304,8 +325,35 @@ def _phase_artifact_kinds(task: Any, phase: Any) -> list[str]:
     return kinds
 
 
+def _quote_verification_armed(explicit: Optional[bool]) -> bool:
+    """Is the S1 citation gate on? ``explicit`` wins; else config; else False.
+
+    Never raises and never defaults to on. An unreadable config must not arm a
+    gate — a gate that appears because a file failed to parse is indistinguish-
+    able, from the author's side, from okuro breaking.
+    """
+    if explicit is not None:
+        return bool(explicit)
+    try:
+        from okuro.orchestrator.config import load_config
+
+        return bool(getattr(
+            load_config().orchestrator, "review_quote_verification", False,
+        ))
+    except Exception:
+        return False
+
+
 def _resolve_review_profile(task: Any, phase: Any):
-    """Resolve the strictest review profile for ``phase``'s deliverables."""
+    """Resolve the strictest review profile for ``phase``'s deliverables.
+
+    SIGNATURE DELIBERATELY UNCHANGED. This is a stubbed seam — tests replace it
+    with a two-argument lambda to pin a profile — so the S1 opt-in lives in
+    :func:`_arm_quote_verification`, applied by the caller to whatever comes
+    back. Threading a third parameter through here broke six existing tests on
+    the first attempt, and every future stub the same way; a widely-stubbed
+    seam is part of the contract, not an implementation detail.
+    """
     from okuro.orchestrator.reviewer.profiles import (
         DEFAULT_PROFILE, resolve_phase_profile,
     )
@@ -315,28 +363,51 @@ def _resolve_review_profile(task: Any, phase: Any):
         return DEFAULT_PROFILE
 
 
-def _has_unresolved_open_question(events: Optional[list[dict]], phase: Any) -> bool:
-    """True when a subtask of ``phase`` emitted an open_question event.
+def _arm_quote_verification(profile, quote_verification: Optional[bool]):
+    """``profile`` plus the S1 citation gate, when it applies. Else ``profile``.
+
+    It applies to the REPORT profile and nothing else: a report is the
+    deliverable whose claims ARE quotations, and widening it to code would hold
+    a code subtask to a bar it has no way to express. Anything else — code,
+    plan, a mixed phase, a profile a test pinned by hand — comes back
+    untouched, so arming the flag cannot change how those are reviewed.
+    """
+    from okuro.orchestrator.reviewer.profiles import (
+        PROFILE_REPORT, with_quote_verification,
+    )
+    if profile is not PROFILE_REPORT:
+        return profile
+    if not _quote_verification_armed(quote_verification):
+        return profile
+    return with_quote_verification(profile)
+
+
+def _open_questions(events: Optional[list[dict]], phase: Any, task: Any = None) -> list[dict]:
+    """The open_question events of ``phase``'s subtasks the owner has not
+    answered yet (every event's when the phase names no subtask).
 
     An ``open_question`` is the subagent flagging a decision it cannot make
     without the user (e.g. a policy waiver). For kinds whose profile permits
     it, this routes the verdict to NEEDS_USER — ask the user — instead of
-    FAIL → CAP looping.
+    FAIL → CAP looping. The owner's answer on the step closes it
+    (owner_questions.answer_closing); without ``task`` no answer is known.
     """
+    from okuro.orchestrator.owner_questions import open_agent_questions
+
     phase_subtasks = {
         str(getattr(st, "id", "")) for st in getattr(phase, "subtasks", []) or []
     }
-    for e in events or []:
-        etype = (e.get("event_type") or e.get("type") or "").lower()
-        if etype != "open_question":
-            continue
-        sid = str(e.get("subtask_id") or "")
-        if not phase_subtasks or sid in phase_subtasks:
-            return True
-    return False
+    return open_agent_questions(task, events, part_ids=phase_subtasks or None)
 
 
-def _fast_track_eligible(task: Any, phase: Any, det_summary: dict) -> bool:
+def _has_unresolved_open_question(events: Optional[list[dict]], phase: Any,
+                                  task: Any = None) -> bool:
+    """True when a subtask of ``phase`` has an open_question still open."""
+    return bool(_open_questions(events, phase, task))
+
+
+def _fast_track_eligible(task: Any, phase: Any, det_summary: dict,
+                         tasks_dir: Optional[Path] = None) -> bool:
     """P6.7's hard floor, as one function so no caller can meet three of four.
 
     ALL of these must hold:
@@ -361,27 +432,140 @@ def _fast_track_eligible(task: Any, phase: Any, det_summary: dict) -> bool:
         said it would rewrite shebang lines scored LOW, and fast-track then
         published both rounds in ~2 ms with zero findings while it wrote 8
         files outside any workspace.
+      * no subtask writes outside its own task folder (R1, blast radius —
+        the same definition the approval gate uses). The planner no longer
+        floors DECLARED writes to MED, since it cannot know the task folder;
+        this is where that knowledge exists.
     """
-    if not getattr(task, "fast_track", False):
-        return False
+    return getattr(task, "fast_track", False) and not _fast_track_void_reason(
+        task, phase, det_summary, tasks_dir)
 
+
+def _fast_track_void_reason(task: Any, phase: Any, det_summary: dict,
+                            tasks_dir: Optional[Path] = None) -> str:
+    """Why a requested fast track does not apply — "" when it does (R1).
+
+    The reason is returned to the review result, so a voided mode is visible
+    instead of looking exactly like a working one.
+    """
     subtasks = list(getattr(phase, "subtasks", None) or [])
     if not subtasks:
-        return False
+        return "the phase has no subtasks"
     for st in subtasks:
-        if str(getattr(st, "risk", "") or "").strip().upper() != "LOW":
-            return False
+        sid = getattr(st, "id", "?")
+        risk = str(getattr(st, "risk", "") or "").strip().upper()
+        if risk != "LOW":
+            return f"subtask {sid} is risk {risk or 'unset'} — only all-LOW phases fast-track"
         if undeclared_write_intent(st):
-            return False
+            return f"subtask {sid} says it changes files but declares none"
+        if writes_outside_workspace(st, task, tasks_dir):
+            return f"subtask {sid} writes outside its task folder"
 
     if int(det_summary.get("total_checks", 0) or 0) <= 0:
-        return False
+        return "no deterministic check ran"
     if int(det_summary.get("failed_checks", 0) or 0) > 0:
-        return False
-    return True
+        return "a deterministic check failed"
+    return ""
 
 
-def run_review(
+def _round_phase_id(phase: Any) -> int:
+    try:
+        return int(getattr(phase, "id", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _emit_round_markers(task: Any, phase: Any, tasks_dir: Optional[Path],
+                        marker: str, out: Optional[dict] = None, *,
+                        round_no: int = 0, max_rounds: int = 0,
+                        outcome: str = "") -> None:
+    """``review_starting`` / ``review_complete`` for every subtask under review.
+
+    The feed frames a review round with these two markers (activity-feed.tsx
+    buildRows). They used to be written by ONE review driver only — the
+    engine's phase gate — so every per-artifact review (the session loop, the
+    common path) had no markers: the feed opened a round that never closed,
+    showed "reviewing…" forever, merged every later round into it and never
+    showed the verdict. run_review now owns them, so both drivers emit the
+    same contract.
+
+    U3 r2 — every marker carries its ``round`` / ``max_rounds`` and its
+    ``outcome`` (running, passed, fixing, needs_you, accepted, not_passed),
+    and ``message`` says it in the feed's words
+    (``projection.review_round_text``): "review done" / "Reviewer verdict"
+    read the same for a passed check and a failed one being fixed (MEASURED
+    task-20261012-104210 26.3, 15:05:46 FAIL → the same AI fixing it).
+    ``verdict`` stays the reviewer's raw word, for the operator.
+    """
+    from okuro.orchestrator.api.projection import review_outcome, review_round_text
+
+    phase_id = _round_phase_id(phase)
+    k = max(int(round_no or 0), 1)
+    n = max(int(max_rounds or 0), k)
+    fields: dict = {"review_kind": "m3", "phase_id": phase_id, "round": k, "max_rounds": n}
+    if marker == "review_starting":
+        fields["outcome"] = "running"
+    else:
+        verdict = (out or {}).get("verdict") or "FAIL"
+        fields.update(
+            verdict=verdict,
+            load_bearing_findings=len([
+                f for f in ((out or {}).get("critic_findings") or [])
+                if (f or {}).get("severity") == "load_bearing"
+            ]),
+            outcome=outcome or review_outcome(verdict),
+        )
+        if (out or {}).get("fast_tracked"):
+            fields["fast_tracked"] = True
+    fields["message"] = review_round_text(fields["outcome"], k, n)
+    for st in list(getattr(phase, "subtasks", None) or []):
+        _emit_activity_row(
+            task, subtask_id=str(getattr(st, "id", "?")),
+            role=str(getattr(st, "role", "?")), row_type=marker,
+            tasks_dir=tasks_dir, **fields,
+        )
+
+
+def close_review_round(task: Any, phase: Any, tasks_dir: Optional[Path], out: Optional[dict],
+                       *, outcome: str, round_no: int = 0, max_rounds: int = 0) -> None:
+    """The ``review_complete`` marker of a round ``run_review(defer_complete=
+    True)`` left open — written by the driver once it has decided what the
+    run does next with the verdict (``outcome``). Never raises."""
+    try:
+        _emit_round_markers(task, phase, tasks_dir, "review_complete", out,
+                            round_no=round_no, max_rounds=max_rounds, outcome=outcome)
+    except Exception as exc:  # noqa: BLE001 — a marker never fails a review
+        log.warning("review_complete marker failed: %r", exc)
+
+
+def run_review(*, task: Any, phase: Any, persist_event: bool = True,
+               tasks_dir: Optional[Path] = None, round_no: int = 0, max_rounds: int = 0,
+               defer_complete: bool = False, **kwargs: Any) -> dict:
+    """Run the three-stage review for ``phase`` of ``task``, framed by the
+    round markers the feed reads (see _emit_round_markers). ``round_no`` /
+    ``max_rounds`` number the round for the owner. ``defer_complete``: the
+    caller closes the round with :func:`close_review_round` once it knows
+    the outcome (fixing / needs you / accepted) — unless a stage raises,
+    when the round is closed here. Other arguments are those of
+    :func:`_run_review_stages`."""
+    if persist_event:
+        _emit_round_markers(task, phase, tasks_dir, "review_starting",
+                            round_no=round_no, max_rounds=max_rounds)
+    out: Optional[dict] = None
+    try:
+        out = _run_review_stages(task=task, phase=phase,
+                                 persist_event=persist_event,
+                                 tasks_dir=tasks_dir, **kwargs)
+        return out
+    finally:
+        # Closed even when a stage raises: an open round would read
+        # "reviewing…" forever.
+        if persist_event and (out is None or not defer_complete):
+            _emit_round_markers(task, phase, tasks_dir, "review_complete", out,
+                                round_no=round_no, max_rounds=max_rounds)
+
+
+def _run_review_stages(
     *,
     task: Any,
     phase: Any,
@@ -398,6 +582,7 @@ def run_review(
     prior_findings: Optional[list] = None,
     autofix_terms: bool = True,
     queued_at: Optional[str] = None,
+    quote_verification: Optional[bool] = None,
 ) -> dict:
     """Run the three-stage review for ``phase`` of ``task``.
 
@@ -434,12 +619,18 @@ def run_review(
     and Critic/Scorer activity sinks all resolve against the SAME tasks
     directory the engine dispatched under. ``None`` keeps the
     ``load_config()`` / env fallback for legacy callers and unit tests.
+
+    ``quote_verification`` (S1) arms the citation gate on a report-only phase.
+    ``None`` reads ``orchestrator.review_quote_verification`` from config,
+    which ships False; True/False pin it for a test or a caller that knows.
     """
     adrs = adrs or list(getattr(task, "adrs", []) or [])
     events = events if events is not None else _load_events_safe(task, strict=strict)
     # Kind-aware review profile — resolved once, read by the deterministic
     # filter, the critic AC mode, and the NEEDS_USER verdict branch below.
-    profile = _resolve_review_profile(task, phase)
+    profile = _arm_quote_verification(
+        _resolve_review_profile(task, phase), quote_verification,
+    )
 
     # Reviewer model tier — a haiku-class Critic/Scorer cannot judge a max-tier
     # architecture/strategy brief: it misreads disclosed conditions as defects
@@ -584,13 +775,6 @@ def run_review(
     }
 
     # --- stage 2: critic ---------------------------------------------------------
-    if persist_event:
-        _emit_activity_row(
-            task, subtask_id=f"{reviewer_subtask_prefix}:critic",
-            role="reviewer-critic", row_type="thinking",
-            tasks_dir=_td,
-            preview="Running critic LLM on collected deliverables.",
-        )
     # P4 (#8) — GENUINE short-circuit. A deterministic load_bearing failure
     # already FORCES FAIL (verdict reconciliation below); the opus critic+scorer
     # cannot change that verdict. Pre-fix they ran anyway — wasted spend, and
@@ -612,7 +796,22 @@ def run_review(
     # The floor is checked here, not at the caller, because a caller that
     # forgets one clause silently ships unreviewed work — the one failure
     # mode speed must never buy.
-    fast_track = (not short_circuit) and _fast_track_eligible(task, phase, det_summary)
+    fast_track = (not short_circuit) and _fast_track_eligible(
+        task, phase, det_summary, tasks_dir)
+    if getattr(task, "fast_track", False) and not fast_track:
+        out["fast_track_skipped_reason"] = (
+            "deterministic checks already failed" if short_circuit
+            else _fast_track_void_reason(task, phase, det_summary, tasks_dir))
+    # R13 — "Running …" is announced only for a stage that actually runs. It
+    # used to be emitted before the skip decision, so a fast-tracked or
+    # short-circuited review read "Running critic LLM" and then "skipped".
+    if persist_event and not fast_track and not short_circuit:
+        _emit_activity_row(
+            task, subtask_id=f"{reviewer_subtask_prefix}:critic",
+            role="reviewer-critic", row_type="thinking",
+            tasks_dir=_td,
+            preview="Running critic LLM on collected deliverables.",
+        )
     if fast_track:
         out["critic_findings"] = []
         out["critic_raw"] = ""
@@ -659,6 +858,8 @@ def run_review(
             out["critic_findings"] = critic.get("findings", [])
             out["critic_raw"] = critic.get("raw", "")
             out["critic_infra_error"] = bool(critic.get("infra_error"))
+            # Why it could not judge — named in the BLOCKED verdict (lesson 71).
+            out["critic_error"] = critic.get("error", "") if out["critic_infra_error"] else ""
         except Exception as exc:
             log.exception("critic stage crashed")
             if strict:
@@ -707,13 +908,6 @@ def run_review(
         )
 
     # --- stage 3: scorer ---------------------------------------------------------
-    if persist_event:
-        _emit_activity_row(
-            task, subtask_id=f"{reviewer_subtask_prefix}:scorer",
-            role="reviewer-scorer", row_type="thinking",
-            tasks_dir=_td,
-            preview="Running scorer LLM on critic findings + deliverables.",
-        )
     # Critic-FAIL overrides on load-bearing findings — Scorer cannot soften.
     # Computed BEFORE the scorer stage so the stage can be skipped when its
     # output provably cannot matter (see below).
@@ -754,6 +948,16 @@ def run_review(
             ),
         }
         proposed = "PASS"
+    elif out.get("critic_infra_error"):
+        # The critic produced no judgement, so there is nothing to weigh and
+        # the review cannot pass. Typed as a reviewer fault (critic_infra_error
+        # stays set), which keeps the verdict floor below from touching it.
+        out["scorer"] = {
+            "verdict": "FAIL",
+            "short_circuited": False,
+            "scorer_skipped_reason": "critic produced no judgement",
+        }
+        proposed = "FAIL"
     elif short_circuit or load_bearing_critic:
         out["scorer"] = {
             "verdict": "FAIL",
@@ -767,6 +971,13 @@ def run_review(
         proposed = "FAIL"
     else:
         from okuro.orchestrator.reviewer.scorer import run_scorer
+        if persist_event:
+            _emit_activity_row(
+                task, subtask_id=f"{reviewer_subtask_prefix}:scorer",
+                role="reviewer-scorer", row_type="thinking",
+                tasks_dir=_td,
+                preview="Running scorer LLM on critic findings + deliverables.",
+            )
         try:
             scorer = run_scorer(
                 task=task,
@@ -781,6 +992,11 @@ def run_review(
             )
             out["scorer"] = scorer
             proposed = (scorer.get("verdict") or "FAIL").upper()
+            if scorer.get("infra_error"):
+                # R2 — a scorer that produced no verdict is a broken stage.
+                # Its FAIL used to be floored to CONDITIONAL (= PASS).
+                out["scorer_infra_error"] = True
+                out["error"] = scorer.get("error") or "scorer produced no verdict"
         except Exception as exc:
             log.exception("scorer stage crashed")
             if strict:
@@ -790,18 +1006,30 @@ def run_review(
             out["scorer_infra_error"] = True
             proposed = "FAIL"
 
+    asked = ([] if short_circuit or not getattr(profile, "allow_needs_user", False)
+             else _open_questions(events, phase, task))
     if short_circuit:
         out["verdict"] = "FAIL"
-    elif getattr(profile, "allow_needs_user", False) and _has_unresolved_open_question(events, phase):
+    elif asked:
         # A plan/report flagged an open_question only the user can resolve
         # (e.g. a policy waiver). Route to the user NOW instead of FAIL →
         # 5-round loop → CAP. Reachable only for kinds whose profile permits
-        # it; code/evidence still FAIL hard.
+        # it; code/evidence still FAIL hard. A question the owner answered on
+        # this step no longer counts (MEASURED task-20261015-114946: answered
+        # twice, the step still parked on it with the scorer at PASS).
         out["verdict"] = "NEEDS_USER"
         out["needs_user_reason"] = (
             "deliverable carries an unresolved open_question requiring a user "
             "decision — routed to the user instead of FAIL/CAP."
         )
+        # What the owner is asked, and whether the check itself passed — the
+        # card names the question, never "did not pass" for a check that did.
+        out["open_questions"] = [{k: q[k] for k in (
+            "event_id", "part_id", "step_id", "question", "blocking", "asked_at")}
+            for q in asked]
+        out["check_passed"] = bool(
+            proposed in ("PASS", "CONDITIONAL") and not load_bearing_critic
+            and not out.get("critic_infra_error") and not out.get("scorer_infra_error"))
     elif load_bearing_critic and proposed != "FAIL":
         out["verdict"] = "FAIL"
         out["override_reason"] = (

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, ArrowRight, ArrowDown, ArrowDownUp, ArrowUp, Check, ChevronDown, FileText, FolderPlus, Languages, Mic, MoreHorizontal, PanelLeft, Plus, Search, Share2, Shrink, Trash2, Network, PenTool } from "lucide-react";
+import { ArrowLeft, ArrowRight, ArrowDownUp, Check, ChevronDown, FilePlus, FileText, Folder, FolderPlus, Languages, Mic, MoreHorizontal, PanelLeft, Pencil, Plus, Search, Share2, Shrink, Trash2, Network, PenTool } from "lucide-react";
 import "./notes.css";
 import {
   notesApi,
@@ -16,7 +16,19 @@ import { useStreamingDictation } from "@/lib/dictation";
 import { MarkdownContent } from "@/components/ui/markdown-content";
 import { NoteEditor, type NoteEditorHandle } from "@/components/notes/note-editor";
 import { WysiwygEditor, type WysiwygEditorHandle } from "@/components/notes/wysiwyg-editor";
-import { NoteGraph } from "@/components/notes/note-graph";
+import { NoteGraph, type NoteGraphZoom } from "@/components/notes/note-graph";
+import { formatDockItems } from "@/components/notes/note-format-toolbar";
+import {
+  Dock,
+  dockZoomItem,
+  useDockSelection,
+  useDockToast,
+  type DockAnchor,
+  type DockGroup,
+  type DockItem,
+  type DockLevel,
+  type DockSelection,
+} from "@/components/ui/dock";
 import { ScribbleWindow } from "@/components/notes/scribble-block";
 import { sectionSlugs } from "@/shell/views/sections";
 import type { LeafViewProps } from "@/shell/views/registry";
@@ -24,8 +36,11 @@ import { HandoverDialog } from "@/components/handover/handover-dialog";
 import type { ContentIR } from "@/lib/handover-api";
 import { registerHandoverSource, registerSnapshotContext } from "@/lib/handover-context";
 import { useSearchParams } from "react-router";
+import { useDrillStep } from "@/hooks/use-drill-step";
+import { LiveDraft } from "@/components/notes/live-draft";
+import { LEAF_SCOPES, usePublishViewContext } from "@/shell/chat/view-context";
+import { coTargetRef, textEndRect, useCopresenceEditor, useCopresenceTarget } from "@/shell/chat/copresence";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -36,36 +51,25 @@ import { cn } from "@/lib/utils";
 
 type Mode = "edit" | "wysiwyg" | "split";
 
-// Sidebar sort. Persisted so the list order is a user choice, not an
-// edit-driven reshuffle. Pinned notes always float to the top regardless.
-type SortKey = "updated" | "created" | "title";
-type SortDir = "asc" | "desc";
+// The list's order — the Dock's order tool (plan e4390f7c §2.6: Newest · Title ·
+// Longest). Persisted so the order is a user choice, not an edit-driven
+// reshuffle. Pinned notes always float to the top regardless. A saved "created"
+// (the retired Date created) reads as Newest.
+type SortKey = "updated" | "title" | "longest";
 const SORT_STORAGE_KEY = "notes-sort";
-const SORT_DIR_STORAGE_KEY = "notes-sort-dir";
 const SORT_OPTIONS: { key: SortKey; label: string }[] = [
-  { key: "updated", label: "Last updated" },
-  { key: "created", label: "Date created" },
+  { key: "updated", label: "Newest" },
   { key: "title", label: "Title" },
+  { key: "longest", label: "Longest" },
 ];
 function readSort(): SortKey {
   try {
     const v = localStorage.getItem(SORT_STORAGE_KEY);
-    if (v === "updated" || v === "created" || v === "title") return v;
+    if (v === "updated" || v === "title" || v === "longest") return v;
   } catch {
     /* ignore */
   }
   return "updated";
-}
-// Default direction is "desc": newest-first for dates, but that reads as Z→A for
-// titles, so the title label flips wording based on the active direction.
-function readSortDir(): SortDir {
-  try {
-    const v = localStorage.getItem(SORT_DIR_STORAGE_KEY);
-    if (v === "asc" || v === "desc") return v;
-  } catch {
-    /* ignore */
-  }
-  return "desc";
 }
 
 // Editor content measure (readable line length). Persisted; applied via a
@@ -92,16 +96,6 @@ const RAIL_STORAGE_KEY = "notes-rail-open";
 function readRailOpen(): boolean {
   try {
     return localStorage.getItem(RAIL_STORAGE_KEY) !== "0";
-  } catch {
-    return true;
-  }
-}
-
-// WYSIWYG formatting bar — user-toggleable, persisted shown by default.
-const FORMATBAR_STORAGE_KEY = "notes-formatbar-open";
-function readFormatBarOpen(): boolean {
-  try {
-    return localStorage.getItem(FORMATBAR_STORAGE_KEY) !== "0";
   } catch {
     return true;
   }
@@ -312,11 +306,16 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
   // rail is the "master"; opening/creating a note drills into the "editor".
   // Ignored at md+ where both panes are always visible via CSS.
   const [mobileView, setMobileView] = useState<"list" | "editor">("list");
+  // The open note lives in `?note=` so the drill-in is a history step: on a
+  // phone, Back returns to the list instead of leaving Notes (C5, measured
+  // 2026-09-27). "new" marks an unsaved note; create replaces it with the id.
+  const drill = useDrillStep("note");
   // Select a note AND drill to the editor pane on mobile.
   const openNote = useCallback((id: string | null) => {
     setActiveId(id);
     setMobileView("editor");
-  }, []);
+    drill.open(id ?? "new");
+  }, [drill]);
 
   // Local editor buffer — kept separate from the fetched note so typing is
   // never clobbered by a refetch; flushed to the backend by a debounced save.
@@ -341,6 +340,18 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
   // re-renders, so a debounce tick firing in that gap still sees the new id.
   const activeIdRef = useRef<string | null>(null);
   activeIdRef.current = activeId;
+
+  // The URL drives the drill: a deep link or Forward opens the note, Back
+  // (the param gone) returns a phone to the list. Desktop shows both panes,
+  // so there it only follows the selection.
+  const drilledRef = useRef<string | null>(drill.value);
+  useEffect(() => {
+    const v = drill.value;
+    if (v && v !== "new" && v !== activeIdRef.current) setActiveId(v);
+    if (v) setMobileView("editor");
+    else if (drilledRef.current) setMobileView("list");
+    drilledRef.current = v;
+  }, [drill.value]);
   const editorRef = useRef<NoteEditorHandle | null>(null);
   const wysiwygRef = useRef<WysiwygEditorHandle | null>(null);
   // Id of the scribble the window last created — lets "delete" target a
@@ -357,10 +368,14 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
   // selection in the document (the editor surfaces are plain contenteditable /
   // CodeMirror DOM, so the native selection already carries what we need).
   const [hasSelection, setHasSelection] = useState(false);
+  // The selection's LENGTH for the chat's view packet — never its text.
+  const [selectionChars, setSelectionChars] = useState(0);
   const [handoverContent, setHandoverContent] = useState<ContentIR | null>(null);
   useEffect(() => {
     const onSelectionChange = () => {
-      setHasSelection(!!window.getSelection()?.toString().trim());
+      const text = window.getSelection()?.toString() ?? "";
+      setHasSelection(!!text.trim());
+      setSelectionChars(text.trim().length);
     };
     document.addEventListener("selectionchange", onSelectionChange);
     return () => document.removeEventListener("selectionchange", onSelectionChange);
@@ -394,7 +409,6 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
   // locale compare; dates compare the raw SQLite strings (lexicographic ==
   // chronological for a fixed "YYYY-MM-DD HH:MM:SS" format), newest first.
   const [sort, setSort] = useState<SortKey>(readSort);
-  const [sortDir, setSortDir] = useState<SortDir>(readSortDir);
   const chooseSort = useCallback((k: SortKey) => {
     setSort(k);
     try {
@@ -403,35 +417,21 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
       /* ignore */
     }
   }, []);
-  const toggleSortDir = useCallback(() => {
-    setSortDir((d) => {
-      const next: SortDir = d === "asc" ? "desc" : "asc";
-      try {
-        localStorage.setItem(SORT_DIR_STORAGE_KEY, next);
-      } catch {
-        /* ignore */
-      }
-      return next;
-    });
-  }, []);
+  // Deleted notes wait out their Undo hidden here (deleteNotes below).
+  const [hidden, setHidden] = useState<ReadonlySet<string>>(() => new Set());
   const sortedNotes = useMemo(() => {
-    const arr = [...notes];
-    // Base comparator is ascending; direction flips it. Titles A→Z, dates
-    // oldest→newest at asc. Pinned notes always float, independent of direction.
-    const dir = sortDir === "asc" ? 1 : -1;
+    const arr = notes.filter((n) => !hidden.has(n.id));
+    // Newest first, titles A→Z, the longest body first. Pinned notes always float.
     arr.sort((a, b) => {
       const pa = a.pinned ? 1 : 0;
       const pb = b.pinned ? 1 : 0;
       if (pa !== pb) return pb - pa;
-      if (sort === "title") {
-        return dir * (a.title || "Untitled").localeCompare(b.title || "Untitled");
-      }
-      const fa = (sort === "created" ? a.created_at : a.updated_at) || "";
-      const fb = (sort === "created" ? b.created_at : b.updated_at) || "";
-      return dir * fa.localeCompare(fb);
+      if (sort === "title") return (a.title || "Untitled").localeCompare(b.title || "Untitled");
+      if (sort === "longest") return (b.chars ?? 0) - (a.chars ?? 0);
+      return (b.updated_at || "").localeCompare(a.updated_at || "");
     });
     return arr;
-  }, [notes, sort, sortDir]);
+  }, [notes, sort, hidden]);
   const [measure, setMeasure] = useState<Measure>(readMeasure);
   const chooseMeasure = useCallback((m: Measure) => {
     setMeasure(m);
@@ -447,18 +447,6 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
       const next = !o;
       try {
         localStorage.setItem(RAIL_STORAGE_KEY, next ? "1" : "0");
-      } catch {
-        /* ignore */
-      }
-      return next;
-    });
-  }, []);
-  const [formatBarOpen, setFormatBarOpen] = useState<boolean>(readFormatBarOpen);
-  const toggleFormatBar = useCallback(() => {
-    setFormatBarOpen((o) => {
-      const next = !o;
-      try {
-        localStorage.setItem(FORMATBAR_STORAGE_KEY, next ? "1" : "0");
       } catch {
         /* ignore */
       }
@@ -489,8 +477,6 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
       return next;
     });
   }, []);
-  const dateField: "updated_at" | "created_at" =
-    sort === "created" ? "created_at" : "updated_at";
 
   // --- folder tree (polled with the list so agent-side moves show up) ---
   const { data: foldersData } = useQuery({
@@ -506,7 +492,7 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
     queryFn: () => notesApi.search(query),
     enabled: query.trim().length > 0,
   });
-  const hits: NoteSearchHit[] = searchData?.results ?? [];
+  const hits: NoteSearchHit[] = (searchData?.results ?? []).filter((h) => !hidden.has(h.id));
 
   // --- active note detail ---
   const { data: activeData } = useQuery({
@@ -514,6 +500,54 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
     queryFn: () => notesApi.get(activeId as string),
     enabled: !!activeId,
   });
+  // THE CHAT'S VIEW (packet v2, owner ruling 3): the open note, its folder,
+  // how much is selected — ids, titles and a count, never the body.
+  const openFolderId = activeData?.note?.folder_id ?? null;
+  const openFolder = openFolderId ? folders.find((f) => f.id === openFolderId) : undefined;
+  usePublishViewContext(LEAF_SCOPES.notes, {
+    notes: {
+      ...(activeId ? { note: { id: activeId, title: activeData?.note?.title } } : {}),
+      ...(openFolder ? { folder: { id: openFolder.id, title: openFolder.name } } : {}),
+      ...(selectionChars ? { selection_chars: selectionChars } : {}),
+    },
+    ...(activeId
+      ? { focus: { kind: "note", id: activeId, title: activeData?.note?.title, rel: "open" } }
+      : {}),
+  });
+  // CO-PRESENCE SPIKE: the controls okuro can SHOW here (ui_point targets).
+  const { ref: coNewRef } = useCopresenceTarget("ui:notes.new", "New note");
+  const { ref: coFolderRef } = useCopresenceTarget("ui:notes.new-folder", "New folder");
+  const { ref: coSortRef } = useCopresenceTarget("ui:notes.sort", "Sort notes");
+  const { ref: coSearchRef } = useCopresenceTarget("ui:notes.search", "Search notes");
+  // CO-PRESENCE: the editor is where okuro WRITES (and where it reads a note
+  // that has no row here, e.g. an archived one) — beside the end of the text,
+  // the live draft's while the chat writes, else the editor's own.
+  // Its text is where okuro points at lines (ui_point with a quote).
+  const coEditorRef = useCopresenceEditor(
+    "note",
+    activeId ? `note:${activeId}` : "note:new",
+    (el) =>
+      textEndRect(
+        el.querySelector('[data-testid="note-live-draft"] .note-prose') ?? el.querySelector(".ProseMirror, .cm-content") ?? el,
+      ),
+    (el) => el.querySelector(".ProseMirror, .cm-content"),
+  );
+  // …and where the USER writes, for okuro's guide ("how do I make a new
+  // note?" ends here): the same region, as a control the guide waits at.
+  const { ref: coTextRef } = useCopresenceTarget("ui:notes.editor", "The note's text");
+  const editorAreaRef = useCallback(
+    (el: HTMLDivElement | null) => {
+      const a = coEditorRef(el);
+      const b = coTextRef(el);
+      return () => {
+        a();
+        b();
+      };
+    },
+    [coEditorRef, coTextRef],
+  );
+  // The template menu (both New buttons) is a pick of the guide's.
+  const { ref: coTemplatesRef } = useCopresenceTarget("ui:notes.templates", "Blank or a template");
   const { data: linksData } = useQuery({
     queryKey: ["notes", "links", activeId],
     queryFn: () => notesApi.backlinks(activeId as string),
@@ -573,11 +607,23 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
     }));
   }, [activeData]);
 
+  // The Dock's New note and its Undo: `newMark` is the new note (its id once the first
+  // save created it); `discardNew` = Undo came while that create was in flight.
+  const newMark = useRef<{ seq: number; id: string | null } | null>(null);
+  const discardNew = useRef(false);
   const createMut = useMutation({
     mutationFn: (data: NoteSavePayload) => notesApi.create(data),
     onSuccess: (res, vars) => {
+      if (discardNew.current) {
+        // the new note was taken back before its first save landed: it goes again
+        discardNew.current = false;
+        void notesApi.remove(res.note.id).then(() => qc.invalidateQueries({ queryKey: ["notes", "list"] }));
+        return;
+      }
+      if (newMark.current && newMark.current.id === null && activeIdRef.current === null) newMark.current.id = res.note.id;
       setActiveId(res.note.id);
       activeIdRef.current = res.note.id;
+      if (drill.value) drill.open(res.note.id);
       setMobileView("editor");
       loadedId.current = res.note.id;
       // Only mark clean if nothing was typed since this request was dispatched.
@@ -632,30 +678,68 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
     },
   });
 
-  const removeMut = useMutation({
-    mutationFn: (id: string) => notesApi.remove(id),
-    onSuccess: () => {
-      setActiveId(null);
-      setMobileView("list");
-      loadedId.current = null;
-      setBody("");
-      void qc.invalidateQueries({ queryKey: ["notes", "list"] });
-    },
-  });
+  // The editor lets go of its note (it was deleted, or a new note was taken back): a
+  // save still waiting for it is dropped, so it cannot bring the note back as a new one.
+  const closeEditor = () => {
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    dirtyRef.current = false;
+    setActiveId(null);
+    activeIdRef.current = null;
+    setMobileView("list");
+    if (drill.value) drill.back();
+    loadedId.current = null;
+    setBody("");
+  };
 
-  // Sidebar context menu's "Delete" — single note or a whole multi-selection.
-  const bulkDeleteMut = useMutation({
-    mutationFn: (ids: string[]) => Promise.all(ids.map((id) => notesApi.remove(id))),
-    onSuccess: (_res, ids) => {
-      if (activeId && ids.includes(activeId)) {
-        setActiveId(null);
-        setMobileView("list");
-        loadedId.current = null;
-        setBody("");
-      }
-      void qc.invalidateQueries({ queryKey: ["notes", "list"] });
-    },
-  });
+  // DELETE WITH UNDO — one path for every delete on the page (the Dock's Delete note, the
+  // header's More, the list's context menu). Owner choice at M4 (plan e4390f7c §2.7):
+  // an Undo toast instead of the confirm. The store's delete is final
+  // (storage.delete_note), so the note leaves the list at once and the DELETE is sent
+  // when the Dock's toast is gone "ended" — "undone" brings it back untouched.
+  const dockToast = useDockToast();
+  const pendingDeletes = useRef(new Map<string, string[]>());
+  const deleteSeq = useRef(0);
+  const unhide = useCallback((ids: string[]) => setHidden((h) => {
+    const next = new Set(h);
+    ids.forEach((i) => next.delete(i));
+    return next;
+  }), []);
+  const commitDelete = useCallback((tid: string) => {
+    const ids = pendingDeletes.current.get(tid);
+    if (!ids) return;
+    pendingDeletes.current.delete(tid);
+    void Promise.allSettled(ids.map((i) => notesApi.remove(i))).then(async (res) => {
+      await qc.invalidateQueries({ queryKey: ["notes", "list"] });
+      unhide(ids);
+      if (res.some((r) => r.status === "rejected")) dockToast("A note could not be deleted — it is back in the list");
+    });
+  }, [qc, unhide, dockToast]);
+  const deleteNotes = (ids: string[]) => {
+    if (!ids.length) return;
+    const first = notes.find((n) => n.id === ids[0])?.title || "Untitled";
+    if (activeIdRef.current && ids.includes(activeIdRef.current)) closeEditor();
+    setHidden((h) => new Set([...h, ...ids]));
+    const tid = `notes-delete-${++deleteSeq.current}`;
+    pendingDeletes.current.set(tid, ids);
+    dockToast(ids.length === 1 ? `Deleted “${first}”` : `Deleted ${ids.length} notes`, {
+      action: { label: "Undo", onClick: () => unhide(ids) },
+      onGone: (how) => {
+        if (how === "ended") commitDelete(tid);
+        else pendingDeletes.current.delete(tid);
+      },
+    });
+  };
+  // The page leaving (or the tab closing): what waits is deleted now — never left half-done
+  // (its toast, if still up, then finds nothing left to send).
+  useEffect(() => {
+    const pending = pendingDeletes.current;
+    const flush = () => { for (const tid of [...pending.keys()]) commitDelete(tid); };
+    window.addEventListener("pagehide", flush);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      flush();
+    };
+  }, [commitDelete]);
 
   // --- folder tree mutations ---
   const invalidateTree = () => {
@@ -681,6 +765,29 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
     mutationFn: (id: string) => notesApi.folderDelete(id),
     onSuccess: invalidateTree,
   });
+  // DELETE A FOLDER WITH UNDO — the Dock's Delete folder and the row's context menu: the folder
+  // (and what is in it) leaves the tree at once, the DELETE is sent when the toast is gone
+  // "ended" (its notes then fall back to the top, as before); "undone" brings it back untouched.
+  const [hiddenFolders, setHiddenFolders] = useState<ReadonlySet<string>>(() => new Set());
+  const unhideFolder = useCallback((id: string) => setHiddenFolders((h) => {
+    const next = new Set(h);
+    next.delete(id);
+    return next;
+  }), []);
+  const deleteFolderWithUndo = (id: string) => {
+    const name = folders.find((f) => f.id === id)?.name ?? "folder";
+    setHiddenFolders((h) => new Set([...h, id]));
+    const send = () => folderDeleteMut.mutate(id, {
+      onSettled: async () => {
+        await qc.invalidateQueries({ queryKey: ["notes", "folders"] });
+        unhideFolder(id);
+      },
+    });
+    dockToast(`Deleted folder “${name}” — its notes go back to the top`, {
+      action: { label: "Undo", onClick: () => unhideFolder(id) },
+      onGone: (how) => { if (how === "ended") send(); },
+    });
+  };
   const moveNotesMut = useMutation({
     mutationFn: (v: { noteIds: string[]; folderId: string | null }) =>
       Promise.all(v.noteIds.map((id) => notesApi.setFolder(id, v.folderId))),
@@ -754,6 +861,7 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
     pendingFolderIdRef.current = null;
     setActiveId(null);
     setMobileView("editor");
+    drill.open("new");
     loadedId.current = null;
     setBody("");
     dirtyRef.current = false;
@@ -911,8 +1019,275 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
     [body],
   );
 
+  // ======== THE DOCK (component.dock; plan e4390f7c §4 M4 + M5): Notes' one instrument ========
+  // ONE instance, its surface the whole page. Home: search · folder | order (· zoom on the
+  // graph) | New note. A note row selected: Rename · Hand over note · Delete note · Open. Text
+  // selected in the editor: the formatting, flown to the selection (the old 4-edge bar's
+  // commands). Zen: Insert drawing · Exit zen. A press on it never takes the editor's focus.
+  const pageRef = useRef<HTMLDivElement | null>(null);
+  const asideRef = useRef<HTMLElement | null>(null);
+  const treeScrollRef = useRef<HTMLDivElement | null>(null);
+  const { ref: coDock } = useCopresenceTarget("ui:notes.dock", "Notes tools");
+  const { ref: coFolders } = useCopresenceTarget("ui:notes.folder", "Folders");
+  const { ref: coNoteActions } = useCopresenceTarget("ui:notes.note-actions", "Note functions");
+  const { ref: coFolderActions } = useCopresenceTarget("ui:notes.folder-actions", "Folder functions");
+  const { ref: coFormat } = useCopresenceTarget("ui:notes.format", "Formatting");
+  const { ref: coZoom } = useCopresenceTarget("ui:notes.zoom", "Zoom");
+  const { ref: coInsertDrawing } = useCopresenceTarget("ui:notes.insert-drawing", "Insert drawing");
+  const { ref: coExitZen } = useCopresenceTarget("ui:notes.exit-zen", "Exit zen");
+  const { ref: coNewFromRef } = useCopresenceTarget("ui:notes.new-template", "New from a template");
+
+  // ---- the list's tools act on the list: one that is hidden (a phone showing the note, the
+  // folders turned off) comes back first
+  const revealList = () => {
+    const a = asideRef.current;
+    if (zen || (a && a.getClientRects().length > 0)) return;
+    if (!sidebarOpen) toggleSidebar();
+    if (mobileView === "editor") {
+      if (drill.value) drill.back();
+      else setMobileView("list");
+    }
+  };
+
+  // ---- folder (go, A6A): every folder as a chip with its notes, the open note's ticked;
+  // a pick opens it in the list (and the folders above it) and brings it to the top
+  const [goFolder, setGoFolder] = useState<{ id: string; seq: number } | null>(null);
+  const folderChips = useMemo(() => {
+    const kids = new Map<string | null, NoteFolder[]>();
+    for (const f of folders) (kids.get(f.parent_id ?? null) ?? kids.set(f.parent_id ?? null, []).get(f.parent_id ?? null)!).push(f);
+    const direct = new Map<string, number>();
+    for (const n of sortedNotes) if (n.folder_id) direct.set(n.folder_id, (direct.get(n.folder_id) ?? 0) + 1);
+    const out: { f: NoteFolder; path: string; count: number }[] = [];
+    const walk = (parent: string | null, prefix: string, seen: Set<string>): number => {
+      let total = 0;
+      for (const f of kids.get(parent) ?? []) {
+        if (seen.has(f.id)) continue;
+        seen.add(f.id);
+        const path = prefix ? `${prefix} › ${f.name}` : f.name;
+        const at = out.push({ f, path, count: 0 }) - 1;
+        const count = (direct.get(f.id) ?? 0) + walk(f.id, path, seen);
+        out[at]!.count = count;
+        total += count;
+      }
+      return total;
+    };
+    walk(null, "", new Set());
+    return out;
+  }, [folders, sortedNotes]);
+  const folderOpen = (): DockLevel => ({ kind: "items", items: [
+    ...folderChips.map(({ f, path, count }): DockItem => ({
+      id: `folder:${f.id}`, icon: Folder, text: path, label: path, count, selected: f.id === openFolderId, closeOnAnswer: true,
+      onSelect: () => { revealList(); setGoFolder((g) => ({ id: f.id, seq: (g?.seq ?? 0) + 1 })); },
+    })),
+    { id: "folder:new", icon: FolderPlus, label: "New folder", memberRef: coFolderRef, closeOnAnswer: true,
+      onSelect: () => { revealList(); folderCreateMut.mutate(null); } },
+  ] });
+
+  // ---- New note (the primary): a blank note at once; Undo takes it back and reopens the one before
+  const newSeq = useRef(0);
+  const newNoteFromDock = () => {
+    const back = activeIdRef.current;
+    newNote();
+    const mark = { seq: ++newSeq.current, id: null as string | null };
+    newMark.current = mark;
+    dockToast("New note", { action: { label: "Undo", onClick: () => {
+      // another note is open by now: there is nothing of this one to take back
+      if (newMark.current !== mark || activeIdRef.current !== mark.id) return;
+      newMark.current = null;
+      if (mark.id) {
+        const made = mark.id;
+        closeEditor();
+        void notesApi.remove(made).then(() => qc.invalidateQueries({ queryKey: ["notes", "list"] }));
+      } else {
+        if (savingRef.current) discardNew.current = true;
+        closeEditor();
+      }
+      if (back) openNote(back);
+    } } });
+  };
+
+  // ---- Rename (the card's, and the list's double-click): Undo hands a derived title back
+  // to the first-line rule, a chosen one back to its name
+  const renameNote = (id: string, title: string) => {
+    const before = notes.find((n) => n.id === id);
+    renameMut.mutate({ id, title });
+    if (!before) return;
+    const prev = before.title_explicit ? before.title : "";
+    dockToast(title ? `Renamed to “${title}”` : "The title follows the first line again", {
+      action: { label: "Undo", onClick: () => renameMut.mutate({ id, title: prev }) },
+    });
+  };
+
+  // ---- Hand over note (a card's): the open note's own buffer, another one read first
+  const handOverNote = async (id: string) => {
+    let text = id === activeId ? body : "";
+    let n: NoteSummary | NoteDetail | undefined = notes.find((x) => x.id === id);
+    if (id !== activeId) {
+      try {
+        const got = await qc.fetchQuery({ queryKey: ["notes", "detail", id], queryFn: () => notesApi.get(id) });
+        text = got.note.body;
+        n = got.note;
+      } catch {
+        dockToast("The note could not be read");
+        return;
+      }
+    }
+    if (!text.trim()) { dockToast("This note is empty — nothing to hand over"); return; }
+    const title = n?.title || deriveTitle(text);
+    setHandoverContent({ kind: "text", title, body_md: text, project: n?.project ?? undefined, source: { tool: "notes", id, label: title } });
+  };
+
+  // ---- element mode 1: a note row selected (useDockSelection reads data-dock-key on the rows)
+  const sel = useDockSelection(pageRef, treeScrollRef);
+  const [renameNoteId, setRenameNoteId] = useState<string | null>(null);
+  const cardId = sel.selected?.key.startsWith("note:") ? sel.selected.key.slice("note:".length) : null;
+  const card = cardId ? sortedNotes.find((n) => n.id === cardId) : undefined;
+  const noteItems: DockItem[] = card ? [
+    { id: "el:rename", icon: Pencil, label: "Rename — the title becomes editable on the note", member: "ui:notes.note-actions",
+      onSelect: () => { sel.clear("Rename"); setRenameNoteId(card.id); } },
+    { id: "el:delete", icon: Trash2, label: "Delete note — Undo in the toast", member: "ui:notes.note-actions",
+      onSelect: () => { sel.clear("Delete"); deleteNotes([card.id]); } },
+    { id: "el:handover", icon: Share2, label: "Hand over note", primary: true, member: "ui:notes.note-actions",
+      onSelect: () => { sel.clear("Hand over"); void handOverNote(card.id); } },
+  ] : [];
+  // ---- element mode 1b: a folder row selected — its click still opens / closes it (note-tree)
+  const folderPickId = sel.selected?.key.startsWith("folder:") ? sel.selected.key.slice("folder:".length) : null;
+  const pickedFolder = folderPickId ? folders.find((f) => f.id === folderPickId && !hiddenFolders.has(f.id)) : undefined;
+  const folderItems: DockItem[] = pickedFolder ? [
+    { id: "el:rename", icon: Pencil, label: "Rename — the name becomes editable on the folder", member: "ui:notes.folder-actions",
+      // the row's own rename box, the one a new folder opens in
+      onSelect: () => { sel.clear("Rename"); setNewFolderId(pickedFolder.id); } },
+    { id: "el:new-folder", icon: FolderPlus, label: "New subfolder", member: "ui:notes.folder-actions",
+      onSelect: () => {
+        sel.clear("New subfolder");
+        setGoFolder((g) => ({ id: pickedFolder.id, seq: (g?.seq ?? 0) + 1 }));
+        folderCreateMut.mutate(pickedFolder.id);
+      } },
+    { id: "el:delete", icon: Trash2, label: "Delete folder — its notes go back to the top; Undo in the message",
+      member: "ui:notes.folder-actions", onSelect: () => { sel.clear("Delete"); deleteFolderWithUndo(pickedFolder.id); } },
+    { id: "el:new-note", icon: FilePlus, primary: true, label: `New note in “${pickedFolder.name}”`, member: "ui:notes.folder-actions",
+      onSelect: () => { sel.clear("New note"); createNoteInFolder(pickedFolder.id); } },
+  ] : [];
+  // a click on a row opens it AND brings the bar (note-tree); j / k walk opens each note as it goes
+  const walkedTo = cardId;
+  useEffect(() => { if (walkedTo && walkedTo !== activeId) openNote(walkedTo); }, [walkedTo]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ---- element mode 2: words selected in the editor = the formatting at the selection.
+  // Read from ProseMirror's own selection, so it holds while the Link field has the focus.
+  const [formatting, setFormatting] = useState(false);
+  const [linkText, setLinkText] = useState("");
+  const { clear: selClear } = sel;
+  useEffect(() => {
+    // read on the next frame: ProseMirror takes the DOM's selectionchange into its own state
+    // in a listener of its own, registered after this one
+    let raf = 0;
+    const check = () => {
+      window.cancelAnimationFrame(raf);
+      raf = window.requestAnimationFrame(() => {
+        const s = wysiwygRef.current?.selection() ?? null;
+        const inDock = !!(document.activeElement as HTMLElement | null)?.closest?.('[data-dock="notes"]');
+        setFormatting(!!s && !s.empty && (s.focused || inDock));
+      });
+    };
+    // the editor taking the focus lets go of a selected note row
+    const focusin = (e: FocusEvent) => {
+      if ((e.target as HTMLElement | null)?.closest?.(".ProseMirror, .cm-content")) selClear("editor");
+      check();
+    };
+    document.addEventListener("selectionchange", check);
+    document.addEventListener("focusin", focusin);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      document.removeEventListener("selectionchange", check);
+      document.removeEventListener("focusin", focusin);
+    };
+  }, [selClear]);
+  const formatOn = formatting && mode === "wysiwyg" && !showGraph && !isDrawingNote;
+  useEffect(() => { if (formatOn) selClear("text selected"); }, [formatOn, selClear]);
+  const lastRect = useRef<DOMRect | null>(null);
+  const textAnchor = useMemo<DockAnchor>(() => ({
+    getBoundingClientRect: () => {
+      const r = wysiwygRef.current?.selectionRect() ?? null;
+      if (r && (r.width || r.height)) lastRect.current = r;
+      return lastRect.current ?? new DOMRect();
+    },
+  }), []);
+  const formatItems = formatDockItems({
+    run: (cmd, arg) => wysiwygRef.current?.run(cmd, arg),
+    link: linkText,
+    setLink: setLinkText,
+    member: "ui:notes.format",
+  });
+
+  // ---- the graph's zoom (K2B: a view tool in the Dock, never the canvas corner)
+  const [graphZoom, setGraphZoom] = useState<NoteGraphZoom | null>(null);
+  // ...only while the graph is on screen: a narrow pane shows the list in its place
+  const graphBoxRef = useRef<HTMLDivElement | null>(null);
+  const [graphShown, setGraphShown] = useState(false);
+  useEffect(() => {
+    const el = graphBoxRef.current;
+    if (!showGraph || !el || typeof ResizeObserver === "undefined") { setGraphShown(false); return undefined; }
+    const ro = new ResizeObserver(() => setGraphShown(el.getClientRects().length > 0 && el.clientWidth > 0));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [showGraph, mobileView, isDrawingNote]);
+
+  // ---- the lines
+  const orderWord = SORT_OPTIONS.find((o) => o.key === sort)?.label ?? "Newest";
+  const dockGroups: DockGroup[] = zen ? [
+    { id: "act", items: isDrawingNote ? [] : [
+      { id: "drawing", icon: PenTool, label: "Insert drawing", disabled: !activeId, memberRef: coInsertDrawing, onSelect: openDrawNew },
+    ] },
+    { id: "view", items: [
+      { id: "zen", icon: Shrink, label: "Exit zen", primary: true, memberRef: coExitZen, onSelect: toggleZen },
+    ] },
+  ] : [
+    // the prototype's order: search · folder, then the order, then the one primary
+    { id: "find", items: [
+      { id: "search", icon: Search, memberRef: coSearchRef, active: !!query.trim(),
+        label: query.trim() ? `Search — “${query.trim()}”` : "Search notes", onSelect: revealList,
+        open: () => ({ kind: "search", value: query, placeholder: "Search notes…", label: "Search notes", onChange: setQuery }) },
+      { id: "folder", icon: Folder, memberRef: coFolders, label: openFolder ? `Folders — ${openFolder.name}` : "Folders",
+        onSelect: revealList, open: folderOpen },
+    ] },
+    { id: "view", fold: true, items: [
+      { id: "order", icon: ArrowDownUp, memberRef: coSortRef, label: `Order — ${orderWord}`, onSelect: revealList,
+        open: () => ({ kind: "values", closeOnAnswer: true,
+          values: SORT_OPTIONS.map((o) => ({ id: o.key, label: o.label, selected: o.key === sort })),
+          onPick: (k) => chooseSort(k as SortKey) }) },
+      ...(showGraph && graphShown && graphZoom ? [dockZoomItem({ ...graphZoom, memberRef: coZoom })] : []),
+    ] },
+    { id: "act", items: [
+      { id: "new", icon: Plus, primary: true, memberRef: coNewRef, label: "New note", onSelect: newNoteFromDock },
+    ] },
+  ];
+  const dockReset = query.trim() ? { active: true, label: "Reset — clears the search", onReset: () => setQuery(""), after: "search" } : null;
+  const dockSelection: DockSelection | null = formatOn
+    // above the words: below, the bar would cover the lines under them (D1)
+    ? { key: "format", element: textAnchor, items: formatItems, onClear: () => undefined, prefer: "above" }
+    : sel.selected && card
+      ? { key: sel.selected.key, element: sel.selected.element, items: noteItems, onClear: (how) => sel.clear(how) }
+      : sel.selected && pickedFolder
+        ? { key: sel.selected.key, element: sel.selected.element, items: folderItems, onClear: (how) => sel.clear(how) }
+        : null;
+  const hasCard = !!card;
+  const hasFolder = !!pickedFolder;
+  const dockRoot = useCallback((el: HTMLElement | null) => {
+    const a = coDock(el);
+    const b = formatOn ? coFormat(el) : hasCard ? coNoteActions(el) : hasFolder ? coFolderActions(el) : undefined;
+    return () => { if (typeof a === "function") a(); if (typeof b === "function") b(); };
+  }, [coDock, coFormat, coNoteActions, coFolderActions, formatOn, hasCard, hasFolder]);
+
   return (
-    <div className="flex h-full min-h-0">
+    // fills the frame to the window's bottom (owner rule 2026-11-13: no 80px
+    // band at the end of a page); the status line keeps the corner reserve
+    // inside itself (shell.css `--sh-canvas-foot`)
+    // on the desktop plane the marker makes it the frame's height (globals.css):
+    // `h-full` alone resolved to the note's length inside the wide multi-pane
+    // grid (2 852 px in a 944 px frame at 1920, measured 2026-11-13)
+    // the Dock publishes --dock-room on this surface (the room its home bar takes): the lists END
+    // above it and the text pads by it (note-toolbar.css)
+    <div ref={pageRef} className="relative flex h-full min-h-0" data-fills-frame="">
       {/* --- list rail (folders + notes) — hidable, and hidden in zen --- */}
       {/* R3 (8546865f) + Q8 option A — THE RAILS YIELD TO THE EDITOR, AND THEY
           KEY TO THE PANE.
@@ -945,6 +1320,7 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
           for. `railOpen`/`sidebarOpen` still win when the user turns a rail
           off; the container can only take a rail AWAY, never force one on. */}
       <aside
+        ref={asideRef}
         className={cn(
           "w-full shrink-0 flex-col border-r border-border bg-surface @4xl:w-72",
           !zen && sidebarOpen
@@ -955,91 +1331,25 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
             : "hidden",
         )}
       >
-        <div className="flex items-center gap-2 p-3">
-          <div className="relative flex-1">
-            <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-tertiary" />
-            <Input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search notes…"
-              className="h-8 pl-7 text-sm"
-            />
-          </div>
-          <Button
-            size="icon"
-            variant="ghost"
-            onClick={() => folderCreateMut.mutate(null)}
-            title="New folder"
-          >
-            <FolderPlus className="h-4 w-4" />
-          </Button>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                size="icon"
-                variant="ghost"
-                title={`Sort: ${SORT_OPTIONS.find((o) => o.key === sort)?.label} (${sortDir})`}
-              >
-                <ArrowDownUp className="h-4 w-4" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              {SORT_OPTIONS.map((o) => (
-                <DropdownMenuItem key={o.key} onClick={() => chooseSort(o.key)}>
-                  <Check
-                    className={cn("mr-2 h-3.5 w-3.5", sort === o.key ? "opacity-100" : "opacity-0")}
-                  />
-                  {o.label}
-                </DropdownMenuItem>
-              ))}
-              <DropdownMenuItem
-                onSelect={(e) => {
-                  e.preventDefault();
-                  toggleSortDir();
-                }}
-                className="mt-1 border-t border-border-subtle pt-1.5"
-              >
-                {sortDir === "asc" ? (
-                  <ArrowUp className="mr-2 h-3.5 w-3.5" />
-                ) : (
-                  <ArrowDown className="mr-2 h-3.5 w-3.5" />
-                )}
-                {sort === "title"
-                  ? sortDir === "asc" ? "A → Z" : "Z → A"
-                  : sortDir === "asc" ? "Oldest first" : "Newest first"}
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button size="icon" variant="ghost" title="New note / template">
-                <Plus className="h-4 w-4" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              {TEMPLATES.map((t) => (
-                <DropdownMenuItem key={t.label} onClick={() => openTemplate(t)}>
-                  {t.label}
-                </DropdownMenuItem>
-              ))}
-              <DropdownMenuItem
-                onClick={newDrawingNote}
-                className="mt-1 border-t border-border-subtle pt-1.5"
-              >
-                <PenTool className="mr-2 h-3.5 w-3.5" /> Drawing
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
-        {query.trim() ? (
+        {/* the list's tools (search · folder · order · New note) are the page's Dock */}
+        {query.trim() && (
           // Search is a flat, ranked list — the tree only shows when browsing.
-          <div className="min-h-0 flex-1 overflow-y-auto">
+          <div
+            className="min-h-0 flex-1 overflow-y-auto"
+            // The tree's end reserve (note-tree.tsx) for the same rail: the last
+            // hit clears the corner plate when the docked chat slides it here,
+            // and the page's Dock (`--dock-room`).
+            // the list ENDS above the Dock (a margin, not padding: a short list cannot scroll its last
+            // rows out from under the bar)
+            style={{ paddingBottom: "max(0px, var(--sh-canvas-foot, 0px) - var(--dock-room, 0px))", marginBottom: "var(--dock-room, 0px)" }}
+          >
             {hits.length === 0 ? (
               <p className="px-3 py-6 text-center text-xs text-tertiary">No matches</p>
             ) : (
               hits.map((n) => (
                 <button
                   key={n.id}
+                  ref={coTargetRef(`note:${n.id}`)}
                   onClick={() => openNote(n.id)}
                   className={cn(
                     "flex w-full items-center gap-2 border-b border-border-subtle px-3 py-2 text-left transition-colors hover:bg-surface-elevated",
@@ -1057,11 +1367,14 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
               ))
             )}
           </div>
-        ) : (
+        )}
+        {/* The tree stays mounted under a search (hidden), so its scroller — the one the
+            Dock's selection watches for the person's scroll — is the same element always. */}
+        <div className={cn("flex min-h-0 flex-1 flex-col", query.trim() && "hidden")}>
           <NoteTree
             notes={sortedNotes}
-            folders={folders}
-            dateField={dateField}
+            folders={hiddenFolders.size ? folders.filter((f) => !hiddenFolders.has(f.id)) : folders}
+            dateField="updated_at"
             activeId={activeId}
             onSelect={openNote}
             onMoveNotes={(noteIds, folderId) => moveNotesMut.mutate({ noteIds, folderId })}
@@ -1070,14 +1383,20 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
             }
             onCreateFolder={(parentId) => folderCreateMut.mutate(parentId)}
             onRenameFolder={(id, name) => folderUpdateMut.mutate({ id, name })}
-            onRenameNote={(id, title) => renameMut.mutate({ id, title })}
-            onDeleteFolder={(id) => folderDeleteMut.mutate(id)}
+            onRenameNote={renameNote}
+            onDeleteFolder={deleteFolderWithUndo}
             onCreateNote={createNoteInFolder}
-            onDeleteNotes={(ids) => bulkDeleteMut.mutate(ids)}
+            onDeleteNotes={deleteNotes}
             newFolderId={newFolderId}
             onFolderRenameConsumed={() => setNewFolderId(null)}
+            dock
+            onMultiSelect={() => sel.clear("multi-select")}
+            renameNoteId={renameNoteId}
+            onNoteRenameConsumed={() => setRenameNoteId(null)}
+            goFolder={goFolder}
+            scrollerRef={treeScrollRef}
           />
-        )}
+        </div>
       </aside>
 
       {/* --- editor --- */}
@@ -1108,7 +1427,7 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
             size="icon"
             variant="ghost"
             className="@4xl:hidden"
-            onClick={() => setMobileView("list")}
+            onClick={() => (drill.value ? drill.back() : setMobileView("list"))}
             title="Back to notes"
           >
             <ArrowLeft className="h-4 w-4" />
@@ -1129,9 +1448,6 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
               </DropdownMenuItem>
               <DropdownMenuItem onSelect={(e) => { e.preventDefault(); toggleZen(); }}>
                 <Check className={cn("mr-2 h-3.5 w-3.5", zen ? "opacity-100" : "opacity-0")} /> Zen mode
-              </DropdownMenuItem>
-              <DropdownMenuItem onSelect={(e) => { e.preventDefault(); toggleFormatBar(); }}>
-                <Check className={cn("mr-2 h-3.5 w-3.5", formatBarOpen ? "opacity-100" : "opacity-0")} /> Formatting bar
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
@@ -1189,13 +1505,13 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
             {/* Primary action — always visible (works with folders hidden / zen). */}
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button variant="secondary" className="h-8 gap-1 px-2.5" title="New note">
+                <Button ref={coNewFromRef} variant="secondary" className="h-8 gap-1 px-2.5" title="New note — blank or from a template">
                   <Plus className="h-4 w-4" />
                   <span className="text-sm font-medium">New</span>
                   <ChevronDown className="h-3 w-3 opacity-60" />
                 </Button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="start">
+              <DropdownMenuContent ref={coTemplatesRef} align="start">
                 {TEMPLATES.map((t) => (
                   <DropdownMenuItem key={t.label} onClick={() => openTemplate(t)}>
                     {t.label}
@@ -1224,6 +1540,10 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
                   onClick={() => setMode(m)}
                   className={cn(
                     "rounded px-2.5 py-1 text-xs font-medium transition-colors",
+                    // Split is two columns; under @2xl each would be ~170px on
+                    // a phone. Not offered there (W5); a saved Split shows the
+                    // source alone, below.
+                    m === "split" && "hidden @2xl:inline-block",
                     mode === m ? "bg-surface-elevated text-fg" : "text-tertiary hover:text-fg",
                   )}
                 >
@@ -1285,9 +1605,8 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
                 </div>
                 {activeId && (
                   <DropdownMenuItem
-                    onClick={() => {
-                      if (window.confirm("Delete this note?")) removeMut.mutate(activeId);
-                    }}
+                    // one delete for the page: Undo in a toast, never a confirm (deleteNotes)
+                    onClick={() => deleteNotes([activeId])}
                     className="mt-1 border-t border-border-subtle pt-1.5 text-error focus:text-error"
                   >
                     <Trash2 className="mr-2 h-3.5 w-3.5" /> Delete note
@@ -1301,27 +1620,12 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
         {/* Editor region. The drawing canvas overlays this area (editor stays
             mounted underneath so its caret survives) and a click on any embedded
             drawing image re-opens it to edit. */}
-        <div className="relative flex min-h-0 flex-1 flex-col" onClick={onEditorClick}>
-          {/* Zen: the chrome is hidden, so a slim floating cluster keeps the
-              essentials (drawing + exit) reachable. */}
-          {zen && (
-            <div className="absolute right-3 top-3 z-30 flex items-center gap-1 rounded-lg border border-border bg-surface/80 p-1 backdrop-blur">
-              {!isDrawingNote && (
-                <Button
-                  size="icon"
-                  variant="ghost"
-                  onClick={openDrawNew}
-                  disabled={!activeId}
-                  title="Insert drawing"
-                >
-                  <PenTool className="h-4 w-4" />
-                </Button>
-              )}
-              <Button size="icon" variant="ghost" onClick={toggleZen} title="Exit zen">
-                <Shrink className="h-4 w-4" />
-              </Button>
-            </div>
-          )}
+        <div ref={editorAreaRef} className="relative flex min-h-0 flex-1 flex-col" onClick={onEditorClick}>
+          {/* What the chat is writing into a note, as it writes it (act in
+              context). Covers the editor until the stored note is open. */}
+          <LiveDraft activeId={activeId} />
+          {/* Zen: the chrome is hidden; the Dock's zen line keeps Insert drawing and
+              Exit zen (plan e4390f7c M5). */}
           {isDrawingNote && activeId ? (
             // The whole sheet is a canvas — a full-page drawing note.
             <ScribbleWindow
@@ -1333,10 +1637,11 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
               onClose={() => {}}
             />
           ) : showGraph ? (
-            <div className="min-h-0 flex-1">
+            <div ref={graphBoxRef} className="min-h-0 flex-1">
               <NoteGraph
                 nodes={graphData?.nodes ?? []}
                 edges={graphData?.edges ?? []}
+                onZoomTool={setGraphZoom}
                 activeId={activeId}
                 onSelect={(id) => {
                   openNote(id);
@@ -1350,7 +1655,6 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
               value={body}
               onChange={onBody}
               noteId={activeId}
-              showToolbar={formatBarOpen}
               className="min-h-0 flex-1 bg-surface"
             />
           ) : (
@@ -1367,7 +1671,7 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
                 )}
               />
               {mode === "split" && (
-                <div className="note-prose min-h-0 flex-1 overflow-y-auto p-4">
+                <div className="note-prose hidden min-h-0 flex-1 overflow-y-auto p-4 @2xl:block">
                   <MarkdownContent variant="viewer">{renderBody(body)}</MarkdownContent>
                 </div>
               )}
@@ -1375,7 +1679,10 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
           )}
         </div>
 
-        <div className="flex items-center justify-between border-t border-border px-4 py-1.5 text-3xs text-tertiary">
+        <div
+          className="flex items-center justify-between border-t border-border px-4 py-1.5 text-3xs text-tertiary"
+          style={{ paddingBottom: "calc(var(--spacing) * 1.5 + var(--sh-canvas-foot, 0px))" }}
+        >
           <span>{wordCount} words</span>
           {recording && (
             <span className="flex min-w-0 flex-1 items-center gap-1.5 truncate px-3">
@@ -1493,6 +1800,13 @@ export function NotesPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
             createdScribbleId.current = null;
           }}
         />
+      )}
+
+      {/* THE DOCK — one instance, its surface the page (never under a drawing). On a phone the
+          page scrolls in its frame; the Dock keeps home at the part of it on screen. */}
+      {!drawOpen && (
+        <Dock id="notes" label="Notes tools" containerRef={pageRef} groups={dockGroups}
+          reset={dockReset} selection={dockSelection} rootRef={dockRoot} keepFocus />
       )}
 
       <HandoverDialog

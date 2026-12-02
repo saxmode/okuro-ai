@@ -1,15 +1,10 @@
 import { useMemo, useState } from "react";
 import { Link } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CalendarClock, Plus, RefreshCw, Radar, Search, X } from "lucide-react";
+import { CalendarClock, Plus, RefreshCw, Search, X } from "lucide-react";
 import { roleApi } from "@/lib/api";
 import { formatAge } from "@/lib/format";
-import type {
-  RoleInfo,
-  StructureAction,
-  StructureActionImplemented,
-  StructureActionVerified,
-} from "@/types/api";
+import type { RoleInfo } from "@/types/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { RoleBrowser } from "@/components/role/role-browser";
@@ -23,19 +18,17 @@ import {
 } from "@/components/role/role-fit";
 import { CreateRoleDialog } from "@/components/role/create-role-dialog";
 import { StructureSourcesPanel } from "@/components/role/structure-sources";
-import {
-  StructureActionsPanel,
-  readRejectAnswer,
-} from "@/components/role/structure-actions";
+import { RoleReleases } from "@/components/role/role-releases";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
 
 /**
  * A failed mutation, said out loud.
  *
- * react-query hands back `error` and the two mutations on this view rendered
- * only `data`, so a 500 from a failed poll or a 409 from a run already going
- * left the button silent and the click looking ignored — which is how it gets
- * clicked again. One strip, both mutations, because this is a property of the
- * view rather than of either button.
+ * react-query hands back `error` and this view's mutations rendered only
+ * `data`, so a 500 from a failed sweep left the button silent and the click
+ * looking ignored — which is how it gets clicked again. One strip for the
+ * view, because this is a property of the view rather than of any one
+ * button.
  */
 function MutationError({
   label,
@@ -83,6 +76,9 @@ function MutationError({
  * nothing consumed it here, so 103 roles had no address.
  */
 export function RolesView({ openRoleId }: { openRoleId?: string } = {}) {
+  // CO-PRESENCE: the search and Create are steps of okuro's guide (okuro never creates a role itself).
+  const { ref: coSearchRef } = useCopresenceTarget("ui:roles.search", "Search roles");
+  const { ref: coCreateRef } = useCopresenceTarget("ui:roles.create", "Create a role");
   const qc = useQueryClient();
   const [search, setSearch] = useState("");
   const [staleOnly, setStaleOnly] = useState(false);
@@ -134,108 +130,6 @@ export function RolesView({ openRoleId }: { openRoleId?: string } = {}) {
     staleTime: 60_000,
   });
 
-  /* Polls nine sources inline and only then spawns, so this mutation is slow
-     by design — it takes as long as the fetches take. The ordering is the
-     whole mechanism: the bodies are stored before the agent starts, so every
-     sentence it quotes is checkable against something it did not fetch and
-     cannot edit. */
-  const structureResearchMutation = useMutation({
-    mutationFn: () => roleApi.runStructureResearch(),
-    /* onSettled, not onSuccess: a 409 or a failed poll still means the
-       registry may have moved, and leaving the panel on its pre-click state
-       is how a stale row outlives the run that would have corrected it. */
-    onSettled: () => {
-      qc.invalidateQueries({ queryKey: ["roles-structure-sources"] });
-    },
-  });
-
-  /* The action container. Separate read from the sources because it answers a
-     different question: the sources panel says whether the FEEDS are healthy,
-     this one says what the feeds produced and who owes the next move. */
-  const { data: structureActions } = useQuery({
-    queryKey: ["roles-structure-actions"],
-    queryFn: () => roleApi.structureActions(),
-    staleTime: 30_000,
-  });
-
-  const [decidingId, setDecidingId] = useState<string | null>(null);
-  /* A refusal this view produced itself, as opposed to one the API sent back.
-     Both belong in the same strip: from the reader's side "the reject needs a
-     reason" and "the source moved" are the same kind of answer. */
-  const [decideNote, setDecideNote] = useState<string | null>(null);
-
-  const decideMutation = useMutation({
-    mutationFn: ({
-      action,
-      decision,
-      reason,
-    }: {
-      action: StructureAction;
-      decision: "approve" | "reject";
-      reason?: string;
-    }) =>
-      decision === "approve"
-        ? roleApi.approveStructureAction(action.id)
-        : roleApi.rejectStructureAction(action.id, reason ?? ""),
-    /* onSettled, not onSuccess: a 409 means the row may have MOVED — the hash
-       drifted and it dropped back to researched — so the list is stale in
-       exactly the case where the call failed. */
-    onSettled: () => {
-      setDecidingId(null);
-      qc.invalidateQueries({ queryKey: ["roles-structure-actions"] });
-      qc.invalidateQueries({ queryKey: ["roles-structure-sources"] });
-    },
-  });
-
-  /* THE TWO STEPS THAT COME AFTER THE DECISION.
-
-     Separate from `decideMutation` on purpose: approve and reject are the
-     decision, implement and verify are carrying it out. Sharing one mutation
-     would put "the action did not move" in front of a person who pressed
-     Implement on a row the server refused because it is not approved — a true
-     sentence about the wrong thing. The refusal texts differ and so should
-     the paths that surface them.
-
-     Verify answers 200 even when the measurement declines, so `refused` on a
-     successful response is surfaced as a note rather than an error. The write
-     happened; what did not happen is the improvement. */
-  const runMutation = useMutation<
-    StructureActionImplemented | StructureActionVerified,
-    Error,
-    { action: StructureAction; step: "implement" | "verify" }
-  >({
-    mutationFn: ({ action, step }) =>
-      step === "implement"
-        ? roleApi.implementStructureAction(action.id)
-        : roleApi.verifyStructureAction(action.id),
-    onSuccess: (result) => {
-      const refused = (result as StructureActionVerified).refused;
-      if (refused) setDecideNote(refused);
-    },
-    onSettled: () => {
-      setDecidingId(null);
-      qc.invalidateQueries({ queryKey: ["roles-structure-actions"] });
-    },
-  });
-
-  /* CANCEL MEANS CANCEL.
-     `window.prompt` returns null when the person dismisses it and "" when they
-     press OK on an empty box. Collapsing both with `?.trim() ||` sent a
-     placeholder reason either way — so Cancel REJECTED the action, with a
-     reason nobody wrote, on a terminal transition that cannot be undone. The
-     two answers mean opposite things and are now read as opposite things. */
-  const rejectAction = (action: StructureAction) => {
-    const answer = readRejectAnswer(window.prompt("Why is this rejected?"));
-    if (answer.kind === "abort") return;
-    if (answer.kind === "refuse") {
-      setDecideNote(answer.message);
-      return;
-    }
-    setDecideNote(null);
-    setDecidingId(action.id);
-    decideMutation.mutate({ action, decision: "reject", reason: answer.reason });
-  };
-
   const allRoles: RoleInfo[] = data?.roles ?? [];
 
   const filtered = allRoles.filter((r) => {
@@ -284,6 +178,10 @@ export function RolesView({ openRoleId }: { openRoleId?: string } = {}) {
 
   return (
     <div className="space-y-8">
+      {/* Role text waiting for the owner's release to public — first, because a
+          commit or a release waits on it (okuro.roles.release). Renders
+          nothing while nothing waits. */}
+      <RoleReleases />
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1 space-y-1">
           <p className="type-small text-fg-muted">
@@ -347,7 +245,9 @@ export function RolesView({ openRoleId }: { openRoleId?: string } = {}) {
           ) : null}
         </div>
         {(
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {/* Wraps between buttons when the pane is narrow — as one
+                unbreakable group it ran 521px on a 360px phone (2026-09-29). */}
             <Button
               size="sm"
               variant={staleCount === 0 ? "outline" : "default"}
@@ -366,27 +266,7 @@ export function RolesView({ openRoleId }: { openRoleId?: string } = {}) {
                 </>
               )}
             </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => structureResearchMutation.mutate()}
-              disabled={structureResearchMutation.isPending}
-              className="h-8 text-xs"
-              title="Poll the registered specs, docs and papers, store their bodies, then dispatch role-architecture-researcher against whatever actually changed. The poll runs first so every sentence the agent quotes can be checked against a body it did not fetch."
-            >
-              {structureResearchMutation.isPending ? (
-                <>
-                  <Radar className="mr-1 h-3 w-3 animate-spin" /> Polling
-                  sources…
-                </>
-              ) : (
-                <>
-                  <Radar className="mr-1 h-3 w-3" />
-                  Research role structure
-                </>
-              )}
-            </Button>
-            <Button size="sm" onClick={() => setCreateOpen(true)} className="h-8">
+            <Button ref={coCreateRef} size="sm" onClick={() => setCreateOpen(true)} className="h-8">
               <Plus className="mr-1.5 h-3.5 w-3.5" />
               Create
             </Button>
@@ -394,22 +274,14 @@ export function RolesView({ openRoleId }: { openRoleId?: string } = {}) {
         )}
       </div>
 
-      {/* BOTH mutations render their error. A button that returns 500 and
-          says nothing is the class defect here, not a property of the new
-          one: the click looks ignored, so it gets clicked again. */}
+      {/* A mutation renders its error. A button that returns 500 and says
+          nothing is the class defect here: the click looks ignored, so it
+          gets clicked again. */}
       {runAllMutation.error && (
         <MutationError
           label="Maintenance sweep could not start"
           error={runAllMutation.error}
           onDismiss={() => runAllMutation.reset()}
-        />
-      )}
-
-      {structureResearchMutation.error && (
-        <MutationError
-          label="Structure research could not start"
-          error={structureResearchMutation.error}
-          onDismiss={() => structureResearchMutation.reset()}
         />
       )}
 
@@ -431,82 +303,11 @@ export function RolesView({ openRoleId }: { openRoleId?: string } = {}) {
         </div>
       )}
 
-      {structureResearchMutation.data && (
-        <div
-          className="flex items-center gap-3 rounded border border-info/40 bg-info/10 px-3 py-2 text-xs text-info"
-          data-testid="structure-run-result"
-        >
-          <span>
-            Polled {structureResearchMutation.data.polled} sources ·{" "}
-            {structureResearchMutation.data.changed.length} changed
-            {structureResearchMutation.data.alarmed.length
-              ? ` · ${structureResearchMutation.data.alarmed.length} alarmed`
-              : ""}
-            .{" "}
-            {structureResearchMutation.data.status === "failed"
-              ? `Spawn failed: ${structureResearchMutation.data.error}`
-              : "Dispatched role-architecture-researcher."}
-          </span>
-          {structureResearchMutation.data.task_id && (
-            <Link
-              to={`/work/${structureResearchMutation.data.task_id}`}
-              className="ml-auto text-info underline"
-            >
-              open task →
-            </Link>
-          )}
-        </div>
-      )}
-
       {structureSources ? (
         <StructureSourcesPanel
           sources={structureSources.sources}
           alarmed={structureSources.alarmed}
           neverPolled={structureSources.never_polled}
-        />
-      ) : null}
-
-      {structureActions ? (
-        <StructureActionsPanel
-          actions={structureActions.actions}
-          byState={structureActions.by_state_filtered}
-          busyId={decidingId}
-          error={decideMutation.error ?? runMutation.error ?? decideNote}
-          onDismissError={() => {
-            decideMutation.reset();
-            runMutation.reset();
-            setDecideNote(null);
-          }}
-          onApprove={(action) => {
-            setDecideNote(null);
-            setDecidingId(action.id);
-            decideMutation.mutate({ action, decision: "approve" });
-          }}
-          onReject={rejectAction}
-          onImplement={(action) => {
-            /* The one confirmation in this panel. Approve is already a
-               deliberate act on a row the person read; Implement is the click
-               that writes role bodies, and the snapshot behind it is worth
-               saying out loud before rather than discovering after. */
-            if (
-              !window.confirm(
-                "Write this change? The store is snapshotted first, and " +
-                  "`okuro roles restore --action " +
-                  action.id +
-                  "` puts the affected roles back.",
-              )
-            ) {
-              return;
-            }
-            setDecideNote(null);
-            setDecidingId(action.id);
-            runMutation.mutate({ action, step: "implement" });
-          }}
-          onVerify={(action) => {
-            setDecideNote(null);
-            setDecidingId(action.id);
-            runMutation.mutate({ action, step: "verify" });
-          }}
         />
       ) : null}
 
@@ -534,6 +335,7 @@ export function RolesView({ openRoleId }: { openRoleId?: string } = {}) {
         <div className="relative">
           <Search className="absolute left-2.5 top-2.5 h-3.5 w-3.5 text-tertiary" />
           <Input
+            ref={coSearchRef}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Search roles..."

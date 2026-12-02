@@ -3,8 +3,8 @@
 // purpose: okuro·studio API client — outcome-based image generation over
 //   /api/studio/*. Model-free: the UI talks in styles + plain prompts. Wraps
 //   presets, readiness, setup (Gap A) + generate (Gap C) as SSE-progress jobs,
-//   and the result library. SSE uses EventSource with ?token= (works in both
-//   Chromium and pywebview's WebKit, where fetch-stream buffers).
+//   and the result library. SSE uses EventSource with ?token= (works in
+//   Chromium and in WebKit browsers, where fetch-stream buffers).
 // AGENT_HEADER_END -->
 import { api, getToken } from "./api";
 import type { MediaAsset } from "./assets-api";

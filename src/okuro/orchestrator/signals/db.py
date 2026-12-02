@@ -47,7 +47,9 @@ class SignalDismissalStore:
         try:
             rows = self._db.fetchall(
                 "SELECT signal_id FROM signal_dismissals "
-                "WHERE dismissed_at > datetime('now', '-30 days')"
+                # dismissed_at is isoformat() ('T'); datetime() it so the
+                # 30-day window compares instants, not ' ' against 'T'.
+                "WHERE datetime(dismissed_at) > datetime('now', '-30 days')"
             )
             ids = {row["signal_id"] for row in rows}
             log.info("dismissal store: loaded %d dismissed IDs (last 30 days)", len(ids))

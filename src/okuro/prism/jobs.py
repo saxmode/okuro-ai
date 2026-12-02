@@ -116,3 +116,14 @@ def list_jobs() -> list[dict[str, Any]]:
     with _LOCK:
         _prune(now)
         return sorted((dict(j) for j in _JOBS.values()), key=lambda j: j["created"], reverse=True)
+
+
+def running() -> list[dict[str, Any]]:
+    """Running jobs a restart would kill, named ``<id> (<phase>)`` for the
+    deploy drain and the services' /health. Never the topic: it can name a
+    person, and the orchestrator's /api/health is public."""
+    now = _now()
+    return [
+        {"name": f"{j['id']} ({j['phase']})", "running_s": round(now - j["created"], 1)}
+        for j in reversed(list_jobs()) if j["status"] == "running"
+    ]

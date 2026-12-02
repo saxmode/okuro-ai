@@ -9,9 +9,14 @@ import { Check } from "lucide-react";
  * supplied so the rail doubles as a table of contents; click a done /
  * current label to jump back.
  *
- * Kept deliberately narrow (80px total including padding) so it lives in
- * the empty space to the left of the centered max-w-2xl content column
- * without overlapping page controls.
+ * It lives in the empty space left of the centred max-w-2xl content column,
+ * fixed and above it (z 40, clickable). The DOTS fit that space at any width
+ * (12 px at left 16–24 px against the column's 32 px padding). The LABELS
+ * (~170 px) fit only from `xl`: measured 2026-11-27, at 390 px wide they lay
+ * over the questionnaire's left answers — 10 of 22 answer buttons had a rail
+ * element on top at their centre, so a tap hit the rail, not the answer
+ * (todo 59fce40a, "What matters to you is overlapping"). Below `xl` the rail
+ * is dots only; each dot still carries its label as its accessible name.
  */
 export function ProgressDots({
   total,
@@ -66,7 +71,8 @@ export function ProgressDots({
               {label && (
                 <span
                   className={clsx(
-                    "text-xs leading-tight truncate",
+                    // words only where they clear the content column (see the header)
+                    "hidden xl:inline text-xs leading-tight truncate",
                     isCurrent
                       ? "text-fg-primary font-medium"
                       : isDone

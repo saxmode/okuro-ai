@@ -6,6 +6,11 @@
 #   imports
 #   def get_ready_nodes
 #   def is_graph_complete
+#   def council_follow_ups
+#   def council_plan_state
+#   def council_settled
+#   def council_in_progress
+#   def run_complete
 #   def is_graph_blocked
 #   def advance_discussion_state
 #   def create_position_nodes
@@ -50,7 +55,8 @@ _SATISFIED_NODE_STATUSES = frozenset(
     {"done", "skipped", "dismissed", "resolved", "superseded"}
 )
 _FINISHED_NODE_STATUSES = _SATISFIED_NODE_STATUSES | frozenset({"failed"})
-_HALT_TASK_STATUSES = frozenset({"halted", "failed", "blocked", "done"})
+# B4 — "stopped": an owner stop / cancel is over, nothing dispatches.
+_HALT_TASK_STATUSES = frozenset({"halted", "failed", "blocked", "done", "stopped"})
 _BLOCKED_PHASE_STATUSES = frozenset({"blocked_review"})
 # Every awaiting kind currently emitted by the engine halts *all*
 # sibling dispatch — the user has work to do before progress resumes.
@@ -60,7 +66,10 @@ _BLOCKED_PHASE_STATUSES = frozenset({"blocked_review"})
 _HALT_AWAITING_KINDS = frozenset(
     {"blocked_review", "panel_confirmation", "capability_gap",
      "discussion_proceed", "decision_gate", "timeout_cap",
-     "subtask_approval"}
+     "subtask_approval",
+     # O5 — parked on a durable job (engine exited). Halts sibling dispatch
+     # exactly like a human gate: the API's job watcher clears it and resumes.
+     "job"}
 )
 # Default retries cap when the caller has no config in scope. Re-exported
 # from the canonical source (config.DEFAULT_MAX_RETRIES) so library/test
@@ -90,6 +99,7 @@ def _task_halt_reason(task: Optional[Task]) -> Optional[str]:
 
 def is_dispatchable(
     task: Optional[Task], node: DAGNode, *, max_retries: Optional[int] = None,
+    _plan: Optional[tuple] = None,
 ) -> tuple[bool, str]:
     """Composite dispatch guard — single source of truth.
 
@@ -103,14 +113,21 @@ def is_dispatchable(
       * node-local: ``node.status == "pending"``
       * task-level: ``task.status`` not in halt set; ``task.awaiting``
         kind not in the halt-awaiting set
-      * execution-node: parent phase not in ``blocked_review``; subtask
-        retries strictly below the cap
+      * execution node: B10 (matrix X06) — its plan subtask is in the
+        plan-side ready set (``state.plan_dispatch``), the SAME decision the
+        auto-execute loop dispatches from: an open question on its step
+        (consent-download / make-live included), the owner's plan approval,
+        the phase barrier, a failed part or quality check before it, a
+        re-plan signal, the review lock, the retries cap, a recovery
+        backoff, a parked job, unmet dependencies and serialize. Before B10
+        this function kept its own partial copy (no question, no plan
+        approval, no barrier), so a deliberate run dispatched a step a
+        consent question held on the plan side.
 
     ``max_retries`` defaults to ``_DEFAULT_MAX_RETRIES``
-    (config.DEFAULT_MAX_RETRIES) when the
-    caller has no config — matches the reviewer/pipeline fallback so the
-    cap is enforced even in library / test callers that hold only a
-    graph + task.
+    (config.DEFAULT_MAX_RETRIES) when the caller has no config. ``_plan``
+    is ``state.plan_dispatch``'s result when the caller already computed it
+    for this task (``get_ready_nodes``: once per pass, not per node).
     """
     # Node-local checks: type must be dispatchable, status must be
     # pending. Position / discussion nodes share the same pending →
@@ -125,46 +142,19 @@ def is_dispatchable(
         if halt is not None:
             return False, halt
 
-        # Execution nodes inherit their parent phase's gating. The SoT
-        # is the subtask row; the graph node's status was derived from
-        # it at the last save (see state._apply_execution_node_derivation).
-        if node.type == "execution":
-            owner_phase: Optional[Phase] = None
-            owner_subtask: Optional[Subtask] = None
-            for phase in task.phases:
-                for st in phase.subtasks:
-                    if st.id == node.id:
-                        owner_phase = phase
-                        owner_subtask = st
-                        break
-                if owner_phase is not None:
-                    break
+        # Execution nodes are plan subtasks: the plan-side decision rules.
+        # The SoT is the subtask row; the graph node's status was derived
+        # from it at the last save (see state._apply_execution_node_derivation).
+        # A node with no plan row (historical / partial state) keeps the
+        # node-local rules only.
+        if node.type == "execution" and any(
+                st.id == node.id for p in task.phases for st in p.subtasks):
+            from okuro.orchestrator.state import plan_dispatch
 
-            if owner_phase is not None and owner_phase.status in _BLOCKED_PHASE_STATUSES:
-                return False, f"phase_status:{owner_phase.status}"
-
-            # Explicit dispatch lock. A subtask whose review could not settle
-            # must not be re-dispatched until the human resolves it — but it is
-            # `done` on the work axis, so this guard is what holds it, NOT a
-            # forged `failed` status. `overridden` deliberately does not lock:
-            # the human already resolved it and the run continues.
-            if (
-                owner_subtask is not None
-                and getattr(owner_subtask, "review_state", "") == "failed"
-            ):
-                return False, "review_state:failed"
-
-            # Retry invariant — mirror state.get_ready_subtasks exactly:
-            # dispatch the final correction attempt at retries == cap; the
-            # cap branch in handle_failure escalates on its FAIL. Refuse
-            # only ABOVE the cap (defensive backstop). See the long note
-            # in state.get_ready_subtasks for the full lifecycle.
-            cap = int(max_retries) if max_retries is not None else _DEFAULT_MAX_RETRIES
-            if (
-                owner_subtask is not None
-                and int(getattr(owner_subtask, "retries", 0) or 0) > cap
-            ):
-                return False, "retries_cap"
+            ready, held = _plan if _plan is not None else plan_dispatch(
+                task, max_retries=max_retries)
+            if not any(st.id == node.id for st in ready):
+                return False, held.get(node.id, "not_ready")
 
     return True, ""
 
@@ -193,6 +183,12 @@ def get_ready_nodes(
     if task is not None and _task_halt_reason(task) is not None:
         return []
 
+    plan = None
+    if task is not None:
+        from okuro.orchestrator.state import plan_dispatch
+
+        plan = plan_dispatch(task, max_retries=max_retries)
+
     status_map = {n.id: n.status for n in graph.nodes}
 
     ready = []
@@ -203,7 +199,7 @@ def get_ready_nodes(
         if not all(status_map.get(p) in _SATISFIED_NODE_STATUSES for p in predecessors):
             continue
         if task is not None:
-            ok, _ = is_dispatchable(task, node, max_retries=max_retries)
+            ok, _ = is_dispatchable(task, node, max_retries=max_retries, _plan=plan)
             if not ok:
                 continue
         ready.append(node)
@@ -212,6 +208,114 @@ def get_ready_nodes(
 
 def is_graph_complete(graph: DAGGraph) -> bool:
     return all(n.status in _FINISHED_NODE_STATUSES for n in graph.nodes)
+
+
+# ── B10 — "finished" in deliberate mode ────────────────────────────────────
+#
+# The plan's work is finished by THE completion rule (state.is_task_complete:
+# failed parts answered, quality checks passed, no question open, no plan
+# change queued, stranded steps counted). The graph adds only what the plan
+# cannot see: the COUNCIL — its positions and discussions are over, and every
+# resolved discussion has been turned into steps (or the owner stopped it /
+# dropped its follow-up). Before B10 the loop asked is_graph_complete, where
+# a failed execution node counts as finished, and wrote ``done`` itself
+# (matrix C03): no caveats, no verify, no question about the failure.
+
+
+def council_follow_ups(task: Task, node: DAGNode) -> list:
+    """The owner follow-ups a continuation council plans (seeded by
+    engine._seed_continuation_council: ``council_round`` = its round)."""
+    if not (node.description or "").strip():
+        return []
+    return [i for i in (getattr(task, "interventions", None) or [])
+            if i.kind == "continuation" and i.council_round == node.round]
+
+
+def council_plan_state(task: Task, node: DAGNode) -> str:
+    """Where a resolved discussion's plan stands:
+
+    * ``planned`` — its steps exist (execution nodes behind it);
+    * ``plan``    — to be planned now (first time, or the owner said try again);
+    * ``waiting`` — the planner failed past its budget and the owner is asked;
+    * ``closed``  — the owner dropped its follow-up / stopped the run.
+    """
+    graph = task.graph
+    if any((s := graph.get_node(sid)) is not None and s.type == "execution"
+           for sid in graph.get_successors(node.id)):
+        return "planned"
+    entries = council_follow_ups(task, node)
+    if entries:
+        states = [(e.change or {}).get("status") for e in entries]
+        if any(x == "needs_owner" for x in states):
+            return "waiting"
+        if all(x == "dropped" for x in states):
+            return "closed"
+        return "plan"
+    gid = getattr(node, "plan_gate", "") or ""
+    if gid:
+        from okuro.orchestrator.gate_identity import gate_of
+        from okuro.orchestrator.plan_queue import COUNCIL_RETRY
+
+        gate = gate_of(task, gid)
+        if gate is not None and gate.status == "pending":
+            return "waiting"
+        if gate is not None and gate.status == "resolved" \
+                and gate.selected_option_id == COUNCIL_RETRY:
+            return "plan"
+        return "closed"
+    return "plan"
+
+
+def council_settled(task: Task) -> bool:
+    """The council part of a deliberate run is over: every position and
+    discussion finished, and no resolved discussion still to plan. An
+    execution node with no plan row (historical state) must have finished
+    too; every other execution node is the plan's business."""
+    graph = getattr(task, "graph", None)
+    if graph is None:
+        return True
+    plan_ids = {st.id for p in task.phases for st in p.subtasks}
+    for n in graph.nodes:
+        if n.type == "execution" and n.id in plan_ids:
+            continue
+        if n.status not in _FINISHED_NODE_STATUSES:
+            return False
+        if n.type == "discussion" and n.status == "resolved" \
+                and council_plan_state(task, n) in ("plan", "waiting"):
+            return False
+    return True
+
+
+#: Council node states that are work in progress (a position running, a
+#: discussion collecting positions or waiting for the owner's proceed).
+_COUNCIL_BUSY = frozenset({"awaiting_user", "positions_running", "running"})
+
+
+def council_in_progress(task: Task) -> bool:
+    """The council has work of its own under way that no plan rule sees: a
+    council node in its lifecycle, or a resolved discussion to plan on the
+    next pass (its planning budget is not used up). The loop waits for it
+    instead of treating the run as stuck."""
+    graph = getattr(task, "graph", None)
+    if graph is None:
+        return False
+    for n in graph.nodes:
+        if n.type == "execution":
+            continue
+        if n.status in _COUNCIL_BUSY:
+            return True
+        if n.type == "discussion" and n.status == "resolved" \
+                and council_plan_state(task, n) == "plan":
+            return True
+    return False
+
+
+def run_complete(task: Task) -> bool:
+    """THE completion predicate of a deliberate run: the council is over and
+    the plan is complete by the phase loop's own rule."""
+    from okuro.orchestrator.state import is_task_complete
+
+    return council_settled(task) and is_task_complete(task)
 
 
 def is_graph_blocked(graph: DAGGraph) -> bool:

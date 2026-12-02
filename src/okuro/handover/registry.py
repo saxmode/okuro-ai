@@ -90,7 +90,8 @@ def _resolve_brand(ir: ContentIR, inputs: dict) -> str:
 
 
 def _resolve_recipient(inputs: dict) -> tuple[Optional[str], Optional[str]]:
-    """A prism/slides recipient is EITHER a person OR a target group.
+    """A delivery recipient is EITHER a person OR a target group. (prism and
+    slides pass theirs by reference instead.)
 
     Returns ``(person_id, audience_hint)``:
       - person → (person_id, None): native lens path
@@ -172,27 +173,63 @@ def _produce_flow(ir: ContentIR, inputs: dict) -> dict[str, Any]:
 
 
 def _produce_prism(ir: ContentIR, inputs: dict) -> dict[str, Any]:
-    from okuro.prism.generate import generate_doc
+    """Build the deck in prism ENGINE B — never the sealed engine A.
 
-    person_id, audience = _resolve_recipient(inputs)
+    This called ``prism.generate.generate_doc`` in-process, a door the engine-A
+    seal on MCP tools and HTTP routes never saw. It now takes the entry
+    resonance's prism medium takes (``resonance.render._prism_adapter``):
+      1. the selection is stored as an evidence artifact — the deck's SOURCE,
+         content only;
+      2. the recipient goes in BY REFERENCE (a person id or a target-group id);
+         engine B's profile stage resolves either through the PII firewall. The
+         audience is never pasted into the content, where it would be mined as
+         claims — and a group reaches engine B as the group, not as its first
+         member;
+      3. the DeckDoc lands in the deck2 store and renders at /prism/deck.
+
+    SEALED under ``prism.strict`` (P1.6 = B): that entry is the retired
+    compiler. The seal fires before the selection is stored, so a refusal
+    leaves no orphan source artifact.
+    """
+    from okuro.prism.compiler.deck_store import save_deck
+    from okuro.prism.compiler.pipeline import PrismCompiler
+    from okuro.prism.config import seal_compiler_build
+    from okuro.sense.artifacts import artifact_write
+
+    seal_compiler_build("okuro.handover.registry._produce_prism")
+    rec = inputs.get("recipient") or {}
+    recipient = (rec.get("id") or "").strip() if isinstance(rec, dict) else ""
+    if not recipient:
+        raise ValueError("prism needs a recipient — a person or a target group")
     brand = _resolve_brand(ir, inputs)
-    doc = generate_doc(
-        topic=ir.as_topic(audience_hint=audience),
-        person_id=person_id,
-        brand_id=brand,
+    source_id = artifact_write(
+        kind="evidence", title=(ir.title or "Handover")[:200],
+        summary="The selection okuro·handover gave prism engine B as its source.",
+        body=ir.to_markdown(), project=ir.project, created_by="handover",
     )
-    return {"id": doc.get("id"), "url": f"/prism?id={doc.get('id')}",
-            "target": "prism", "label": doc.get("title")}
+    if str(source_id).startswith("REJECTED"):
+        raise ValueError(source_id)
+    doc = PrismCompiler(source_id, [recipient], brand=brand).compile_authored_deck_doc()
+    doc["source"] = {"artifact_id": source_id, "recipients": [recipient],
+                     "brand": brand or None, "via": "handover"}
+    deck_id = save_deck(doc)
+    return {"id": deck_id, "url": f"/prism/deck?id={deck_id}", "target": "prism",
+            "label": doc.get("title"), "engine": "B"}
 
 
 def _produce_slides(ir: ContentIR, inputs: dict) -> dict[str, Any]:
     from okuro.slides.generate import generate_deck
 
-    person_id, audience = _resolve_recipient(inputs)
+    # The recipient goes in BY REFERENCE, as prism's does: a group reaches the
+    # people seam as the group (merged per member), not as its first member's
+    # lens with the group's name pasted into the content.
+    rec = inputs.get("recipient") if isinstance(inputs.get("recipient"), dict) else {}
+    kind, rid = (rec.get("kind") or "").strip(), (rec.get("id") or "").strip()
     brand = _resolve_brand(ir, inputs)
     deck = generate_deck(
-        topic=ir.as_topic(audience_hint=audience),
-        person_id=person_id,
+        topic=ir.as_topic(),
+        person_id=rid if kind == "person" and rid else None,
+        target_group_id=rid if kind == "group" and rid else None,
         brand_id=brand,
     )
     return {"id": deck.get("id"), "url": f"/slides?id={deck.get('id')}",
@@ -303,8 +340,13 @@ def _produce_orchestrator(ir: ContentIR, inputs: dict) -> dict[str, Any]:
         body = ir.to_markdown()
         prompt = f"{intent}\n\n{body}".strip() if body else intent
 
+    # B9 — the one option set, so a handover start records its source and
+    # runs with the same defaults as any other plan-mode start.
+    from okuro.orchestrator.run_options import RunOptions
+
     tasks_dir = load_config().tasks_dir
-    task = create_task(prompt, tasks_dir, mode="deliberate")
+    opts = RunOptions(mode="deliberate", source="handover").validated()
+    task = create_task(prompt, tasks_dir, **opts.create_kwargs())
 
     if ir.kind == "snapshot":
         art_dir = tasks_dir / task.id / "artifacts"
@@ -316,7 +358,11 @@ def _produce_orchestrator(ir: ContentIR, inputs: dict) -> dict[str, Any]:
         (art_dir / "context.json").write_text(
             json.dumps(ctx, indent=2, default=str), encoding="utf-8")
 
-    return {"id": task.id, "url": f"/agents?task={task.id}",
+    # The task's own page (X05): `/agents?task=` is a legacy path that
+    # redirects to the agents list and never opened the task.
+    from okuro.orchestrator.workflow_start import TASK_LINK
+
+    return {"id": task.id, "url": TASK_LINK.format(task_id=task.id),
             "target": "orchestrator", "label": task.id}
 
 

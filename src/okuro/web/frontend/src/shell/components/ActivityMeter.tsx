@@ -27,11 +27,10 @@
  * spikes at every activity level, forever. The owner asked for the bar ANIMATION,
  * so the bars carry a real reading:
  *
- *   60 buckets x 500ms = the 30s the strip spans. Newest on the RIGHT, so it
- *   reads the way a timeline does. It was 24 x 2.5s across the full 60s window
- *   `use-activity-stream.ts` keeps (`CALL_WINDOW_MS = 60_000`), then 60 x 1s
- *   across that same minute; the constants below carry why it is now 500ms and
- *   why the COUNT, not the span, is what had to stay fixed.
+ *   60 buckets x 150ms = the 9s the strip spans. Newest on the RIGHT, so it
+ *   reads the way a timeline does. It was 24 x 2.5s, then 60 x 1s, then
+ *   60 x 500ms; the constants below carry why the step is 150ms (owner,
+ *   2026-09-23) and why the COUNT, not the span, is what had to stay fixed.
  *
  * WHAT IS KEPT FROM THE PROTOTYPE is the GRAMMAR, because that is the design:
  * 2px bar, 3px gap, 18px tall — exactly its `0 2px, transparent 2px 5px` pitch.
@@ -65,7 +64,7 @@
  *    "we do not know".
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useShellPulse } from "./PulseData";
 
 /* THE COLUMN COUNT IS THE FIXED SIDE OF THIS, NOT THE TIME SPAN — and that is
@@ -88,61 +87,80 @@ import { useShellPulse } from "./PulseData";
    strip is the only thing that now shows thirty seconds. The `aria-label` names
    the numbers, and the bars are `aria-hidden`, so the two spans do not collide
    in what a screen reader is told. */
-const BUCKET_MS = 500;
-const BUCKETS = 60; // x BUCKET_MS = the 30s the strip spans, end to end
-/* FIVE, BECAUSE THE COLUMN HAS FIVE SQUARES — and a scale finer than the thing
-   drawing it cannot be read. `shell.css` derives the row count from the two
-   tokens rather than typing it:
+export const BUCKET_MS = 150;
+const BUCKETS = 60; // x BUCKET_MS = the 9s the strip spans, end to end
+/* 2026-09-23 — THE STRIP GRAPHS A RATE, NOT A LEVEL. It sampled `activity.live`,
+   the connected-agent count: a level that sits still for minutes, so its honest
+   graph is a flat line and no drawing trick makes a flat line travel. An
+   every-second-column mask was tried first and failed for a reason of its own:
+   a period-2 pattern stepped by one column is shifted by half its period, which
+   reads as left and right equally (wagon-wheel), so a full strip appeared to
+   jump rightward. btop, nvtop and Activity Monitor all graph RATES; so does this.
 
-     rows = (bar height + gap) / (square + gap) = (18 + 2) / (2 + 2) = 5
-
-   At a ceiling of ten, one agent and two agents both landed inside the first
-   square, which is what the owner saw: *"the agent-meter has a height of 5
-   elements. therefore 2 agents stay the same height. max-should 5 agents."*
-   At five, an agent IS a square — the reading and the drawing share one unit,
-   and no rounding stands between them. */
+   THE RATE is tool calls per second, counted on ARRIVAL in this browser (the
+   entry's own `ts` is the server's clock, and a remote client's clock is not),
+   smoothed with an exponential average of time constant `RATE_TAU_MS` so a
+   single call is a visible hump that decays over ~2s instead of a 1-column
+   spike. `RATE_CEILING` calls/s is a full column; one lone call peaks near 3 of
+   5 squares. Below `RATE_FLOOR` the column is empty, which is what ends the
+   hump's tail rather than leaving a one-square smear. */
+const RATE_TAU_MS = 1000;
+const RATE_CEILING = 2;
+const RATE_FLOOR = 0.1;
+const ALPHA = 1 - Math.exp(-BUCKET_MS / RATE_TAU_MS);
+/* THE LEVEL UNDER THE SPIKES — owner, 2026-09-23: *"the numbers say: 4 agents
+   are working, and the bar says: nothing happens."* The call feed then only saw
+   okuro MCP calls (an agent's Bash/Read/Edit never reached it; the server's
+   live tail in `okuro.trace.live` fixed that the same day), so a rate alone
+   read empty while agents plainly worked. The level stays: an agent thinking
+   between calls is working too. Each column therefore also
+   records the live-agent count at its tick, one square per agent up to 5, in
+   half ink; the call rate is drawn over it in full ink. The strip can no longer
+   contradict the `A` number, and calls still travel through it. A scrolling
+   gridline was tried and dropped: with spikes moving it was only noise. */
 const AGENT_CEILING = 5;
 
 export function ActivityMeter() {
-  const { activity } = useShellPulse();
+  const { activity, callSeq } = useShellPulse();
 
-  /* THE STRIP IS A RING OF SAMPLES, AND THAT IS WHY IT ONLY MOVES.
-     It used to recompute every column from `activityStream` and normalise them
-     against the window's own peak, so one busy second RESCALED all sixty —
-     every bar grew or shrank as the peak moved. The owner: *"the meter moves the
-     bar and lets it grow again so it's move-grow. The idea is only move."*
+  /* ARRIVALS ARE A COUNTER DIFF. `callSeq` counts every tool call the pulse
+     counts — since 2026-09-23 that is the server's live tail of every agent
+     CLI's own log, not only okuro's MCP calls. `activityStream` is the capped
+     preview list and does not carry the tail's events, so it is not diffed. */
+  const pendingRef = useRef(0);
+  const seenSeqRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (seenSeqRef.current !== null) pendingRef.current += Math.max(0, callSeq - seenSeqRef.current);
+    seenSeqRef.current = callSeq;
+  }, [callSeq]);
 
-     A ring fixes that by construction: each tick pushes ONE new reading and
-     drops the oldest. A column's value is decided once, when it is written, and
-     never touched again — so the only thing that can happen to it afterwards is
-     to move left.
-
-     WHY `activity.live` AND NOT THE STREAM. The owner asked for AGENTS, and
-     `ActivityStreamEntry` is `{ts, tool?, preview?}` — it carries no agent
-     identity, so a per-second agent count cannot be derived from it. `live` is
-     the agent count the same hook already publishes, and a once-a-second sample
-     of it IS the history he described. */
-  const [samples, setSamples] = useState<number[]>(() => new Array<number>(BUCKETS).fill(0));
+  /* THE STRIP IS STILL A RING, AND THAT IS WHY IT ONLY MOVES: each tick writes
+     one column and drops the oldest, and a written column is never touched
+     again (the owner's *"the idea is only move"*, 2026-09-19). */
+  const [ring, setRing] = useState(() => ({
+    samples: new Array<number>(BUCKETS).fill(0),
+    levels: new Array<number>(BUCKETS).fill(0),
+  }));
   const liveRef = useRef(0);
   liveRef.current = activity?.live ?? 0;
+  const rateRef = useRef(0);
 
   useEffect(() => {
     const id = window.setInterval(() => {
-      setSamples((prev) => [...prev.slice(1), liveRef.current]);
+      const arrived = pendingRef.current;
+      pendingRef.current = 0;
+      rateRef.current += ALPHA * (arrived / (BUCKET_MS / 1000) - rateRef.current);
+      const r = rateRef.current;
+      setRing((prev) => ({
+        samples: [...prev.samples.slice(1), r < RATE_FLOOR ? 0 : Math.min(1, r / RATE_CEILING)],
+        levels: [...prev.levels.slice(1), Math.min(1, liveRef.current / AGENT_CEILING)],
+      }));
     }, BUCKET_MS);
     return () => window.clearInterval(id);
   }, []);
 
-  /* A FIXED CEILING, WHICH THIS FILE USED TO ARGUE AGAINST. The old comment
-     said an absolute ceiling would "make every ordinary minute a flat line" and
-     preferred the window's peak. That is exactly what produced the growing —
-     and the owner ruled the scale: *"maximum is 10 agents. 10 = bar full
-     height."* A fixed ceiling is also the only scale on which two different
-     minutes mean the same thing. */
-  const bars = useMemo(
-    () => samples.map((n) => (n <= 0 ? 0 : Math.min(1, n / AGENT_CEILING))),
-    [samples],
-  );
+  const bars = ring.samples;
+  const levels = ring.levels;
 
   const calls = activity ? String(activity.calls) : "—";
   const agents = activity ? String(activity.live) : "—";
@@ -164,7 +182,7 @@ export function ActivityMeter() {
       </span>
       <span className="sb-meter-bars" aria-hidden="true">
         {bars.map((v, i) => (
-          <b key={i} style={{ ["--v" as string]: v }} />
+          <b key={i} style={{ ["--v" as string]: v, ["--l" as string]: levels[i] }} />
         ))}
       </span>
     </div>

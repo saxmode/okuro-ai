@@ -8,18 +8,38 @@ import { readFile, writeFile } from "node:fs/promises";
 // detects a new service worker on every deploy, installs it, and triggers the
 // `controllerchange` handler in index.html → open tabs auto-reload onto the
 // new bundle. See sw.js for the other half.
+//
+// The stamp follows the RESOLVED outDir, not a hard-coded ../dist: the
+// auto-deploy builds into a staging dir (OKURO_DIST_OUT) and swaps it live only
+// when the matching backend starts, and a stamp aimed at ../dist would rewrite
+// the LIVE sw.js mid-build — the exact version flip the staging exists to stop.
 function swBuildStamp(): Plugin {
+  let outDir = "";
   return {
     name: "okuro-sw-build-stamp",
     apply: "build",
+    configResolved(config) {
+      outDir = path.resolve(config.root, config.build.outDir);
+    },
     async closeBundle() {
-      const swPath = path.resolve(__dirname, "../dist/sw.js");
+      const stamp = String(Date.now());
+      const swPath = path.join(outDir, "sw.js");
       try {
         const src = await readFile(swPath, "utf8");
-        const stamped = src.replace('"__BUILD_ID__"', `"${Date.now()}"`);
+        const stamped = src.replace('"__BUILD_ID__"', `"${stamp}"`);
         await writeFile(swPath, stamped);
       } catch (err) {
         this.warn(`sw build-stamp skipped: ${(err as Error).message}`);
+      }
+      // The same stamp as build.json: the server puts it in index.html as
+      // <meta name="okuro-build"> and sw-register.js polls /build.json, so a
+      // page reloads onto a new build even when its service worker never
+      // fires controllerchange (todo 9eede385: the app window kept the old
+      // bundle after a deploy).
+      try {
+        await writeFile(path.join(outDir, "build.json"), JSON.stringify({ build: stamp }) + "\n");
+      } catch (err) {
+        this.warn(`build.json skipped: ${(err as Error).message}`);
       }
     },
   };
@@ -27,12 +47,19 @@ function swBuildStamp(): Plugin {
 
 export default defineConfig({
   plugins: [react(), swBuildStamp()],
+  // THIS TREE'S dep-optimizer cache (todo 9e009498). Worktrees symlink main's
+  // node_modules, so the default `node_modules/.vite` was ONE cache for every
+  // tree's dev server: one tree re-optimising deps broke another's running
+  // server. Ignored by .gitignore's `.vite`.
+  cacheDir: path.resolve(__dirname, ".vite"),
   resolve: {
     // Shared with the two export configs — see vite.aliases.ts for why.
     alias: okuroAliases(__dirname),
   },
   build: {
-    outDir: "../dist",
+    // OKURO_DIST_OUT: the deploy hook's staging dir (see scripts/swap-dist.py).
+    // Unset, the build goes where it always went.
+    outDir: process.env.OKURO_DIST_OUT || "../dist",
     emptyOutDir: true,
     rollupOptions: {
       output: {
@@ -60,7 +87,13 @@ export default defineConfig({
     fs: {
       // Allow importing the prism board kit assets (?raw) from the sibling
       // package dir for the deck v2 shadow-DOM runtime.
-      allow: [path.resolve(__dirname, "."), path.resolve(__dirname, "../../prism/kit")],
+      // and okuro's manual of its own app (shell/chat/manual.ts), which lives in
+      // the Python package so the server ships it too.
+      allow: [
+        path.resolve(__dirname, "."),
+        path.resolve(__dirname, "../../prism/kit"),
+        path.resolve(__dirname, "../ui_manual.json"),
+      ],
     },
     proxy: {
       "/api": {
@@ -86,6 +119,13 @@ export default defineConfig({
       "/ws": {
         target: "ws://localhost:13333",
         ws: true,
+      },
+      // THE GUIDED TOUR'S FILES (script + audio) — outside /api for the same
+      // reason as /engine.css: an <audio src> cannot attach a bearer. Served
+      // by the backend from src/okuro/web/onboarding/ (okuro/web/tour_page.py).
+      "/tour/": {
+        target: "http://localhost:13333",
+        changeOrigin: true,
       },
     },
   },

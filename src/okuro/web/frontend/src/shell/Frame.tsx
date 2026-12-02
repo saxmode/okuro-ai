@@ -24,7 +24,8 @@
  *   ChatCapabilities, CommandPalette, CreateDialog,
  *   HandoverHost, ChromeProvider                   rehomed here, unchanged
  *   FeedbackButton                                 C2 — moved INTO the shell's
- *                                                  bottom-right container
+ *                                                  bottom-right container; its
+ *                                                  state is `FeedbackHost`, here
  *   the skip link                                  rehomed here
  *
  * CHROMEPROVIDER IS NOT DEAD WITH THE OLD CHROME, which is the trap in dropping
@@ -35,20 +36,27 @@
  * did with `hidden` is now the shell's own content-max axis.
  */
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useLocation } from "react-router";
 import { ChromeProvider } from "@/lib/chrome-context";
 import { ChatCapabilities } from "@/components/shell/chat-capabilities";
 import { CommandPalette } from "@/components/ui/command-palette";
 import { CreateDialog } from "@/components/task/create-dialog";
 import { HandoverHost } from "@/components/handover/handover-host";
+import { TaskStartedWatcher } from "@/components/shell/task-started-watcher";
 import { App as Shell } from "./App";
+import { PhoneShell } from "./phone/PhoneShell";
+import { FeedbackHost } from "@/components/review/feedback-button";
+import { ReadAloudHost } from "@/components/voice/read-aloud-button";
+import { usePhoneShell } from "./phone/usePhoneShell";
 import { CornerActionsProvider } from "./components/Corner";
+import { ChatPanelProvider } from "./components/ChatPanel";
+import { TourHost } from "./components/TourHost";
 import { LeafView } from "./components/LeafView";
 import { PulseDataProvider } from "./components/PulseData";
 import { PinsProvider } from "./components/Pins";
 import { leafSlugs, resolveEntry } from "./routes";
-import { loadLastLocation, loadRemembered } from "./state";
+import { loadCornerOpen, loadLastLocation, loadRemembered, saveCornerOpen } from "./state";
 
 /**
  * `?embed=1` — the chrome-less mode, ported rather than dropped.
@@ -83,7 +91,16 @@ function EmbeddedLeaf() {
 
 export function Frame() {
   const [createOpen, setCreateOpen] = useState(false);
+  // THE CORNER'S OPEN STATE SITS HERE, ABOVE BOTH OF ITS READERS (owner
+  // 2026-11-04): the corner plate inside `.app`, and the chat panel beside it,
+  // which a collapsed corner hides. Persisted like the rest of the chrome.
+  const [cornerOpen, setCornerOpen] = useState(loadCornerOpen);
+  useEffect(() => saveCornerOpen(cornerOpen), [cornerOpen]);
   const { search } = useLocation();
+  // THE PHONE FORM — option A, ruled 2026-09-25. Below `md`, or a phone held
+  // landscape, the five-bar plane has no room; `PhoneShell` is the same IA,
+  // address layer and leaf registry in a phone layout. See `phone/`.
+  const phone = usePhoneShell();
 
   if (new URLSearchParams(search).get("embed") === "1") return <EmbeddedLeaf />;
 
@@ -112,8 +129,38 @@ export function Frame() {
             beside the other frame-level providers rather than inside the shell —
             same boundary reason as the two above. */}
         <PinsProvider>
-          <CornerActionsProvider value={{ onAddTask: () => setCreateOpen(true) }}>
-            <Shell />
+          <CornerActionsProvider
+            value={{ onAddTask: () => setCreateOpen(true), open: cornerOpen, onOpenChange: setCornerOpen }}
+          >
+            {/* FEEDBACK'S STATE SITS ABOVE BOTH FRAMES. Its triggers are glyphs
+                in the desktop corner and in the phone's panel sheet; the sheet
+                closes (and unmounts its glyph) before the panel opens, so the
+                open state and a half-typed comment must outlive the trigger. */}
+            <FeedbackHost frame={phone ? "phone" : "desktop"}>
+              <ReadAloudHost frame={phone ? "phone" : "desktop"}>
+              {/* THE CHAT SIDE PANEL — beside the shell, not inside it, so it
+                  outlives every route change and `App.tsx` learns nothing
+                  about it. On the desktop it squeezes the shell through one
+                  token (`--sh-right-edge`); on the phone it is a full-screen
+                  sheet opened from the panel sheet's toolbar. */}
+              {/* The phone has no corner, so only the desktop hides with it.
+                  Cmd/Ctrl+J while hidden reopens the corner (owner 2026-11-04). */}
+              <ChatPanelProvider
+                enabled
+                phone={phone}
+                hidden={!phone && !cornerOpen}
+                onReveal={() => setCornerOpen(true)}
+              >
+                {phone ? <PhoneShell /> : <Shell />}
+                {/* THE GUIDED TOUR (owner spec 2026-11-17): the first open of
+                    a version shows its splash; the tour plays in this panel. */}
+                <TourHost
+                  revealCorner={() => setCornerOpen(true)}
+                  corner={{ open: cornerOpen, setOpen: setCornerOpen }}
+                />
+              </ChatPanelProvider>
+              </ReadAloudHost>
+            </FeedbackHost>
           </CornerActionsProvider>
         </PinsProvider>
       </PulseDataProvider>
@@ -125,6 +172,11 @@ export function Frame() {
           and both the palette and the corner's glyph open it. */}
       <CreateDialog open={createOpen} onOpenChange={setCreateOpen} />
       <HandoverHost />
+      {/* EVERY TASK START TOASTS, wherever it was launched (owner rule
+          2026-10-04). Here and not in `app.tsx` beside `MakeWatcher`: it holds
+          the authenticated activity socket, which the public questionnaire
+          route and the embedded slide view must not open. */}
+      <TaskStartedWatcher />
       {/* THE FEEDBACK BUTTON IS NO LONGER FLOATING HERE. The owner ruled it INTO
           the bottom-right action container (todo `9a2e62aa`), and measurement
           said why: its 46x46 fixed button sat at 1295.61,959.61 — inside the

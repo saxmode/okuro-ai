@@ -409,9 +409,13 @@ def upsert_brand(
     saved incrementally. Call ``lint_brand`` before promoting to active.
     """
     from okuro.db import get_db
-    from .registry import get_brand, list_slot_kinds
+    from .registry import find_brand_id, get_brand, list_slot_kinds
     _ensure_seeded()
     db = get_db()
+
+    # One id whatever its case (A19): an id that differs from a stored brand's
+    # only by case NAMES that brand — it is updated, never joined by a twin.
+    brand_id = find_brand_id(brand_id) or brand_id
 
     # Normalise the optional corner; None ⇒ leave untouched (insert defaults to
     # 'tl', update keeps the existing value via COALESCE).
@@ -484,9 +488,10 @@ def set_brand_slot(
     Passing ``ref_id=None`` clears the slot at the given position.
     """
     from okuro.db import get_db
-    from .registry import get_brand
+    from .registry import find_brand_id, get_brand
     _ensure_seeded()
     db = get_db()
+    brand_id = find_brand_id(brand_id) or brand_id
 
     if ref_id is None:
         db.execute(
@@ -532,9 +537,11 @@ def assign_project_brand(project_slug: str, brand_id: str | None) -> dict:
         db.conn.commit()
         return {"ok": True, "project_slug": project_slug, "brand_id": None}
 
-    exists = db.fetchone("SELECT id FROM brands WHERE id = ?", (brand_id,))
-    if not exists:
+    from .registry import find_brand_id
+    stored_id = find_brand_id(brand_id)
+    if not stored_id:
         return {"ok": False, "error": f"Brand not found: {brand_id}"}
+    brand_id = stored_id
 
     db.execute(
         "INSERT INTO stack_project_brand (project_slug, brand_id, assigned_at) "
@@ -553,8 +560,10 @@ def delete_brand(brand_id: str) -> dict:
     FK (ON DELETE CASCADE on stack_project_brand → brands would be ideal;
     schema uses a plain REFERENCES so we clean bindings manually)."""
     from okuro.db import get_db
+    from .registry import find_brand_id
     _ensure_seeded()
     db = get_db()
+    brand_id = find_brand_id(brand_id) or brand_id
 
     db.execute(
         "DELETE FROM stack_project_brand WHERE brand_id = ?", (brand_id,)

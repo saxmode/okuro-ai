@@ -212,7 +212,7 @@
    real view resets it here rather than by editing shell.css — that number is
    the placeholder's, not the pane's. */
 .view{height:100%;min-height:0;display:flex;flex-direction:column;
-  font-size:var(--sh-v-body);line-height:var(--type-small-line,1.5)}
+  font-size:var(--sh-v-body);line-height:var(--type-small-line,1.4)}
 
 /* The scrolling body of one section. VERTICAL ONLY, matching .c-panes and
    .pane: the plane slides horizontally under the direction law, so a view that
@@ -361,7 +361,7 @@
 .v-stat{display:flex;flex-direction:column;gap:var(--sh-s-4);min-width:0}
 .v-stat-label{font-size:var(--sh-v-label);letter-spacing:var(--sh-v-track);
   color:var(--sh-ink-dim);text-transform:var(--type-label-transform,none)}
-.v-stat-value{font-size:var(--font-size-xl,20px);line-height:var(--type-title-line,1.2);font-variant-numeric:tabular-nums;
+.v-stat-value{font-size:var(--font-size-xl,20px);line-height:var(--type-title-line,1.15);font-variant-numeric:tabular-nums;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 /* A secondary line under a row's main text, for leaves whose rows carry a

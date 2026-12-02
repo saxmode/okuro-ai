@@ -62,13 +62,19 @@ export interface FrameMessage {
 }
 
 /**
+ * `data-preview-document` on `<html>` is how the app's OWN stylesheets, cloned
+ * in below, tell this document from the app's: a viewport query inside an
+ * iframe reads the FRAME's width, so a device rule (the phone text floor in
+ * globals.css) would otherwise rewrite the kit's ladder in every frame narrower
+ * than a phone.
+ *
  * The frame's whole document. Two empty style tags and an empty tree — no
  * script, by the CSP rule at the top of this file, and no markup either: what
  * the canvas holds is built by the parent so that the same code path serves the
  * first paint and every later edit.
  */
 export const FRAME_SKELETON = String.raw`<!doctype html>
-<html data-appearance="light">
+<html data-appearance="light" data-preview-document>
 <head>
 <meta charset="utf-8">
 <!-- okuro's OWN application stylesheets, cloned in by adoptAppStyles(). They
@@ -1217,6 +1223,11 @@ function adoptAppStyles(doc: Document): void {
     // Never clone the frame's own three slots back into it, and never clone a
     // style tag this function already put there.
     if (node.id === "engine" || node.id === "growth" || node.id === "app-anchor") continue;
+    // NOR THE APP'S OWN `/engine.css`. It is the ACTIVE kit's sheet, and the
+    // frame's `#engine` node already carries a full emit of the kit being
+    // previewed, so the clone only added a second 400 KB parse per frame — and
+    // an uncached fetch each time (measured 2026-09-25: 4 x 401 KB on load).
+    if (node.tagName === "LINK" && new URL((node as HTMLLinkElement).href).pathname === "/engine.css") continue;
     const copy =
       node.tagName === "LINK"
         ? Object.assign(doc.createElement("link"), {
@@ -1582,7 +1593,12 @@ export function PreviewFrame({
       style={{
         position: "relative",
         width: "100%",
-        height: fill ? "100%" : 420,
+        /* AUTO IN THE MEASURED FORM, because the measurement is written to the
+           IFRAME. This box used to keep a literal 420 with `overflow: hidden`,
+           so the frame grew to its content and the shell cut it off: measured
+           2026-09-25, the live system 1260px tall and 420 of it visible, the
+           component specimen 535 and 420. Only the inner box was ever sized. */
+        height: fill ? "100%" : "auto",
         minHeight: fill ? 0 : 320,
         overflow: "hidden",
       }}

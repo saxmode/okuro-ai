@@ -11,6 +11,7 @@ import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router";
 
 import { Button } from "@/components/ui/button";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
 import {
   resonanceApi,
   type ActualityReport,
@@ -54,6 +55,11 @@ export function InterviewSession({ project }: { project: string }) {
   // new-session form
   const [goal, setGoal] = useState("");
   const [recipient, setRecipient] = useState("");
+  // CO-PRESENCE: the goal, the recipient and Start interview are steps of okuro's guide;
+  // Start opens a session where okuro asks questions (a model answers each round) — the user's press.
+  const { ref: coGoalRef } = useCopresenceTarget("ui:resonance.goal", "Goal");
+  const { ref: coWhoRef } = useCopresenceTarget("ui:resonance.recipient", "Recipient (optional)");
+  const { ref: coStartRef } = useCopresenceTarget("ui:resonance.start", "Start interview");
 
   const run = useCallback(async <T,>(label: string, fn: () => Promise<T>): Promise<T | undefined> => {
     setBusy(label); setError(null);
@@ -139,13 +145,13 @@ export function InterviewSession({ project }: { project: string }) {
       <div className="space-y-5">
         {error && <div className="rounded-lg border border-error/30 bg-error/10 px-4 py-3 text-sm text-error">{error}</div>}
         <div className="space-y-3">
-          <textarea value={goal} onChange={(e) => setGoal(e.target.value)}
+          <textarea ref={coGoalRef} value={goal} onChange={(e) => setGoal(e.target.value)}
             placeholder="Goal — e.g. Convince the board to approve the AI investment"
             className={`min-h-16 resize-y ${inputCls}`} />
-          <input value={recipient} onChange={(e) => setRecipient(e.target.value)}
+          <input ref={coWhoRef} value={recipient} onChange={(e) => setRecipient(e.target.value)}
             placeholder="Recipient (optional) — person_id or target group, e.g. marco / board"
             className={inputCls} />
-          <Button size="sm" disabled={!goal.trim() || busy === "create"} onClick={start}>
+          <Button ref={coStartRef} size="sm" disabled={!goal.trim() || busy === "create"} onClick={start}>
             {busy === "create" ? "Starting…" : "Start interview"}
           </Button>
         </div>

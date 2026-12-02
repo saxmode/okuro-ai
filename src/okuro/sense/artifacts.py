@@ -29,6 +29,7 @@ import json
 import uuid
 from typing import Any
 
+from okuro.clock import to_sql_bound
 from okuro.sense.retrieval import candidate_pool, scoped_vec_search, vec_write
 
 # Structural supersede exclusion — the FK twin of the confidence gate.
@@ -60,6 +61,67 @@ _EXCLUDE_SUPERSEDED = (
 # SQLite CHECK failure.
 _ALLOWED_KINDS = {"report", "evidence", "plan"}
 _ALLOWED_AUDIENCES = {"user", "process", "agent"}
+# partial = saved in parts, more sections to come; final = complete. Mirrors
+# the artifact_status migration's CHECK (owner decision 2026-11-24, lesson 170):
+# a long deliverable is a skeleton first, re-saved per section, then final.
+_ALLOWED_STATUSES = {"partial", "final"}
+
+# Whose word an artifact carries — migration 287 (owner decision 2026-11-27).
+# The vocabulary, check and label live in okuro.sense.provenance, shared with
+# every other store; this module only decides what an artifact infers.
+from okuro.sense import provenance as _prov  # noqa: E402
+
+
+def authority_refusal(arguments: dict) -> str | None:
+    """The MCP-boundary requirement: an agent must SAY whose word it writes.
+
+    Python callers (engine, reviewer, tailor) may omit it and get the honest
+    inference in :func:`artifact_write`; an agent over MCP may not, because an
+    agent is exactly the writer whose recommendation got read as the owner's.
+    Returns the refusal text, or None when the call may proceed.
+    """
+    return _prov.required_refusal(arguments, what="artifact_write")
+
+
+def _infer_authority(kind: str, source: Any) -> tuple[str, str | None]:
+    """(authority, owner_quote) for a caller that did not say.
+
+    A derived version keeps its source's provenance, quote included — the same
+    rule R10 applies to audience and project. With no source, `evidence` rows
+    are captured output by definition; everything else an agent or script
+    wrote is its own proposal. Nothing in okuro writes on the owner's behalf
+    (see :func:`_claims_owner`), so the inference never yields owner_decision.
+    """
+    if source is not None:
+        src_auth = _col(source, "authority", 0)
+        if src_auth in _prov.ALL:
+            return src_auth, _col(source, "owner_quote", 1)
+    return _prov.infer(decision_shaped=kind != "evidence"), None
+
+
+def _col(row: Any, name: str, idx: int) -> Any:
+    """One column of a row that may be a dict, a sqlite3.Row or a tuple."""
+    if row is None:
+        return None
+    if isinstance(row, dict):
+        return row.get(name)
+    try:
+        return row[name]
+    except (IndexError, KeyError, TypeError):
+        try:
+            return row[idx]
+        except (IndexError, TypeError):
+            return None
+
+
+def _derive_session_id() -> str | None:
+    """The active okuro telemetry session, or None outside one (as memory.py)."""
+    try:
+        from okuro.sense.session_state import current_audit_session_id
+
+        return current_audit_session_id()
+    except Exception:  # noqa: BLE001 — provenance must never fail a write
+        return None
 
 # Authors whose artifacts are machine/pipeline output, not user deliverables.
 # Kept in sync with migration 077's backfill — one rule, both places (DP10).
@@ -87,6 +149,27 @@ _PROCESS_AUTHORS = {
     "orchestrator-detector", "dispatcher.build_role_prompt",
     "bootstrap.assembler", "roles_get.mcp", "capability_gap.escalate",
 }
+
+
+# An author string made only of owner words claims the OWNER wrote the row.
+# Nothing in okuro writes artifacts on the owner's behalf: the web UI has no
+# artifact-body edit path, so every write arrives from an agent or a script.
+# Found 2026-11-12: a test script stamped its simulated edit "owner-edit", and
+# the version history then said the owner had edited a deliverable he never
+# touched. Agents may still MENTION the owner ("owner via survey; stored by
+# driver", "claude-code (session with the owner)") — only an author string
+# that names nobody else is refused.
+_OWNER_WORDS = {"owner", "user", "human", "me", "myself"}
+_OWNER_FILLER = {"edit", "edited", "edits", "write", "written", "wrote", "by", "the",
+                 "change", "changed", "update", "updated", "manual", "ui", "web"}
+
+
+def _claims_owner(created_by: str | None) -> bool:
+    """True when ``created_by`` names the owner and nobody else."""
+    import re
+    words = [w for w in re.split(r"[^a-z0-9]+", (created_by or "").lower()) if w]
+    return (bool(words) and any(w in _OWNER_WORDS for w in words)
+            and all(w in _OWNER_WORDS or w in _OWNER_FILLER for w in words))
 
 
 def _is_ac_evidence_title(title: str | None) -> bool:
@@ -203,6 +286,11 @@ def _row_to_dict(row: dict) -> dict:
 # write
 # ---------------------------------------------------------------------------
 
+#: Writers whose rows are engine-generated stand-ins, not authored work —
+#: they never auto-supersede an authored row (F2).
+_GENERATED_CREATORS = frozenset({"okuro-job-step"})
+
+
 def artifact_write(
     *,
     kind: str,
@@ -222,8 +310,32 @@ def artifact_write(
     task_id: str | None = None,
     subtask_id: str | None = None,
     dispatch_epoch: str | None = None,
+    images: list[dict] | None = None,
+    status: str = "final",
+    authority: str | None = None,
+    owner_quote: str | None = None,
+    session_id: str | None = None,
 ) -> str:
     """Store an artifact. Returns the artifact id (str).
+
+    ``authority`` — whose word the row carries (migration 287):
+    ``owner_decision`` (needs ``owner_quote``, the owner's own words),
+    ``agent_proposal`` or ``evidence``. Required over MCP
+    (:func:`authority_refusal`); a Python caller that omits it gets
+    :func:`_infer_authority`. ``session_id`` defaults to the active okuro
+    session and is not on the MCP schema — an agent cannot know its own
+    telemetry id, and an asserted one would be a claim, not a fact.
+
+    ``status`` — ``final`` (default) or ``partial``. A long deliverable is
+    written in parts: a skeleton saved as ``partial``, re-saved with
+    ``supersedes=<previous id>`` as each section lands, ``final`` when done.
+    A session that dies mid-document then leaves its finished sections.
+
+    ``images`` — the image files this artifact shows, each
+    ``{path, source, caption?, viewport?, theme?, git_sha?, taken_at?}``.
+    They go to okuro's image store (``okuro.sense.artifact_images``) and the
+    body places them with ``![caption](image:N)``. A body that links a local
+    image file is REFUSED: a path is not a reference that survives.
 
     ``task_id`` / ``subtask_id`` route Stream B (user-facing subagent
     deliverables) into ``artifacts`` instead of disk .md. ArtifactsViewer
@@ -259,26 +371,94 @@ def artifact_write(
         )
     if not title or not title.strip():
         return "REJECTED: title is required (min 3 chars after trim)."
+    status = (status or "final").strip().lower()
+    if status not in _ALLOWED_STATUSES:
+        return (
+            f"REJECTED: status={status!r} is not one of {sorted(_ALLOWED_STATUSES)}. "
+            "partial = saved in parts, more sections to come; final = complete."
+        )
+    if _claims_owner(created_by):
+        return (
+            f"REJECTED: created_by={created_by!r} names the owner as the author. "
+            "Artifacts are written by agents and scripts; name the real writer "
+            "(agent, session, script), e.g. 'claude-code (test edit, session X)'."
+        )
+    authority, owner_quote = _prov.normalize(authority, owner_quote)
+    refused = _prov.refusal(authority, owner_quote)
+    if refused:
+        return refused
 
     from okuro.db import get_db
 
     db = get_db()
     aid = artifact_id or str(uuid.uuid4())
+
+    # Images first, outside the row's transaction: a refused image or a local
+    # file link rejects the whole write before anything lands.
+    from okuro.sense.artifact_images import ImageError, prepare_body
+
+    try:
+        body, _image_ids = prepare_body(body, images, aid)
+    except ImageError as exc:
+        return f"REJECTED: {exc}"
+
     refs_json = json.dumps(list(memory_refs) if memory_refs else [])
 
     embed_input = _embed_text(title, summary, body)
     vec_bytes = _vec_bytes(embed_input) if embed_input else None
 
     with db.write():
+        # R10 — a version's identity is (task, subtask, kind, AUDIENCE), and a
+        # derived version inherits its source's audience and project. Decided
+        # BEFORE the slot lookup below. The slot used to ignore audience, so a
+        # subtask's AC evidence and its user deliverable retired each other by
+        # write order, and derived writes (reviewer autofix, tailor) dropped
+        # the source's audience or project — the deliverable left the User tab
+        # or its project's listings (system map 2026-09-27).
+        source = None
+        if supersedes:
+            source = db.fetchone(
+                "SELECT audience, project FROM artifacts WHERE id = ?", (supersedes,))
+        aud = (audience or "").strip().lower()
+        if aud not in _ALLOWED_AUDIENCES:
+            inherited = (source["audience"] if isinstance(source, dict)
+                         else (source[0] if source else None))
+            aud = (inherited if inherited in _ALLOWED_AUDIENCES
+                   else _infer_audience(created_by, kind, title))
+
+        # Provenance, decided at the same point and by the same rule as
+        # audience: explicit wins, a derived version inherits its source.
+        quote_status = quote_session_id = None
+        if authority is None:
+            prov = (db.fetchone(
+                "SELECT authority, owner_quote, quote_status, quote_session_id "
+                "FROM artifacts WHERE id = ?",
+                (supersedes,)) if supersedes else None)
+            authority, owner_quote = _infer_authority(kind, prov)
+            if owner_quote and prov is not None:
+                # A derived version keeps where his words were said (and what
+                # the check found there), not where the copy is written.
+                quote_status = _col(prov, "quote_status", 2) or "unchecked"
+                quote_session_id = _col(prov, "quote_session_id", 3)
+        if session_id is None:
+            session_id = _derive_session_id()
+        if owner_quote and quote_status is None:
+            quote_status, quote_session_id = _prov.initial_quote_status(owner_quote), session_id
+        # Only the owner's words retire what the owner endorsed (a derived
+        # version inherits his authority above, so tailors and autofix pass).
+        if supersedes:
+            old = db.fetchone("SELECT authority FROM artifacts WHERE id = ?", (supersedes,))
+            refused = _prov.retire_refusal(_col(old, "authority", 0), authority,
+                                           what=f"artifact {supersedes[:8]}")
+            if refused:
+                return refused
+
         # Inherit the project when the caller did not name one. 2278 of the
         # 2287 untagged artifacts measured 2026-08-07 carried a task_id, so the
         # attribution was present at write time and simply never read.
         from okuro.sense.progress import resolve_write_project
 
         project = resolve_write_project(db, project, task_id=task_id)
-        if project:
-            from okuro.sense.progress import _ensure_project
-            _ensure_project(db, project)
 
         # Wave-5 G13 — supersede-on-conflict for orchestrator artifacts.
         # When two writes target the same (task_id, subtask_id, kind)
@@ -290,12 +470,22 @@ def artifact_write(
         # cortex returns duplicates → contract drift.
         if (task_id and subtask_id and not supersedes
                 and kind in ("report", "evidence", "plan")):
+            # F2 = A (owner 2026-10-10) — an engine-GENERATED stub (the job
+            # step's summary or wrapper) is never a newer version of a
+            # document an author wrote: it may only retire an earlier stub
+            # of its own kind. MEASURED task-20261004-090903: the job step's
+            # summary auto-superseded the research report the job's agent
+            # wrote on the same step, and the report left the User tab.
+            generated = (created_by or "") in _GENERATED_CREATORS
             existing = db.fetchone(
-                """SELECT id FROM artifacts
+                """SELECT id, project FROM artifacts
                        WHERE task_id = ? AND subtask_id = ? AND kind = ?
-                         AND confidence > 0.1
+                         AND audience = ? AND confidence > 0.1
+                         AND """ + _prov.NOT_OWNER_ENDORSED
+                + (" AND created_by = ?" if generated else "")
+                + """
                        ORDER BY created_at DESC LIMIT 1""",
-                (task_id, subtask_id, kind),
+                (task_id, subtask_id, kind, aud) + ((created_by,) if generated else ()),
             )
             if existing:
                 old_id = existing[0] if not isinstance(existing, dict) else existing.get("id")
@@ -305,6 +495,16 @@ def artifact_write(
                         (old_id,),
                     )
                     supersedes = old_id
+                    source = existing
+
+        # A version keeps its source's project when neither the caller nor
+        # the task named one (the tailored head used to land project=NULL).
+        if not project and source:
+            project = (source.get("project") if isinstance(source, dict)
+                       else (source[-1] if len(source) > 1 else None)) or None
+        if project:
+            from okuro.sense.progress import _ensure_project
+            _ensure_project(db, project)
 
         if supersedes:
             db.execute(
@@ -312,55 +512,31 @@ def artifact_write(
                 (supersedes,),
             )
 
-        # C12 — write-epoch fence. If a supersede sweep already ran for
-        # this (task_id, subtask_id) AFTER the writer's declared epoch,
-        # the writer is a straggler from a prior dispatch generation;
-        # land its row at confidence=0.1 so the next reviewer pass and
-        # ``artifact_list(include_superseded=False)`` skip it. Reads
-        # the max ``updated_at`` across already-superseded rows — that
-        # column is bumped by the ``artifacts_touch_updated_at``
-        # trigger every time confidence drops via
-        # ``artifact_supersede_subtask``, so it is the implicit
-        # watermark of "when did the engine last advance the dispatch
-        # epoch for this slot". ``created_at`` would NOT work here
-        # because the supersede sweep updates an existing row in place
-        # — the row's creation timestamp predates the dispatch epoch.
-        if (dispatch_epoch and task_id and subtask_id):
-            try:
-                sweep_row = db.fetchone(
-                    """SELECT MAX(updated_at) AS ts FROM artifacts
-                           WHERE task_id = ? AND subtask_id = ?
-                             AND confidence <= 0.1""",
-                    (task_id, subtask_id),
-                )
-                sweep_ts = (
-                    sweep_row["ts"] if isinstance(sweep_row, dict)
-                    else (sweep_row[0] if sweep_row else None)
-                ) if sweep_row else None
-                if sweep_ts and sweep_ts > dispatch_epoch:
-                    confidence = 0.1
-            except Exception:
-                # Defence in depth — failing the watermark probe must
-                # not block the primary write. Worst case is the
-                # straggler lands at full confidence (original V7
-                # behaviour) and gets superseded on the next retry
-                # cycle, not an integrity regression.
-                pass
-
-        aud = (audience or "").strip().lower()
-        if aud not in _ALLOWED_AUDIENCES:
-            aud = _infer_audience(created_by, kind, title)
+        # C12 — write-epoch fence. A writer whose dispatch generation began
+        # BEFORE the engine's last sweep of this (task_id, subtask_id) is a
+        # straggler from a prior attempt: its row lands at confidence=0.1 so
+        # the next reviewer pass and ``artifact_list(include_superseded=
+        # False)`` skip it. The sweep time is the engine's own stamp
+        # (subtask_sweeps, migration 194) — never inferred from updated_at,
+        # which this writer's own supersede above has just bumped.
+        if (dispatch_epoch and task_id and subtask_id
+                and swept_after_epoch(db, task_id, subtask_id, dispatch_epoch)):
+            confidence = 0.1
 
         db.execute(
             """INSERT INTO artifacts (
                     id, kind, title, summary, body, body_blob, media_type,
                     project, created_by, parent_id, supersedes, memory_refs,
-                    confidence, task_id, subtask_id, audience
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    confidence, task_id, subtask_id, audience, status,
+                    authority, owner_quote, session_id,
+                    quote_status, quote_session_id
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 aid, kind, title.strip(), summary, body, body_blob, media_type,
                 project, created_by, parent_id, supersedes, refs_json, confidence,
-                task_id, subtask_id, aud,
+                task_id, subtask_id, aud, status,
+                authority, owner_quote, session_id,
+                quote_status, quote_session_id,
             ),
         )
 
@@ -376,12 +552,40 @@ def artifact_write(
             except Exception:
                 pass
 
+    if supersedes:
+        # a flow linking the replaced version hears of it on its live feed
+        # (flow_designer/sync.py) — the same channel as its own saves.
+        # After the write transaction: the notice opens one of its own.
+        from okuro.flow_designer.sync import notify_artifact_changed
+
+        notify_artifact_changed(supersedes, aid, origin=f"artifact:{created_by or 'agent'}")
+
     return aid
 
 
 # ---------------------------------------------------------------------------
 # get
 # ---------------------------------------------------------------------------
+
+class ArtifactRefused(ValueError):
+    """``artifact_write`` refused the row. ``str(exc)`` is the REJECTED reason."""
+
+
+def artifact_write_strict(**kw: Any) -> str:
+    """``artifact_write`` for PROGRAMMATIC callers: raises instead of returning
+    a refusal string.
+
+    ``artifact_write`` answers agents over MCP, where a "REJECTED: …" string
+    is the right reply. Code that stores the returned value as an id is a
+    different caller: measured 2026-10-12, a markdown upload with a local
+    image link landed ``files.artifact_id = "REJECTED: …"`` with status ok.
+    Route every code path that keeps the id through here.
+    """
+    out = artifact_write(**kw)
+    if not isinstance(out, str) or out.startswith("REJECTED"):
+        raise ArtifactRefused(str(out))
+    return out
+
 
 def artifact_get(artifact_id: str, include_body: bool = True) -> dict | None:
     """Fetch a single artifact by id. Returns None if missing.
@@ -399,7 +603,8 @@ def artifact_get(artifact_id: str, include_body: bool = True) -> dict | None:
     cols = (
         "id, kind, title, summary, body, media_type, project, created_at, "
         "updated_at, created_by, parent_id, supersedes, memory_refs, "
-        "confidence, task_id, subtask_id, audience"
+        "confidence, task_id, subtask_id, audience, status, "
+        "authority, owner_quote, session_id, quote_status"
     )
     if not include_body:
         cols = cols.replace("body, ", "")
@@ -408,7 +613,44 @@ def artifact_get(artifact_id: str, include_body: bool = True) -> dict | None:
         f"SELECT {cols} FROM artifacts WHERE id = ?",
         (artifact_id,),
     )
+    if row is None:
+        # A SHORT ID IS HOW OKURO PRINTS AN ARTIFACT EVERYWHERE ELSE — role
+        # references, memory bodies and reports all cite the 8-char head of
+        # the uuid, and until 2026-11-19 every one of those citations answered
+        # "not found" here while `read_memory(memory_id=...)` resolved the same
+        # shape for memories. A UNIQUE prefix now resolves; an ambiguous one
+        # still misses (see `artifact_id_candidates` for the explicit answer).
+        # Read path only: supersede and delete keep exact ids on purpose.
+        hits = artifact_id_candidates(artifact_id, limit=2)
+        if len(hits) == 1:
+            row = db.fetchone(
+                f"SELECT {cols} FROM artifacts WHERE id = ?",
+                (hits[0],),
+            )
     return _row_to_dict(row) if row else None
+
+
+#: The shortest prefix a lookup will expand — the length okuro prints.
+ARTIFACT_ID_MIN_PREFIX = 8
+_ID_CHARS = frozenset("0123456789abcdef-")
+
+
+def artifact_id_candidates(prefix: str, limit: int = 6) -> list[str]:
+    """Full ids that start with ``prefix`` (≥ 8 chars, uuid alphabet only).
+
+    The alphabet check is also what makes the ``LIKE`` safe: a uuid prefix
+    can carry neither ``%`` nor ``_``. Anything else returns ``[]``.
+    """
+    from okuro.db import get_db
+
+    p = (prefix or "").strip().lower()
+    if len(p) < ARTIFACT_ID_MIN_PREFIX or not set(p) <= _ID_CHARS:
+        return []
+    rows = get_db().fetchall(
+        "SELECT id FROM artifacts WHERE id LIKE ? || '%' ORDER BY id LIMIT ?",
+        (p, int(limit)),
+    )
+    return [r["id"] for r in rows]
 
 
 # ---------------------------------------------------------------------------
@@ -466,7 +708,13 @@ def artifact_search(
 
     sql = (
         "SELECT id, kind, title, summary, project, created_at, updated_at, "
-        "parent_id, supersedes, confidence, task_id, subtask_id "
+        "parent_id, supersedes, confidence, task_id, subtask_id, status, "
+        "created_by, authority, owner_quote, session_id, quote_status, "
+        # The host conversation the writing session ran in (migration 086):
+        # a conversation's subagents and follow-on sessions share it, so it
+        # groups one conversation as one source.
+        "(SELECT s.provider_session_id FROM sessions s "
+        " WHERE s.session_id = artifacts.session_id) AS conversation_id "
         f"FROM artifacts WHERE id IN ({placeholders}) AND confidence >= ?"
     )
     params: list[Any] = [*ids, min_confidence]
@@ -492,7 +740,51 @@ def artifact_search(
         d["relevance"] = order[r["id"]][1]
         enriched.append(d)
     enriched.sort(key=lambda d: order[d["id"]][0])
-    return enriched[:limit]
+    return _flag_same_source(enriched[:limit])
+
+
+def _source_key(row: dict) -> str | None:
+    """What one result shares with another when both came from one writer.
+
+    An orchestrated task is one source across its subtasks (one brief, one
+    run). An interactive write is its HOST CONVERSATION when okuro knows it
+    (sessions.provider_session_id): in-process subagents and follow-on
+    sessions share their parent's connection and so its conversation id —
+    measured need 2026-11-27, three researcher reports from one conversation
+    read as three sources. Otherwise the okuro session. Rows written before
+    migration 287 carry none of these and are never grouped — a guess at a
+    shared source would be a claim, not a measurement.
+    """
+    if row.get("task_id"):
+        return f"task:{row['task_id']}"
+    if row.get("conversation_id"):
+        return f"conversation:{row['conversation_id']}"
+    if row.get("session_id"):
+        return f"session:{row['session_id']}"
+    return None
+
+
+def _flag_same_source(rows: list[dict]) -> list[dict]:
+    """Mark results that share a source: ``same_source_as`` = the 1-based
+    ranks of the OTHER results from the same task or session.
+
+    Measured 2026-11-27: three reports from one conversation filled the top
+    five of an approval question, and two models read their agreement as
+    corroboration. They were one voice. The flag lets a reader count sources
+    instead of hits. Only set when there is a match, so a lone row stays as
+    it was.
+    """
+    ranks: dict[str, list[int]] = {}
+    for i, row in enumerate(rows, start=1):
+        key = _source_key(row)
+        if key:
+            ranks.setdefault(key, []).append(i)
+    for i, row in enumerate(rows, start=1):
+        key = _source_key(row)
+        others = [r for r in ranks.get(key, []) if r != i] if key else []
+        if others:
+            row["same_source_as"] = others
+    return rows
 
 
 def artifact_list(
@@ -548,7 +840,7 @@ def artifact_list(
     sql = (
         "SELECT id, kind, title, summary, project, created_at, updated_at, "
         "parent_id, supersedes, confidence, media_type, task_id, subtask_id, "
-        "created_by, audience, "
+        "created_by, audience, status, authority, owner_quote, session_id, quote_status, "
         "COALESCE(length(body), 0) + COALESCE(length(body_blob), 0) AS body_len "
         "FROM artifacts WHERE 1 = 1"
     )
@@ -573,16 +865,23 @@ def artifact_list(
     if audience:
         sql += " AND audience = ?"
         params.append(audience)
+    # Bounds compare as INSTANTS, never as raw strings (okuro.clock.to_sql_bound).
     if created_after:
-        sql += " AND created_at >= ?"
-        params.append(created_after)
+        sql += " AND datetime(created_at) >= ?"
+        params.append(to_sql_bound(created_after, name="created_after"))
     if created_before:
-        sql += " AND created_at < ?"
-        params.append(created_before)
+        sql += " AND datetime(created_at) < ?"
+        params.append(to_sql_bound(created_before, name="created_before"))
 
+    # ``created_at`` DEFAULTS TO datetime('now') — WHOLE SECONDS. Two
+    # artifacts written in the same second tie, and SQLite then returns
+    # them in whatever order it likes, so "the newest" was not a
+    # well-defined answer for any caller. ``rowid`` is insertion order and
+    # breaks the tie the way a reader means it. Non-tied rows are
+    # unaffected, so no existing ordering changes.
     order_clause = {
-        "created_at_desc": " ORDER BY created_at DESC",
-        "created_at_asc":  " ORDER BY created_at ASC",
+        "created_at_desc": " ORDER BY created_at DESC, rowid DESC",
+        "created_at_asc":  " ORDER BY created_at ASC, rowid ASC",
         "updated_at_desc": " ORDER BY updated_at DESC",
         "confidence_desc": " ORDER BY confidence DESC, created_at DESC",
     }.get(order, " ORDER BY created_at DESC")
@@ -640,11 +939,11 @@ def artifact_stats(
     )
     params: list[Any] = []
     if since:
-        sql += " AND created_at >= ?"
-        params.append(since)
+        sql += " AND datetime(created_at) >= ?"
+        params.append(to_sql_bound(since, name="since"))
     if until:
-        sql += " AND created_at < ?"
-        params.append(until)
+        sql += " AND datetime(created_at) < ?"
+        params.append(to_sql_bound(until, name="until"))
     if project:
         sql += " AND project = ?"
         params.append(project)
@@ -671,6 +970,53 @@ def artifact_stats(
 # supersede + delete
 # ---------------------------------------------------------------------------
 
+def stamp_sweep(db, task_id: str, subtask_id: str) -> None:
+    """Record that the engine swept this subtask NOW (C12 watermark).
+
+    Called inside the caller's write transaction by the two sweep functions —
+    ``artifact_supersede_subtask`` and ``supersede_role_handovers_for_subtask``
+    — and by nothing else, so the stamp means exactly "a new dispatch
+    generation starts after this". Best-effort: a store without migration 194
+    keeps the sweep itself working and the fence simply stays open.
+    """
+    try:
+        db.execute(
+            "INSERT INTO subtask_sweeps (task_id, subtask_id, swept_at) "
+            "VALUES (?, ?, datetime('now')) "
+            "ON CONFLICT(task_id, subtask_id) DO UPDATE SET swept_at = excluded.swept_at",
+            (task_id, subtask_id),
+        )
+    except Exception as exc:  # noqa: BLE001 — never block the sweep
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "C12: could not stamp sweep for %s/%s: %s", task_id, subtask_id, exc)
+
+
+def swept_after_epoch(db, task_id: str, subtask_id: str, dispatch_epoch: str) -> bool:
+    """True when the engine swept this subtask AFTER ``dispatch_epoch``.
+
+    Compared as instants: the column through SQL ``datetime()`` and the epoch
+    through :func:`okuro.clock.to_sql_utc` (the epoch is a Python isoformat
+    with 'T', the stamp SQLite's space form — as strings they do not order).
+    False on any failure: the fence must never block a write.
+    """
+    try:
+        from okuro.clock import to_sql_utc
+
+        epoch = to_sql_utc(dispatch_epoch)
+        if not epoch:
+            return False
+        row = db.fetchone(
+            "SELECT 1 FROM subtask_sweeps WHERE task_id = ? AND subtask_id = ? "
+            "AND datetime(swept_at) > ?",
+            (task_id, subtask_id, epoch),
+        )
+        return bool(row)
+    except Exception:  # noqa: BLE001 — defence in depth, see docstring
+        return False
+
+
 def artifact_supersede_subtask(task_id: str, subtask_id: str) -> int:
     """Mark every active artifact for ``(task_id, subtask_id)`` as
     superseded by dropping its confidence to 0.1.
@@ -690,15 +1036,48 @@ def artifact_supersede_subtask(task_id: str, subtask_id: str) -> int:
     from okuro.db import get_db
     db = get_db()
     with db.write():
+        stamp_sweep(db, task_id, subtask_id)
         cursor = db.execute(
             "UPDATE artifacts SET confidence = 0.1 "
-            "WHERE task_id = ? AND subtask_id = ? AND confidence > 0.1",
+            "WHERE task_id = ? AND subtask_id = ? AND confidence > 0.1 "
+            "AND " + _prov.NOT_OWNER_ENDORSED,
             (task_id, subtask_id),
         )
         try:
             return int(getattr(cursor, "rowcount", 0) or 0)
         except Exception:
             return 0
+
+
+def artifact_attach(artifact_id: str, *, task_id: str, subtask_id: str) -> bool:
+    """Tag an EXISTING artifact with the (task, subtask) that produced it.
+
+    For a deliverable written by a process that could not tag it itself — a
+    durable job's agent (the research job's ARTIFACT_ID report) runs outside
+    the dispatcher, so its row lands with ``subtask_id`` NULL and the task
+    view cannot place it at its step (two-streams: Stream B is keyed by
+    task_id/subtask_id). Fills only what is EMPTY or already equal: a row
+    tagged for another task or subtask is never re-homed. True when the row
+    now carries both ids.
+    """
+    from okuro.db import get_db
+
+    if not (artifact_id and task_id and subtask_id):
+        return False
+    db = get_db()
+    with db.write():
+        db.execute(
+            "UPDATE artifacts SET task_id = ?, subtask_id = ? WHERE id = ? "
+            "AND (task_id IS NULL OR task_id = '' OR task_id = ?) "
+            "AND (subtask_id IS NULL OR subtask_id = '' OR subtask_id = ?)",
+            (task_id, subtask_id, artifact_id, task_id, subtask_id),
+        )
+        row = db.fetchone(
+            "SELECT task_id, subtask_id FROM artifacts WHERE id = ?", (artifact_id,))
+    if not row:
+        return False
+    got = tuple(row) if not isinstance(row, dict) else (row.get("task_id"), row.get("subtask_id"))
+    return got == (task_id, subtask_id)
 
 
 def artifact_supersede(old_id: str, new_id: str) -> str:
@@ -713,15 +1092,20 @@ def artifact_supersede(old_id: str, new_id: str) -> str:
     db = get_db()
     with db.write():
         existing_old = db.fetchone(
-            "SELECT id FROM artifacts WHERE id = ?", (old_id,),
+            "SELECT id, authority FROM artifacts WHERE id = ?", (old_id,),
         )
         existing_new = db.fetchone(
-            "SELECT id FROM artifacts WHERE id = ?", (new_id,),
+            "SELECT id, authority FROM artifacts WHERE id = ?", (new_id,),
         )
         if not existing_old:
             return f"REJECTED: old_id={old_id!r} does not exist."
         if not existing_new:
             return f"REJECTED: new_id={new_id!r} does not exist."
+        refused = _prov.retire_refusal(_col(existing_old, "authority", 1),
+                                       _col(existing_new, "authority", 1),
+                                       what=f"artifact {old_id[:8]}")
+        if refused:
+            return refused
         db.execute(
             "UPDATE artifacts SET supersedes = ? WHERE id = ?",
             (old_id, new_id),
@@ -730,6 +1114,9 @@ def artifact_supersede(old_id: str, new_id: str) -> str:
             "UPDATE artifacts SET confidence = 0.1 WHERE id = ?",
             (old_id,),
         )
+    from okuro.flow_designer.sync import notify_artifact_changed
+
+    notify_artifact_changed(old_id, new_id, origin="artifact:supersede")
     return f"Superseded: {old_id} -> {new_id}"
 
 
@@ -820,11 +1207,19 @@ def artifact_evict(dry_run: bool = True, min_age_days: int = 7,
     """
     from datetime import datetime, timedelta, timezone
 
+    from okuro.clock import to_sql_utc
     from okuro.db import get_db
 
     db = get_db()
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=int(min_age_days))
-              ).isoformat()
+    # In created_at's own shape. An isoformat() cutoff ('T', '+00:00') against
+    # the space-separated column made every replacement written on the
+    # cutoff's DATE count as old enough, whatever its time — the audit window
+    # silently shrank by up to a day on a destructive path. Inclusive (<=)
+    # because both sides are whole seconds: a replacement written in the
+    # cutoff's own second IS min_age_days old.
+    cutoff = to_sql_utc(
+        datetime.now(timezone.utc) - timedelta(days=int(min_age_days))
+    )
 
     rows = db.fetchall(
         """SELECT a.id, a.kind, a.project, substr(a.title, 1, 90) AS title,
@@ -832,7 +1227,7 @@ def artifact_evict(dry_run: bool = True, min_age_days: int = 7,
            FROM artifacts a
            WHERE a.confidence <= 0.1 AND a.id IN (
                SELECT supersedes FROM artifacts
-               WHERE supersedes IS NOT NULL AND created_at < ?
+               WHERE supersedes IS NOT NULL AND created_at <= ?
            )
            ORDER BY a.created_at ASC
            LIMIT ?""",

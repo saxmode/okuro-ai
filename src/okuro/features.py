@@ -5,9 +5,10 @@
 #   not ready to be presented is declared here and gated at its registration
 #   points, so the public package carries it INERT rather than absent.
 # index: imports | class Feature | FEATURES | def _config_features |
-#   def feature_enabled | def feature_state | def _withheld |
-#   def withheld_tools | def withheld_commands | def withheld_routes |
-#   def withheld_daemon_tasks
+#   def _switch / _confirmed | def feature_enabled | def feature_choice |
+#   class FeatureNeedsConfirmation | def set_feature | def feature_state |
+#   def _withheld | def withheld_tools | def withheld_commands |
+#   def withheld_routes | def withheld_daemon_tasks
 # AGENT_HEADER_END -->
 """The release maturity switch — features that ship inert.
 
@@ -29,9 +30,10 @@ this one was written:
 
 - **Env var** — rejected for the reason :mod:`okuro.peer.flags` gives: it
   travels by inheritance to every child process and cannot be flipped in a
-  running server. Worse for agents specifically: an MCP server is a child of
-  the *client*, launched before the agent exists, so an agent cannot set one
-  that its own tools will see.
+  running server. Worse for agents specifically: an in-process MCP server is
+  a child of the *client*, launched before the agent exists, so an agent
+  cannot set one that its own tools will see — and under the relay the tools
+  run in okuro-daemon, whose environment belongs to no session at all.
 - **A DB row** — breaks at the MCP seam. Tool descriptions are sent once at
   handshake and nothing hot-reloads, so a runtime toggle cannot change the
   tool list without a client reconnect.
@@ -101,7 +103,11 @@ if the feature is its sole caller.
 from __future__ import annotations
 
 import logging
-from typing import NamedTuple
+from typing import NamedTuple, Optional
+
+# Light by design (constants + a lazy import back into this module): this
+# module is read at CLI import and MCP registry load.
+from okuro.system import agy_terms as _agy_terms
 
 log = logging.getLogger(__name__)
 
@@ -141,6 +147,14 @@ class Feature(NamedTuple):
     commands: tuple[str, ...] = ()
     routes: tuple[str, ...] = ()
     daemon_tasks: tuple[str, ...] = ()
+    #: A feature with a RISK the person must accept before it turns on (the
+    #: first one: the Antigravity route and Google's terms). Non-empty means
+    #: three things. :func:`set_feature` refuses to turn it on without an
+    #: explicit confirmation. The config holds the switch as a RECORD —
+    #: ``{enabled, at, by, confirmed, warning_sha256}`` — and a bare ``true``
+    #: (a hand edit, a copied file) reads as OFF, so nothing turns it on
+    #: without the warning having been shown. Turning it OFF never asks.
+    warning: str = ""
 
 
 # NAMING CONSTRAINT, and it bites silently. PyYAML follows YAML 1.1, where a
@@ -220,6 +234,7 @@ FEATURES: dict[str, Feature] = {
             "interaction-lifecycle",
             "distill-pipeline",
             "distill-lessons",
+            "lesson-review-batch",
         ),
         tools=(
             # okuro.trace.mcp_tools — the module's whole surface; every one of
@@ -229,12 +244,7 @@ FEATURES: dict[str, Feature] = {
             "trace_search",
             "trace_stats",
             "trace_index",
-            # okuro.sense.transcripts — the verbatim per-message store
-            # (transcript_messages). A second copy of the same subject matter,
-            # written by the same feature.
-            "transcript_sweep",
-            "transcript_search",
-            "transcript_adapters",
+            "turn_search",
             # The human half of the mining loop — reads and writes
             # distill_lessons, which only the distill jobs populate.
             "distill_lessons_review",
@@ -243,6 +253,49 @@ FEATURES: dict[str, Feature] = {
         ),
         commands=("trace", "distill"),
         routes=("/lessons",),
+    ),
+    # Sources — follow creators / links / collections, scanned on a cadence,
+    # transcribed into a searchable library, mined into todos. Ships OFF: it
+    # fetches from third-party platforms and spends bridge + GPU budget on its
+    # own, which an install must opt into. Replaces the external
+    # scanner stack (decision 258e5cfb). Off deletes nothing.
+    "sources": Feature(
+        default=False,
+        summary="Follow creators, links and collections; okuro scans, transcribes and turns them into knowledge and todos.",
+        daemon_tasks=("sources-poll", "sources-ingest", "sources-briefing"),
+        tools=("source_add", "source_list", "source_update", "source_status", "source_scan_now",
+               "source_briefing"),
+        # The LIVE spelling, like transcript-analysis' "/lessons": the shell
+        # gates every alias of a leaf (shell/routes.ts::routeAliases) and the
+        # nav filter tests NAV_TREE's "/sources", so "/know/sources" here would
+        # leave the nav entry visible while the feature is off.
+        routes=("/sources",),
+    ),
+    # Shell surfaces still in development. The surfaces themselves are declared
+    # in ONE place on the client — `shell/views/sections.ts::SURFACE_MATURITY`,
+    # a leaf or a `?view=` section marked "dev" — because the router that must
+    # drop them is in the SPA's entry bundle. This entry is only the switch: the
+    # server stamps every enabled feature into index.html (`web/app.py::
+    # _index_html`, `<meta name="okuro-features">`) so the shell reads it before
+    # its first frame. No routes here: a section lives in `?view=`, which a
+    # route prefix cannot name, and the shell resolves a hidden one to section 0.
+    "preview-surfaces": Feature(
+        default=False,
+        summary="Shell leaves and sections still in development (marked dev in the shell's section table).",
+    ),
+    # The Antigravity (agy) route — okuro running Google's agy CLI headless
+    # under the user's own login. Not a maturity question but a terms one:
+    # Google's Antigravity terms forbid "using the Service in connection with
+    # products not provided by us" (okuro.system.agy_terms). Owner decision
+    # 2026-11-30: OFF in 3.3.0 for every install, including the developer's,
+    # until it is turned on after the warning. Withholds no surface by name:
+    # the gate is in the routing and at every agy spawn (agy_terms docstring),
+    # so the provider stays VISIBLE as "installed, off" instead of vanishing.
+    _agy_terms.FEATURE: Feature(
+        default=False,
+        summary=("Let okuro run Google's Antigravity CLI (agy) for its own "
+                 "requests — off because of Google's terms."),
+        warning=_agy_terms.WARNING,
     ),
 }
 
@@ -272,28 +325,161 @@ def _config_features() -> dict:
     return block if isinstance(block, dict) else {}
 
 
+def _switch(value) -> Optional[bool]:
+    """The on/off a config value states: a bare boolean, or the ``enabled`` of
+    the record :func:`set_feature` writes. None for anything else."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, dict) and isinstance(value.get("enabled"), bool):
+        return value["enabled"]
+    return None
+
+
+def _confirmed(value) -> bool:
+    """Does ``value`` carry the confirmation a ``warning`` feature needs to be
+    on: a record that says so, with the moment it was given?"""
+    return (isinstance(value, dict) and value.get("enabled") is True
+            and value.get("confirmed") is True and bool(str(value.get("at") or "").strip()))
+
+
+#: (name, repr(value)) already warned about — the gate is asked per call, the
+#: log line is wanted once.
+_warned: set = set()
+
+
+def _warn_once(key: tuple, msg: str, *args) -> None:
+    if key not in _warned:
+        _warned.add(key)
+        log.warning(msg, *args)
+
+
+def _known(name: str) -> "Feature":
+    if name not in FEATURES:
+        raise KeyError(
+            f"unknown feature {name!r}. Declare it in okuro.features.FEATURES "
+            f"before gating on it. Known: {sorted(FEATURES) or '(none)'}"
+        )
+    return FEATURES[name]
+
+
 def feature_enabled(name: str) -> bool:
     """Is the feature ``name`` on for this install?
 
     Unknown names raise :class:`KeyError`. A typo must not read as "off" —
     that is how a gate silently disables a shipped surface and nobody
     notices until a user asks where it went.
+
+    A feature with a ``warning`` is on only when the config holds a CONFIRMED
+    record (:func:`set_feature`); a bare ``true`` reads as off.
     """
-    if name not in FEATURES:
-        raise KeyError(
-            f"unknown feature {name!r}. Declare it in okuro.features.FEATURES "
-            f"before gating on it. Known: {sorted(FEATURES) or '(none)'}"
-        )
+    spec = _known(name)
     value = _config_features().get(name)
-    if isinstance(value, bool):
-        return value
-    if value is not None:
-        log.warning(
-            "features.%s in ~/.okuro/config.yaml is %r, not a boolean — "
-            "using the declared default (%s).",
-            name, value, FEATURES[name].default,
-        )
-    return FEATURES[name].default
+    on = _switch(value)
+    if on is None:
+        if value is not None:
+            _warn_once((name, repr(value)),
+                       "features.%s in ~/.okuro/config.yaml is %r, not a boolean — "
+                       "using the declared default (%s).", name, value, spec.default)
+        return spec.default
+    if on and spec.warning and not _confirmed(value):
+        _warn_once((name, repr(value)),
+                   "features.%s is on in ~/.okuro/config.yaml without a confirmation "
+                   "record — it stays OFF. Turn it on with `okuro features enable %s`, "
+                   "which shows the warning first.", name, name)
+        return False
+    return on
+
+
+def feature_choice(name: str) -> Optional[dict]:
+    """The recorded choice for ``name`` — ``{enabled, at, by, ...}`` as
+    :func:`set_feature` wrote it — or None when the config holds no record
+    (silent, or a bare boolean)."""
+    _known(name)
+    value = _config_features().get(name)
+    return dict(value) if isinstance(value, dict) else None
+
+
+class FeatureNeedsConfirmation(PermissionError):
+    """Turning on a feature with a ``warning`` was asked without confirming it."""
+
+    def __init__(self, name: str, warning: str) -> None:
+        super().__init__(f"turning on {name!r} needs the warning confirmed first")
+        self.name = name
+        self.warning = warning
+
+
+def set_feature(name: str, on: bool, *, confirmed: bool = False, by: str = "") -> dict:
+    """Switch ``name`` on or off for this install; return the record written.
+
+    Writes ``features.<name>`` in ``~/.okuro/config.yaml`` as a record —
+    ``{enabled, at, by}`` plus, when turning on a ``warning`` feature,
+    ``confirmed: true`` and the first 16 hex of the warning's sha256 (WHICH
+    warning was accepted). Every other key in the file is kept; the write is
+    atomic (temp file + rename), so a reader never sees half a file.
+
+    Raises :class:`FeatureNeedsConfirmation` when ``on`` is asked for a
+    ``warning`` feature without ``confirmed=True`` — the caller shows
+    ``exc.warning`` and asks again. Turning OFF never needs confirming.
+    ``ValueError`` when the existing file is not a YAML mapping: a config
+    okuro cannot read is never overwritten.
+    """
+    import hashlib
+    import os
+    import tempfile
+
+    import yaml
+
+    from okuro.clock import utc_now
+    from okuro.db.engine import okuro_home
+
+    spec = _known(name)
+    if on and spec.warning and not confirmed:
+        raise FeatureNeedsConfirmation(name, spec.warning)
+
+    record: dict = {
+        "enabled": bool(on),
+        # UTC, offset included (okuro.clock): when the choice was made.
+        "at": utc_now().isoformat(timespec="seconds"),
+        "by": by or "unknown",
+    }
+    if on and spec.warning:
+        record["confirmed"] = True
+        record["warning_sha256"] = hashlib.sha256(spec.warning.encode("utf-8")).hexdigest()[:16]
+
+    path = okuro_home() / "config.yaml"
+    data: dict = {}
+    if path.is_file():
+        text = path.read_text()
+        try:
+            loaded = yaml.safe_load(text) if text.strip() else {}
+        except yaml.YAMLError as exc:
+            raise ValueError(f"{path} is not valid YAML — not overwriting it: {exc}") from exc
+        if loaded is None:
+            loaded = {}
+        if not isinstance(loaded, dict):
+            raise ValueError(f"{path} is not a YAML mapping — not overwriting it")
+        data = loaded
+    block = data.get("features")
+    if not isinstance(block, dict):
+        block = {}
+    block[name] = record
+    data["features"] = block
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".config.yaml.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w") as fh:
+            yaml.safe_dump(data, fh, sort_keys=False, allow_unicode=True)
+        if path.exists():
+            os.chmod(tmp, path.stat().st_mode & 0o777)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return record
 
 
 def feature_state() -> dict[str, bool]:

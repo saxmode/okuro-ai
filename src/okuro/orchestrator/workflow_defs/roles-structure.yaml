@@ -1,0 +1,353 @@
+# The roles structural-maintenance flow, as an ORDINARY drawn workflow.
+#
+# S5 deleted `roles/actions.py` — a second orchestrator with its own state
+# machine, review gate and dispatch claim, wedged from 2026-09-21 because its
+# own decision gate had an empty option list the real orchestrator's stop
+# could not clear. This file is what replaces it: the same six steps, expressed
+# in the primitives the real orchestrator already has, with nothing running the
+# ordering but the engine.
+#
+# Every field below is a key `flow_compiler` already reads. Nothing here is a
+# new node vocabulary:
+#
+#   phase / role / prompt         — since the compiler existed
+#   acceptance_criteria / inputs  — Wave-4 G8, reachable from a flow since S5 step 2
+#   outputs / target_paths        — the same
+#   mutates_store                 — S4, the pre-dispatch store snapshot
+#   quote_verification            — S1 + S5 step 2 gap 4, per phase
+#   decision_gate.subject_from_phase — S5 step 2 gap 3, bound at pose time
+#
+# ORDERING IS THE ENGINE'S. Phase n+1 waits for phase n through the edges; the
+# gate on phase 4 does not let phase 5 dispatch until somebody answers it. That
+# is a fence made of control flow, which is exactly what `structural_update`'s
+# own docstring says it now relies on instead of the `approved` column it used
+# to both write and read.
+#
+# THE ACCEPTANCE CRITERIA ON THE RESEARCH NODE ARE COPIED, NOT EXTRACTED, and
+# the reason is measured rather than preferred. The role body's seven criteria
+# live under a `## ACCEPTANCE CRITERIA` heading and would be liftable with the
+# fence-aware reader in `roles/fences.py`. But extraction at compile time makes
+# the PLAN depend on a mutable database row: editing the role body would
+# silently change what a running task is judged against, and a plan the
+# reviewer reads has to be the plan the gate approved. The role body is still
+# in the subagent's brief — the dispatcher injects the directive — so the
+# criteria reach the agent twice, once as instruction and once as the thing the
+# reviewer checks. That duplication is the point. If they ever disagree,
+# `tests/orchestrator/test_roles_structure_flow.py` fails, which is a better
+# place to find out than a run.
+
+id: roles-structure
+name: Roles structure maintenance
+description: >
+  Decision 5's research-to-verified walk as one orchestrator flow: poll and
+  research the external role-architecture sources, plan a structural change,
+  critique it, put it to the owner, write it under a store snapshot, verify it
+  against the baseline taken before the write.
+
+graph:
+  # F5 — the run policy every start of this flow gets (state.create_task /
+  # recurring.create_recurring_run via run_options.workflow_run_policy). It
+  # was the recurring scheduler's hard-coded `--resume … --yes`, which
+  # auto-approved MED steps (phase 2 plan) for every scheduled run. HIGH
+  # (phase 5, the write) still needs a human, and the decision gate in phase 4
+  # is never settled by this policy.
+  run_policy:
+    auto_approve_risk: medium
+  edges:
+    - {id: e-research-plan, source: research, target: plan}
+    - {id: e-plan-critique, source: plan, target: critique}
+    - {id: e-critique-decide, source: critique, target: decide}
+    - {id: e-decide-implement, source: decide, target: implement}
+    - {id: e-implement-verify, source: implement, target: verify}
+
+  nodes:
+    # ── 1 · research ────────────────────────────────────────────────
+    - id: research
+      type: subtask
+      position: {x: 0, y: 0}
+      data:
+        kind: subtask
+        phase: 1
+        phase_name: Research
+        role: role-architecture-researcher
+        risk: LOW
+        complexity: standard
+        # S1 — this phase and only this phase must cite. The config default
+        # stays false; a phase flag is how one research step arms the gate
+        # without turning it on for every report in every task.
+        quote_verification: true
+        artifact_name: structure-findings
+        outputs: ["one report artifact of kind report, carrying the finding rows"]
+        prompt: >
+          Run the weekly structural source watch.
+
+          FIRST, poll. Run `okuro roles structure poll` and read its JSON. It
+          fetches every enabled source, stores each body under one run_id,
+          files a todo per alarm, and applies Decision 5's event gate
+          (make_event_gate: a changed source, or the 90-day quarterly floor).
+
+          When `spawn` is true the poll has already written this task's run
+          marker (`marker` in its JSON) — the quarterly floor is measured from
+          it. Never write or edit that file yourself.
+
+          If `spawn` is false, that is a COMPLETE RUN and not a failure. Write
+          the report anyway: the per-source outcome lines, the gate's reason,
+          and zero findings. A clean run and a run that never happened must not
+          look the same.
+
+          If `spawn` is true, read the stored body of every source named in
+          `changed` — read the stored body, never re-fetch, the stored body is
+          what this run saw. For each material change name the ONE okuro
+          element it bears on, quote the sentence that carries the change
+          verbatim, and call verify_quote(run_id, source_id, quoted_sentence).
+          A quote that fails, or that is under six words, means the finding
+          does not exist.
+
+          Deliver ONE artifact_write of kind report. Put the finding rows in a
+          fenced json block in this schema, which the next phase reads:
+          source_id, source_url, run_id, quoted_sentence, quote_verified,
+          okuro_element, change, implication, confidence.
+        acceptance_criteria:
+          - "AC1 COVERAGE — every enabled source has an outcome line in this run, carrying its HTTP status and the time it was fetched. A source that alarmed still gets an outcome line: it reported nothing, which is a result, and never counts as silence."
+          - "AC2 QUOTE OR SILENCE — every finding carries the exact sentence from the body fetched in THIS run, the source URL it came from, and the boolean that verify_quote(run_id, source_id, quoted_sentence) returned. Not fetched this run means the finding does not exist. A quote shorter than six words after whitespace normalisation is refused before it is compared at all. Never report a verification result as anything other than what the call returned."
+          - "AC3 NO-CHANGE IS THE EXPECTED OUTCOME — 'no structural change at <source> since <last_checked_at>' is a full pass, per source, and is never a defect. A run with zero findings across every source is a complete and correct run. Do not manufacture coverage."
+          - "AC4 STRUCTURAL OR DROPPED — a finding names the okuro element it touches: a FULL_REQUIRED or LEAN_REQUIRED label from the structure rubric, a grade, a schema column, a tool grant or a prompt contract. Exactly one. A finding that names none belongs in a one-line out-of-scope note, not in the finding rows."
+          - "AC5 READ-ONLY — this role writes no roles row and calls roles_learn for nothing. The only writes belonging to this run are the source-row stamps the poller already made and one report artifact."
+          - "AC6 BOUND TO A RUN — every finding carries the run_id and the source_id it came from. A finding traceable to no fetch cannot be re-checked by anybody."
+          - "AC7 NO UNEVIDENCED AGGREGATE — no count, ratio or trend statement that cannot be derived from the rows of this run."
+
+    # ── 2 · plan ────────────────────────────────────────────────────
+    - id: plan
+      type: subtask
+      position: {x: 0, y: 160}
+      data:
+        kind: subtask
+        phase: 2
+        phase_name: Plan
+        role: okuro-orchestrator-engineer
+        risk: MED
+        complexity: standard
+        artifact_name: structure-plan
+        inputs: ["the research report of phase 1, by artifact id"]
+        outputs:
+          - "one plan artifact — structural_update.plan writes it"
+          - "one evidence artifact — the dry-run diff the gate is posed against"
+        prompt: >
+          Turn phase 1's findings into a plan the owner can approve or refuse.
+
+          Read the research report with fetch_record. If it carries zero
+          findings, say so and stop: there is nothing to plan, and
+          `structural_update.plan` refuses a plan that changes nothing by
+          design. That refusal is the correct outcome of a quiet week.
+
+          Otherwise, for each finding pick the roles it lands on and express
+          the change in repair_plan's operations vocabulary — add_section,
+          rename_section, remove_section, rewrite_block, sweep_string,
+          set_field, rebuild_grade. Explicit role ids only; 'the stale ones' is
+          not a set a later step can diff or reverse.
+
+          Then run, in order:
+
+            okuro roles structure plan --role <id> [--role <id> …] \
+              --instructions '{"operations": [ … ]}' --title '<what changes>' \
+              --element '<the okuro element>' --evidence-url '<the source url>'
+
+            okuro roles structure dry-run <plan_artifact_id>
+
+          Both print one JSON object. Put BOTH artifact ids in your report, and
+          name the plan artifact id first — the decision gate in phase 4 binds
+          to the newest plan-kind artifact this phase produced, and phase 5 is
+          entered with that id.
+        acceptance_criteria:
+          - "The report names the research report's artifact id it planned from, and one repair_plan operation per finding it acted on."
+          - "The plan artifact id and the dry-run diff artifact id are both in the report, each as a bare id a later step can pass as an argv."
+          - "A finding that was NOT turned into an operation is listed with the one-line reason it was dropped. A dropped finding that is not named is indistinguishable from one that was missed."
+          - "Zero findings in phase 1 produces a report saying so and no plan artifact. That is a pass, not a failure."
+
+    # ── 3 · critique ────────────────────────────────────────────────
+    - id: critique
+      type: subtask
+      position: {x: 0, y: 320}
+      data:
+        kind: subtask
+        phase: 3
+        phase_name: Critique
+        role: role-designer
+        risk: LOW
+        complexity: standard
+        artifact_name: structure-plan-critique
+        inputs: ["the plan and diff artifacts of phase 2, by artifact id"]
+        outputs: ["one report artifact — the critique the owner reads before deciding"]
+        prompt: >
+          Read the dry-run diff of phase 2 and say whether the change it
+          proposes is the right one, BEFORE the owner is asked.
+
+          This phase adds no new machinery. It is a report phase, so the
+          reviewer pipeline's report profile applies to it exactly as it does
+          to any other report, and the review loop is the existing one.
+
+          Read the diff artifact with fetch_record — the whole before/after
+          bodies, not the summary. For each affected role say whether the
+          operation preserves the canonical structure, whether a section the
+          repair reflows was load-bearing, and whether the lean and micro
+          grades still derive from the full body. Name the roles you would
+          drop from the change and why.
+        acceptance_criteria:
+          - "Every role in the diff is named with a keep-or-drop verdict. A role the critique does not mention has not been reviewed."
+          - "Each verdict quotes the section of the before/after body it turns on, so the owner can check the critique against the diff without re-deriving it."
+          - "A recommendation to proceed states what would have changed the verdict. A critique that could not have said no is not a critique."
+
+    # ── 4 · decide ──────────────────────────────────────────────────
+    - id: decide
+      type: subtask
+      position: {x: 0, y: 480}
+      data:
+        kind: subtask
+        phase: 4
+        phase_name: Decide
+        role: okuro-orchestrator-engineer
+        risk: LOW
+        complexity: fast
+        artifact_name: structure-decision
+        outputs: ["one report naming the locked option"]
+        # The gate is a PHASE property; a node is simply where a drawn canvas
+        # has room to write it. `subject_from_phase: 2` is late binding: when
+        # this plan was written the plan artifact did not exist, so the gate
+        # names the PHASE whose deliverable it is about and the engine pins
+        # id+sha256 at pose time, from that phase's own subtask ids.
+        decision_gate:
+          id: gate-roles-structure
+          prompt: >
+            The structural role change in the plan artifact above is ready to
+            write. Approve it and phase 5 writes the database half and leaves
+            the migration half in the outbox for review; reject it and nothing
+            is written and the run ends here.
+          subject_from_phase: 2
+          options:
+            - id: approve
+              label: Approve — write the change
+              pros: >
+                The fleet gains the structure the sources now require. The
+                write is snapshotted before it happens and verified against a
+                baseline taken before the plan was even computed.
+              cons: >
+                Role bodies change under every session that adopts one. The
+                migration half needs a commit and a merge before verify can
+                pass.
+              risk: MED
+              effect: continue
+            - id: reject
+              label: Reject — write nothing
+              pros: >
+                Nothing changes. The plan and the diff stay on record as
+                artifacts, so the next run can be posed against them.
+              cons: >
+                The gap the research found stays open, and the quarterly floor
+                will raise it again rather than the change landing now.
+              risk: LOW
+              # F1 — reject ENDS the run: phases 4-6 are skipped and the
+              # task halts naming this gate. A Skip on this gate resolves as
+              # this option (gate_effects.stop_option), so a Skip can never
+              # reach the write in phase 5.
+              effect: stop
+        prompt: >
+          The owner approved the gate. Record the answer and nothing else.
+
+          Do NOT write `structure-run.json`. The run marker the quarterly
+          floor is measured from is written by `okuro roles structure poll`
+          in phase 1, at the moment research is due — so a run the owner
+          rejects (which ends before this phase) still counts as researched.
+
+          Write a short report naming the locked option, the plan artifact
+          id the gate was posed against, and the sha256 the gate pinned.
+        acceptance_criteria:
+          - "The report names the locked option id, the subject artifact id and the pinned sha256, exactly as the ADR recorded them."
+          - "Nothing else is written. This phase records a decision; it does not act on one."
+
+    # ── 5 · implement ───────────────────────────────────────────────
+    - id: implement
+      type: subtask
+      position: {x: 0, y: 640}
+      data:
+        kind: subtask
+        phase: 5
+        phase_name: Implement
+        role: okuro-orchestrator-engineer
+        risk: HIGH
+        complexity: standard
+        artifact_name: structure-receipt
+        # S4 — the brain tables this subtask may WRITE, copied to a sidecar
+        # before the subagent is spawned. A LIST, never a boolean: the store
+        # measured 9.57 GB and a full copy per dispatch is what filled the
+        # root filesystem.
+        #
+        # `roles` ALONE, and that is measured rather than assumed. The
+        # dispatcher refuses a declaration whose triggers reach outside the
+        # declared set (SnapshotTableNotSelfContained — the measured case is
+        # agent_memory without agent_memory_fts). `roles` has no such
+        # companion: it carries no triggers at all and no FTS shadow, pinned
+        # by test_roles_snapshots_without_a_companion_table in
+        # tests/orchestrator/test_roles_structure_flow.py so that adding one
+        # later fails a test instead of a Monday-morning run.
+        mutates_store: ["roles"]
+        inputs: ["the plan artifact id the gate was posed against"]
+        outputs: ["one evidence artifact — the implement receipt"]
+        prompt: >
+          The gate approved the plan. Write the change.
+
+          Run `okuro roles structure implement <plan_artifact_id>
+          --diff-artifact-id <diff_artifact_id> --snapshot <sidecar path>`.
+
+          The plan artifact id is the one the gate was posed against — take it
+          from the ADR, not from your own reading of phase 2's report. The
+          snapshot path is in this subtask's `store_snapshot` event; the
+          dispatcher already took the copy, and passing its path is what lets
+          `restore` be pointed back at it later. Do not take a snapshot
+          yourself.
+
+          The command recomputes the carrier split on THIS host and refuses if
+          it disagrees with the approved plan's. That refusal is correct and
+          is not something to work around: implementing it would apply a split
+          nobody reviewed. Report it and stop.
+
+          Report the receipt artifact id, the written columns, the migration id
+          if one was emitted, and the snapshot path.
+        acceptance_criteria:
+          - "The receipt artifact id is in the report as a bare id phase 6 can pass as an argv."
+          - "The report names the plan artifact id from the ADR, and it is the same id the gate pinned."
+          - "The snapshot path in the report is the one the store_snapshot event named. A path this subtask produced itself means the sidecar was bypassed."
+          - "If a migration was emitted, the report says it is in the outbox and unapplied, and that verify will refuse until it is committed, merged and applied."
+
+    # ── 6 · verify ──────────────────────────────────────────────────
+    - id: verify
+      type: subtask
+      position: {x: 0, y: 800}
+      data:
+        kind: subtask
+        phase: 6
+        phase_name: Verify
+        role: qa-engineer
+        risk: LOW
+        complexity: fast
+        artifact_name: structure-verification
+        inputs: ["the implement receipt artifact id"]
+        outputs: ["one report artifact — the verification verdict"]
+        prompt: >
+          Run `okuro roles structure verify <receipt_artifact_id>` and report
+          what it returned, unedited.
+
+          Supply nothing else. Both readings come from the pipeline itself —
+          the baseline from plan time, before any write, and the fresh score
+          from the store as it is now. The whole point is that the party
+          asking to be verified does not choose the number it is measured
+          against, so do not compute, adjust or re-derive either side.
+
+          A refusal comes back as a RESULT, not as an error. "migration
+          pending" is the expected answer while the migration half is still a
+          file in the outbox: the roles it carries still hold their old bodies,
+          and re-scoring them now would compare them against themselves.
+          Report it as the verdict it is.
+        acceptance_criteria:
+          - "The verdict in the report is the command's output verbatim, including a refusal."
+          - "Every role id in the receipt appears in the report with its before and after structure score."
+          - "No score in the report was computed by this subtask. Both readings come from the pipeline."

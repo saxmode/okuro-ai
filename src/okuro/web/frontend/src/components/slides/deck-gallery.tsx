@@ -1,8 +1,11 @@
 // <!-- AGENT_HEADER
 // role: code
 // purpose: DELIVER/SLIDES · DECKS — the gallery the base address never had.
-//   Opens a deck at its own path, and deletes one behind a modal because the
-//   server's delete is permanent.
+//   Opens a deck at its own path. ELEMENT MODE (owner 2026-11-27): a card carries no
+//   buttons — a click still opens the deck; right-click / long-press picks it and the
+//   page's one Dock comes to it with Delete, which takes the card off at once and sends
+//   the permanent delete only when its Undo toast ends (the modal is gone: destructive =
+//   Undo, never a confirm).
 // AGENT_HEADER_END -->
 /**
  * WHY THIS FILE EXISTS AT ALL.
@@ -18,8 +21,9 @@
  * `DELETE /api/slides/{deck_id}` has existed behind it. Read from the store
  * rather than from the verb (PATTERN delta 4): `slides/storage.py:227`
  * `delete_deck` runs `DELETE FROM slides_decks` and there is no history table
- * for decks, so nothing can put one back. R5's PERMANENT branch: a modal, and
- * the sentence names what goes rather than asking whether you are sure.
+ * for decks, so nothing can put one back. R5's PERMANENT branch was a modal;
+ * the owner's rule of 2026-11-27 replaced it: the card leaves at once and the
+ * delete is SENT only when its Undo toast ends, so the Undo is real.
  *
  * This is the same class as PEOPLE's built-but-unused soft delete, seen from
  * the other side — there, the recoverable branch existed and the UI took the
@@ -27,19 +31,15 @@
  */
 
 import { useState } from "react";
-import { Loader2, Plus, Trash2 } from "lucide-react";
+import { Plus, Trash2 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
 import { Input } from "@/components/ui/input";
 import { EmptyState } from "@/components/ui/empty-state";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+import { Dock, dockRow, type DockItem } from "@/components/ui/dock";
+import { useElementDock } from "@/hooks/use-element-dock";
+import { useDeferredRemove } from "@/hooks/use-deferred-remove";
 import { countLabel, totalOrUnknown } from "@/lib/capped-count";
 import { parseApiDate } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -70,27 +70,39 @@ export function DeckGallery({
   onOpen,
   onDelete,
   onNew,
-  deleting,
   status,
 }: {
   decks: DeckSummary[];
   openId?: string | null;
   onOpen: (id: string) => void;
-  onDelete: (id: string) => void;
+  /** the permanent delete — sent when the Undo toast ends; a refusal throws (the card comes back) */
+  onDelete: (id: string) => Promise<void>;
   onNew: () => void;
-  deleting: boolean;
   status: string;
 }) {
+  // CO-PRESENCE: New deck is a step of okuro's guide (it makes a blank deck and opens it).
+  const { ref: coNewRef } = useCopresenceTarget("ui:slides.new", "New deck");
+  const { ref: coDeckActions } = useCopresenceTarget("ui:slides.deck-actions", "Deck functions");
   const [query, setQuery] = useState("");
-  /** R5's PERMANENT branch. The id being confirmed, or null. */
-  const [confirm, setConfirm] = useState<DeckSummary | null>(null);
+  // the store keeps no history of decks (slides/storage.py delete_deck), so the delete waits for the toast
+  const gone = useDeferredRemove(async (ids) => { for (const id of ids) await onDelete(id); },
+    "The deck could not be deleted — it is back");
 
   const q = query.trim().toLowerCase();
-  const shown = q ? decks.filter((d) => d.title.toLowerCase().includes(q)) : decks;
-  const total = totalOrUnknown(decks, DECK_CAP);
+  const kept = decks.filter((d) => !gone.hidden.has(d.id));
+  const shown = q ? kept.filter((d) => d.title.toLowerCase().includes(q)) : kept;
+  const total = totalOrUnknown(kept, DECK_CAP);
+
+  const { selection, sel, surface, scroller, containerRef } = useElementDock((key): DockItem[] | null => {
+    const d = shown.find((x) => `deck:${x.id}` === key);
+    return d ? [
+      { id: "el:delete", icon: Trash2, label: "Delete deck — Undo in the toast", primary: true, member: "ui:slides.deck-actions",
+        onSelect: () => { sel.clear("Delete"); gone.remove([d.id], `Deleted “${d.title}”`); } },
+    ] : null;
+  });
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-3">
+    <div ref={surface} className="relative flex h-full min-h-0 flex-col gap-3">
       {/* The leaf carries no title of its own — R1. The shell's `.c-title`
           already reads "Slides"; a second heading here was the duplicate that
           ruling removed. */}
@@ -106,7 +118,7 @@ export function DeckGallery({
           {countLabel(shown.length, q ? total : total, "decks")}
         </span>
         <span className="truncate type-small text-tertiary">{status}</span>
-        <Button size="sm" className="ml-auto" onClick={onNew}>
+        <Button ref={coNewRef} size="sm" className="ml-auto" onClick={onNew}>
           <Plus className="h-3.5 w-3.5" />
           New deck
         </Button>
@@ -126,91 +138,33 @@ export function DeckGallery({
            not `auto`: an implicit column is at least as wide as its content, so
            a long deck title would push the track past the pane. That is the
            mistake PATTERN delta 6 records. */
-        <ul className="grid min-h-0 flex-1 auto-rows-min grid-cols-[repeat(auto-fill,minmax(0,1fr))] gap-3 overflow-y-auto @2xl:grid-cols-2 @5xl:grid-cols-3">
+        <ul ref={scroller} className="grid min-h-0 flex-1 auto-rows-min grid-cols-[repeat(auto-fill,minmax(0,1fr))] gap-3 overflow-y-auto @2xl:grid-cols-2 @5xl:grid-cols-3">
           {shown.map((d) => (
             <li key={d.id}>
               <div
+                {...dockRow(`deck:${d.id}`, { onOpen: () => onOpen(d.id), shape: "tile" })}
                 className={cn(
-                  "group flex w-full flex-col gap-2 rounded-lg border p-3 text-left transition-colors",
+                  "flex w-full cursor-pointer flex-col gap-2 rounded-lg border p-3 text-left transition-colors",
                   d.id === openId
                     ? "border-accent bg-accent-subtle"
                     : "border-border hover:border-accent",
                 )}
               >
-                <button
-                  type="button"
-                  onClick={() => onOpen(d.id)}
-                  className="min-w-0 text-left"
-                >
-                  <span className="block truncate text-sm font-medium text-fg">
-                    {d.title}
-                  </span>
-                  <span className="mt-0.5 block type-small text-tertiary">
-                    {d.slide_count} {d.slide_count === 1 ? "slide" : "slides"} ·{" "}
-                    {d.arrangement} · {updatedLabel(d)}
-                  </span>
-                </button>
-                <div className="flex items-center gap-2">
-                  <Button size="sm" variant="outline" onClick={() => onOpen(d.id)}>
-                    Open
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="ml-auto text-error"
-                    aria-label={`Delete ${d.title}`}
-                    onClick={() => setConfirm(d)}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </Button>
-                </div>
+                <span className="block truncate text-sm font-medium text-fg">
+                  {d.title}
+                </span>
+                <span className="block type-small text-tertiary">
+                  {d.slide_count} {d.slide_count === 1 ? "slide" : "slides"} ·{" "}
+                  {d.arrangement} · {updatedLabel(d)}
+                </span>
               </div>
             </li>
           ))}
         </ul>
       )}
 
-      {/* R5, PERMANENT BRANCH — A MODAL, NOT AN ARM.
-          `slides/storage.py:227` runs `DELETE FROM slides_decks` and there is no
-          deck history, so this cannot be set back. `ui/dialog` steers `open`
-          through `usePaneModalOpen`, so it cannot outlive a topic change and
-          leave the app unclickable. */}
-      <Dialog open={!!confirm} onOpenChange={(v) => !v && setConfirm(null)}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>Delete “{confirm?.title}” permanently?</DialogTitle>
-            <DialogDescription>
-              This removes the deck and all {confirm?.slide_count} of its slides
-              from the database. Its speaker notes, its recipient tailoring and
-              any audience variants that point at it go with them, and okuro
-              cannot put any of it back. Files you already exported keep what
-              they contain.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" size="sm" onClick={() => setConfirm(null)}>
-              Cancel
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              className="text-error"
-              disabled={deleting}
-              onClick={() => {
-                if (confirm) onDelete(confirm.id);
-                setConfirm(null);
-              }}
-            >
-              {deleting ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Trash2 className="h-3.5 w-3.5" />
-              )}
-              Delete permanently
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <Dock id="slides-gallery" label="Deck functions" containerRef={containerRef} groups={[]} selection={selection}
+        rootRef={selection ? coDeckActions : undefined} />
     </div>
   );
 }

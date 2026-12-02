@@ -25,7 +25,11 @@ SCHEMA_DOC = (
     "Node = {id: str, type: 'node'|'group', position?: {x: number, y: number}, "
     "data: {cat: 'process'|'input'|'output'|'decision'|'note'|'title'|'mdnote', "
     "tag: str (short chip, e.g. 'PROC'), title: str, sub?: str, "
-    "body?: str (markdown, only used by 'mdnote'), color?: '#rrggbb', "
+    "body?: str (markdown, only used by 'mdnote'), "
+    "color?: 'category-1'..'category-5' | 'additional-1'..'additional-10' "
+    "(a design-engine palette SLOT, never a hex: category-1 blue, 2 green, "
+    "3 amber, 4 pink, 5 violet; additional-N only when the active kit defines "
+    "it; omit for the accent), "
     "orient?: 'h'|'v' (default port sides: h = in-left/out-right, v = in-top/"
     "out-bottom), ports?: Port[], ins?: Port[], outs?: Port[]}}. "
     "POSITION IS OPTIONAL — omit it and the server auto-lays the node out: it "
@@ -50,7 +54,39 @@ SCHEMA_DOC = (
     "targetHandle: portId, type: 'labeled', data?: {label?: str, "
     "pstyle?: 'default'|'smoothstep'|'step'|'straight'|'simplebezier'}}. "
     "Connect an OUT port to an IN port. Keep ids stable across updates so "
-    "positions/edges survive."
+    "positions/edges survive. "
+    "NODE ICON + SCREENSHOTS (optional; icon on every card incl. mdnote, "
+    "screenshots on process/input/output/decision/note cards): "
+    "data.icon = an icon from okuro's icon library, drawn in the node header "
+    "next to the tag chip in the node's colour — pass the uuid from "
+    "assets_icon_search, or '<set>/<name>' (e.g. 'lucide/camera'; sets via "
+    "assets_icon_sets), or a bare name that exists in one set only; it is "
+    "stored as the uuid. NEVER an emoji. "
+    "data.images = [{path: '/abs/file.png', source: 'where it was taken (URL, "
+    "route or command)', caption?: str}] — local PNG/JPEG/GIF/WebP files are "
+    "stored in okuro's image store and the graph keeps only {id, caption}; "
+    "the node shows the first as a thumbnail (+N for more), a click opens all "
+    "with captions. On a re-save pass the stored {id, caption} back (or the "
+    "same path again — identical bytes are never stored twice). Max 12 per node. "
+    "LINKED ARTIFACTS + ANCHORS (optional): pass `artifacts` = [artifact ids] "
+    "(okuro artifacts from artifact_write — reports, plans, evidence; find ids "
+    "with artifact_search / artifact_list) to show them in the /flow READER "
+    "beside the canvas, one tab each; omit `artifacts` on an update to keep the "
+    "current links, [] clears them. A node may set data.anchor = a heading of a "
+    "linked artifact — its text ('3. Pitfall catalogue'), its slug, or a leading "
+    "part of it ('4d' finds '4d. Marketing migration …'); prefix "
+    "'<artifact id>#' to pick the artifact when several are linked. It is "
+    "stored as '<artifact id>#<heading slug>'; selecting the node scrolls the "
+    "reader there and the heading highlights its nodes. ROW-LEVEL: an anchor "
+    "may name a BLOCK of a heading's own text instead — stored "
+    "'<artifact id>#<heading slug>/row:<key>' (a table row, keyed by its first "
+    "cell: '| P07 | …' -> row:p07), '…/item:<n>' or '…/item:<n>.<m>' (a list "
+    "item by position in the section, nested by parent.child) or '…/p:<n>' "
+    "(the n-th paragraph). Loose input resolves to exactly ONE block: 'P07', "
+    "'row P07', 'Stage 1 row P07', '4d item 2', '4d/item:2.1'; none or several "
+    "-> refused with the candidates. The reader then marks that row/item, not "
+    "the whole section. An unknown artifact id, heading or block is refused "
+    "with what exists. Decoration only — nothing executes anchors."
 )
 
 _NODE_ITEM = {
@@ -118,8 +154,49 @@ def get_tools() -> list[Tool]:
                         "description": "Optional camera {x, y, zoom}.",
                         "additionalProperties": True,
                     },
+                    "artifacts": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "okuro artifact ids shown in the flow's reader (tabs, in this "
+                            "order). Omit on update to keep the current links; [] clears."
+                        ),
+                    },
                 },
                 "required": ["name", "nodes"],
+            },
+        ),
+        Tool(
+            name="flow_designer_sync",
+            description=(
+                "The SYNC POINT between a flow and the okuro artifacts it links "
+                "(reports shown in its reader). action 'status' (default): per "
+                "linked artifact, whether the flow, the report or both moved past "
+                "the point where they last agreed — state in-sync | flow-changed | "
+                "report-changed | both | anchors-broken — with what changed: nodes "
+                "added/removed/edited (title, sub, tag, body, section), report "
+                "sections added/removed/edited, and anchors_broken: nodes whose "
+                "section is not a heading of the report's newest version (with a "
+                "suggested heading when one has the same section number). action "
+                "'mark': call it LAST, after you made the two agree — it re-points "
+                "a link at the newest version of its artifact (an updated report is "
+                "a NEW artifact written with artifact_write(..., supersedes=<old "
+                "id>); node anchors follow) and records the new sync point, so "
+                "neither side reports a change. mark REFUSES while any node would "
+                "point at a heading the newest version lacks: re-anchor those nodes "
+                "first (flow_designer_save with artifacts=[<newest version>]). "
+                "Pass artifact_id to act on one linked artifact only."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "Flow id (slug)."},
+                    "action": {"type": "string", "enum": ["status", "mark"],
+                               "description": "status (default) or mark."},
+                    "artifact_id": {"type": "string",
+                                    "description": "One linked artifact (default: all)."},
+                },
+                "required": ["id"],
             },
         ),
         Tool(
@@ -174,11 +251,15 @@ def get_tools() -> list[Tool]:
 async def handle_tool(name: str, arguments: dict) -> list[TextContent]:
     from okuro.flow_designer import storage
     from okuro.flow_designer.layout import apply_layout
+    from okuro.flow_designer.links import artifact_counts, normalize_links
+    from okuro.flow_designer.media import normalize_nodes
 
     try:
         if name == "flow_designer_list":
             flows = storage.list_flows()
-            result = {"flows": [f.to_summary() for f in flows], "count": len(flows)}
+            counts = artifact_counts()
+            result = {"flows": [{**f.to_summary(), "artifact_count": counts.get(f.id, 0)}
+                                for f in flows], "count": len(flows)}
 
         elif name == "flow_designer_get":
             flow = storage.get_flow(arguments["id"])
@@ -189,12 +270,27 @@ async def handle_tool(name: str, arguments: dict) -> list[TextContent]:
             # be — position is optional and the server places what was left
             # out (and untangles what was placed on top of something else).
             edges = arguments.get("edges") or []
+            # icon names -> library ids, screenshot files -> image-store refs,
+            # BEFORE layout: the estimate sizes a node by what it will show.
+            nodes = normalize_nodes(arguments.get("nodes") or [], allow_paths=True)
             graph = {
-                "nodes": apply_layout(arguments.get("nodes") or [], edges, only_missing=True),
+                "nodes": apply_layout(nodes, edges, only_missing=True),
                 "edges": edges,
             }
             if isinstance(arguments.get("viewport"), dict):
                 graph["viewport"] = arguments["viewport"]
+            # artifact links + node anchors: an anchor is resolved against the
+            # links this save names, or — when it names none — the stored ones
+            if "artifacts" in arguments:
+                graph["artifacts"] = arguments.get("artifacts")
+            links = graph.get("artifacts")
+            if links is None and arguments.get("id"):
+                current = storage.get_flow(arguments["id"])
+                links = (current.graph or {}).get("artifacts") if current else None
+            checked = normalize_links({**graph, "artifacts": links or []})
+            graph["nodes"] = checked["nodes"]
+            if "artifacts" in graph:
+                graph["artifacts"] = checked["artifacts"]
             saved = storage.save_flow(
                 id=arguments.get("id"),
                 name=arguments["name"],
@@ -205,8 +301,24 @@ async def handle_tool(name: str, arguments: dict) -> list[TextContent]:
             result = {
                 "success": True,
                 "flow": saved.to_summary(),
+                "artifacts": (saved.graph or {}).get("artifacts") or [],
                 "url": f"/flow?id={saved.id}",
+                "reader_url": f"/work/flow/{saved.id}?reader=1",
             }
+
+        elif name == "flow_designer_sync":
+            from okuro.flow_designer import sync
+
+            if (arguments.get("action") or "status") == "mark":
+                try:
+                    result = sync.mark_synced(arguments["id"], arguments.get("artifact_id") or None,
+                                              by="reconcile", origin=_ORIGIN)
+                except sync.AnchorsBroken as exc:
+                    result = {"error": str(exc), "anchors_broken": exc.broken}
+            else:
+                result = sync.status(arguments["id"])
+            if result is None:
+                result = {"error": f"Flow '{arguments['id']}' not found"}
 
         elif name == "flow_designer_delete":
             ok = storage.delete_flow(arguments["id"], origin=_ORIGIN)

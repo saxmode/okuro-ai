@@ -15,6 +15,10 @@
 #   def classify                              (license dict -> tier, cap)
 #   def available                             (tier + cap + org revenue -> bool)
 #   def gate                                  (one-call decision + UI reason)
+#   DISCLAIMER / READING / def reading        (owner rule 1d0f96a3: a reading,
+#                                              never a grant — every surface)
+#   TERRITORY_EXCLUSIONS / declared_territory / excluded_territories /
+#   territory_gate                           (licences that exclude countries)
 # AGENT_HEADER_END -->
 """Commercial-licensing gate for model weights.
 
@@ -50,10 +54,19 @@ FREE = "free"
 CONDITIONAL = "conditional"
 NONE = "none"
 
+#: Shown next to EVERY licence statement okuro makes (owner rule 1d0f96a3):
+#: what okuro says about a licence is a summary of the uploader's metadata or
+#: an AI reading, never legal advice and never a grant.
+DISCLAIMER = "AI/metadata summary — not legal advice. Check the licence yourself."
+#: Every licence ``reason`` okuro produces starts with this.
+READING = "okuro's reading: "
+
 # The revenue cap shared by the current crop of "community" licences. Stored per
 # entry so a future licence with a different threshold plugs in without a code
 # change.
 DEFAULT_CONDITIONAL_CAP_USD = 1_000_000.0
+#: LTX-2 Community License revenue threshold (Lightricks).
+LTX2_CAP_USD = 10_000_000.0
 
 # Curated licence-identifier → (tier, revenue_cap_usd) seed. Keys are matched
 # case-insensitively as substrings of the licence id/family so upstream naming
@@ -114,6 +127,12 @@ LICENSE_TIERS: dict[str, tuple[str, Optional[float]]] = {
     # Krea 2 Community License: free commercial < $1M/yr rev.
     "krea-2-community": (CONDITIONAL, DEFAULT_CONDITIONAL_CAP_USD),
     "krea-community": (CONDITIONAL, DEFAULT_CONDITIONAL_CAP_USD),
+    # LTX-2 Community License (Lightricks; LTX-2, LTX-2.x): free commercial use
+    # for an entity under USD 10M annual revenue, a paid licence above it.
+    # HF cards state it as `license: other` + `license_name` (see
+    # catalog._hf_licence_id), so the key is matched on the licence NAME.
+    "ltx-2-community": (CONDITIONAL, LTX2_CAP_USD),
+    "ltx2-community": (CONDITIONAL, LTX2_CAP_USD),
     # --- Explicitly non-commercial → paid licence required --------------
     # FLUX.1-dev Non-Commercial License v2.0: no revenue use without a BFL
     # self-hosted commercial licence.
@@ -231,16 +250,20 @@ def gate(
     tier, cap = classify(license, family=family, base_model=base_model)
     ok = available(tier, cap, org_revenue_usd)
     if tier == FREE:
-        reason = "commercial use permitted"
+        reason = "the licence likely allows commercial use"
     elif tier == NONE:
-        reason = "non-commercial licence — commercial use needs your own licence from the model's provider"
+        reason = ("non-commercial licence — commercial use likely needs your own licence "
+                  "from the model's provider")
     elif org_revenue_usd is None:
-        reason = "community licence — tell us your organisation's annual revenue to confirm eligibility"
+        reason = ("community licence — tell us your organisation's annual revenue to check "
+                  "eligibility")
     elif ok:
-        reason = f"community licence — permitted under ${cap:,.0f}/yr revenue"
+        reason = f"community licence — likely free under ${cap:,.0f}/yr revenue"
     else:
-        reason = f"community licence — your revenue exceeds ${cap:,.0f}/yr; an enterprise licence is required"
-    return {"available": ok, "tier": tier, "revenue_cap_usd": cap, "reason": reason}
+        reason = (f"community licence — your revenue exceeds ${cap:,.0f}/yr; an enterprise "
+                  "licence is likely required")
+    return {"available": ok, "tier": tier, "revenue_cap_usd": cap,
+            "reason": READING + reason, "disclaimer": DISCLAIMER}
 
 
 def blocks(
@@ -329,3 +352,221 @@ def is_commercial(license: Optional[dict], *, family: Optional[str] = None,
     """
     tier, _ = classify(license, family=family, base_model=base_model)
     return tier != NONE
+
+
+# ---------------------------------------------------------------------------
+# Territory — licences that exclude countries (p7, accepted 2026-09-30)
+#
+# A second licence axis, independent of commercial tier: some licences do not
+# grant ANY use in some countries. The Tencent Hunyuan Community License
+# (Hunyuan3D-2, HunyuanVideo) excludes the European Union, the United Kingdom
+# and South Korea ("Territory" clause; verified 2026-09-30 on the Hunyuan3D-2
+# LICENSE file). Such an engine is offered and run only when okuro knows the
+# user's territory AND it is not excluded — unknown counts as not allowed, the
+# same conservative rule as an unknown revenue under a capped licence.
+# ---------------------------------------------------------------------------
+
+EU_MEMBERS = frozenset({
+    "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HU", "IE",
+    "IT", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE"})
+_HUNYUAN_EXCLUDED = EU_MEMBERS | {"GB", "KR"}
+
+#: licence id / family substring -> territories where the licence grants no use.
+TERRITORY_EXCLUSIONS: dict[str, frozenset] = {
+    "tencent-hunyuan-community": _HUNYUAN_EXCLUDED,
+    "tencent-hunyuan": _HUNYUAN_EXCLUDED,
+    "hunyuan": _HUNYUAN_EXCLUDED,
+}
+
+#: Country names people write in their profile -> ISO 3166-1 alpha-2.
+_COUNTRY_NAMES = {
+    "switzerland": "CH", "schweiz": "CH", "suisse": "CH", "svizzera": "CH",
+    "liechtenstein": "LI", "norway": "NO", "iceland": "IS",
+    "united kingdom": "GB", "uk": "GB", "great britain": "GB", "england": "GB",
+    "scotland": "GB", "wales": "GB", "northern ireland": "GB",
+    "south korea": "KR", "korea": "KR", "republic of korea": "KR",
+    "united states": "US", "usa": "US", "us": "US", "canada": "CA", "japan": "JP",
+    "austria": "AT", "belgium": "BE", "bulgaria": "BG", "croatia": "HR", "cyprus": "CY",
+    "czechia": "CZ", "czech republic": "CZ", "denmark": "DK", "estonia": "EE",
+    "finland": "FI", "france": "FR", "germany": "DE", "deutschland": "DE", "greece": "GR",
+    "hungary": "HU", "ireland": "IE", "italy": "IT", "latvia": "LV", "lithuania": "LT",
+    "luxembourg": "LU", "malta": "MT", "netherlands": "NL", "poland": "PL",
+    "portugal": "PT", "romania": "RO", "slovakia": "SK", "slovenia": "SI", "spain": "ES",
+    "sweden": "SE",
+}
+ENV_TERRITORY = "OKURO_TERRITORY"
+
+
+def country_code(value: Any) -> Optional[str]:
+    """"Switzerland" / "CH" / "Zurich, Switzerland" -> "CH"; unknown -> None."""
+    v = _norm(value)
+    if not v:
+        return None
+    if len(v) == 2 and v.isalpha():
+        return v.upper()
+    if v in _COUNTRY_NAMES:
+        return _COUNTRY_NAMES[v]
+    for part in reversed([p.strip() for p in v.replace(";", ",").split(",") if p.strip()]):
+        if part in _COUNTRY_NAMES:
+            return _COUNTRY_NAMES[part]
+    return None
+
+
+def declared_territory(conv: Optional[dict] = None,
+                       profile: Optional[dict] = None) -> Optional[str]:
+    """Where okuro is used: ``OKURO_TERRITORY`` → convention
+    ``licensing.territory`` → the profile's declared country / location. None
+    when nothing declares it."""
+    import os
+
+    env = country_code(os.environ.get(ENV_TERRITORY))
+    if env:
+        return env
+    try:
+        from okuro.inference.gpu_governor import _conv
+
+        v = country_code(_conv("licensing.territory", None, conv))
+        if v:
+            return v
+    except Exception:  # noqa: BLE001
+        pass
+    if profile is None:
+        try:
+            from okuro.yu.profile import get_profile_raw
+
+            profile = get_profile_raw() or {}
+        except Exception:  # noqa: BLE001
+            profile = {}
+    ident = (profile or {}).get("identity") if isinstance(profile, dict) else None
+    for src in ((ident or {}), (profile or {})):
+        if not isinstance(src, dict):
+            continue
+        for key in ("country", "territory", "location"):
+            code = country_code(src.get(key))
+            if code:
+                return code
+    return None
+
+
+def excluded_territories(license: Optional[dict], *, family: Optional[str] = None,
+                         base_model: Optional[str] = None) -> frozenset:
+    """Countries where this model's licence grants no use (empty = none)."""
+    lic = license or {}
+    for hay in (_norm(lic.get("id")), _norm(family), _norm(base_model)):
+        if not hay:
+            continue
+        for key, codes in TERRITORY_EXCLUSIONS.items():
+            if key in hay:
+                return codes
+    return frozenset()
+
+
+def territory_gate(license: Optional[dict], *, family: Optional[str] = None,
+                   base_model: Optional[str] = None,
+                   territory: Optional[str] = ...) -> dict:
+    """``{allowed, territory, restricted, reason}`` — may this model be used here?
+
+    Unrestricted licences are always allowed. A restricted one is allowed only
+    in a KNOWN territory it does not exclude."""
+    excluded = excluded_territories(license, family=family, base_model=base_model)
+    if not excluded:
+        return {"allowed": True, "territory": None, "restricted": False, "reason": None}
+    where = declared_territory() if territory is ... else country_code(territory)
+    if where is None:
+        return {"allowed": False, "territory": None, "restricted": True,
+                "reason": "its licence covers only some countries — set your country to use it"}
+    if where in excluded:
+        return {"allowed": False, "territory": where, "restricted": True,
+                "reason": "its licence does not cover your country"}
+    return {"allowed": True, "territory": where, "restricted": True, "reason": None}
+
+
+# ---------------------------------------------------------------------------
+# Licence STATE for the discovery surface (Discovery v2 D5a, critique S5)
+#
+# :func:`classify` folds an unrecognised licence into NONE — right for the
+# enforcement path (a sold product under-offers), wrong for discovery, where
+# it read as "non-commercial" and hid the model. Here an unrecognised licence
+# is its own state, ``unknown``, with a reason; it is SHOWN, and gated where
+# the user accepts the model (the Try it decision), never silently dropped.
+# ---------------------------------------------------------------------------
+
+#: Model LINES whose licence the card often states only as ``other``. Matched
+#: against the model's name, so only distinctive line names belong here —
+#: never a generic licence key (``mit`` is a substring of "summit").
+NAME_LICENCES: dict[str, tuple[str, Optional[float]]] = {
+    "ltx-2": (CONDITIONAL, LTX2_CAP_USD),
+    "ltx2": (CONDITIONAL, LTX2_CAP_USD),
+}
+
+LICENCE_STATES = ("commercial", "conditional", "non_commercial", "unknown", "not_here")
+
+#: States okuro reads as restrictive. Kept for ranking and advisory display;
+#: it no longer decides whether a Try needs confirmation — EVERY Try does
+#: (owner decision 776c7b47), so ``licence_state()['gated']`` is always True.
+ACCEPT_GATED = frozenset({"conditional", "non_commercial", "unknown"})
+
+
+def licence_state(license_id: Optional[str] = None, *, family: Optional[str] = None,
+                  base_model: Optional[str] = None, name: Optional[str] = None,
+                  civitai_grant: Any = None, territory: Optional[str] = ...) -> dict:
+    """``{state, reason, revenue_cap_usd, gated}`` for one discovery.
+
+    ``state`` is one of :data:`LICENCE_STATES`. ``not_here`` = the licence
+    grants no use in the declared territory (or needs one declared) — the
+    only state that makes a candidate NOT interesting. ``reason`` is okuro's
+    READING (:func:`reading`), never a grant. ``gated`` is always True: every
+    Try needs the owner's "I have checked the licence myself" (776c7b47)."""
+    lic: dict = {"id": license_id}
+    if civitai_grant is not None:
+        lic["raw"] = civitai_grant
+    st = commercial_status(lic, family=family, base_model=base_model)
+    state, cap = st["status"], st["revenue_cap_usd"]
+    if state == "unknown" and name:
+        low = _norm(name)
+        for key, (tier, c) in NAME_LICENCES.items():
+            if key in low:
+                state = {FREE: "commercial", CONDITIONAL: "conditional",
+                         NONE: "non_commercial"}[tier]
+                cap = c
+                break
+    reason = reading(state, cap, license_id)
+    tg = territory_gate(lic, family=family, base_model=base_model, territory=territory)
+    if tg["restricted"] and not tg["allowed"]:
+        if tg["territory"] is not None:
+            return {"state": "not_here", "reason": READING + tg["reason"],
+                    "revenue_cap_usd": cap, "gated": True}
+        reason = f"{reason}; {tg['reason']}"
+    return {"state": state, "reason": reason, "revenue_cap_usd": cap, "gated": True}
+
+
+#: Strictest first: the order two licences (a derivative's own and its base
+#: model's) are shown in. ``unknown`` ranks above ``conditional`` — an unread
+#: licence is treated as stricter than a read one with conditions.
+STRICTNESS = ("not_here", "non_commercial", "unknown", "conditional", "commercial")
+
+
+def reading(state: str, cap: Optional[float] = None,
+            license_id: Optional[str] = None) -> str:
+    """okuro's READING of a licence state, in plain words — never a grant.
+
+    Owner rule (memory 1d0f96a3): okuro never states as fact that a licence
+    allows (commercial) use. Every state reads "okuro's reading: likely …",
+    and every surface shows :data:`DISCLAIMER` and a link to the licence text
+    next to it."""
+    if state == "commercial":
+        body = "likely allows commercial use"
+    elif state == "conditional":
+        body = (f"likely a community licence — free below ${cap:,.0f} yearly revenue, "
+                "a paid licence above it" if cap else
+                "likely a community licence — commercial use may need the provider's "
+                "permission")
+    elif state == "non_commercial":
+        body = "likely non-commercial — personal use only without the provider's licence"
+    elif state == "not_here":
+        body = "likely does not cover your country"
+    else:
+        lid = (license_id or "").strip()
+        body = ("licence not recognised" + (f" ({lid})" if lid else "")
+                + " — read it before you use the results")
+    return READING + body

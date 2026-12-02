@@ -24,7 +24,8 @@ def search(query, top, as_json):
 
     if as_json:
         import json
-        out = [{"path": str(r.file_path), "score": r.relevance, "snippet": r.snippet} for r in results]
+        out = [{"path": str(r.file_path), "score": r.relevance, "score_scale": r.score_scale,
+                "snippet": r.snippet} for r in results]
         console.print(json.dumps(out, indent=2, default=str))
         return
 
@@ -34,7 +35,7 @@ def search(query, top, as_json):
 
     rows = []
     for r in results:
-        score = f"{r.relevance:.3f}"
+        score = f"{r.relevance:.3f} {r.score_scale}"
         snippet = (r.snippet[:60] + "...") if r.snippet and len(r.snippet) > 60 else (r.snippet or r.purpose[:60])
         rows.append([str(r.file_path), score, snippet])
 

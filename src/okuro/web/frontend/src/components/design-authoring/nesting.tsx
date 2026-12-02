@@ -38,7 +38,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { INTERACTION_MS } from "@/lib/interaction";
 import { engineApi } from "@/components/design-engine/engine-api";
 import type { BrandJson, Placement } from "@/components/design-engine/types";
@@ -156,6 +156,26 @@ export interface NestingSectionProps {
   onKeepDemo?: () => void;
   /** Open the inspector on a value, on the ground this section is showing. */
   onReveal?: (slot: string, root: string) => void;
+  /**
+   * `false` holds the last scene and asks the server nothing. A host page sets
+   * it while the section is off screen: every host edit is a ~700 KB emit on a
+   * server that runs its engine calls one at a time, so an invisible proof
+   * delayed the preview the reader WAS looking at by seconds (measured
+   * 2026-09-25: 10 slider steps, 10 nesting posts, the canvas 3.4 s behind).
+   */
+  enabled?: boolean;
+}
+
+/** How long the host must hold still before the scene is asked again. */
+const SETTLE_MS = 250;
+
+function useSettled<T>(value: T, ms: number): T {
+  const [settled, setSettled] = useState(value);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSettled(value), ms);
+    return () => window.clearTimeout(timer);
+  }, [value, ms]);
+  return settled;
 }
 
 export function NestingSection({
@@ -165,6 +185,7 @@ export function NestingSection({
   demo,
   onKeepDemo,
   onReveal,
+  enabled = true,
 }: NestingSectionProps) {
   const [ground, setGround] = useState("dark");
   const [picked, setPicked] = useState<string[]>([]);
@@ -226,10 +247,18 @@ export function NestingSection({
     return out;
   }, [effectivePicked, byId, tint]);
 
+  /* SETTLED, CANCELLED, AND NEVER BLANK. The key follows the host only once it
+     holds still, a superseded request is aborted rather than left to finish on
+     the server, and the previous scene stays on screen while the next resolves —
+     a key change used to drop `data`, which unmounted the frame and re-parsed a
+     1.2 MB sheet on every step. */
+  const settledHost = useSettled(host, SETTLE_MS);
+  const settledGuests = useSettled(guests, SETTLE_MS);
   const scene = useQuery({
-    queryKey: ["design-engine", "nesting", host, guests, ground],
-    queryFn: () => engineApi.nesting(host, guests, ground),
-    enabled: guests.length > 0,
+    queryKey: ["design-engine", "nesting", settledHost, settledGuests, ground],
+    queryFn: ({ signal }) => engineApi.nesting(settledHost, settledGuests, ground, signal),
+    enabled: enabled && settledGuests.length > 0,
+    placeholderData: keepPreviousData,
   });
 
   return (

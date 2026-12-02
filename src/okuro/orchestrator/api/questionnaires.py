@@ -16,7 +16,9 @@ Minting is at ``POST /api/people/{id}/questionnaires`` (bearer-required,
 localhost-only). The recipient-facing pair lives here:
 
 - GET  /api/q/{token}     → returns {person_display_name, questions, status}
-- POST /api/q/{token}     → accepts {responses}, transforms them into a
+- POST /api/q/{token}     → accepts {responses} or {survey}, plus the
+                            respondent's {consent} to the privacy notice
+                            (refused without it), transforms them into a
                             profile delta, applies via apply_profile_delta.
 
 The paths live under ``/api/q/`` so the SPA route ``/q/:token`` can
@@ -54,14 +56,22 @@ router = APIRouter(tags=["questionnaires"])
 
 def _fetch_questionnaire(token: str) -> dict[str, Any]:
     from okuro.db import get_db
+    from okuro.peer.survey_intake import offline_only_sql
 
     db = get_db()
+    # This route is public. An offline-only row (a blind-check run with its
+    # answer key, a self-form, an offline intake) is never served or
+    # accepted here, whatever token is presented: those travel as files
+    # that carry the row id, never the token (survey_intake).
+    servable, params = offline_only_sql("q.token")
     row = db.fetchone(
-        "SELECT q.*, p.display_name AS person_display_name, p.role AS person_role "
+        # The display name only: this route is public, and persons.role is the
+        # owner's persona prose (owner level, G1; review M-3).
+        "SELECT q.*, p.display_name AS person_display_name "
         "FROM person_questionnaires q "
         "JOIN persons p ON p.id = q.person_id "
-        "WHERE q.token = ?",
-        (token,),
+        f"WHERE q.token = ? AND {servable}",
+        (token, *params),
     )
     if not row:
         raise HTTPException(404, "Invalid link")
@@ -119,8 +129,10 @@ def _apply_responses(
     from okuro.db import get_db
 
     db = get_db()
+    # No persons.role: owner-level persona prose (G1) has no place in a model
+    # call a public token holder triggers, whose evidence comes back to them.
     row = db.fetchone(
-        "SELECT id, display_name, role, communication, cognitive FROM persons WHERE id = ?",
+        "SELECT id, display_name, communication, cognitive FROM persons WHERE id = ?",
         (person_id,),
     )
     person = dict(row) if row else {"id": person_id}
@@ -172,12 +184,14 @@ def _stamp_started(token: str, q: dict[str, Any]) -> None:
         return
     try:
         from okuro.db import get_db
+        from okuro.peer.survey_intake import offline_only_sql
 
         db = get_db()
+        servable, params = offline_only_sql("token")
         db.execute(
             "UPDATE person_questionnaires SET started_at = datetime('now') "
-            "WHERE token = ? AND started_at IS NULL",
-            (token,),
+            f"WHERE token = ? AND started_at IS NULL AND {servable}",
+            (token, *params),
         )
         db.conn.commit()
     except Exception:  # noqa: BLE001 — instrumentation never blocks the form
@@ -190,8 +204,8 @@ def _stamp_started(token: str, q: dict[str, Any]) -> None:
 def _sanitize_survey(raw: Any) -> dict[str, Any]:
     """Bound + type-check a public structured survey payload.
 
-    ``score_survey`` already validates content deeply (ignores unknown pair
-    ids, clamps depths, validates the archetype, bounds REI). This adds the
+    ``score_survey`` already validates content deeply (ignores unknown axis
+    ids, clamps depths and card values). This adds the
     size/shape hygiene a public endpoint needs so a hostile payload can't
     blow up the scorer (huge topic lists, non-dict buckets).
     """
@@ -219,12 +233,16 @@ def _sanitize_survey(raw: Any) -> dict[str, Any]:
             kn["confidence"] = k["confidence"]
         out["knowledge"] = kn
 
+    # 64, not 20: the optional validated module (peer.instruments) sends one
+    # answer per item — NCS-6 and REI-40 add 46 to the cognitive bucket —
+    # and a cap below that would silently drop the tail of an instrument,
+    # which then scores as incomplete. Still a hard bound for a public route.
     for bucket in ("cognitive", "angle"):
         b = raw.get(bucket)
         if isinstance(b, dict):
             out[bucket] = {
                 str(key)[:40]: val
-                for key, val in list(b.items())[:20]
+                for key, val in list(b.items())[:64]
                 if isinstance(val, (int, float))
             }
     return out
@@ -235,13 +253,15 @@ def _apply_survey(person_id: str, token: str, survey: dict[str, Any]) -> dict[st
 
     Reads the person's current cognitive shape (so unmeasured axes and prior
     topic_interests survive the merge), scores the survey, and applies the
-    delta as a questionnaire source. Per-axis confidence (0.95 validated /
-    0.70 preference / 0.60 over-claim) lives inside ``slider_provenance``;
-    the ledger row stamps the overall 0.95 self-report confidence.
+    delta as a questionnaire source. Per-axis confidence (0.95 preference
+    card / 0.75 single card standing in for a construct or mapped / 0.60
+    over-claim / 0.50 role prior) lives inside ``slider_provenance``; the
+    ledger row stamps the overall 0.95 self-report confidence.
     """
     from okuro.db import get_db
     from okuro.peer.sources import apply_profile_delta
     from okuro.peer.survey import score_survey, survey_to_delta
+    from okuro.peer.survey_topics import normalize_cognitive_topics, normalize_survey_topics
 
     db = get_db()
     row = db.fetchone("SELECT cognitive FROM persons WHERE id = ?", (person_id,))
@@ -252,6 +272,13 @@ def _apply_survey(person_id: str, token: str, survey: dict[str, Any]) -> dict[st
             cognitive = loaded if isinstance(loaded, dict) else {}
         except (TypeError, json.JSONDecodeError):
             cognitive = {}
+
+    # One topic key per area, whatever language the form was read in and
+    # whatever label the chip carried when the file was generated. The stored
+    # side is keyed too, so the merge below cannot keep "Operazioni" next to
+    # "operations".
+    normalize_survey_topics(survey)
+    cognitive = {**cognitive, **normalize_cognitive_topics(cognitive)}
 
     scored = score_survey(survey)
     delta = survey_to_delta(survey, existing_cognitive=cognitive)
@@ -273,9 +300,12 @@ def _apply_survey(person_id: str, token: str, survey: dict[str, Any]) -> dict[st
 class SubmitRequest(BaseModel):
     # Free-text path (legacy): {question_id: answer}. Parsed by the LLM bridge.
     responses: dict[str, str] = Field(default_factory=dict)
-    # Structured path (preferred): forced-choice pairs + knowledge swipe + REI.
+    # Structured path (preferred): the survey_form() cards + knowledge areas.
     # When present, scored deterministically — no LLM. See peer/survey.py.
     survey: dict[str, Any] | None = None
+    # Agreement to the privacy notice shown on the first screen. Required on
+    # both paths; see peer.survey_intake.require_consent.
+    consent: dict[str, Any] | None = None
 
 
 # ── Endpoints ────────────────────────────────────────────────────────
@@ -285,19 +315,29 @@ class SubmitRequest(BaseModel):
 def get_questionnaire(token: str) -> dict:
     """Public read — returns the question set and a status hint for the form.
 
-    ``survey_form`` carries the structured-survey definition (knowledge
-    swipe + forced-choice pairs + REI sliders) the SPA renders. It is the
+    ``survey_form`` carries the structured-survey definition (steps, cards,
+    knowledge areas) the SPA renders. It is the
     single source both the front-end and the scorer share, so the form can
     never drift from how answers are scored.
     """
     from okuro.peer.survey import survey_form
+    from okuro.peer.survey_intake import resolve_sender
 
     q = _fetch_questionnaire(token)
+    # The notice names who is asking. A link minted before migration 164
+    # has no stored sender and falls back to the owner; with neither there
+    # is nobody to name, and the form is not served.
+    try:
+        sender = resolve_sender(q.get("sender"))
+    except ValueError:
+        raise HTTPException(
+            409, "This survey cannot be answered: it does not say who is asking."
+        ) from None
     _stamp_started(token, q)
     questions = q.get("questions") or []
     return {
         "person_display_name": q.get("person_display_name"),
-        "person_role": q.get("person_role"),
+        "sender": sender,
         "questions": questions,
         # The language the SENDER chose at mint time. NULL (a row minted
         # before migration 126) reads as English, which is what those
@@ -322,10 +362,17 @@ async def submit_questionnaire(token: str, payload: SubmitRequest) -> dict:
     needs confirmation.
     """
     from okuro.db import get_db
+    from okuro.peer.survey_i18n import KNOWN_NOTICE_VERSIONS
+    from okuro.peer.survey_intake import ConsentMissing, require_consent
 
     q = _fetch_questionnaire(token)
     if q.get("status") in ("answered", "applied"):
         raise HTTPException(409, "Already answered")
+    # No agreement to the notice, no answers stored — on either path.
+    try:
+        consent = require_consent(payload.consent, known=KNOWN_NOTICE_VERSIONS)
+    except ConsentMissing as exc:
+        raise HTTPException(400, str(exc)) from None
 
     person_id = q.get("person_id")
     db = get_db()
@@ -337,9 +384,11 @@ async def submit_questionnaire(token: str, payload: SubmitRequest) -> dict:
             raise HTTPException(400, "empty survey payload")
         db.execute(
             """UPDATE person_questionnaires
-               SET responses = ?, status = 'answered', answered_at = datetime('now')
+               SET responses = ?, status = 'answered', answered_at = datetime('now'),
+                   consent_at = ?, notice_version = ?
                WHERE token = ?""",
-            (json.dumps({"survey": survey}), token),
+            (json.dumps({"survey": survey}), consent["given_at"],
+             consent["notice_version"], token),
         )
         db.conn.commit()
         applied = _apply_survey(person_id, token, survey)
@@ -373,9 +422,10 @@ async def submit_questionnaire(token: str, payload: SubmitRequest) -> dict:
 
     db.execute(
         """UPDATE person_questionnaires
-           SET responses = ?, status = 'answered', answered_at = datetime('now')
+           SET responses = ?, status = 'answered', answered_at = datetime('now'),
+               consent_at = ?, notice_version = ?
            WHERE token = ?""",
-        (json.dumps(clean), token),
+        (json.dumps(clean), consent["given_at"], consent["notice_version"], token),
     )
     db.conn.commit()
 

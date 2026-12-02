@@ -1,4 +1,4 @@
-// @ts-nocheck
+// @ts-nocheck  — born untyped (see its creating commit); typing it is tracked debt, not a silence anyone chose here. Measured 2026-10-01: the five files carrying this line produce 951 tsc errors between them, almost all implicit-any. Remove this line only together with that work.
 // <!-- AGENT_HEADER
 // role: code
 // purpose: okuro-flow — the canvas App. Ported from tools/flow-designer; localStorage
@@ -10,6 +10,7 @@ import {
   useEdgesState,
   useNodesState,
   useReactFlow,
+  useStoreApi,
   useUpdateNodeInternals,
 } from "@xyflow/react";
 import React from "react";
@@ -35,15 +36,17 @@ import {
 import { ApiError, flowDesignerApi, flowDesignerEventsUrl } from "@/lib/api";
 import { useChrome } from "@/lib/chrome-context";
 import { registerSnapshotContext } from "@/lib/handover-context";
-import { useIsMobile } from "@/hooks/use-is-mobile";
 import { drawStream, takeStreamDraw } from "@/lib/flow-stream";
+import { clearLiveStream, useLiveStream } from "@/shell/chat/live-stream";
+import { LEAF_SCOPES, usePublishViewContext } from "@/shell/chat/view-context";
+import { useCopresenceEditor, useCopresenceTarget } from "@/shell/chat/copresence";
+import { CoMark } from "@/shell/components/CoMark";
 
 import {
   CAT,
   EDGE_STYLES,
   N,
   ORIENTS,
-  PALETTE,
   SIDES,
   TPLN,
   TYPES,
@@ -62,10 +65,13 @@ import {
   portDir,
   portSide,
   portsOf,
+  alignPositions,
   unfoldEdge,
   withRel,
   inkFor,
   BridgeContext,
+  EDGE_OPACITY,
+  EDGE_WIDTH,
   FlowNode,
   GroupNode,
   LabeledEdge,
@@ -73,24 +79,54 @@ import {
   PortSelContext,
   vDefault,
 } from "@/components/graph/nodes";
-import { FlowCanvas } from "@/components/graph/canvas";
-import { useGraphEditor } from "@/components/graph/editor";
-import { FloatingToolbar } from "./flow-toolbar";
+import { paintOf, resolvePaint, slotOf, usePaletteSlots } from "@/lib/palette";
+import { FlowCanvas, canvasStill, followNodes, userViewport, useInsetView } from "@/components/graph/canvas";
+import {
+  useEditorSidePanel,
+  useGraphClipboard,
+  useGraphEditor,
+  useGraphHistory,
+  useGraphKeyboard,
+  useGraphSelection,
+} from "@/components/graph/editor";
+import { DOCK } from "@/components/ui/dock";
+import { FlowDock } from "./flow-toolbar";
 import { flowToMermaid } from "./flow-to-mermaid";
+import { NodeMediaInspector } from "./node-media-inspector";
+// The READER: okuro artifacts linked to the flow, beside the canvas
+// (graph.artifacts + node.data.anchor — flow_designer/links.py).
+import { ArtifactReader } from "./artifact-reader";
+import { parseAnchor } from "./artifact-headings";
+import { ArtifactLinks, NodeAnchorField } from "./reader-inspector";
+// flow <-> report sync point: the toast, and the request okuro gets
+import { SyncToast } from "./sync-toast";
+import { reconcilePrompt } from "./reconcile";
+import { forgetArtifacts, loadArtifact } from "./reader-data";
+import { useChatPanel } from "@/shell/chat/panel-context";
 import { HandoverDialog } from "@/components/handover/handover-dialog";
 import { MermaidViewer } from "@/components/mermaid/mermaid-viewer";
 
 const NEW_NAME = "Untitled flow";
 // How an edge looks with NOTHING selected. Focus mode derives its dimmed and
 // highlighted variants from these at render time; save and load reset to them,
-// so one viewer's selection is never written into the document.
-const BASE_EDGE_OPACITY = 0.92;
-const BASE_EDGE_WIDTH = 1.7;
+// so one viewer's selection is never written into the document. The values
+// belong to the shared edge, so /workflows draws the same line.
+const BASE_EDGE_OPACITY = EDGE_OPACITY;
+const BASE_EDGE_WIDTH = EDGE_WIDTH;
+// what the nodes and edges OUTSIDE a section in focus fade to
+const SECTION_DIM = 0.35;
+// what a node NOT wired to the picked one fades to: the Dock's dim (component.dock: "rest of
+// the page 0.42 while an element is selected", ui/dock.css) — its wired neighbours stay at 1,
+// /flow's view of the wiring
+const DOCK_DIM = 0.42;
+// a node title is legible on screen from this size up (zoom-follow's floor)
+const READABLE_TITLE_PX = 12;
+// zoom-follow waits this long after the reader stops scrolling
+const FOLLOW_SETTLE_MS = 300;
+// after a node click scrolled the reader: read-led sync stays quiet this long
+// (the reader's smooth scroll runs ~0.5 s; its own guard is 1.2 s)
+const CLICK_QUIET_MS = 1500;
 const rid = () => Math.random().toString(36).slice(2, 10);
-// Figma-style WASD alignment (multi-select): align each node to the extreme edge.
-// Keyed by e.code (physical key) — macOS Option+letter mutates e.key into a
-// special char (å/ß/∑/∂), so e.key would never match here.
-const ALIGN_KEYS = { KeyA: "left", KeyD: "right", KeyW: "top", KeyS: "bottom" };
 // Clockwise port rotation: each bullet advances one quarter-turn. Unset sides
 // resolve through the node's orient first (see graph.ts::portSide) then step.
 const ROT_SIDE = { right: "bottom", bottom: "left", left: "top", top: "right" };
@@ -129,6 +165,59 @@ function FSelect({ value, onValueChange, options, placeholder, className, title 
  * and that beats reaching for `history` when no router is listening.
  */
 const NOOP_SYNC_ID = () => {};
+
+/**
+ * WHAT THE DOCUMENT IS — the projection "did something change?" is asked of.
+ *
+ * `serialize()` writes more than the author wrote. Three things in it are
+ * somebody else's, and each settles at a time the load window cannot predict:
+ *
+ *   `measured`        the canvas measuring a node (a markdown note reflows after
+ *                     its body renders)
+ *   edge `stroke` and `markerEnd.color`
+ *                     a pure function of the SOURCE NODE's colour and the live
+ *                     palette — there is no per-edge picker. Legacy flows carry
+ *                     `#rrggbb` here; the colour-sync effect rewrites it to
+ *                     `var(--category-N)`, and WHICH N depends on whether the
+ *                     engine sheet is readable at that instant
+ *                     (`nearestCategory` answers category-1 for every hex while
+ *                     it is not)
+ *   viewport          the camera
+ *
+ * All three stay IN THE PAYLOAD — a real edit carries whatever they are by then
+ * — and stay OUT of the comparison, so none of them can be the reason for a
+ * write however late it settles. Anything the author can change reaches the
+ * comparison through something else: recolouring a node changes `data.color`,
+ * rewiring changes source/target, labelling changes `data.label`.
+ *
+ * Measured 2026-11-08: with these in the comparison, a second apply of an
+ * untouched legacy flow (dev double-boot; an SSE reload in production) whose
+ * render landed after the 60 ms load window wrote a revision whose only
+ * difference from the stored graph was this paint.
+ */
+const unpaintEdge = (e) => {
+  if (!e) return e;
+  const { style, markerEnd, ...rest } = e;
+  const { stroke, ...st } = style || {};
+  const out = { ...rest, style: st };
+  if (markerEnd) {
+    const { color, ...me } = markerEnd;
+    out.markerEnd = me;
+  }
+  return out;
+};
+const authoredGraph = (g) => ({
+  nodes: (g.nodes || []).map((n) => {
+    if (!n || n.measured === undefined) return n;
+    const { measured, ...rest } = n;
+    return rest;
+  }),
+  edges: (g.edges || []).map(unpaintEdge),
+  settings: g.settings,
+});
+
+/** flow id -> the linked artifact okuro is bringing in step with it (see `reconciling`). */
+const RECONCILING = new Map();
 
 export function FlowDesigner({
   flowId,
@@ -186,18 +275,28 @@ export function FlowDesigner({
       return "quad";
     }
   });
+  // an act the Dock reports itself (a toast with Undo) runs QUIETLY: no second message here
+  const quiet = React.useRef(false);
+  const quietly = (fn) => () => {
+    quiet.current = true;
+    try {
+      fn();
+    } finally {
+      quiet.current = false;
+    }
+  };
   const flash = (m) => {
+    if (quiet.current) return;
     setMsg(m);
     setTimeout(() => setMsg(""), 1500);
   };
-  // resolved accent hex — canvas SVG fills (edges, minimap) can't read CSS vars
-  const ACCENT = React.useMemo(() => {
-    try {
-      return getComputedStyle(document.documentElement).getPropertyValue("--color-accent").trim() || "#9c9c9c";
-    } catch (e) {
-      return "#9c9c9c";
-    }
-  }, []);
+  // The default node/edge colour is the ENGINE's accent, as a var: SVG strokes
+  // and xyflow markers take var() strings, so it follows a kit switch live. The
+  // old resolved-hex snapshot (useMemo([])) went stale on every switch.
+  // Sinks that truly need a literal (mermaid source) call resolvePaint at the
+  // moment they render.
+  const ACCENT = "var(--color-accent)";
+  const paletteSlots = usePaletteSlots();
   const idc = React.useRef(1);
   const fileRef = React.useRef(null);
   const nodesRef = React.useRef(nodes);
@@ -214,31 +313,112 @@ export function FlowDesigner({
       data: { nodes: nodesRef.current, edges: edgesRef.current },
     }));
   }, [flowId]);
-  const clip = React.useRef(null);
-  const pastRef = React.useRef([]),
-    futureRef = React.useRef([]),
-    lastRef = React.useRef(""),
-    applyingRef = React.useRef(false),
-    htimer = React.useRef(null);
   const rf = useReactFlow ? useReactFlow() : null;
+  // fits frame the part the Dock's home slot leaves free (graph/canvas useInsetView, N8)
+  const insetView = useInsetView();
+  // okuro's pans are not the document's viewport (canvas-copresence.tsx).
+  const rfStore = useStoreApi();
   // live handler table for the global keydown listener (empty-deps effect) — kept
   // current each render so shortcuts never fire a stale closure. See doSaveRef.
   const actionsRef = React.useRef({});
   // edge stroke is a pure function of its source node's colour (there is no
   // per-edge colour picker) — outgoing connections inherit the source node.
   const nodeColor = React.useCallback(
-    (id, list) => (list || nodesRef.current).find((n) => n.id === id)?.data?.color || ACCENT,
+    (id, list) => paintOf((list || nodesRef.current).find((n) => n.id === id)?.data?.color) || ACCENT,
     [ACCENT],
   );
-  const selCount = React.useMemo(() => nodes.filter((n) => n.selected).length, [nodes]);
-  const sel = React.useMemo(() => {
-    const s = nodes.filter((n) => n.selected);
-    return s.length === 1 ? s[0] : null;
-  }, [nodes]);
+  // the minimap's paint: each node in its palette slot, muted toward the
+  // ground; the nodes in focus (the section ringed, the selection) in the
+  // accent. Engine tokens only.
+  const minimapPaint = React.useMemo(
+    () => ({
+      nodeColor: (n) => {
+        if (n.selected || String(n.className || "").includes("fd-sec-focus")) return "var(--color-accent)";
+        const p = paintOf(n.data && n.data.color);
+        return p
+          ? `color-mix(in srgb, ${p} 55%, var(--color-surface))`
+          : "color-mix(in srgb, var(--color-fg-muted) 40%, var(--color-surface))";
+      },
+    }),
+    [],
+  );
+  const selection = useGraphSelection(nodes);
+  const selCount = selection.count;
+  const sel = selection.single;
   const multi = selCount > 1;
-  // id of the currently selected edge (canvas edge-click sets data.__sel) — lets
-  // the floating toolbar's delete act on a connection, not just nodes.
+  // id of the currently selected edge (canvas edge-click sets data.__sel) — the
+  // Dock flies to it with Delete, so a connection is deletable without a keyboard.
   const selEdgeId = React.useMemo(() => edges.find((e) => e.data && e.data.__sel)?.id || null, [edges]);
+  // what the Dock is at (FlowDock → graph/editor useGraphDock): the picked nodes' ids
+  const pickedIds = React.useMemo(() => selection.nodes.map((n) => n.id), [selection]);
+  // the focus (selId: what is lit, what fades) follows the one pick however it was made — a
+  // click, a Duplicate, a paste. A Duplicate picks the copy and the Dock flies to it, while the
+  // focus stayed on the original and faded the copy the bar was at (round-2 review)
+  const onePick = pickedIds.length === 1 ? pickedIds[0] : null;
+  React.useEffect(() => {
+    if (onePick) setSelId(onePick);
+  }, [onePick]);
+  // ---- reader: linked artifacts + the split pane ----
+  const [linked, setLinked] = React.useState([]);
+  const [readerOpen, setReaderOpen] = React.useState(() => {
+    try {
+      return localStorage.getItem("fd-reader-open") === "1";
+    } catch (e) {
+      return false;
+    }
+  });
+  const readerOpenRef = React.useRef(readerOpen);
+  readerOpenRef.current = readerOpen;
+  // the canvas minimap — per browser, default on
+  const [minimapOn, setMinimapOn] = React.useState(() => {
+    try {
+      return localStorage.getItem("fd-minimap") !== "0";
+    } catch (e) {
+      return true;
+    }
+  });
+  const toggleMinimap = () =>
+    setMinimapOn((v) => {
+      try {
+        localStorage.setItem("fd-minimap", v ? "0" : "1");
+      } catch (e) {}
+      return !v;
+    });
+  const [readerW, setReaderW] = React.useState(() => {
+    try {
+      const v = +localStorage.getItem("fd-reader-w");
+      return v >= 280 ? v : 520;
+    } catch (e) {
+      return 520;
+    }
+  });
+  // the section the reader should show (the selected node's anchor) and the
+  // nodes a reader heading asked to highlight — both PROJECTIONS, never saved
+  const [readerFocus, setReaderFocus] = React.useState(null);
+  // THE SECTION IN FOCUS — one at a time: {artifact, slug, ids, by} where by
+  // is "read" (the user is reading it: read-led sync) or "pick" (a reader
+  // heading's node chip). Its nodes are ringed and everything else dimmed; the
+  // reader marks the section. A selected node outranks it (see readerActive).
+  const [section, setSection] = React.useState(null);
+  const secIds = React.useMemo(() => (section && section.ids.length ? new Set(section.ids) : null), [section]);
+  // the flow <-> report sync point (flow_designer/sync.py) and the toast
+  const [syncStatus, setSyncStatus] = React.useState(null);
+  const [readerReload, setReaderReload] = React.useState(0);
+  // the artifact okuro is reconciling for this flow. Kept per FLOW at module
+  // scope: okuro's own save streams onto the canvas and can remount this
+  // editor mid-turn (measured live 2026-11-12) — the toast must still say
+  // okuro is on it, not offer the same action again.
+  const [reconciling, setReconcilingState] = React.useState(() => (flowId && RECONCILING.get(flowId)) || null);
+  const setReconciling = (aid) => {
+    const id = currentIdRef.current;
+    if (id) {
+      if (aid) RECONCILING.set(id, aid);
+      else RECONCILING.delete(id);
+    }
+    setReconcilingState(aid);
+  };
+  const [syncHidden, setSyncHidden] = React.useState({}); // "<aid>|<rev>|<version>" -> true
+  const chatPanel = useChatPanel();
   const [sideW, setSideW] = React.useState(() => {
     try {
       const v = +localStorage.getItem("fd-sidew");
@@ -247,10 +427,26 @@ export function FlowDesigner({
       return 300;
     }
   });
-  // Side panel collapse — the inspector is auto-hidden by default and opens on
-  // node select (see the selection effect below). Starts collapsed so a fresh
-  // canvas is full-width; a manual toggle (top-right) can pin it open/closed.
-  const [sideCollapsed, setSideCollapsed] = React.useState(true);
+  // Side panel collapse — the shared graph/editor policy "selection": hidden
+  // by default so a fresh canvas is full-width, opens on desktop the moment a
+  // node is selected, closes when the selection clears; on a phone it is a
+  // drawer behind the frame's config opener. A manual toggle can pin it.
+  // TIGHT PANE (owner ruling A, 2026-11-12): with the reader open, would the
+  // flow pane — after the inspector took its column — still hold the canvas's
+  // own furniture (the Dock, minimap, follow toggle)? Measured,
+  // see the effect below. When it would not, a selection does not open the
+  // inspector; an explicit request (Inspector button, settings tool,
+  // double-click) still does.
+  const [paneTight, setPaneTight] = React.useState(false);
+  const holdInspector = readerOpen && paneTight;
+  const { collapsed: sideCollapsed, setCollapsed: setSideCollapsed } = useEditorSidePanel({
+    selCount,
+    policy: "selection",
+    openerLabel: "inspector",
+    holdAutoOpen: holdInspector,
+  });
+  // Phone header: the controls behind ⋯ (owner ruling W6). Inert on desktop.
+  const [topMore, setTopMore] = React.useState(false);
   // Side-panel section collapse — open/closed per section id, persisted so a
   // power user's layout survives reloads. Defaults resolved at render time.
   const [secOpen, setSecOpen] = React.useState(() => {
@@ -275,9 +471,6 @@ export function FlowDesigner({
   // the pulse-sidepanel toggle, not from here. The flow only reads chrome state
   // (Esc restore) and restores it on unmount; the inspector is a separate control.
   const chrome = useChrome();
-  // Phone-sized viewport: gate the auto-open inspector so a tap (which is also
-  // the start of a drag-to-rearrange) doesn't slam a panel over the canvas.
-  const isMobile = useIsMobile();
   // Restore chrome when leaving the flow page so other pages keep their chrome.
   React.useEffect(() => () => chrome.show(), [chrome.show]);
   /**
@@ -301,15 +494,6 @@ export function FlowDesigner({
     window.addEventListener("keydown", onEsc);
     return () => window.removeEventListener("keydown", onEsc);
   }, [chrome.hidden, chrome.show, kbdArmed]);
-  // Auto-hide inspector: on desktop, open it the moment a node is selected and
-  // collapse it when the selection clears. On mobile the auto-open is suppressed
-  // — a selection is also the start of a drag-to-rearrange, so the panel would
-  // cover the canvas; the user opens it deliberately via the toolbar Settings
-  // button instead. Either way, clearing the selection always collapses it.
-  React.useEffect(() => {
-    if (selCount === 0) setSideCollapsed(true);
-    else if (!isMobile) setSideCollapsed(false);
-  }, [selCount, isMobile]);
   // Hide all port (connection-dot) labels — declutters the canvas; handles stay live.
   const [hidePortLabels, setHidePortLabels] = React.useState(() => {
     try {
@@ -367,6 +551,11 @@ export function FlowDesigner({
     initialId: flowId || null,
     syncId,
     serialize: () => serializeRef.current(),
+    // The no-op guard asks the same question the dirty effect does: has the AUTHORED
+    // content moved? Without this it compared the whole payload, so a late paint or a
+    // re-measure made an untouched flow look edited the moment anything else raised
+    // the dirty flag.
+    shapeOf: authoredGraph,
     getName: () => flowNameRef.current,
     getDescription: () => flowDescRef.current,
     getNodeCount: () => nodesRef.current.length,
@@ -418,8 +607,11 @@ export function FlowDesigner({
   });
   // The look of an edge with NOTHING selected. Focus mode is derived from these,
   // and both save and load reset to them, so a document never carries one
-  // viewer's selection.
-  const stripFocusEdge = (e) => ({
+  // viewer's selection. That includes ReactFlow's own `selected`: selectEdge
+  // sets it, and left in, one click on an edge changed what would be written,
+  // so the dirty check saved the document (measured 2026-10-11: one edge click
+  // → one PUT). Nodes already drop it in cleanNode.
+  const stripFocusEdge = ({ selected, ...e }) => ({
     ...e,
     animated: false,
     zIndex: 0,
@@ -450,32 +642,50 @@ export function FlowDesigner({
   // Selection is a property of the VIEWER, not of the drawing, so it is applied
   // on the way to the canvas and never on the way to the server. Nothing else
   // changed: the numbers below are the ones the effect used.
+  // the section projection wins over the selection's when the section came
+  // from a node CLICK with the reader open (that node's section is shown)
+  // THE SECTION IS THE ONE TRUTH of the split (owner 2026-11-13: "the scene is
+  // always the same", whatever triggered it). A selection used to outrank a
+  // read section here and in readerActive — after a click, scrolling moved
+  // the camera while the ring and the text mark stayed on the clicked one.
+  const sectionLit = !!secIds;
   const focusNodes = React.useMemo(() => {
+    if (sectionLit) {
+      // the section in focus (read, picked or clicked): its nodes ringed with
+      // a halo, the rest dimmed — a projection only, never saved
+      return nodes.map((n) =>
+        secIds.has(n.id)
+          ? { ...n, className: ((n.className || "") + " fd-sec-focus").trim() }
+          : { ...n, style: { ...n.style, opacity: SECTION_DIM } },
+      );
+    }
     if (!selId) return nodes;
     const conn = new Set([selId]);
     edges.forEach((e) => {
       if (e.source === selId) conn.add(e.target);
       if (e.target === selId) conn.add(e.source);
     });
-    return nodes.map((n) => ({ ...n, style: { ...n.style, opacity: conn.has(n.id) ? 1 : 0.22 } }));
-  }, [nodes, edges, selId]);
+    return nodes.map((n) => ({ ...n, style: { ...n.style, opacity: conn.has(n.id) ? 1 : DOCK_DIM } }));
+  }, [nodes, edges, selId, secIds, sectionLit]);
 
   const focusEdges = React.useMemo(
     () =>
       edges.map((e) => {
-        const isc = !!selId && (e.source === selId || e.target === selId);
+        const isc = !sectionLit && !!selId && (e.source === selId || e.target === selId);
+        // section focus: an edge between two of its nodes stays at full strength
+        const ins = sectionLit && secIds.has(e.source) && secIds.has(e.target);
         return {
           ...e,
           animated: isc,
-          zIndex: isc ? 20 : 0,
+          zIndex: isc || ins ? 20 : 0,
           style: {
             ...e.style,
-            opacity: selId ? (isc ? 1 : 0.16) : BASE_EDGE_OPACITY,
-            strokeWidth: isc ? 2.6 : BASE_EDGE_WIDTH,
+            opacity: sectionLit ? (ins ? 1 : SECTION_DIM) : selId ? (isc ? 1 : 0.16) : BASE_EDGE_OPACITY,
+            strokeWidth: isc ? 2.6 : ins ? 2.2 : BASE_EDGE_WIDTH,
           },
         };
       }),
-    [edges, selId],
+    [edges, selId, secIds, sectionLit],
   );
 
   // keep edge stroke in sync with source-node colour — single source of truth so
@@ -495,7 +705,12 @@ export function FlowDesigner({
       });
       return changed ? next : es;
     });
-  }, [nodes, nodeColor]);
+    // `paletteSlots` is the engine sheet's change signal (usePaletteSlots re-reads on
+    // `okuro:engine-sheet-changed`). nearestCategory() reads the live sheet, so a palette
+    // that arrives after the load changes what a legacy hex maps to — and without this
+    // the edges kept whatever the FIRST read gave until some unrelated render re-ran the
+    // effect. The result is derived paint, which is not an edit (authoredGraph).
+  }, [nodes, nodeColor, paletteSlots]);
 
   // explicit edge selection (drives the waypoint handles) — does not rely on
   // ReactFlow's internal `selected`, which the okuro canvas doesn't surface.
@@ -510,6 +725,13 @@ export function FlowDesigner({
         : es,
     );
   }, []);
+  // the Dock goes home (Esc): nothing picked — no node, no connection, no port
+  const deselectAll = React.useCallback(() => {
+    setNodes((ns) => (ns.some((n) => n.selected) ? ns.map((n) => (n.selected ? { ...n, selected: false } : n)) : ns));
+    setSelId(null);
+    setSelPort(null);
+    clearEdgeSel();
+  }, [clearEdgeSel]);
 
   const delEdge = (id) => setEdges((es) => es.filter((e) => e.id !== id));
   bridge.EDGE_EDIT = (id) => setEdges((es) => es.map((e) => ({ ...e, data: { ...(e.data || {}), __editing: e.id === id } })));
@@ -531,7 +753,7 @@ export function FlowDesigner({
     if (rf)
       setTimeout(() => {
         try {
-          rf.fitView({ duration: 300, padding: 0.2 });
+          insetView.fit({ duration: 300, padding: 0.2 });
         } catch (e) {}
       }, 40);
   };
@@ -565,7 +787,7 @@ export function FlowDesigner({
             ...c,
             type: "labeled",
             data: { pstyle: estyle },
-            style: { stroke: col, strokeWidth: 1.7, opacity: 0.92 },
+            style: { stroke: col, strokeWidth: BASE_EDGE_WIDTH, opacity: BASE_EDGE_OPACITY },
             markerEnd: { type: MarkerType.ArrowClosed, color: col },
           },
           es,
@@ -580,82 +802,45 @@ export function FlowDesigner({
   }, []);
 
   // ---- copy / paste ----
-  const doCopy = () => {
-    const s = nodesRef.current.filter((n) => n.selected);
-    if (!s.length) return false;
-    const ids = new Set(s.map((n) => n.id));
-    const inner = edgesRef.current.filter((e) => ids.has(e.source) && ids.has(e.target));
-    clip.current = {
-      nodes: s.map((n) => JSON.parse(JSON.stringify({ ...n, selected: false }))),
-      edges: inner.map((e) => JSON.parse(JSON.stringify(e))),
-      shift: 0,
-    };
-    flash("copied " + s.length + " node" + (s.length > 1 ? "s" : ""));
-    return true;
-  };
-  const doPaste = () => {
-    const c = clip.current;
-    if (!c || !c.nodes.length) return false;
-    c.shift = (c.shift || 0) + 40;
-    const idmap = {},
-      portRemap = {};
-    const newNodes = c.nodes.map((orig) => {
-      const nn = JSON.parse(JSON.stringify(orig));
-      const nid = nn.id + "-c" + idc.current++;
-      idmap[nn.id] = nid;
-      nn.id = nid;
-      nn.selected = true;
-      nn.position = { x: (nn.position ? nn.position.x : 0) + c.shift, y: (nn.position ? nn.position.y : 0) + c.shift };
-      if (nn.style) nn.style.opacity = undefined;
-      if (nn.type === "group" && nn.data) {
-        const memMap = {};
-        (nn.data.members || []).forEach((m) => {
-          memMap[m.id] = m.id + "-c" + idc.current++;
-        });
-        nn.data.members = (nn.data.members || []).map((m) => ({ ...m, id: memMap[m.id] }));
-        nn.data.innerEdges = (nn.data.innerEdges || []).map((e) => ({
-          ...e,
-          id: "e" + idc.current++,
-          source: memMap[e.source] || e.source,
-          target: memMap[e.target] || e.target,
-        }));
-        const pr = {};
-        const fix = (p) => {
-          const nm = memMap[p.m] || p.m;
-          const np = { ...p, m: nm, id: p.id.slice(0, 3) + nm + "__" + p.mh };
-          pr[p.id] = np.id;
-          return np;
-        };
-        nn.data.ports = portsOf(nn.data).map(fix);
-        delete nn.data.ins;
-        delete nn.data.outs;
-        portRemap[orig.id] = pr;
-      }
-      return nn;
-    });
-    const newEdges = c.edges.map((e) => {
-      let sh = e.sourceHandle,
-        th = e.targetHandle;
-      if (portRemap[e.source] && portRemap[e.source][sh]) sh = portRemap[e.source][sh];
-      if (portRemap[e.target] && portRemap[e.target][th]) th = portRemap[e.target][th];
-      return { ...e, id: "e" + idc.current++, source: idmap[e.source] || e.source, target: idmap[e.target] || e.target, sourceHandle: sh, targetHandle: th };
-    });
-    setNodes((ns) => ns.map((n) => ({ ...n, selected: false })).concat(newNodes));
-    setEdges((es) => es.concat(newEdges));
-    newNodes.forEach((n) => refresh(n.id));
-    setTimeout(() => setNodes((ns) => fitContainers(ns)), 80);
-    flash("pasted " + newNodes.length + " node" + (newNodes.length > 1 ? "s" : ""));
-    return true;
-  };
-
-  // Cmd+D-style duplicate: copy the selection then paste it (offset + reselected).
-  const doDuplicate = () => {
-    if (!doCopy()) {
-      flash("select a node first");
-      return;
-    }
-    doPaste();
-  };
+  // The shared graph/editor clipboard; what is /flow's own is a GROUP: its
+  // members, inner edges and member-derived port ids get fresh ids too.
+  const { copy: doCopy, paste: doPaste, duplicate: doDuplicate } = useGraphClipboard({
+    getNodes: () => nodesRef.current,
+    getEdges: () => edgesRef.current,
+    setNodes,
+    setEdges,
+    newId: (base, kind) => (kind === "edge" ? "e" + idc.current++ : base + "-c" + idc.current++),
+    prepare: (nn, orig) => {
+      if (nn.type !== "group" || !nn.data) return;
+      const memMap = {};
+      (nn.data.members || []).forEach((m) => {
+        memMap[m.id] = m.id + "-c" + idc.current++;
+      });
+      nn.data.members = (nn.data.members || []).map((m) => ({ ...m, id: memMap[m.id] }));
+      nn.data.innerEdges = (nn.data.innerEdges || []).map((e) => ({
+        ...e,
+        id: "e" + idc.current++,
+        source: memMap[e.source] || e.source,
+        target: memMap[e.target] || e.target,
+      }));
+      const pr = {};
+      const fix = (p) => {
+        const nm = memMap[p.m] || p.m;
+        const np = { ...p, m: nm, id: p.id.slice(0, 3) + nm + "__" + p.mh };
+        pr[p.id] = np.id;
+        return np;
+      };
+      nn.data.ports = portsOf(nn.data).map(fix);
+      delete nn.data.ins;
+      delete nn.data.outs;
+      return pr;
+    },
+    afterPaste: (pasted) => {
+      pasted.forEach((n) => refresh(n.id));
+      setTimeout(() => setNodes((ns) => fitContainers(ns)), 80);
+    },
+    onFlash: flash,
+  });
 
   // Trash the selected node(s) and any edges touching them — or, when only a
   // connection is selected, delete that edge. Nodes take priority when both a
@@ -755,149 +940,61 @@ export function FlowDesigner({
     }),
     edges: edgesRef.current.map((e) => (e.data ? { ...e, data: { ...e.data, __editing: undefined } } : e)),
   });
-  const commitHistory = () => {
-    const key = JSON.stringify(cleanState());
-    if (applyingRef.current) {
-      lastRef.current = key;
-      applyingRef.current = false;
-      return;
-    }
-    if (key === lastRef.current) return;
-    if (lastRef.current) {
-      pastRef.current.push(lastRef.current);
-      if (pastRef.current.length > 20) pastRef.current.shift();
-      futureRef.current = [];
-    }
-    lastRef.current = key;
-  };
-  const applySnap = (str) => {
-    const s = JSON.parse(str);
-    applyingRef.current = true;
-    lastRef.current = str;
-    setNodes((s.nodes || []).map((n) => ({ ...n, selected: false })));
-    setEdges(s.edges || []);
-    setSelId(null);
-  };
-  const undo = () => {
-    if (!pastRef.current.length) {
-      flash("nothing to undo");
-      return;
-    }
-    futureRef.current.push(JSON.stringify(cleanState()));
-    if (futureRef.current.length > 20) futureRef.current.shift();
-    applySnap(pastRef.current.pop());
-    flash("undo · " + pastRef.current.length + " left");
-  };
-  const redo = () => {
-    if (!futureRef.current.length) {
-      flash("nothing to redo");
-      return;
-    }
-    pastRef.current.push(JSON.stringify(cleanState()));
-    if (pastRef.current.length > 20) pastRef.current.shift();
-    applySnap(futureRef.current.pop());
-    flash("redo");
-  };
-  React.useEffect(() => {
-    lastRef.current = JSON.stringify(cleanState());
-  }, []);
-  React.useEffect(() => {
-    if (htimer.current) clearTimeout(htimer.current);
-    htimer.current = setTimeout(commitHistory, 300);
-  }, [nodes, edges]);
+  // The stack itself is the shared graph/editor history; what an undo step
+  // holds (cleanState) and how one is put back stay this editor's.
+  const { undo, redo, reset: resetHistory, canUndo, canRedo } = useGraphHistory({
+    snapshot: () => JSON.stringify(cleanState()),
+    apply: (str) => {
+      const s = JSON.parse(str);
+      setNodes((s.nodes || []).map((n) => ({ ...n, selected: false })));
+      setEdges(s.edges || []);
+      setSelId(null);
+    },
+    watch: [nodes, edges],
+    onFlash: flash,
+  });
 
   const onNodeDragStop = React.useCallback(() => setNodes((ns) => fitContainers(ns)), []);
 
-  React.useEffect(() => {
-    // Figma-style align modifier differs by OS: Option(Alt) on macOS, Ctrl on
-    // Windows, Super(Meta) on Linux — so the chord feels native everywhere.
-    const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
-    const isMac = /Mac/i.test(ua);
-    const isWin = /Win/i.test(ua);
-    const onKey = (e) => {
-      const t = e.target,
-        tag = (t && t.tagName) || "";
-      if (t && (t.isContentEditable || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT")) return;
-      // Space is the canvas pan-activation key (flow-canvas panActivationKeyCode).
-      // React Flow reads it off window without preventDefault, so the browser
-      // also scrolls the page and keyboard-activates whatever shell control
-      // still holds focus — lighting its focus-visible underline (the stray
-      // green tab line). Swallow the default, blur any focused control outside
-      // the flow root, and flag .fd-panning so the Space+drag pan can't start a
-      // native text selection (selection stays free the rest of the time — the
-      // class is cleared on keyup below). Editable targets already returned
-      // above, so node-label spaces are unaffected.
-      if (e.code === "Space") {
-        e.preventDefault();
-        const fdRoot = document.querySelector(".fd-root");
-        const ae = document.activeElement;
-        if (ae && ae !== document.body && !(fdRoot && fdRoot.contains(ae)) && typeof (ae as HTMLElement).blur === "function") {
-          (ae as HTMLElement).blur();
-        }
-        if (fdRoot) fdRoot.classList.add("fd-panning");
-        return;
-      }
+  // The shared graph/editor keyboard: undo/redo, copy/paste, WASD align and
+  // the Space-pan guard. What stays /flow's own is passed as `extra`.
+  useGraphKeyboard({
+    armed: kbdArmed,
+    actions: () => {
       const a = actionsRef.current;
-      const k = (e.key || "").toLowerCase();
-      // align chord (multi-select). When fewer than 2 are selected it falls
-      // through so the OS default (e.g. Ctrl+A select-all) still works.
-      const alignMod = isMac ? e.altKey : isWin ? e.ctrlKey : e.metaKey;
-      if (alignMod && ALIGN_KEYS[e.code]) {
-        if (a.alignSel(ALIGN_KEYS[e.code])) e.preventDefault();
-        return;
-      }
-      if (e.metaKey || e.ctrlKey) {
-        if (k === "z") {
-          e.preventDefault();
-          if (e.shiftKey) a.redo();
-          else a.undo();
-        } else if (k === "y") {
-          e.preventDefault();
-          a.redo();
-        } else if (k === "c") {
-          a.doCopy();
-        } else if (k === "v") {
-          if (a.doPaste()) e.preventDefault();
-        } else if (k === "g") {
-          e.preventDefault();
-          if (e.shiftKey) a.ungroupSel();
-          else a.groupSelected();
-        } else if (k === "i") {
-          e.preventDefault();
-          a.addPortSel("in");
-        } else if (k === "o") {
-          e.preventDefault();
-          a.addPortSel("out");
-        }
-        return;
-      }
-      // plain keys: per-node visibility toggles on the selected node(s)
-      if (e.altKey) return;
-      if (k === "c") {
-        if (a.togglePart("hideChip")) e.preventDefault();
-      } else if (k === "t") {
-        if (a.togglePart("hideTitle")) e.preventDefault();
-      } else if (k === "d") {
-        if (a.togglePart("hideSub")) e.preventDefault();
-      }
-    };
-    // Clear the pan flag when Space is released (or focus is lost mid-pan, e.g.
-    // alt-tab) so text selection is restored immediately.
-    const onKeyUp = (e) => {
-      if (e.code === "Space") document.querySelector(".fd-root")?.classList.remove("fd-panning");
-    };
-    const onBlur = () => document.querySelector(".fd-root")?.classList.remove("fd-panning");
-    if (!kbdArmed) return;
-    window.addEventListener("keydown", onKey);
-    window.addEventListener("keyup", onKeyUp);
-    window.addEventListener("blur", onBlur);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      window.removeEventListener("keyup", onKeyUp);
-      window.removeEventListener("blur", onBlur);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [kbdArmed]);
+      return {
+        undo: a.undo,
+        redo: a.redo,
+        copy: a.doCopy,
+        paste: a.doPaste,
+        align: a.alignSel,
+        extra: (e, k) => {
+          if (e.metaKey || e.ctrlKey) {
+            if (k === "g") {
+              if (e.shiftKey) a.ungroupSel();
+              else a.groupSelected();
+              return true;
+            }
+            if (k === "i") {
+              a.addPortSel("in");
+              return true;
+            }
+            if (k === "o") {
+              a.addPortSel("out");
+              return true;
+            }
+            return false;
+          }
+          // plain keys: per-node visibility toggles on the selected node(s)
+          if (e.altKey) return false;
+          if (k === "c") return a.togglePart("hideChip");
+          if (k === "t") return a.togglePart("hideTitle");
+          if (k === "d") return a.togglePart("hideSub");
+          return false;
+        },
+      };
+    },
+  });
 
   const addNode = (k) => {
     const t = TPLN[k];
@@ -942,7 +1039,7 @@ export function FlowDesigner({
     setNodes((ns) => ns.map((n) => ({ ...n, selected: false })).concat({ ...node, selected: true }));
     setEdges((es) =>
       addEdge(
-        { ...conn, type: "labeled", data: { pstyle: estyle }, style: { stroke: col, strokeWidth: 1.7, opacity: 0.92 }, markerEnd: { type: MarkerType.ArrowClosed, color: col } },
+        { ...conn, type: "labeled", data: { pstyle: estyle }, style: { stroke: col, strokeWidth: BASE_EDGE_WIDTH, opacity: BASE_EDGE_OPACITY }, markerEnd: { type: MarkerType.ArrowClosed, color: col } },
         es,
       ),
     );
@@ -951,7 +1048,7 @@ export function FlowDesigner({
     flash("added connected node");
   };
   bridge.PORT_ADD = portAdd;
-  // long-press a port → select it; the toolbar then shows side-placement icons.
+  // long-press a port → select it; the Dock then offers Port side at its node.
   bridge.PORT_SELECT = (nodeId, portId) => {
     setSelPort({ nodeId, portId });
     setSelId(nodeId);
@@ -1148,13 +1245,19 @@ export function FlowDesigner({
     const g = stripEd(foldAll());
     let viewport;
     try {
-      viewport = rf ? rf.getViewport() : undefined;
+      // The camera okuro moved to show a node is not the document's: a save
+      // keeps the viewport the user (or the load) last set.
+      const now = rf ? rf.getViewport() : undefined;
+      viewport = now ? userViewport(rfStore, now) ?? now : undefined;
     } catch (e) {}
-    return { nodes: g.nodes, edges: g.edges, viewport, settings: { portMode, estyle } };
+    return { nodes: g.nodes, edges: g.edges, viewport, settings: { portMode, estyle }, artifacts: linked };
   };
   const applyGraph = (graph) => {
     loadingRef.current = true;
     const g = graph || {};
+    setLinked(Array.isArray(g.artifacts) ? g.artifacts : []);
+    setSection(null);
+    setReaderFocus(null);
     if (g.settings) {
       if (g.settings.portMode) setPortMode(g.settings.portMode);
       if (g.settings.estyle) setEstyle(g.settings.estyle);
@@ -1217,6 +1320,9 @@ export function FlowDesigner({
     setFlowName(d.name || NEW_NAME);
     setFlowDesc(d.description || "");
     applyGraph(d.graph);
+    // A different document: its history starts here. An undo must never
+    // reach back into the previous flow's graph.
+    resetHistory();
     syncId(d.id);
   };
 
@@ -1300,14 +1406,11 @@ export function FlowDesigner({
   // it just does not start the clock. The next real edit carries whatever the
   // current measurements are, which is the behaviour always intended here.
   const dirtySig = (g) => {
-    const nodes = (g.nodes || []).map((n) => {
-      if (!n || n.measured === undefined) return n;
-      const { measured, ...rest } = n;
-      return rest;
-    });
     // Viewport is deliberately excluded too: panning is not an edit, and it was
-    // not in this effect's dependencies before either.
-    return JSON.stringify([nodes, g.edges, g.settings, flowName, flowDesc]);
+    // not in this effect's dependencies before either. See authoredGraph for the
+    // rest of what is left out and why.
+    const a = authoredGraph(g);
+    return JSON.stringify([a.nodes, a.edges, a.settings, g.artifacts || [], flowName, flowDesc]);
   };
   const prevSigRef = React.useRef(null);
   React.useEffect(() => {
@@ -1326,7 +1429,7 @@ export function FlowDesigner({
     // right up to the first in-app click.
     if (prev === null || sig === prev) return; // nothing persistable changed
     markDirty();
-  }, [nodes, edges, flowName, flowDesc]);
+  }, [nodes, edges, flowName, flowDesc, linked]);
 
   const newFlow = () => {
     // Cancels anything the prior flow had pending and clears identity + rev, so
@@ -1337,7 +1440,10 @@ export function FlowDesigner({
     setFlowDesc("");
     setNodes([]);
     setEdges([]);
+    setLinked([]);
+    setSection(null);
     setSelId(null);
+    resetHistory();
     syncId(null);
     setTimeout(() => (loadingRef.current = false), 60);
     flash("new flow");
@@ -1417,7 +1523,7 @@ export function FlowDesigner({
             // the safety net for a hand-written or replayed legacy one, which
             // applyGraph never sees on this path.
             setNodes((ns) => ns.concat([migrateNode({ type: "node", selected: false, ...n })]));
-            if (rf) setTimeout(() => rf.fitView({ duration: 200, padding: 0.25 }), 30);
+            if (rf) setTimeout(() => insetView.fit({ duration: 200, padding: 0.25 }), 30);
           },
           onEdge: (e) => setEdges((es) => es.concat([normEdge(e)])),
           onDone: (r) => {
@@ -1428,7 +1534,7 @@ export function FlowDesigner({
             // not at the address it wrote. Through the router now, which keeps
             // the canonical path and merges the id into the live query.
             syncIdRef.current(r.flow.id);
-            if (rf) setTimeout(() => rf.fitView({ duration: 300, padding: 0.2 }), 80);
+            if (rf) setTimeout(() => insetView.fit({ duration: 300, padding: 0.2 }), 80);
           },
           onError: (msg) => {
             flash(msg);
@@ -1445,6 +1551,127 @@ export function FlowDesigner({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [rf],
   );
+
+  // ---- act in context: the CHAT draws here (ui_stream flow:…, owner ruling 4) ----
+  // The chat's JSON lines arrive through the panel's action router into
+  // `useLiveStream("flow")` and land on the canvas line by line, exactly like
+  // the draw stream above. AUTOSAVE IS OFF while it streams: the chat persists
+  // with flow_designer_save (behind its own gate), and an autosave of the
+  // half-drawn canvas would be a second, duplicate flow. When that save
+  // returns, the router marks the stream SAVED and the canvas loads what was
+  // stored (the server lays out what the chat left unplaced).
+  const live = useLiveStream("flow");
+  const liveSeenRef = React.useRef({ rev: -1, id: "", lines: 0, saved: "" });
+  React.useEffect(() => {
+    if (!live || embed) return;
+    const seen = liveSeenRef.current;
+    if (live.rev === seen.rev) return;
+    seen.rev = live.rev;
+    const fresh = live.id !== seen.id || live.lines.length < seen.lines;
+    if (fresh && live.status !== "saved") {
+      loadingRef.current = true;
+      dirtyRef.current = false;
+      if (live.id === "new") {
+        setCurrentId(null);
+        setFlowName(NEW_NAME);
+        setNodes([]);
+        setEdges([]);
+      }
+      seen.lines = 0;
+    }
+    seen.id = live.id;
+    for (const line of live.lines.slice(seen.lines)) {
+      const body = (line.node ?? line.edge ?? line) as Record<string, unknown>;
+      if (line.type === "meta") {
+        if (typeof line.name === "string" && line.name) setFlowName(line.name);
+        if (typeof line.description === "string") setFlowDesc(line.description);
+      } else if (line.type === "node") {
+        const { type: _t, ...node } = body;
+        // An agent may leave `position` out (flow_designer_save lays it out on
+        // save); React Flow cannot draw a node without one, so a streamed node
+        // gets a provisional grid slot until the stored flow replaces it.
+        setNodes((ns) => {
+          const at = ns.length;
+          const position =
+            node.position && typeof node.position === "object"
+              ? node.position
+              : { x: (at % 4) * 260, y: Math.floor(at / 4) * 160 };
+          return ns.concat([migrateNode({ type: "node", selected: false, ...node, position })]);
+        });
+        if (rf) setTimeout(() => insetView.fit({ duration: 200, padding: 0.25 }), 30);
+      } else if (line.type === "edge") {
+        const { type: _t, ...edge } = body;
+        setEdges((es) => es.concat([normEdge(edge)]));
+      }
+    }
+    seen.lines = live.lines.length;
+    if (live.status === "streaming") setStreamStatus("okuro is drawing");
+    else if (live.status === "ended") setStreamStatus("drawn — saving");
+    if (live.status === "saved" && live.savedId && seen.saved !== live.savedId) {
+      const id = live.savedId;
+      seen.saved = id;
+      void (async () => {
+        await loadFlow(id);
+        setCurrentId(id);
+        // NOT syncId: the action router already moved the address to
+        // /work/flow/{id}; syncId merges the query it captured BEFORE that
+        // move and re-added `?view=new` (measured on the harness 2026-10-14).
+        dirtyRef.current = false;
+        loadingRef.current = false;
+        setStreamStatus(null);
+        clearLiveStream("flow");
+        if (rf) setTimeout(() => insetView.fit({ duration: 300, padding: 0.2 }), 80);
+      })();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [live, embed]);
+
+  // THE CHAT'S VIEW (packet v2): which diagram, which nodes are selected.
+  const selectedNodeIds = React.useMemo(
+    () => nodes.filter((n) => n.selected).map((n) => String(n.id)).slice(0, 25),
+    [nodes],
+  );
+  usePublishViewContext(
+    LEAF_SCOPES.flow,
+    embed
+      ? null
+      : {
+          flow: {
+            ...(currentId ? { diagram: { id: String(currentId), title: flowName } } : {}),
+            ...(selectedNodeIds.length ? { selected: selectedNodeIds } : {}),
+          },
+          ...(currentId ? { focus: { kind: "flow", id: String(currentId), title: flowName, rel: "open" } } : {}),
+        },
+  );
+  // CO-PRESENCE (spike): the open flow is its name field; "+ New" can be shown.
+  const { ref: coFlowRef } = useCopresenceTarget(`flow:${currentId || "new"}`);
+  const { ref: coNewRef } = useCopresenceTarget("ui:flow.new", "New flow");
+  const { ref: coReaderRef } = useCopresenceTarget("ui:flow.reader", "Reader");
+  // The canvas is where okuro WRITES a flow: beside the newest node.
+  const coCanvasRef = useCopresenceEditor("flow", `flow:${currentId || "new"}`, (el) => {
+    const nodes = el.querySelectorAll(".react-flow__node");
+    return nodes.length ? nodes[nodes.length - 1]!.getBoundingClientRect() : null;
+  });
+  // …and the chart's nodes are ONE group okuro's guide points at ("click the
+  // new node"): its members are the drawn nodes, the newest last
+  // (data-okuro-members / data-okuro-point, shell/chat/guide.ts).
+  const { ref: coNodesRef } = useCopresenceTarget("ui:flow.nodes", "The chart's nodes");
+  // the canvas element itself (the tight-pane measurement reads it)
+  const canvasElRef = React.useRef(null);
+  const canvasAreaRef = React.useCallback(
+    (el) => {
+      canvasElRef.current = el;
+      const a = coCanvasRef(el);
+      const b = coNodesRef(el);
+      return () => {
+        a();
+        b();
+      };
+    },
+    [coCanvasRef, coNodesRef],
+  );
+  // The selected node's title, a step of the guide too.
+  const { ref: coTitleRef } = useCopresenceTarget("ui:flow.node-title", "Title of the selected node");
 
   // ---- boot: list + (stream-draw | load initial flow), then enable autosave ----
   React.useEffect(() => {
@@ -1481,6 +1708,10 @@ export function FlowDesigner({
           return;
         }
         refreshList();
+        // the pair's sync point: any save of THIS flow (ours too — an edit can
+        // put the report out of step) and any new version of a linked report
+        if (d.flow_id === currentIdRef.current) refreshSync(d.kind === "artifact" ? 0 : 1500);
+        if (d.kind === "artifact") return;
         if (d.origin !== origin && d.flow_id === currentIdRef.current && !dirtyRef.current) {
           if (d.kind === "deleted") {
             flash("this flow was deleted elsewhere");
@@ -1492,6 +1723,7 @@ export function FlowDesigner({
         }
       };
       es.addEventListener("saved", onEvt);
+      es.addEventListener("artifact", onEvt);
       es.addEventListener("deleted", onEvt);
     })();
     return () => {
@@ -1531,6 +1763,355 @@ export function FlowDesigner({
   };
   // node style variant: undefined = tinted (default), "solid", "outline".
   const setStyle = (id, v) => patch(id, (d) => ({ ...d, style: v }));
+  // node media: icon = icon-library id, images = [{id, caption?}] refs into
+  // okuro's image store (node-media.tsx). undefined removes the field.
+  const dropKey = (d, key, v) => {
+    const out = { ...d, [key]: v };
+    if (v === undefined) delete out[key];
+    return out;
+  };
+  const setIcon = (id, v) => patch(id, (d) => dropKey(d, "icon", v));
+  const setAnchor = (id, v) => patch(id, (d) => dropKey(d, "anchor", v));
+  // Unlinking an artifact drops the anchors that pointed into it, so no node
+  // is left naming a document the reader no longer shows.
+  const setLinks = (next) => {
+    setLinked(next);
+    setNodes((ns) =>
+      ns.map((n) => {
+        const a = parseAnchor(n.data && n.data.anchor);
+        return a && !next.includes(a.artifact) ? { ...n, data: dropKey(n.data, "anchor", undefined) } : n;
+      }),
+    );
+  };
+  // every node anchor of the flow, for the reader's "N nodes" chips
+  const readerAnchors = React.useMemo(
+    () =>
+      nodes.flatMap((n) => {
+        const a = parseAnchor(n.data && n.data.anchor);
+        return a ? [{ nodeId: n.id, artifact: a.artifact, slug: a.slug, block: a.block }] : [];
+      }),
+    [nodes],
+  );
+  // ---- ZOOM-FOLLOW: the canvas frames what the user reads ----
+  // Owner, 2026-11-12 (reverses "pan only, never zoom in" for READING; okuro's
+  // own pointing still pans only): fit the section's nodes, never below the
+  // zoom at which a node title is READABLE_TITLE_PX on screen; too many to fit
+  // there -> readable zoom, centred on the first in reading order. Settles
+  // FOLLOW_SETTLE_MS after the reader stops scrolling. A pan or zoom by hand
+  // pauses it until "Follow reading" is pressed. View state only (never saved).
+  const [follow, setFollow] = React.useState(true);
+  const followRef = React.useRef(true);
+  followRef.current = follow;
+  const sectionRef = React.useRef(null);
+  sectionRef.current = section;
+  const readableZoom = React.useCallback(() => {
+    const el = rfStore.getState().domNode && rfStore.getState().domNode.querySelector(".fd-ndttl");
+    const px = el ? parseFloat(getComputedStyle(el).fontSize) : 13;
+    return READABLE_TITLE_PX / (px > 0 ? px : 13);
+  }, [rfStore]);
+  const followNow = React.useCallback(
+    (ids, center) => {
+      if (!rf || !ids || !ids.length) return;
+      // as large as the canvas allows (owner: "zoomed to max of the available
+      // space"): no cap below the canvas's own max zoom
+      void followNodes(rf, rfStore, ids, { readable: readableZoom(), center, maxZoom: Infinity });
+    },
+    [rf, rfStore, readableZoom],
+  );
+  const followTimer = React.useRef(0);
+  // until when the reader's scrolling is OURS (a node click scrolled it to the
+  // node's section): read-led sync must not take that section over and move
+  // the camera to its first node
+  const quietReadUntil = React.useRef(0);
+  const clickSeq = React.useRef(0);
+  const scheduleFollow = React.useCallback(() => {
+    window.clearTimeout(followTimer.current);
+    followTimer.current = window.setTimeout(() => {
+      if (performance.now() < quietReadUntil.current) return;
+      const sec = sectionRef.current;
+      // a block in focus: its node(s) only, centred on the first
+      if (followRef.current && sec && sec.by === "read") followNow(sec.ids, sec.block ? sec.ids[0] : undefined);
+    }, FOLLOW_SETTLE_MS);
+  }, [followNow]);
+  React.useEffect(() => () => window.clearTimeout(followTimer.current), []);
+  // the user's own pan / zoom (event set; code moves have none) pauses it
+  const onMoveStart = React.useCallback((event) => {
+    if (event && readerOpenRef.current && followRef.current) setFollow(false);
+  }, []);
+  // a reader heading pressed its chip: light its nodes and bring them into view
+  const pickSection = (artifactId, ids, slug) => {
+    if (!ids.length) return;
+    setSelId(null);
+    setSection({ artifact: artifactId, slug: slug || null, ids, by: "pick" });
+    // the same scene as a click: the text placed beside its nodes
+    if (slug) setReaderFocus({ artifact: artifactId, slug, seq: Date.now() });
+    followNow(ids);
+  };
+  // READ-LED SYNC: the user scrolled the reader into a section — its nodes are
+  // the section in focus; the camera follows once the scrolling settles. It
+  // never touches the selection, so it cannot scroll the reader back (that
+  // path is selection -> readerFocus).
+  const onReadSection = React.useCallback(
+    (artifactId, slug, ids, block) => {
+      if (performance.now() < quietReadUntil.current) return;
+      // Reading takes over the SCENE (section -> ring, dimming, text mark) but
+      // never the SELECTION: the inspector follows the selection count, so
+      // deselecting closed it and slid the reader 300 px sideways under the
+      // reader's mouse (measured 2026-11-13: pane 952 -> 1252) — the next
+      // wheel then scrolled the canvas. The clicked node fades with the rest
+      // outside the section (SECTION_DIM), so one highlight remains.
+      setSection(ids.length ? { artifact: artifactId, slug, block: block || null, ids, by: "read" } : null);
+      scheduleFollow();
+    },
+    [scheduleFollow],
+  );
+
+  // A NODE CLICK with the reader open (owner 2026-11-12): the canvas frames it
+  // exactly as read-led follow does — readable zoom, cap, animation, its
+  // section ringed and the rest dimmed — but centred on the CLICKED node. It
+  // re-engages follow. The reader scrolls to and marks its section as before
+  // (selection -> readerFocus); that scroll is ours, so read-led sync stays
+  // quiet until it has settled. Reader closed or no anchor: false (as before).
+  const clickFollow = (n) => {
+    const a = parseAnchor(n && n.data && n.data.anchor);
+    if (!readerOpenRef.current || !a) return false;
+    const ids = nodes
+      .filter((x) => {
+        const b = parseAnchor(x.data && x.data.anchor);
+        return !!b && b.artifact === a.artifact && b.slug === a.slug && (b.block || null) === (a.block || null);
+      })
+      .map((x) => x.id);
+    setSection({ artifact: a.artifact, slug: a.slug, block: a.block || null, ids, by: "click", node: n.id });
+    // every click places the text, even a second click on the same node (the
+    // selection does not change then, so the selection effect does not fire)
+    setReaderFocus({ ...a, seq: Date.now() });
+    setFollow(true);
+    window.clearTimeout(followTimer.current);
+    quietReadUntil.current = performance.now() + CLICK_QUIET_MS;
+    // the click may open the inspector beside the canvas (an animated width):
+    // aim once the canvas has its final size, or the node lands off-centre
+    const seq = ++clickSeq.current;
+    if (rf)
+      void canvasStill(rfStore).then(() => {
+        if (seq === clickSeq.current)
+          return followNodes(rf, rfStore, ids, { readable: readableZoom(), center: n.id, maxZoom: Infinity });
+      });
+    return true;
+  };
+
+  // ---- the sync point: is the report still in step with the flow? ----
+  const syncTimer = React.useRef(0);
+  const lastVersions = React.useRef("");
+  const refreshSync = React.useCallback((delay = 800) => {
+    window.clearTimeout(syncTimer.current);
+    syncTimer.current = window.setTimeout(async () => {
+      const id = currentIdRef.current;
+      if (!id) return setSyncStatus(null);
+      try {
+        const st = await flowDesignerApi.syncStatus(id);
+        if (id !== currentIdRef.current) return;
+        // a report got a new version (or a reconcile re-pointed the link):
+        // the reader reads it again
+        const versions = (st.pairs || []).map((p) => `${p.artifact_id}:${p.artifact_version || ""}`).join(",");
+        if (lastVersions.current && versions !== lastVersions.current) {
+          forgetArtifacts();
+          setReaderReload((n) => n + 1);
+        }
+        lastVersions.current = versions;
+        setSyncStatus(st);
+      } catch (e) {}
+    }, delay);
+  }, []);
+  React.useEffect(() => {
+    lastVersions.current = "";
+    refreshSync(linked.length ? 300 : 0);
+  }, [currentId, linked.join(","), refreshSync]);
+  React.useEffect(() => {
+    setReconcilingState((currentId && RECONCILING.get(currentId)) || null);
+  }, [currentId]);
+  // a reconcile is over once its pair is in step again
+  const toastPair = React.useMemo(() => {
+    const pairs = (syncStatus && syncStatus.pairs) || [];
+    return (
+      pairs.find(
+        (p) =>
+          p.state !== "in-sync" &&
+          p.state !== "missing" &&
+          !syncHidden[`${p.artifact_id}|${p.flow_rev}|${p.artifact_version}`],
+      ) || null
+    );
+  }, [syncStatus, syncHidden]);
+  React.useEffect(() => {
+    if (!reconciling) return;
+    const p = ((syncStatus && syncStatus.pairs) || []).find((x) => x.artifact_id === reconciling || x.artifact_version === reconciling);
+    if (!p || p.state === "in-sync") setReconciling(null);
+  }, [syncStatus, reconciling]);
+  const startReconcile = async (pair) => {
+    if (!chatPanel || !currentId) {
+      flash("open okuro's chat to bring them in step");
+      return;
+    }
+    setReaderOpen(true);
+    let doc = null;
+    try {
+      doc = await loadArtifact(pair.artifact_id);
+    } catch (e) {}
+    const anchors = {};
+    nodes.forEach((n) => {
+      const a = parseAnchor(n.data && n.data.anchor);
+      if (a) anchors[n.id] = a.slug;
+    });
+    const prompt = reconcilePrompt({
+      flowId: currentId,
+      flowName,
+      pair,
+      reportTitle: (doc && doc.artifact.title) || pair.artifact_id,
+      reportKind: (doc && doc.artifact.kind) || "report",
+      reportProject: (doc && doc.artifact.project) || null,
+      anchors,
+    });
+    setReconciling(pair.artifact_id);
+    chatPanel.ask(prompt, {
+      copresence: true,
+      title:
+        pair.state === "flow-changed" ? "Update the report from the flow"
+          : pair.state === "report-changed" ? "Update the flow from the report"
+            : "Bring the flow and the report in step",
+    });
+  };
+  const markInStep = async (pair) => {
+    const gone = pair.anchors_broken || [];
+    if (gone.length) {
+      // the server refuses too (409): a node would point at nothing
+      flash(`not in step yet — ${gone.length === 1 ? "a node points" : `${gone.length} nodes point`} at a section the report no longer has; re-anchor first`);
+      return;
+    }
+    try {
+      setSyncStatus(await flowDesignerApi.syncMark(currentId, pair.artifact_id, origin));
+    } catch (e) {
+      flash("could not record it — " + ((e && e.message) || e));
+    }
+  };
+  const hideSync = (pair) => setSyncHidden((m) => ({ ...m, [`${pair.artifact_id}|${pair.flow_rev}|${pair.artifact_version}`]: true }));
+  const syncToast = toastPair ? (
+    <SyncToast
+      pair={toastPair}
+      working={reconciling === toastPair.artifact_id}
+      onReconcile={() => void startReconcile(toastPair)}
+      onMatch={() => void markInStep(toastPair)}
+      onDismiss={() => hideSync(toastPair)}
+    />
+  ) : null;
+
+  // ---- tight pane: does the canvas keep room for its furniture? ----
+  // NEED = the wider of the minimap's corner (measured, plus its margin) and the
+  // Dock's home line (its home slot, measured) with the Dock's edge each side —
+  // the minimap sits above the Dock's band, and the Dock folds into ⋯ Tools by
+  // itself, so its home line now is the honest width. The pane the canvas WOULD
+  // get with the inspector open = the row minus the reader minus the inspector.
+  // Unmeasurable (no Dock yet): the ~1600 px viewport guide.
+  React.useEffect(() => {
+    const canvas = canvasElRef.current;
+    const row = canvas && canvas.parentElement;
+    if (!canvas || !row || typeof ResizeObserver === "undefined") return undefined;
+    let raf = 0;
+    const measure = () => {
+      raf = 0;
+      const slot = canvas.querySelector(".dock-home-slot[data-canvas-overlay]");
+      const w = (sel) => {
+        const el = canvas.querySelector(sel);
+        if (!el || getComputedStyle(el).display === "none") return 0;
+        return el.getBoundingClientRect().width;
+      };
+      let need = 0;
+      if (slot && slot.getBoundingClientRect().width) {
+        const corner = w(".react-flow__minimap") + 15 + 16;
+        need = Math.max(corner, slot.getBoundingClientRect().width + 2 * DOCK.EDGE);
+      }
+      const rowW = row.getBoundingClientRect().width;
+      const pane = rowW - (readerOpenRef.current ? readerW : 0) - sideW;
+      setPaneTight(need ? pane < need : window.innerWidth < 1600);
+      // what was measured, readable in the DOM (a check can see the decision)
+      canvas.dataset.paneFit = `${Math.round(pane)}/${Math.round(need)}`;
+    };
+    const ask = () => {
+      if (!raf) raf = requestAnimationFrame(measure);
+    };
+    const ro = new ResizeObserver(ask);
+    ro.observe(row);
+    // …and the Dock's home slot: its line folds AFTER the canvas narrowed (the reader just
+    // opened), so a measure taken with the row alone read the line before it folded (K5)
+    const slotEl = canvas.querySelector(".dock-home-slot[data-canvas-overlay]");
+    if (slotEl) ro.observe(slotEl);
+    ask();
+    return () => {
+      ro.disconnect();
+      cancelAnimationFrame(raf);
+    };
+  }, [readerOpen, readerW, sideW, selCount, minimapOn, view]);
+  // The reader opens on a tight pane with the inspector open: close it, and
+  // give it back when the reader closes (or the pane widens).
+  const inspectorParked = React.useRef(false);
+  React.useEffect(() => {
+    if (holdInspector) {
+      if (!sideCollapsed) {
+        inspectorParked.current = true;
+        setSideCollapsed(true);
+      }
+    } else if (inspectorParked.current) {
+      inspectorParked.current = false;
+      setSideCollapsed(false);
+    }
+    // only the hold switching on/off decides; a later explicit open stays open
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [holdInspector]);
+
+  // selecting an anchored node scrolls the open reader to its section
+  const selAnchor = sel && sel.data ? sel.data.anchor : undefined;
+  React.useEffect(() => {
+    const a = parseAnchor(selAnchor);
+    if (a) setReaderFocus({ ...a, seq: Date.now() });
+  }, [selId, selAnchor]);
+  // THE ONE SECTION the reader marks: the selected node's (canvas-led), else
+  // the section in focus (read-led or picked); none otherwise
+  const readerActive = React.useMemo(() => {
+    if (section && section.slug)
+      return section.block
+        ? { artifact: section.artifact, slug: section.slug, block: section.block }
+        : { artifact: section.artifact, slug: section.slug };
+    const a = selId ? parseAnchor(selAnchor) : null;
+    if (a) return a.block ? { artifact: a.artifact, slug: a.slug, block: a.block } : { artifact: a.artifact, slug: a.slug };
+    return null;
+  }, [selId, selAnchor, section]);
+  // ring width stays the same on screen at any zoom: the CSS divides by this
+  React.useEffect(() => {
+    const set = (z) => {
+      const el = rfStore.getState().domNode;
+      if (el) el.style.setProperty("--fd-zoom", String(z));
+    };
+    set(rfStore.getState().transform[2]);
+    return rfStore.subscribe((st, prev) => {
+      if (!prev || st.transform[2] !== prev.transform[2] || st.domNode !== prev.domNode) set(st.transform[2]);
+    });
+  }, [rfStore]);
+  React.useEffect(() => {
+    try {
+      localStorage.setItem("fd-reader-open", readerOpen ? "1" : "0");
+      localStorage.setItem("fd-reader-w", String(readerW));
+    } catch (e) {}
+  }, [readerOpen, readerW]);
+  const startReaderResize = (e) => {
+    e.preventDefault();
+    const right = (e.currentTarget.parentElement && e.currentTarget.parentElement.getBoundingClientRect().right) || window.innerWidth;
+    const move = (ev) => setReaderW(Math.max(280, Math.min(window.innerWidth * 0.75, right - ev.clientX)));
+    const up = () => {
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", up);
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  };
+  const setImages = (id, v) => patch(id, (d) => dropKey(d, "images", v));
   // ---- ports: ONE ordered list, so every mutation is an edit of data.ports.
   // Index is the position in that list, which is also the handle's position on
   // its side — reordering IS the placement tool, hence movePortTo/movePortBy.
@@ -1705,24 +2286,9 @@ export function FlowDesigner({
   // Figma WASD align — snap every selected node's edge to the selection extreme.
   // Requires 2+ selected; returns true when it acted (to swallow the key).
   const alignSel = (dir) => {
-    const sn = nodesRef.current.filter((n) => n.selected);
-    if (sn.length < 2) return false;
-    let pos;
-    if (dir === "left") {
-      const m = Math.min(...sn.map((n) => n.position.x));
-      pos = (n) => ({ x: m, y: n.position.y });
-    } else if (dir === "right") {
-      const m = Math.max(...sn.map((n) => n.position.x + mw(n, 230)));
-      pos = (n) => ({ x: m - mw(n, 230), y: n.position.y });
-    } else if (dir === "top") {
-      const m = Math.min(...sn.map((n) => n.position.y));
-      pos = (n) => ({ x: n.position.x, y: m });
-    } else {
-      const m = Math.max(...sn.map((n) => n.position.y + mh(n, 150)));
-      pos = (n) => ({ x: n.position.x, y: m - mh(n, 150) });
-    }
-    const ids = new Set(sn.map((n) => n.id));
-    setNodes((ns) => ns.map((n) => (ids.has(n.id) ? { ...n, position: pos(n) } : n)));
+    const pos = alignPositions(nodesRef.current.filter((n) => n.selected), dir);
+    if (!pos) return false;
+    setNodes((ns) => ns.map((n) => (pos[n.id] ? { ...n, position: pos[n.id] } : n)));
     setTimeout(() => setNodes((ns) => fitContainers(ns)), 60);
     flash("aligned " + dir);
     return true;
@@ -1750,7 +2316,7 @@ export function FlowDesigner({
         <span className="drag" draggable="true" onDragStart={() => (dragRef.current = i)} title="drag to reorder">
           ⠿
         </span>
-        <span className="dot" style={{ background: sel.data.color || "var(--color-accent)" }}></span>
+        <span className="dot" style={{ background: paintOf(sel.data.color) || ACCENT }}></span>
         {full ? (
           <Input
             className="h-7 flex-1 px-2 text-xs"
@@ -1969,12 +2535,14 @@ export function FlowDesigner({
           <style>{"@keyframes okuroPulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.4;transform:scale(.7)}}"}</style>
         </div>
       )}
-      <div className="fd-topbar">
+      {/* PHONE: name + ⋯ (owner ruling W6, 2026-09-29). Everything marked
+          `fd-x` folds behind ⋯ below md; graph.css holds the rule. */}
+      <div className="fd-topbar" data-more={topMore || undefined}>
         <a className="fd-gallery-back" href="/work/flow" title="back to flow gallery">
           ← Flows
         </a>
         <Select value={currentId || "__new__"} onValueChange={(v) => (v === "__new__" ? newFlow() : loadFlow(v))}>
-          <SelectTrigger size="sm" className="w-[200px]" title="quick switch flow">
+          <SelectTrigger size="sm" className="fd-x w-[200px]" title="quick switch flow">
             <SelectValue placeholder="select flow" />
           </SelectTrigger>
           <SelectContent>
@@ -1987,22 +2555,33 @@ export function FlowDesigner({
           </SelectContent>
         </Select>
         <Input
+          ref={coFlowRef}
           className="h-8 max-w-[360px] flex-1 font-semibold"
           value={flowName}
           placeholder="Flow name"
           onChange={(e) => setFlowName(e.target.value)}
         />
-        <Button variant="outline" size="sm" onClick={newFlow}>
+        {currentId && <CoMark entity={`flow:${currentId}`} />}
+        <Button ref={coNewRef} variant="outline" size="sm" className="fd-x" onClick={newFlow}>
           + New
         </Button>
-        <Button variant="outline" size="sm" onClick={() => doSave()} title="save now">
+        <Button variant="outline" size="sm" className="fd-x" onClick={() => doSave()} title="save now">
           Save
         </Button>
-        <Button variant="ghost" size="sm" className="text-destructive hover:text-destructive" onClick={() => setPendingDelete(true)}>
+        <Button variant="ghost" size="sm" className="fd-x text-destructive hover:text-destructive" onClick={() => setPendingDelete(true)}>
           Delete
         </Button>
         <span className={"fd-savebadge " + saveState}>{saveBadge}</span>
-        <div className="fd-viewtoggle ml-auto" role="group" aria-label="view mode">
+        <button
+          type="button"
+          className="fd-more"
+          aria-expanded={topMore}
+          aria-label={topMore ? "Fewer controls" : "More controls"}
+          onClick={() => setTopMore((v) => !v)}
+        >
+          ⋯
+        </button>
+        <div className="fd-x fd-viewtoggle ml-auto" role="group" aria-label="view mode">
           <Button
             variant={view === "flow" ? "default" : "outline"}
             size="sm"
@@ -2015,7 +2594,7 @@ export function FlowDesigner({
             variant={view === "mermaid" ? "default" : "outline"}
             size="sm"
             onClick={() => {
-              setMermaidCode(flowToMermaid(serialize(), { accent: ACCENT }));
+              setMermaidCode(flowToMermaid(serialize(), { accent: resolvePaint(ACCENT) }));
               setView("mermaid");
             }}
             title="rendered Mermaid diagram (read-only)"
@@ -2024,9 +2603,21 @@ export function FlowDesigner({
           </Button>
         </div>
         <Button
+          ref={coReaderRef}
+          variant={readerOpen ? "default" : "outline"}
+          size="sm"
+          onClick={() => setReaderOpen((v) => !v)}
+          className="max-md:hidden"
+          aria-pressed={readerOpen}
+          title={readerOpen ? "Hide the reader" : linked.length ? `Read the ${linked.length} linked artifact${linked.length === 1 ? "" : "s"} beside the flow` : "Reader — link an artifact in the inspector"}
+        >
+          {"Reader" + (linked.length ? ` (${linked.length})` : "")}
+        </Button>
+        <Button
           variant={sideCollapsed ? "outline" : "default"}
           size="sm"
           onClick={() => setSideCollapsed((v) => !v)}
+          className="max-md:hidden"
           title={sideCollapsed ? "Show inspector" : "Hide inspector"}
         >
           {sideCollapsed ? "Inspector ‹" : "Inspector ›"}
@@ -2034,8 +2625,15 @@ export function FlowDesigner({
       </div>
       <div className="fd-wrap">
         <input type="file" accept="application/json,.json" ref={fileRef} style={{ display: "none" }} onChange={onFile} />
-        <div className="fd-canvas">
+        <div
+          ref={canvasAreaRef}
+          className="fd-canvas"
+          data-okuro-members=".react-flow__node"
+          data-okuro-point="last"
+          data-pane-tight={holdInspector ? "" : undefined}
+        >
           {msg && <div className="fd-toast">{msg}</div>}
+          {!readerOpen && syncToast}
           {/* `ui/dialog` steers `open` through `usePaneModalOpen`, so this
               cannot survive a topic change and leave the app unclickable (the
               class fix from commit 164647757). */}
@@ -2085,6 +2683,7 @@ export function FlowDesigner({
             edgeTypes={edgeTypes}
             accent={ACCENT}
             multiSelect={multiSelect}
+            copresence={{ view: "flow", doc: currentId }}
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
             onConnect={onConnect}
@@ -2092,11 +2691,13 @@ export function FlowDesigner({
             onNodeDragStop={onNodeDragStop}
             onNodeClick={(e, n) => {
               setSelId(n.id);
+              if (!clickFollow(n)) setSection(null);
               setSelPort(null);
               clearEdgeSel();
             }}
             onPaneClick={() => {
               setSelId(null);
+              setSection(null);
               setSelPort(null);
               clearEdgeSel();
             }}
@@ -2105,31 +2706,62 @@ export function FlowDesigner({
             onNodeDoubleClick={(e, n) => {
               if (n.type === "group") {
                 n.data.collapsed === false ? collapseGroup(n.id) : expandGroup(n.id);
+              } else if (sideCollapsed) {
+                // an explicit request: opens the inspector even on a tight pane
+                setSideCollapsed(false);
               }
             }}
+            onMoveStart={onMoveStart}
+            minimap={minimapOn ? minimapPaint : null}
+            // zoom is a tool in the Dock (owner K2B): no zoom controls in the canvas corner
+            controls={false}
           />
           </PortSelContext.Provider>
           </BridgeContext.Provider>
           )}
+          {view !== "mermaid" && readerOpen && (
+            <button
+              type="button"
+              className="fd-follow"
+              aria-pressed={follow}
+              data-testid="fd-follow"
+              title={follow ? "The canvas follows what you read — pan or zoom by hand to stop" : "Let the canvas follow what you read again"}
+              onClick={() => {
+                const on = !follow;
+                setFollow(on);
+                if (on && section && section.by === "read") followNow(section.ids, section.block ? section.ids[0] : undefined);
+              }}
+            >
+              {follow ? "Following reading" : "Follow reading"}
+            </button>
+          )}
           {view !== "mermaid" && (
-            <FloatingToolbar
-              hasSel={selCount > 0 || !!selEdgeId}
+            // THE DOCK (component.dock, the okuro-action-bar M3): /flow's one instrument
+            <FlowDock
+              containerRef={canvasElRef}
+              armed={kbdArmed}
+              picked={pickedIds}
+              titleOf={nodeTitle}
+              edge={selEdgeId}
+              port={selPort ? { nodeId: selPort.nodeId, side: selPortSide } : null}
+              onDeselect={deselectAll}
+              canUndo={canUndo}
+              canRedo={canRedo}
               settingsOpen={!sideCollapsed}
-              onOpenSettings={() => setSideCollapsed((v) => !v)}
+              onToggleSettings={() => setSideCollapsed((v) => !v)}
               multiSelect={multiSelect}
               onToggleMultiSelect={() => {
                 setMultiSelect((v) => !v);
                 flash(!multiSelect ? "multi-select on · drag to box-select" : "multi-select off · drag to pan");
               }}
-              portSelected={!!selPort}
-              portSide={selPortSide}
               onPlacePort={placePort}
               align={sel && sel.type !== "group" ? { h: sel.data.align || "left", v: sel.data.valign || vDefault(sel.data) } : null}
+              minimap={{ on: minimapOn, toggle: toggleMinimap }}
               onAlign={(h, v) => sel && setAlign(sel.id, h, v)}
               actions={{
                 newNode: () => addNode("process"),
-                duplicate: doDuplicate,
-                remove: deleteSel,
+                duplicate: quietly(doDuplicate),
+                remove: quietly(deleteSel),
                 addInput: () => addPortSel("in"),
                 addOutput: () => addPortSel("out"),
                 rotate: rotatePorts,
@@ -2140,6 +2772,30 @@ export function FlowDesigner({
             />
           )}
         </div>
+        {readerOpen && (
+          <div className="fd-reader-pane" style={{ width: readerW }} onScrollCapture={scheduleFollow}>
+            <div
+              className="fd-reader-resizer"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize the reader"
+              data-okuro-skip
+              onMouseDown={startReaderResize}
+            />
+            <ArtifactReader
+              artifactIds={linked}
+              anchors={readerAnchors}
+              focus={readerFocus}
+              active={readerActive}
+              onPickSection={pickSection}
+              onReadSection={onReadSection}
+              flowId={currentId}
+              onClose={() => setReaderOpen(false)}
+              notice={syncToast}
+              reloadKey={readerReload}
+            />
+          </div>
+        )}
         <HandoverDialog
           open={!!handoverContent}
           onOpenChange={(o) => !o && setHandoverContent(null)}
@@ -2174,8 +2830,8 @@ export function FlowDesigner({
                 <span className="sw def" title="reset to accent" style={{ background: "var(--color-accent)" }} onClick={() => mSetColor(undefined)}>
                   ∅
                 </span>
-                {PALETTE.map((c) => (
-                  <span key={c} className="sw" title={c} style={{ background: c }} onClick={() => mSetColor(c)}></span>
+                {paletteSlots.map((c) => (
+                  <span key={c} className="sw" title={c} style={{ background: paintOf(c) }} onClick={() => mSetColor(c)}></span>
                 ))}
               </div>
               <div className="k" style={{ marginTop: 6 }}>
@@ -2206,7 +2862,7 @@ export function FlowDesigner({
           {sel && (
             <div className="fd-det">
               <div>
-                <span className="dtag" style={{ background: sel.data.color || "var(--color-accent)", ...inkFor(sel.data.color) }}>
+                <span className="dtag" style={{ background: paintOf(sel.data.color) || ACCENT, ...inkFor(paintOf(sel.data.color)) }}>
                   {sel.data.tag || sel.type}
                 </span>
                 {sel.type === "group" && (
@@ -2256,7 +2912,7 @@ export function FlowDesigner({
                 title
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                <Input className="h-8 flex-1" value={sel.data.title || ""} onChange={(e) => setTitle(sel.id, e.target.value)} />
+                <Input ref={coTitleRef} className="h-8 flex-1" value={sel.data.title || ""} onChange={(e) => setTitle(sel.id, e.target.value)} />
                 <Switch checked={!sel.data.hideTitle} onCheckedChange={(v) => setHide(sel.id, "hideTitle", !v)} title="show title (t)" />
               </div>
               <div className="k" style={{ marginTop: 6 }}>
@@ -2286,6 +2942,20 @@ export function FlowDesigner({
                 <Input className="h-8 flex-1" value={sel.data.tag || ""} onChange={(e) => setTag(sel.id, e.target.value)} />
                 <Switch checked={!sel.data.hideChip} onCheckedChange={(v) => setHide(sel.id, "hideChip", !v)} title="show chip (c)" />
               </div>
+              {sel.type === "node" && sel.data.cat !== "title" && (
+                <NodeMediaInspector
+                  key={sel.id}
+                  data={sel.data}
+                  color={paintOf(sel.data.color) || ACCENT}
+                  flowId={currentId}
+                  withShots={sel.data.cat !== "mdnote"}
+                  onIcon={(v) => setIcon(sel.id, v)}
+                  onImages={(v) => setImages(sel.id, v)}
+                />
+              )}
+              {sel.type === "node" && (
+                <NodeAnchorField key={"anchor-" + sel.id} anchor={sel.data.anchor} artifacts={linked} onChange={(v) => setAnchor(sel.id, v)} />
+              )}
               <div className="k" style={{ marginTop: 6 }}>
                 color
               </div>
@@ -2298,15 +2968,15 @@ export function FlowDesigner({
                 >
                   {!sel.data.color ? "✓" : "∅"}
                 </span>
-                {PALETTE.map((c) => (
+                {paletteSlots.map((c) => (
                   <span
                     key={c}
-                    className={"sw" + (sel.data.color === c ? " sel" : "")}
+                    className={"sw" + (slotOf(sel.data.color) === c ? " sel" : "")}
                     title={c}
-                    style={{ background: c }}
+                    style={{ background: paintOf(c), ...inkFor(paintOf(c)) }}
                     onClick={() => setColor(sel.id, c)}
                   >
-                    {sel.data.color === c ? "✓" : ""}
+                    {slotOf(sel.data.color) === c ? "✓" : ""}
                   </span>
                 ))}
               </div>
@@ -2414,6 +3084,11 @@ export function FlowDesigner({
               </button>
             ))}
           </div>
+
+          <Sec id="reader" title="Reader" hint={linked.length ? String(linked.length) : null} defaultOpen>
+            <div className="k">Linked artifacts — shown in the reader, one tab each</div>
+            <ArtifactLinks linked={linked} onChange={setLinks} />
+          </Sec>
 
           <Sec id="flow" title="Flow">
             <div className="k">Description</div>

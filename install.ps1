@@ -12,14 +12,22 @@ Task Scheduler tasks -- see
 okuro.system.service_manager.WindowsServiceManager.
 
 Usage:
-  .\install.ps1
-  .\install.ps1 init --no-browser   # forwarded to `okuro init`
+  .\install.ps1                      # asks first: Windows is untested
+  .\install.ps1 -AcceptUntested      # same, without the question
+  .\install.ps1 init --no-browser    # forwarded to `okuro init`
+  OKURO_ACCEPT_UNTESTED_WINDOWS=1    # env: accept the warning (bootstrap.ps1 sets it)
 
 # No param() / CmdletBinding: a plain script so trailing args (e.g.
 # `init --no-browser`) land in $args and forward to the okuro CLI unchanged.
+# -AcceptUntested is taken out of $args before they are forwarded.
 #>
 
 $ErrorActionPreference = 'Stop'
+# UTF-8 mode (PEP 540) for every Python this script starts and their children
+# (pip, the wizard): Windows defaults text files to the ANSI code page, which
+# garbles okuro's UTF-8 YAML/JSON. The services get it from their task
+# (okuro.system.utf8_mode); this covers the install and the wizard.
+$env:PYTHONUTF8 = '1'
 $RepoDir = $PSScriptRoot
 $Venv    = Join-Path $RepoDir '.venv'
 $VPy     = Join-Path $Venv 'Scripts\python.exe'
@@ -27,6 +35,28 @@ $VOkuro  = Join-Path $Venv 'Scripts\okuro.exe'
 
 function Step($m)   { Write-Host "-- $m --" }
 function Have($cmd) { [bool](Get-Command $cmd -ErrorAction SilentlyContinue) }
+
+# --- Windows is not tested for this release ---------------------------------
+# Same question as bootstrap.ps1, for a run of install.ps1 on its own. Asked
+# before the venv is touched. Remove both blocks once a Windows run of the
+# release has passed.
+$UntestedFor = '3.3'
+$AcceptUntested = ($env:OKURO_ACCEPT_UNTESTED_WINDOWS -eq '1')
+$Forward = @()
+foreach ($a in $args) {
+    if ($a -eq '-AcceptUntested') { $AcceptUntested = $true } else { $Forward += $a }
+}
+if (-not $AcceptUntested) {
+    Write-Host ''
+    Write-Warning "Windows is not tested for okuro $UntestedFor. Linux and macOS are."
+    $answer = ''
+    try { $answer = Read-Host "Windows is not tested for $UntestedFor -- continue? [y/N]" } catch { $answer = '' }
+    if ($answer -notmatch '^\s*(y|yes)\s*$') {
+        Write-Host 'Stopped -- nothing was changed.'
+        Write-Host 'To continue anyway: .\install.ps1 -AcceptUntested, or set OKURO_ACCEPT_UNTESTED_WINDOWS=1 first.'
+        exit 1
+    }
+}
 
 # --- [1/5] locate Python 3.11+ ---------------------------------------------
 Step "Locating Python 3.11+"
@@ -101,8 +131,8 @@ Step "Launching the onboarding wizard"
 if (-not (Test-Path $VOkuro)) {
     throw "okuro entrypoint missing at $VOkuro -- pip install may have failed"
 }
-if ($args.Count -gt 0) {
-    & $VOkuro @args
+if ($Forward.Count -gt 0) {
+    & $VOkuro @Forward
 } else {
     & $VOkuro init
 }

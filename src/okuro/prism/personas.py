@@ -15,8 +15,8 @@ has. This turns a ``target_group_id`` into a small list of ``{label, lens}``:
 
 * ``label`` — the member's display name (the lens-tab title; the deck is the
   user's own internal artifact about their own audience, so the name is wanted).
-* ``lens``  — the member's ANONYMIZED cognitive projection from ``person_lens``
-  (how to adapt: formality, detail appetite, what lands) — never re-identifying.
+* ``lens``  — the member's registry instruction text from the deck seam
+  (``profile_v2.reader_ops``: how to adapt) — never persona prose (G1).
 
 Returns ``[]`` (no lens tabs) for a template/generic group, an unknown group, or
 fewer than two profiled members — so lens tabs only appear when they are real.
@@ -36,7 +36,7 @@ def resolve_personas(group_id: str, *, context: str = "", limit: int = 5) -> lis
     if not (group_id or "").strip():
         return []
     try:
-        from okuro.peer.persons import person_lens
+        from okuro.peer.profile_v2.reader_ops import reader_ops
         from okuro.peer.target_groups import resolve_audience
     except Exception as exc:  # noqa: BLE001 — peer module optional at import time
         logger.warning("resolve_personas: import failed: %s", exc)
@@ -46,31 +46,19 @@ def resolve_personas(group_id: str, *, context: str = "", limit: int = 5) -> lis
     if not isinstance(aud, dict) or aud.get("error") or aud.get("generic"):
         return []
 
-    from okuro.db import get_db
-    db = get_db()
-
     personas: list[dict[str, Any]] = []
     for m in (aud.get("members") or [])[:limit]:
         pid = m.get("person_id")
         label = (m.get("display_name") or pid or "").strip()
         if not pid or not label:
             continue
-        # Substantive concern = the person's role/lens description (name-free);
-        # the tab is already labelled with the name, so this adds no new PII.
-        row = db.fetchone("SELECT role FROM persons WHERE id = ?", (pid,))
-        concern = " ".join(((row["role"] if row else "") or "").split())[:280]
-        # Fall back to the anonymized cognitive sliders when no concern is set.
-        lens = concern
-        if not lens:
-            try:
-                cog = person_lens(pid, context=context) or ""
-            except Exception as exc:  # noqa: BLE001 — a missing lens never blocks the build
-                logger.warning("resolve_personas: person_lens failed for %s: %s", pid, exc)
-                cog = ""
-            for line in cog.splitlines():
-                if "Sliders:" in line:
-                    lens = " ".join(line.replace("**", "").split())[:200]
-                    break
+        # The lens is the deck seam's registry instruction text for this
+        # member (G1): never persons.role persona prose. A REFUSAL (a safety
+        # constraint no deck renderer honours) propagates — fail closed, as
+        # every reader_ops caller does.
+        ops = reader_ops(pid, surface="prism personas")
+        lines = [o["instruction"] for o in ops["ops"]] + [f["instruction"] for f in ops["fixed"]]
+        lens = " ".join(" ".join(lines).split())[:280]
         personas.append({"label": label, "lens": lens or "no profile"})
 
     return personas if len(personas) >= 2 else []

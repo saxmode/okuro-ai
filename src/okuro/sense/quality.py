@@ -114,12 +114,18 @@ def _extract_turns(source_path: str) -> list[tuple[str, str]]:
 
     Provider-tolerant: matches claude's ``{type, message:{role, content}}`` and
     generic ``{role, content}`` / ``{role, text}`` shapes. Skips system, tool
-    and empty turns.
+    and empty turns, and a fork subagent's copy of its parent's conversation:
+    those turns are the parent's work, and the ingester stores them under the
+    parent (``okuro.trace.claude_code.inherited_uuids``) — the same rule on
+    both readers is what keeps them identical for a fork.
     """
+    from okuro.trace.claude_code import inherited_uuids
+
     turns: list[tuple[str, str]] = []
     p = Path(source_path)
     if not p.exists():
         return turns
+    inherited = inherited_uuids(p)
     try:
         with p.open() as f:
             for line in f:
@@ -129,6 +135,8 @@ def _extract_turns(source_path: str) -> list[tuple[str, str]]:
                 try:
                     raw = json.loads(line)
                 except (json.JSONDecodeError, ValueError):
+                    continue
+                if inherited and raw.get("uuid") in inherited:
                     continue
 
                 etype = raw.get("type")
@@ -376,12 +384,21 @@ def judge_session(session_id: str, *, timeout: int = 120) -> dict:
         timeout=timeout,
     )
     if not result.get("success"):
+        from okuro.bridge import spend_guard
+
         return {"session_id": session_id, "ok": False,
+                "deferred": spend_guard.refused(result),
                 "error": result.get("error") or "bridge invoke failed",
                 "provider": result.get("provider"), "model": result.get("model")}
 
     score, reason = _parse_verdict(result.get("output", ""))
     if score is None:
+        # The judge ran: stamp it (quality_judged_at is the "already judged"
+        # guard, migration 087) so the same session is not re-judged every run
+        # for an answer that will not parse either.
+        db.execute("UPDATE sessions SET quality_judged_at = datetime('now') "
+                   "WHERE session_id = ?", (session_id,))
+        db.conn.commit()
         return {"session_id": session_id, "ok": False,
                 "error": "unparseable verdict", "provider": result.get("provider"),
                 "model": result.get("model")}
@@ -406,6 +423,7 @@ _ELIGIBLE_SQL = """SELECT s.session_id
      FROM sessions s
      JOIN agent_sessions a ON a.session_id = s.provider_session_id
     WHERE s.quality_score IS NULL
+      AND s.quality_judged_at IS NULL
       AND s.provider_session_id IS NOT NULL
       AND COALESCE(a.assistant_count, 0) >= ?"""
 
@@ -473,17 +491,27 @@ def judge_pending(
     if not picked:
         return "Quality: no pending sessions with a bridged transcript"
 
+    from okuro.bridge import spend_guard
+
     judged = 0
     failed = 0
-    for sid in picked:
+    deferred = 0
+    for i, sid in enumerate(picked):
+        if spend_guard.exhausted():
+            # Every later call would be refused: the rest waits for the next
+            # run instead of collecting refusals (okuro.bridge.spend_guard).
+            deferred = len(picked) - i
+            break
         res = judge_session(sid)
         if res.get("ok"):
             judged += 1
+        elif res.get("deferred"):
+            deferred += 1
         else:
             failed += 1
 
     remaining = pending_count(min_activity)
     return (
-        f"Quality: judged {judged}, failed {failed} "
-        f"(of {len(picked)} attempted; {remaining} still pending)"
+        f"Quality: judged {judged}, failed {failed}, deferred {deferred} "
+        f"(of {len(picked)} picked; {remaining} still pending)"
     )

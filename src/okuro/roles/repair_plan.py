@@ -27,8 +27,8 @@ inventing a role id, building a lean grade from the full body's own fields
 rather than truncating it, asking the CONTENT guard whether a body may leave
 this host, and deciding whether a role is carried by a migration at all.
 
-P5 needs every one of those to turn an APPROVED structure action into a
-change. Copying them would produce two engines that agree on the day of the
+The update pipeline needs every one of those to turn an APPROVED plan into
+a change. Copying them would produce two engines that agree on the day of the
 copy and diverge after it — and the thing that would diverge is the code that
 decides which bodies are allowed into the repo. So they are MOVED here, and
 the generator imports them. Its emitted SQL is asserted byte-identical to the
@@ -40,8 +40,8 @@ WHAT AN OPERATION IS.
 Migration 156's repair was one instance of a class: "apply a structural change
 to a named set of roles, keep the three grades in agreement, keep the gates
 green, keep private text out of the repo." The class needs a vocabulary, and
-this module's is deliberately small — seven verbs, each one a thing a
-``role_structure_actions`` row can actually describe:
+this module's is deliberately small — seven verbs, each one a thing a plan
+can actually describe:
 
 ====================  =====================================================
 op                    what it does
@@ -55,8 +55,8 @@ op                    what it does
 ``rebuild_grade``     rebuild lean or micro from the full body's own parts
 ====================  =====================================================
 
-An action whose change does not fit one of these is an action this pipeline
-refuses rather than approximates. A planner that silently accepts an operation
+A change that does not fit one of these is a change this pipeline refuses
+rather than approximates. A planner that silently accepts an operation
 it cannot perform is worse than one that says no: the dry-run diff would show
 nothing missing and the implement step would write nothing.
 
@@ -351,8 +351,9 @@ def protocol_steps(proto_body: str, authored: dict, limit: int = 6) -> list[str]
     steps = re.findall(r"(?m)^###\s+(?:STEP\s+)?\d+[.:)]?\s*(.+?)\s*$", proto_body)
     if len(steps) >= 2:
         return [s.strip(": ") for s in steps][:limit]
-    if (authored.get("protocol") or {}).get("process"):
-        return list(authored["protocol"]["process"])[:limit]
+    process = micro_items((authored.get("protocol") or {}).get("process"), limit)
+    if process:
+        return process
     without_input = re.sub(r"(?ms)^###\s+(?:INPUT|Input)\b.*?(?=\n###|\Z)", "", proto_body)
     return bullets(without_input, limit)
 
@@ -371,6 +372,75 @@ def bullets(body: str, limit: int = 8) -> list[str]:
         if len(out) >= limit:
             break
     return out
+
+
+def is_iterated_string(value) -> bool:
+    """True for a list that is a string iterated one character at a time.
+
+    ``["K", "e", "i"]`` is what ``[s for s in "Kein Befund …"][:3]`` writes,
+    and it carries no value at all: it is neither the text nor a list of
+    criteria. Two or more items, every one at most one character.
+    """
+    return (isinstance(value, (list, tuple)) and len(value) >= 2
+            and all(isinstance(x, str) and len(x) <= 1 for x in value))
+
+
+def micro_items(value, limit: int) -> list[str]:
+    """A micro LIST field as a list of strings, whatever shape it is stored in.
+
+    A micro is YAML that agents and people write, and a scalar is legal YAML:
+    measured 2026-11-27, 52 list fields in the live store are a scalar
+    (``success: one sentence``, ``protocol: |`` with numbered lines).
+    ``build_micro`` iterated such a value as if it were a list, so every
+    character became an item and the item cap kept the first few: migration
+    156 and its user-role apply script wrote ``success: [K, e, i]`` and 9
+    more fields like it into 8 roles. This is the one place a list field is
+    read, so no reader can iterate a string again.
+
+    A string is its bullet or numbered lines when it has two or more, else its
+    non-empty lines when it has two or more (a ``|`` block keeps the author's
+    line breaks on purpose), else one item. An iterated string
+    (:func:`is_iterated_string`) is NO value — the caller falls back to the
+    role's body, never carries the letters forward.
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        got = bullets(text, limit)
+        if len(got) < 2:
+            lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            got = lines if len(lines) > 1 else [text]
+        return got[:limit]
+    if isinstance(value, (list, tuple)):
+        if is_iterated_string(value):
+            return []
+        return [str(x).strip() for x in value
+                if x is not None and str(x).strip()][:limit]
+    return [str(value)]
+
+
+#: build_micro's shape per LIST field: (max items, max characters per item or
+#: None). One table, so a repair that re-derives one field (the letter-list
+#: repair) cannot drift from the builder that derives all of them.
+MICRO_LIST_SHAPE: dict[str, tuple[int, int | None]] = {
+    "constraints": (4, None),
+    "skills": (5, 120),
+    "protocol": (6, 120),
+    "tools": (8, None),
+    "success": (3, 160),
+}
+
+
+def shape_micro_list(key: str, items) -> list[str]:
+    """``items`` cut to build_micro's shape for ``key`` (count, then width)."""
+    limit, width = MICRO_LIST_SHAPE[key]
+    out = [str(x) for x in items]
+    if width:
+        out = [clip(x, width) for x in out]
+    return out[:limit]
 
 
 def section_body(sections: list[tuple[str, str]], name: str) -> str:
@@ -1337,25 +1407,33 @@ def build_micro(row: dict, full: str, lean: str, authored: dict, existing: str) 
         "purpose": purpose,
         "expertise": [str(e) for e in expertise][:8],
     }
-    cons = (parsed or {}).get("constraints") or constraint_items(full)[:4]
+    # Every list field read from the existing micro goes through micro_items:
+    # a scalar there is legal YAML, and iterating it is what wrote
+    # ``success: [K, e, i]`` (see micro_items).
+    old = parsed or {}
+    cap = {k: n for k, (n, _) in MICRO_LIST_SHAPE.items()}
+    cons = micro_items(old.get("constraints"), cap["constraints"]) \
+        or constraint_items(full)[:cap["constraints"]]
     if cons:
-        data["constraints"] = [str(c) for c in cons][:4]
-    skills = (parsed or {}).get("skills") or bullets(section_body(secs, "SKILLS"), 5)
+        data["constraints"] = shape_micro_list("constraints", cons)
+    skills = micro_items(old.get("skills"), cap["skills"]) \
+        or bullets(section_body(secs, "SKILLS"), cap["skills"])
     if skills:
-        data["skills"] = [clip(s, 120) for s in skills][:5]
-    proto = (parsed or {}).get("protocol") \
+        data["skills"] = shape_micro_list("skills", skills)
+    proto = micro_items(old.get("protocol"), cap["protocol"]) \
         or protocol_steps(section_body(secs, "PROTOCOL"), a)
     if proto:
-        data["protocol"] = [clip(s, 120) for s in proto][:6]
-    tools = (parsed or {}).get("tools") or tools_list(row.get("tools")) or [
+        data["protocol"] = shape_micro_list("protocol", proto)
+    tools = micro_items(old.get("tools"), cap["tools"]) or tools_list(row.get("tools")) or [
         t["tool"] for t in (a.get("tools_required") or [])
     ]
     tools = [str(t) for t in tools if str(t).lower() not in retired_tools()]
     if tools:
-        data["tools"] = tools[:8]
-    succ = (parsed or {}).get("success") or bullets(section_body(secs, "SUCCESS CRITERIA"), 3)
+        data["tools"] = shape_micro_list("tools", tools)
+    succ = micro_items(old.get("success"), cap["success"]) \
+        or bullets(section_body(secs, "SUCCESS CRITERIA"), cap["success"])
     if succ:
-        data["success"] = [clip(s, 160) for s in succ][:3]
+        data["success"] = shape_micro_list("success", succ)
 
     def _dump() -> str:
         return yaml.safe_dump(data, sort_keys=False, default_flow_style=None,

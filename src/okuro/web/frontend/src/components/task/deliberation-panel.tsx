@@ -1,4 +1,6 @@
 import { useEffect, useState, useMemo } from "react";
+import { TONE_TEXT } from "@/lib/color-class";
+import { roleOf } from "@/lib/status-vocabulary";
 import type {
   PositionSummary,
   DiscussionState,
@@ -132,13 +134,6 @@ function RoleCreationHero({
     pending: "○",
     approved: "○",
   };
-  const STATUS_TONE: Record<string, string> = {
-    running: "text-warning",
-    done: "text-success",
-    failed: "text-error",
-    pending: "text-tertiary",
-    approved: "text-tertiary",
-  };
 
   return (
     <div
@@ -178,7 +173,7 @@ function RoleCreationHero({
                 }`}
               >
                 <span
-                  className={`mt-0.5 w-3 text-center ${STATUS_TONE[st] ?? "text-tertiary"} ${
+                  className={`mt-0.5 w-3 text-center ${TONE_TEXT[roleOf(st)]} ${
                     isRunning ? "animate-pulse" : ""
                   }`}
                   aria-hidden="true"
@@ -191,7 +186,7 @@ function RoleCreationHero({
                       {step.role}
                     </span>
                     <span
-                      className={`text-3xs case-label tracking-wider ${STATUS_TONE[st] ?? "text-tertiary"}`}
+                      className={`text-3xs case-label tracking-wider ${TONE_TEXT[roleOf(st)]}`}
                     >
                       {st}
                     </span>
@@ -510,13 +505,6 @@ function PanelProposal({ taskId }: { taskId: string }) {
 
 // -- Position Card --
 
-const POS_STATUS_COLOR: Record<string, string> = {
-  pending: "text-tertiary",
-  running: "text-warning",
-  done: "text-success",
-  failed: "text-error",
-  dismissed: "text-tertiary",
-};
 
 function PositionCard({
   position,
@@ -558,7 +546,7 @@ function PositionCard({
           <div className="flex items-center gap-2">
             <span className="text-3xs text-tertiary">R{position.round}</span>
             <span
-              className={`text-3xs case-label ${POS_STATUS_COLOR[displayStatus] ?? "text-tertiary"}`}
+              className={`text-3xs case-label ${TONE_TEXT[roleOf(displayStatus)]}`}
             >
               {displayStatus}
             </span>

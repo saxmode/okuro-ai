@@ -16,26 +16,13 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { flowDesignerApi, type FlowDesignerSummary, type FlowFolder } from "@/lib/api";
+import { coTargetRef, useCopresenceRevealer, useCopresenceTarget } from "@/shell/chat/copresence";
+import { CoMark } from "@/shell/components/CoMark";
 
 import { FlowThumbnail } from "./flow-thumbnail";
-import { parseApiDate } from "@/lib/format";
+import { formatAge } from "@/lib/format";
 
 const ACCENT = "var(--color-accent)";
-
-function relTime(iso: string): string {
-  if (!iso) return "";
-  const t = parseApiDate(iso).getTime();
-  if (Number.isNaN(t)) return "";
-  const s = Math.max(0, (Date.now() - t) / 1000);
-  if (s < 60) return "just now";
-  const m = s / 60;
-  if (m < 60) return `${Math.floor(m)}m ago`;
-  const h = m / 60;
-  if (h < 24) return `${Math.floor(h)}h ago`;
-  const d = h / 24;
-  if (d < 30) return `${Math.floor(d)}d ago`;
-  return `${Math.floor(d / 30)}mo ago`;
-}
 
 // "all" | "ungrouped" | a folder id
 type View = string;
@@ -51,6 +38,11 @@ export function FlowGallery() {
   const [dragId, setDragId] = React.useState<string | null>(null);
   // current drag-over drop target: a folder id, or "__ungrouped__"
   const [dropTarget, setDropTarget] = React.useState<string | null>(null);
+  // CO-PRESENCE (spike): the controls okuro can SHOW here (ui_point targets).
+  const { ref: coNewRef } = useCopresenceTarget("ui:flow.new", "New flow");
+  const { ref: coSearchRef } = useCopresenceTarget("ui:flow.search", "Search flows");
+  const { ref: coFolderRef } = useCopresenceTarget("ui:flow.new-folder", "New folder");
+  const { ref: coSortRef } = useCopresenceTarget("ui:flow.sort", "Sort flows");
 
   const refresh = React.useCallback(async () => {
     const [f, d] = await Promise.all([flowDesignerApi.list(), flowDesignerApi.folders()]);
@@ -81,6 +73,18 @@ export function FlowGallery() {
     else sorted.sort((a, b) => (b.updated_at || "").localeCompare(a.updated_at || ""));
     return sorted;
   }, [flows, view, search, sort]);
+
+  // CO-PRESENCE REVEAL: okuro goes to a flow the folder view hides — switch
+  // to All flows (one switch serves a whole walk; each card names its folder
+  // there). A search the user typed is never cleared: a flow it hides is not
+  // ours to show, so its page opens it instead.
+  useCopresenceRevealer("flow", (id) => {
+    if (!flows.some((f) => f.id === id)) return false;
+    if (visible.some((f) => f.id === id)) return true;
+    if (search.trim()) return false;
+    setView("all");
+    return true;
+  });
 
   const moveFlow = async (id: string, folderId: string | null) => {
     setFlows((fs) => fs.map((f) => (f.id === id ? { ...f, folder_id: folderId } : f)));
@@ -177,7 +181,7 @@ export function FlowGallery() {
       <aside className="fd-gallery-rail">
         <div className="fd-rail-head">
           <span>Folders</span>
-          <button title="new folder" onClick={newFolder}>
+          <button ref={coFolderRef} title="new folder" onClick={newFolder}>
             <FolderPlus size={15} />
           </button>
         </div>
@@ -210,16 +214,16 @@ export function FlowGallery() {
 
       <main className="fd-gallery-main">
         <div className="fd-gallery-toolbar">
-          <div className="fd-search">
+          <div ref={coSearchRef} className="fd-search">
             <Search size={14} />
             <input placeholder="Search flows…" value={search} onChange={(e) => setSearch(e.target.value)} />
           </div>
-          <button className="fd-sort" title="toggle sort" onClick={() => setSort((s) => (s === "recent" ? "name" : "recent"))}>
+          <button ref={coSortRef} className="fd-sort" title="toggle sort" onClick={() => setSort((s) => (s === "recent" ? "name" : "recent"))}>
             {sort === "recent" ? <Clock size={13} /> : <ArrowDownAZ size={13} />}
             {sort === "recent" ? "Recent" : "Name"}
           </button>
           <div className="fd-gallery-spacer" />
-          <Button size="sm" onClick={() => navigate("/work/flow?view=new")}>
+          <Button ref={coNewRef} size="sm" onClick={() => navigate("/work/flow?view=new")}>
             <Plus size={15} /> New flow
           </Button>
         </div>
@@ -235,6 +239,7 @@ export function FlowGallery() {
             {visible.map((f) => (
               <div
                 key={f.id}
+                ref={coTargetRef(`flow:${f.id}`)}
                 className={"fd-flow-card" + (dragId === f.id ? " dragging" : "")}
                 draggable
                 onDragStart={() => setDragId(f.id)}
@@ -249,7 +254,16 @@ export function FlowGallery() {
                 <div className="fd-flow-body">
                   <div className="fd-flow-name">{f.name}</div>
                   <div className="fd-flow-sub">
-                    Edited {relTime(f.updated_at)} · {f.node_count} nodes
+                    Edited {formatAge(f.updated_at)} · {f.node_count} nodes
+                    {!!f.artifact_count && (
+                      <span
+                        className="fd-flow-report"
+                        title={`${f.artifact_count} linked artifact${f.artifact_count === 1 ? "" : "s"} — open the reader`}
+                      >
+                        {" · "}
+                        {f.artifact_count === 1 ? "report" : `${f.artifact_count} reports`}
+                      </span>
+                    )}
                   </div>
                 </div>
                 <div className="fd-flow-foot" onClick={(e) => e.stopPropagation()}>
@@ -267,6 +281,7 @@ export function FlowGallery() {
                       </option>
                     ))}
                   </select>
+                  <CoMark entity={`flow:${f.id}`} />
                 </div>
                 <button
                   className="fd-flow-del"

@@ -1,0 +1,24 @@
+-- <!-- AGENT_HEADER
+-- role: code
+-- purpose: 273_inbox_impression_surface — say WHERE an inbox impression was
+--   seen, now that impressions are an explicit act of a visible pane.
+-- index: content
+-- AGENT_HEADER_END -->
+--
+-- Until 2026-11-20 every GET /api/inbox logged an impression: the NOW page's
+-- "Needs you" strip (mounted in the START bar on every app load, visible or
+-- not), the inbox page's own count query, the shell gates and agent walks.
+-- `views_per_day` therefore measured "app loaded", not "inbox opened".
+--
+-- Impressions are now posted by the pane that shows the items, once per
+-- activation (POST /api/inbox/impression). `surface` names that pane:
+--   inbox  the START · INBOX leaf
+--   now    the "Needs you" strip on START · NOW
+--   task   the project strip on a task detail
+-- Rows written before this migration keep surface NULL; the engagement
+-- report labels them as unscoped so the old inflated counts stay visible
+-- instead of being silently mixed with the new ones.
+--
+-- Rollback: ALTER TABLE inbox_impressions DROP COLUMN surface;
+
+ALTER TABLE inbox_impressions ADD COLUMN surface TEXT;

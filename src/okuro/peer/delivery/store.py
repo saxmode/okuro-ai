@@ -102,9 +102,11 @@ def delivery_write(
         )
 
     from okuro.db import get_db
+    from okuro.stack.registry import normalise_brand_ref
 
     db = get_db()
     did = delivery_id or str(uuid.uuid4())
+    brand_id = normalise_brand_ref(brand_id)  # the brand's own id (A19)
     outline_json = json.dumps(outline or {})
     theme_json = json.dumps(theme or {})
 
@@ -194,8 +196,9 @@ def delivery_list(
         sql += " AND channel = ?"
         params.append(channel)
     if brand_id:
+        from okuro.stack.registry import normalise_brand_ref
         sql += " AND brand_id = ?"
-        params.append(brand_id)
+        params.append(normalise_brand_ref(brand_id))
     if success is not None:
         sql += " AND success = ?"
         params.append(1 if success else 0)

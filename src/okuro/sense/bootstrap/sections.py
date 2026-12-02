@@ -26,6 +26,7 @@
 #   def build_stack
 #   def _project_has_brand
 #   def build_brand
+#   def owner_presentation | def build_presentation_block
 #   def build_behavioral_section
 # AGENT_HEADER_END -->
 """Bootstrap section builders — each produces (name, content, token_estimate)."""
@@ -54,6 +55,8 @@ _BOOTSTRAP_RELEVANT_SLOTS = 7
 # 80 chars is not enough to decide whether a hit is worth opening.
 _POINTER_BODY_SYSTEM = 80
 _POINTER_BODY_RELEVANT = 200
+#: One Recent row, label included (test_bootstrap_recent bounds it under 320).
+_RECENT_LINE_MAX = 300
 
 # Per-assemble cache of memory IDs already rendered as bodies in build_memory.
 # build_memory_index reads this to avoid surfacing the same memory twice
@@ -257,10 +260,8 @@ def build_profile() -> tuple[str, str, int]:
         )
         return ("profile", content, estimate_tokens(content))
     except Exception as e:
-        log.warning("bootstrap section %r failed: %s",
-                    "sections.build_profile", e)
-        from ._safe import FAILED_SECTIONS
-        FAILED_SECTIONS.append(("sections.build_profile", str(e)))
+        from ._safe import degraded
+        degraded("sections.build_profile", e)
         return ("profile", f"Profile unavailable: {e}", 10)
 
 
@@ -295,45 +296,37 @@ def build_conventions() -> tuple[str, str, int]:
         content = format_conventions_markdown()
         return ("conventions", content, estimate_tokens(content))
     except Exception as e:
-        log.warning("bootstrap section %r failed: %s",
-                    "sections.build_conventions", e)
-        from ._safe import FAILED_SECTIONS
-        FAILED_SECTIONS.append(("sections.build_conventions", str(e)))
+        from ._safe import degraded
+        degraded("sections.build_conventions", e)
         return ("conventions", f"Conventions unavailable: {e}", 10)
 
 
 def build_people(limit: int = 30) -> tuple[str, str, int]:
     """Build the people roster — who's around the user.
 
-    Awareness layer: name · role/persona · org · relation. The role text
-    carries each person's essence (their 'lens'); the full persona + sliders
-    live behind the people module. Lets any agent answer 'who is X' and
-    reason in a person's perspective without a tool call."""
+    Awareness layer at the AGENT level (contract r2 §2 G1): name · active hat
+    · relation type. It used to carry persons.role persona prose and the
+    owner's relation_to_user prose into every agent session; both are owner
+    level now and never reach this packet. How to write to someone comes
+    from person_lens (the firewall), not from here."""
     try:
-        from okuro.orchestrator.api.people import list_people
+        from okuro.peer.agent_view import agent_people, hat_phrase
 
-        people = (list_people() or {}).get("people", [])
+        people = agent_people()
         if not people:
             return ("people", "", 0)
-        lines = ["## People (who's around — name · persona · relation)"]
+        lines = ["## People (who's around — name · hat · relation)"]
         for p in people[:limit]:
-            name = p.get("display_name") or p.get("id") or "?"
-            role = (p.get("role") or "").strip()
-            if len(role) > 260:
-                role = role[:257].rstrip() + "…"
-            org = (p.get("organization") or "").strip()
-            rel = (p.get("relation_to_user") or p.get("relation_type") or "").strip()
-            head = f"- **{name}**" + (f" — {role}" if role else "")
-            meta = " · ".join([b for b in (org, rel) if b])
-            if meta:
-                head += f" ({meta})"
+            hat = hat_phrase(p["hats"])
+            head = f"- **{p['display_name'] or p['id']}**" + (f" — {hat}" if hat else "")
+            if p["relation_type"]:
+                head += f" ({p['relation_type']})"
             lines.append(head)
         content = "\n".join(lines)
         return ("people", content, estimate_tokens(content))
     except Exception as e:
-        log.warning("bootstrap section %r failed: %s", "sections.build_people", e)
-        from ._safe import FAILED_SECTIONS
-        FAILED_SECTIONS.append(("sections.build_people", str(e)))
+        from ._safe import degraded
+        degraded("sections.build_people", e)
         return ("people", "", 0)
 
 
@@ -363,12 +356,8 @@ def _always_included_principle_ids() -> list[str]:
         )
         return [r["id"] for r in rows]
     except Exception as exc:
-        log.warning("bootstrap section %r failed: %s",
-                    "sections._always_included_principle_ids", exc)
-        from ._safe import FAILED_SECTIONS
-        FAILED_SECTIONS.append(
-            ("sections._always_included_principle_ids", str(exc))
-        )
+        from ._safe import degraded
+        degraded("sections._always_included_principle_ids", exc)
         return []
 
 
@@ -552,12 +541,9 @@ def build_recipient(task_hint: str | None) -> tuple[str, str, int]:
         return ("recipient", "", 0)
 
     def _gather():
-        from okuro.db import get_db
         import re as _re
-        rows = get_db().fetchall(
-            "SELECT id, display_name, organization, relation_to_user "
-            "FROM persons WHERE active = 1"
-        )
+        from okuro.peer.agent_view import agent_people, hat_phrase
+        rows = agent_people()
         hint = task_hint.lower()
         hits = []
         for r in rows:
@@ -575,15 +561,16 @@ def build_recipient(task_hint: str | None) -> tuple[str, str, int]:
             return ""
         lines = ["## Recipient named in this task", ""]
         for r in hits[:3]:
-            who = r["display_name"]
-            org = f", {r['organization']}" if r["organization"] else ""
-            rel = f" — {r['relation_to_user']}" if r["relation_to_user"] else ""
-            lines.append(f"- **{who}**{org}{rel}")
+            # Agent level (G1): hat + relation type, never the owner's prose.
+            hat = hat_phrase(r["hats"])
+            rel = f" ({r['relation_type']})" if r["relation_type"] else ""
+            lines.append(f"- **{r['display_name']}**" + (f", {hat}" if hat else "") + rel)
         lines += [
             "",
             "Before writing anything addressed to them, load the profile: "
-            "`person_get('<name>')` for the record, `person_lens('<name>')` "
-            "for how to pitch to them specifically. Their communication "
+            "`person_get('<name>')` for the record and their id, `person_lens('<id>')` "
+            "for how to pitch to them specifically (an id always resolves; a name "
+            "that matches more than one person is refused). Their communication "
             "preferences override the user's own format rules for that "
             "content — the user's rules govern how you talk to HIM.",
         ]
@@ -709,10 +696,8 @@ def build_principles() -> tuple[str, str, int]:
 
         return ("principles", content, estimate_tokens(content))
     except Exception as e:
-        log.warning("bootstrap section %r failed: %s",
-                    "sections.build_principles", e)
-        from ._safe import FAILED_SECTIONS
-        FAILED_SECTIONS.append(("sections.build_principles", str(e)))
+        from ._safe import degraded
+        degraded("sections.build_principles", e)
         return ("principles", f"Principles unavailable: {e}", 10)
 
 
@@ -733,9 +718,16 @@ def _m5_legacy_bootstrap() -> bool:
     Mirrors the M4 OKURO_LEGACY_ROLE_INJECTION escape hatch. Per-task
     override (task.legacy_bootstrap=True) lives in the assembler caller
     chain; this flag is the global, one-off CLI override.
+
+    THE ONE READER, and it reads the CALLER's environment
+    (``work_identity.caller_env``): under the relay the packet is assembled in
+    okuro-daemon, whose own environment belongs to no session. Unbound (stdio)
+    that is ``os.environ``, as before. tests/sense/test_legacy_bootstrap_relay.py
+    refuses a direct environ read of the flag anywhere in okuro.
     """
-    import os as _os
-    return _os.environ.get("OKURO_LEGACY_BOOTSTRAP", "").lower() in (
+    from okuro.sense.work_identity import caller_env
+
+    return (caller_env("OKURO_LEGACY_BOOTSTRAP") or "").lower() in (
         "1", "true", "yes",
     )
 
@@ -872,7 +864,7 @@ def _build_tools_legacy_full() -> tuple[str, str, int]:
 | `read_memory(query?, topic?, project?, limit?)` | Search persistent cross-agent learnings |
 | `capture_thought(content, category?, project?)` | Save idea/observation/question for the USER to revisit |
 | `search_thoughts(query?, category?, status?)` | Search through captured thoughts |
-| `update_thought(thought_id, status?, content?)` | Update thought status or content |
+| `update_thought(thought_id, status?)` | Update a thought's status |
 | `daily_digest(limit?)` | Unresolved thoughts, action items, forgotten ideas |
 
 ### Progress & Projects (sense)
@@ -924,7 +916,8 @@ def _build_tools_legacy_full() -> tuple[str, str, int]:
 ### Secrets (keyring)
 | Tool | Use for |
 |------|---------|
-| `keyring_get(name)` | Retrieve secret (API keys, tokens, passwords) |
+| `keyring_get(name)` | Check a secret exists — `{name, exists, updated_at}`, NEVER the value |
+| `okuro secret run VAR=<name> -- <cmd>` | Shell command with a secret in its env, by name; output redacted |
 | `keyring_set(name, value)` | Store secret |
 | `keyring_list()` | List secret names (no values) |
 | `keyring_delete(name)` | Delete secret |
@@ -1033,7 +1026,40 @@ def _nested_coverage(db, project_slug: str) -> tuple[str, int, Path] | None:
     return (best.project, n, p) if n else None
 
 
-def build_tool_protocol(project_slug: str | None = None) -> tuple[str, str, int]:
+def _worktree_scope_line(work_tree: str | None) -> str:
+    """Which cortex scope answers for a brief's REPO when it is a git worktree.
+
+    cortex indexes base checkouts only, so a pathless cortex_search from a
+    worktree answers from main. The overlay slug that fixes it used to reach a
+    subagent only as a notice AFTER a call answered from the wrong checkout
+    (todo 95e230e6, causes 1 and 3 of 0ba621ed); the brief already names the
+    tree. Empty for a main checkout or no brief.
+    """
+    if not work_tree:
+        return ""
+    from okuro.cortex.worktrees import MARKER, overlay_slug, worktree_for_path
+
+    ctx = worktree_for_path(work_tree)
+    if ctx is not None:
+        return (
+            f"Your REPO `{ctx.tree}` is a worktree of `{ctx.base_project}` on "
+            f"branch `{ctx.branch}`: a pathless `cortex_search` / `cortex_route` "
+            f"answers from main — pass `project=\"{overlay_slug(ctx)}\"` to "
+            f"include this branch's changes."
+        )
+    tree = Path(work_tree)
+    if (tree / ".git").is_file():           # a git worktree's .git is a file
+        return (
+            f"Your REPO `{tree}` is a git worktree with no `{MARKER}` binding, "
+            f"so cortex cannot overlay it: `cortex_search` answers from main "
+            f"only; `cortex_read_*` and `cortex_search_code(path=...)` read it "
+            f"from disk. `okuro wt add` creates bound trees."
+        )
+    return ""
+
+
+def build_tool_protocol(project_slug: str | None = None,
+                        work_tree: str | None = None) -> tuple[str, str, int]:
     """Tell agents WHERE TO LOOK — with the coverage fact that makes it binding.
 
     Rewritten 2026-07-19 after measuring, across an identical task on three
@@ -1118,6 +1144,10 @@ def build_tool_protocol(project_slug: str | None = None) -> tuple[str, str, int]
 
     coverage = _safe("sections.build_tool_protocol.coverage", _coverage,
                      default="") or ""
+    scope = _safe("sections.build_tool_protocol.worktree",
+                  lambda: _worktree_scope_line(work_tree), default="") or ""
+    if scope:
+        coverage = f"{coverage}\n\n{scope}" if coverage else scope
 
     # Rule text sourced from data/agent_rules.yaml (`tool_routing`); only the
     # live coverage line (doc count / project binding) is dynamic per session
@@ -1174,11 +1204,14 @@ def build_hardware() -> tuple[str, str, int]:
 
     lines.extend(_safe("sections.build_hardware.storage", _storage_lines, default=[]) or [])
 
-    # Daemon liveness — the ONLY place a stdio session can learn its own
-    # install's services are dead. The MCP surface a session talks to is a
-    # stdio child of the client, so it keeps working while okuro-daemon,
-    # okuro-embed and okuro-orchestrator are all down; and when a SECOND
-    # install on the host holds their ports, every probe still answers 200.
+    # Daemon liveness — the ONLY place an in-process session can learn its own
+    # install's services are dead. Its MCP surface is a stdio child of the
+    # client (the relay's fallback when the daemon did not answer at start),
+    # so it keeps working while okuro-daemon, okuro-embed and
+    # okuro-orchestrator are all down; and when a SECOND install on the host
+    # holds their ports, every probe still answers 200. (A relay session's
+    # calls go to the daemon itself: while it is down they are held, then
+    # answered with the shim's "never sent" error naming the daemon.)
     # That combination made the 2026-09-16 outage invisible from inside a
     # session for hours. One line, three states, rendered every bootstrap.
     def _daemon_lines():
@@ -1201,6 +1234,20 @@ def build_hardware() -> tuple[str, str, int]:
         return out
 
     lines.extend(_safe("sections.build_hardware.daemon", _daemon_lines, default=[]) or [])
+
+    # Schema behind the code (plan class A14). Code read columns the live store
+    # lacked — a merged migration never applied (todo 98194a68), a column no
+    # migration created (77c473a8) — and only an agent tripping on "no such
+    # column" ever found out. One line, only when there is something to say:
+    # the store lacks what the serving code's migrations define, or a
+    # migration is pending. Read-only (okuro.db.schema_check).
+    def _schema_lines():
+        from okuro.db.schema_check import packet_line
+
+        line = packet_line()
+        return [line] if line else []
+
+    lines.extend(_safe("sections.build_hardware.schema", _schema_lines, default=[]) or [])
 
     if len(lines) == 1:
         lines.append("- System info: use system tools for live data")
@@ -1459,7 +1506,12 @@ def _render_memory_pointer(r: dict, *, relevant: bool = False) -> str:
     flag = " (relevant)" if relevant else ""
     mid = (r.get("id") or "")[:8]
     handle = f" →{mid}" if mid else ""
-    return f"- [{topic}]{flag} @{scope} — {body}{handle}"
+    from okuro.sense.provenance import POINTER_QUOTE_MAX, label
+
+    # The label sits right after the →handle on every memory surface.
+    prov = label(r.get("authority"), r.get("owner_quote"), r.get("quote_status"),
+                 quote_max=POINTER_QUOTE_MAX)
+    return f"- [{topic}]{flag} @{scope} — {body}{handle} · {prov}"
 
 
 def _build_memory_legacy_full(task_hint, project_slug) -> tuple[str, str, int]:
@@ -1530,14 +1582,20 @@ def _format_memory_rows(rows: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def build_project(project_slug: str = None) -> tuple[str, str, int]:
-    """Build project section for a specific project."""
+def build_project(project_slug: str = None,
+                  learnings: str = "full", charter: str = "full") -> tuple[str, str, int]:
+    """Build project section for a specific project.
+
+    ``learnings`` is passed to ``get_project``: ``"full"`` for everyone,
+    ``"pointers"`` for the subagent slice (see contract.SUBAGENT_LEARNINGS).
+    The DB fallback renders no learnings, so it needs no mode.
+    """
     if not project_slug:
         return ("project", "", 0)
 
     def _via_helper():
         from okuro.sense.projects import get_project
-        project = get_project(project_slug)
+        project = get_project(project_slug, learnings=learnings, charter=charter)
         if project:
             return ("project", f"## Project: {project}" if not project.startswith("##") else project,
                     estimate_tokens(str(project)))
@@ -1564,9 +1622,11 @@ def build_project(project_slug: str = None) -> tuple[str, str, int]:
             lines.append("")
         # Charter parity with get_project (DP10): the per-project sub-bootstrap
         # doctrine renders on this fallback path too, not just the helper path.
-        if row.get("charter"):
-            lines.append("### Charter")
-            lines.append(row["charter"].strip())
+        from okuro.sense.projects import render_charter
+
+        charter_lines = render_charter(row["id"], row.get("charter"), charter)
+        if charter_lines:
+            lines.extend(charter_lines)
             lines.append("")
         # Same sentinel rule as sense/projects.py: `unknown/<slug>` is a
         # placeholder, not a directory. Never render it as a path — an agent
@@ -1778,7 +1838,8 @@ def build_distill_candidates(limit: int = 3) -> tuple[str, str, int]:
             text = " ".join(str(row["lesson_text"]).split())
             lines.append(
                 f"- **#{row['id']}** [{row['lesson_class']}] {text[:150]} "
-                f"— corroborated ×{row['corroboration_count']}"
+                f"— {int(row.get('independent_runs') or 0)} independent runs "
+                f"({row['corroboration_count']} sessions)"
             )
         if total > limit:
             lines.append(f"- … and {total - limit} more")
@@ -1869,7 +1930,7 @@ def build_roles() -> tuple[str, str, int]:
             "threshold, overhead beats benefit.",
             "",
             "### How to adopt a role",
-            "1. `roles_match(task_description)` → returns best match + "
+            "1. `roles_match(task)` → returns best match + "
             "similarity score. If `match_type` is `fallback`, no domain role "
             "fit confidently — proceed generically.",
             "2. `roles_get(role_id)` → returns a **role-assumption directive**. "
@@ -1882,10 +1943,8 @@ def build_roles() -> tuple[str, str, int]:
         content = "\n".join(lines)
         return ("roles", content, estimate_tokens(content))
     except Exception as exc:
-        log.warning("bootstrap section %r failed: %s",
-                    "sections.build_roles.registry", exc)
-        from ._safe import FAILED_SECTIONS
-        FAILED_SECTIONS.append(("sections.build_roles.registry", str(exc)))
+        from ._safe import degraded
+        degraded("sections.build_roles.registry", exc)
 
     content = (
         "## Roles\n\n"
@@ -2043,7 +2102,8 @@ def build_recent(days: int = 10, limit: int = 7) -> tuple[str, str, int]:
             # render. Same predicate memory.py and artifacts.py use; confidence
             # alone is not enough, because a supersede leaves the old row at
             # full confidence and it would otherwise render as current.
-            """SELECT id, topic, project, content, created_at
+            """SELECT id, topic, project, content, created_at,
+                      authority, owner_quote, quote_status
                  FROM agent_memory
                 WHERE created_at > datetime('now', ?)
                   AND confidence > 0.3
@@ -2066,15 +2126,16 @@ def build_recent(days: int = 10, limit: int = 7) -> tuple[str, str, int]:
             "Open any with `read_memory(memory_id='<handle>')`._",
             "",
         ]
+        from okuro.sense.provenance import POINTER_QUOTE_MAX, label, pointer_line
+
         for r in rows:
-            body = " ".join((r["content"] or "").split())
-            if len(body) > 190:
-                body = body[:190].rsplit(" ", 1)[0] + "…"
             day = (r["created_at"] or "")[:10]
             scope = r["project"] or "system"
-            lines.append(
-                f"- **{day}** [{r['topic']}] @{scope} — {body} →{(r['id'] or '')[:8]}"
-            )
+            prov = label(r["authority"], r["owner_quote"], r["quote_status"],
+                         quote_max=POINTER_QUOTE_MAX)
+            lines.append(pointer_line(
+                f"- **{day}** [{r['topic']}] @{scope} — ", r["content"],
+                f" →{(r['id'] or '')[:8]} · {prov}", _RECENT_LINE_MAX))
         content = "\n".join(lines)
         return ("recent", content, estimate_tokens(content))
 
@@ -2547,7 +2608,7 @@ def build_brand(project_slug: str = None) -> tuple[str, str, int]:
             f"## Brand: {name}\n"
             f"Brand `{brand_id}` is bound to project `{project_slug}`. "
             f"Slots resolved: {slot_summary}. Call "
-            f"`stack_brand_get('{brand_id}')` to load the full design "
+            f"`stack_brand_get(id='{brand_id}')` to load the full design "
             f"profile + stack composition + engineering principles + the "
             f"brand's VOICE (tone, casing, banned phrases). "
             f"Skip for tasks that do not touch UI/copy/delivery."
@@ -2688,6 +2749,53 @@ def build_brand(project_slug: str = None) -> tuple[str, str, int]:
 
     content = "\n".join(lines).rstrip()
     return ("brand", content, estimate_tokens(content))
+
+
+def owner_presentation(value) -> dict:
+    """The owner's ``presentation`` normalised by THE validator every person's
+    value passes (peer.profile_v2.store.validate_presentation); ``{}`` when
+    unset or invalid — an unreadable value renders nothing, never a guess.
+    Tolerates the stringified dict the MCP boundary can deliver."""
+    if isinstance(value, str):
+        import json as _json
+        try:
+            value = _json.loads(value)
+        except (ValueError, TypeError):
+            return {}
+    if not value:
+        return {}
+    try:
+        from okuro.peer.profile_v2.store import validate_presentation
+        # The owner IS the person: their own value is what they said.
+        return validate_presentation(value, source="stated")
+    except Exception:
+        return {}
+
+
+def build_presentation_block(value) -> list[str]:
+    """The behavioural contract's **Presentation** block, from registry text.
+
+    Layout keeps every list at <= 5 items (the contract's items-per-level
+    rule): the modality line, then the decision lead with one sample line per
+    named kind, then the rules every decision surface follows. ``[]`` when
+    the owner has no presentation."""
+    pres = owner_presentation(value)
+    if not pres:
+        return []
+    from okuro.peer.profile_v2 import registry as R
+    from okuro.peer.profile_v2.select import decision_surface
+
+    out = ["", "**Presentation** — how to SHOW information (sense, medium, fidelity):"]
+    modality = pres.get("modality")
+    if modality in R.PRESENTATION_MODALITY_LINES:
+        out.append(f"- {R.PRESENTATION_MODALITY_LINES[modality]}")
+    surface = decision_surface({"presentation": pres})
+    if surface["see_the_question"]:
+        out.append(f"- {surface['lead']}")
+        out.extend(f"  - {s['instruction']}" for s in surface["samples"])
+        out.append("- On every decision surface:")
+        out.extend(f"  - {r}" for r in surface["rules"])
+    return out
 
 
 def build_behavioral_section() -> str:
@@ -2923,6 +3031,12 @@ def build_behavioral_section() -> str:
         if isinstance(rabbit, str) and rabbit.strip():
             lines.append(f"**Depth vs momentum:** {rabbit}")
 
+        # Presentation — HOW to show (sense, medium, fidelity), distinct from
+        # the structure rules above. Same schema and registry text as every
+        # person's profile (peer.profile_v2: validate_presentation,
+        # decision_surface); nothing renders when the key is unset.
+        lines.extend(build_presentation_block(profile.get("presentation")))
+
         # Behavioral overrides — per-user strategy knobs derived from the
         # cognitive-traits onboarding step (context_format, suggestion
         # aggression, stale-day thresholds, etc.). Reminders/strategy.py
@@ -3003,12 +3117,8 @@ def build_behavioral_section() -> str:
         return "\n".join(lines) if lines else _BEHAVIORAL_FALLBACK
 
     except Exception as exc:
-        log.warning("bootstrap section %r failed: %s",
-                    "sections.build_behavioral_section", exc)
-        from ._safe import FAILED_SECTIONS
-        FAILED_SECTIONS.append(
-            ("sections.build_behavioral_section", str(exc))
-        )
+        from ._safe import degraded
+        degraded("sections.build_behavioral_section", exc)
         return _BEHAVIORAL_FALLBACK
 
 

@@ -1,10 +1,18 @@
 ### SPDX-License-Identifier: Apache-2.0
 # <!-- AGENT_HEADER
 # role: code
-# purpose: Age-tier trace sessions and compact analyzed ones; human turns are never compacted.
-# index: imports | TIERS | tier_for_age | refresh_tiers | mark_analyzed | compact_traces | tier_report
+# purpose: Age-tier trace sessions; archive, then compact, analyzed ones older than 30 days; human turns are never compacted.
+# index: imports | TIERS | _COMPACTABLE | tier_for_age | refresh_tiers | mark_analyzed | compact_traces | _archive_unwritable | _archive_then_null | run_lifecycle | tier_report
 # AGENT_HEADER_END -->
-"""Trace lifecycle — tier by age, compact what has already been analyzed.
+"""Trace lifecycle — tier by age, archive and compact what has been analyzed.
+
+ARCHIVE FIRST (owner decision 2026-11-23, option A). A body leaves the DB only
+after the session's cold archive (:mod:`okuro.sense.distill.archive`, zstd on
+the archive volume) has been written AND read back, and only when the body in
+the DB is byte-for-byte the one the read-back holds. The DB keeps the last 30
+days in full; older sessions keep their skeleton and every input-side turn,
+and the archive keeps the rest. Before this, the cool pass nulled 2.48 GB of
+tool_result bodies with no copy anywhere.
 
 The trace store is 943 818 events and ~4.3 GB of a 7.2 GB database, and it
 grows every ten minutes. It cannot be left unmanaged, and it must not be
@@ -21,9 +29,9 @@ Tiers
 Tier        Age       Retained
 ==========  ========  ====================================================
 ``hot``     0-30 d    everything verbatim
-``warm``    30-90 d   everything verbatim; analysis runs in this band
-``cool``    90-180 d  ``tool_result`` bodies dropped
-``cold``    >180 d    input-side turns + skeleton only
+``warm``    30-90 d   input-side turns + skeleton; the rest is archived
+``cool``    90-180 d  input-side turns + skeleton; the rest is archived
+``cold``    >180 d    input-side turns + skeleton; the rest is archived
 ==========  ========  ====================================================
 
 Two invariants, both enforced in :func:`compact_traces`:
@@ -66,12 +74,16 @@ TIERS: tuple[tuple[str, int | None], ...] = (
     ("cold", None),
 )
 
-# Event types whose bodies each tier may drop. Note the absence of 'user'.
+# Event types whose bodies each tier gives up to the archive. Note the
+# absence of 'user'. The owner chose "keep the last 30 days in full"
+# (2026-11-23), so every tier past hot drops the same set; the tiers stay for
+# reporting and so a future policy can differ per band again.
+_ARCHIVED_TYPES: tuple[str, ...] = ("tool_result", "assistant", "progress", "system")
 _COMPACTABLE: dict[str, tuple[str, ...]] = {
     "hot": (),
-    "warm": (),
-    "cool": ("tool_result",),
-    "cold": ("tool_result", "assistant", "progress", "system"),
+    "warm": _ARCHIVED_TYPES,
+    "cool": _ARCHIVED_TYPES,
+    "cold": _ARCHIVED_TYPES,
 }
 
 
@@ -168,7 +180,12 @@ def mark_analyzed(native_session_ids: list[str], batch_id: str) -> int:
 
 def compact_traces(dry_run: bool = True, limit: int | None = None,
                    require_analyzed: bool = True) -> dict:
-    """Null the bodies of compactable events in cool/cold sessions.
+    """Archive, then null, the bodies of compactable events past the hot tier.
+
+    A session is a candidate while it still STORES a compactable body — that
+    is measured here per session, not read from a flag. A done-flag stranded
+    every session the cool pass had touched: the cold pass never saw them
+    again (measured 2026-11-23: 489 MB of 180 d+ assistant bodies).
 
     Args:
         dry_run: Report what would be reclaimed without writing. Default True —
@@ -199,7 +216,11 @@ def compact_traces(dry_run: bool = True, limit: int | None = None,
     total_blocked_events = 0
     refused_by_reason: dict[str, int] = {}
 
-    for tier in ("cool", "cold"):
+    # Fail closed, once, before any session: with no writable archive volume
+    # nothing may be nulled, and saying so per session would bury the cause.
+    archive_refusal = None if dry_run else _archive_unwritable()
+
+    for tier in ("warm", "cool", "cold"):
         types = _COMPACTABLE[tier]
         if not types:
             continue
@@ -223,7 +244,6 @@ def compact_traces(dry_run: bool = True, limit: int | None = None,
                 " OR EXISTS (SELECT 1 FROM interaction_scanned s"
                 "            WHERE s.native_session_id = l.native_session_id))"
             )
-        where.append("l.compacted_at IS NULL")
 
         sql = f"""
             SELECT l.native_session_id
@@ -241,6 +261,7 @@ def compact_traces(dry_run: bool = True, limit: int | None = None,
         type_placeholders = ",".join("?" * len(types))
         tier_reclaimed = 0
         tier_nulled = 0
+        tier_changed = 0
 
         # Measure all sessions in ONE grouped pass. Per-session measurement
         # queries looked harmless but ran 3784 scans over a 943k-row table and
@@ -279,6 +300,11 @@ def compact_traces(dry_run: bool = True, limit: int | None = None,
         for reason, missing in extractors.refusals(db, sessions, types).items():
             refused_by_reason[reason] = refused_by_reason.get(reason, 0) + len(missing)
             blocked.setdefault(reason, set()).update(missing)
+        if archive_refusal:
+            refused_by_reason[archive_refusal] = (
+                refused_by_reason.get(archive_refusal, 0) + len(sessions)
+            )
+            blocked.setdefault(archive_refusal, set()).update(sessions)
         blocked_sids = set().union(*blocked.values()) if blocked else set()
         if blocked_sids:
             log.warning(
@@ -301,37 +327,21 @@ def compact_traces(dry_run: bool = True, limit: int | None = None,
                 tier_blocked_bytes += nbytes
                 continue
 
-            tier_nulled += n
-            tier_reclaimed += nbytes
-
             if dry_run:
+                tier_nulled += n
+                tier_reclaimed += nbytes
                 continue
 
-            with db.write():
-                # type='user' is absent from every _COMPACTABLE tuple, so the
-                # input side is structurally unreachable here. The explicit
-                # guard below makes that invariant local rather than implied.
-                db.execute(
-                    f"""
-                    UPDATE agent_events
-                    SET text = NULL, content_json = NULL
-                    WHERE session_id = ?
-                      AND type IN ({type_placeholders})
-                      AND type != 'user'
-                    """,
-                    (sid, *types),
-                )
-                db.execute(
-                    """
-                    UPDATE trace_lifecycle
-                    SET compacted_at     = datetime('now'),
-                        bytes_reclaimed  = bytes_reclaimed + ?,
-                        events_nulled    = events_nulled + ?,
-                        updated_at       = datetime('now')
-                    WHERE native_session_id = ?
-                    """,
-                    (nbytes, n, sid),
-                )
+            done = _archive_then_null(db, sid, tier, types)
+            if done.get("refused"):
+                reason = done["refused"]
+                refused_by_reason[reason] = refused_by_reason.get(reason, 0) + 1
+                tier_blocked_events += n
+                tier_blocked_bytes += nbytes
+                continue
+            tier_nulled += done["events_nulled"]
+            tier_reclaimed += done["bytes_reclaimed"]
+            tier_changed += done["changed_since_archive"]
 
         results[tier] = {
             "sessions": len(sessions),
@@ -340,6 +350,10 @@ def compact_traces(dry_run: bool = True, limit: int | None = None,
             "bytes_reclaimed": tier_reclaimed,
             "blocked_events": tier_blocked_events,
             "blocked_bytes": tier_blocked_bytes,
+            # Bodies that differed from the archive's read-back at null time —
+            # re-ingested or re-redacted in between. Kept, and picked up by the
+            # next pass, which archives the new body first.
+            "changed_since_archive": tier_changed,
         }
         total_reclaimed += tier_reclaimed
         total_nulled += tier_nulled
@@ -367,12 +381,107 @@ def compact_traces(dry_run: bool = True, limit: int | None = None,
     }
 
 
+def _archive_unwritable() -> str | None:
+    """The refusal reason when no archive volume may be written, else None."""
+    from okuro.sense.distill import archive
+
+    try:
+        archive._assert_writable_root()
+    except archive.ArchiveError as exc:
+        log.warning("compact_traces: nothing compacted — %s", exc)
+        return "archive_not_configured"
+    return None
+
+
+def _archive_then_null(db, sid: str, tier: str, types: tuple[str, ...]) -> dict:
+    """Archive one session, then null only bodies the read-back proves are saved.
+
+    The archive is written OUTSIDE the write lock (compression and fsync are
+    file I/O — d3c276ad); the comparison and the UPDATE happen INSIDE it, so a
+    row re-ingested between the two keeps its body instead of being nulled
+    against an older archive.
+    """
+    from okuro.sense.distill import archive
+
+    cols = ", ".join(archive.EVENT_COLUMNS)
+    rows = [
+        dict(r)
+        for r in db.fetchall(
+            f"SELECT {cols} FROM agent_events WHERE session_id = ?", (sid,)
+        )
+    ]
+    try:
+        result, saved = archive.archive_session(sid, rows)
+    except archive.ArchiveError as exc:
+        log.warning("compact_traces: %s kept its bodies — %s", sid, exc)
+        return {"refused": "archive_failed"}
+
+    saved_body = {r.get("uuid"): (r.get("text"), r.get("content_json")) for r in saved}
+    type_placeholders = ",".join("?" * len(types))
+    nulled = 0
+    nbytes = 0
+    changed = 0
+    with db.write():
+        current = db.fetchall(
+            f"""
+            SELECT uuid, text, content_json FROM agent_events
+            WHERE session_id = ?
+              AND type IN ({type_placeholders})
+              AND type != 'user'
+              AND (text IS NOT NULL OR content_json IS NOT NULL)
+            """,
+            (sid, *types),
+        )
+        safe: list[str] = []
+        for r in current:
+            if saved_body.get(r["uuid"]) == (r["text"], r["content_json"]):
+                safe.append(r["uuid"])
+                nbytes += len(r["text"] or "") + len(r["content_json"] or "")
+            else:
+                changed += 1
+        for i in range(0, len(safe), 500):
+            chunk = safe[i : i + 500]
+            # type='user' is absent from every _COMPACTABLE tuple; the guard
+            # keeps that invariant local rather than implied.
+            db.execute(
+                f"""
+                UPDATE agent_events SET text = NULL, content_json = NULL
+                WHERE uuid IN ({",".join("?" * len(chunk))}) AND type != 'user'
+                """,
+                tuple(chunk),
+            )
+        nulled = len(safe)
+        db.execute(
+            """
+            UPDATE trace_lifecycle
+            SET compacted_at       = datetime('now'),
+                compacted_tier     = ?,
+                bytes_reclaimed    = bytes_reclaimed + ?,
+                events_nulled      = events_nulled + ?,
+                archived_at        = datetime('now'),
+                archive_path       = ?,
+                archive_sha256     = ?,
+                archive_events     = ?,
+                archive_generation = ?,
+                updated_at         = datetime('now')
+            WHERE native_session_id = ?
+            """,
+            (tier, nbytes, nulled, str(result.path), result.sha256,
+             result.event_count, result.generation, sid),
+        )
+    return {
+        "events_nulled": nulled,
+        "bytes_reclaimed": nbytes,
+        "changed_since_archive": changed,
+    }
+
+
 def run_lifecycle(compact: bool = True, limit: int | None = None) -> dict:
     """Daemon entry point: harvest, re-tier everything, then compact.
 
     ``compact`` defaults to True here, unlike :func:`compact_traces`, because
     the scheduled job exists to actually reclaim space. The eligibility gate
-    still holds — only analyzed cool/cold sessions are touched, and input-side
+    still holds — only analyzed sessions past the hot tier are touched, each archived first, and input-side
     turns are never in scope.
 
     Two things this used to get wrong:
@@ -391,12 +500,21 @@ def run_lifecycle(compact: bool = True, limit: int | None = None) -> dict:
     the belt to this braces: if the harvest fails, compaction refuses rather
     than proceeding on stale coverage.
     """
+    from okuro.system.job_status import finish
+
     from . import extractors
 
     harvest = extractors.harvest_all()
     tiers = refresh_tiers()
     result = {"harvest": harvest, "tiers": tiers}
     result["compaction"] = compact_traces(dry_run=not compact, limit=limit)
+    # A failed harvest is reported in the dict the daemon never reads, and
+    # the gate quietly refuses its sessions: the run did not do all its work
+    # (okuro.system.job_status). Raised AFTER tiers + compaction, which ran.
+    failed = [f"{name}: {r['error']}" for name, r in harvest.items()
+              if isinstance(r, dict) and r.get("error")]
+    finish(len(harvest) - len(failed), len(failed), "raw-text harvests",
+           why="; ".join(failed)[:300])
     return result
 
 

@@ -45,8 +45,13 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Iterator, Optional
 
+from okuro.keys.catalog import canonical_name, key_names
+
 from .config import STTConfig, VoiceConfig
 from .errors import MissingKeyError, STTError
+
+# Key catalog entry (okuro/keys/catalog.yaml) — the keyring name lives there.
+_KEY_ENTRY = "deepgram"
 
 
 @dataclass
@@ -147,7 +152,7 @@ class DeepgramSTT(STTClient):
         ws_factory=None,  # for tests — callable(url, headers) -> fake ws
     ) -> None:
         if not api_key:
-            raise MissingKeyError("deepgram_api_key")
+            raise MissingKeyError(canonical_name(_KEY_ENTRY))
         self.cfg = cfg
         self.api_key = api_key
         self.sample_rate = sample_rate
@@ -298,9 +303,9 @@ def build_stt_client(
     getter = api_key_getter or _default_api_key_getter
 
     if provider == "deepgram":
-        key = getter("deepgram_api_key")
+        key = next((v for v in map(getter, key_names(_KEY_ENTRY)) if v), None)
         if not key:
-            raise MissingKeyError("deepgram_api_key")
+            raise MissingKeyError(canonical_name(_KEY_ENTRY))
         return DeepgramSTT(
             cfg=cfg.stt,
             api_key=key,

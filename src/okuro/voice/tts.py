@@ -32,8 +32,13 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import Iterator, Optional
 
+from okuro.keys.catalog import canonical_name, key_names
+
 from .config import TTSConfig, VoiceConfig
 from .errors import MissingKeyError, TTSError
+
+# Key catalog entry (okuro/keys/catalog.yaml) — the keyring name lives there.
+_KEY_ENTRY = "elevenlabs"
 
 
 class TTSClient(ABC):
@@ -92,7 +97,7 @@ class ElevenLabsTTS(TTSClient):
         http_factory=None,  # for tests — callable(url, headers, json) -> iter[bytes]
     ) -> None:
         if not api_key:
-            raise MissingKeyError("elevenlabs_api_key")
+            raise MissingKeyError(canonical_name(_KEY_ENTRY))
         self.cfg = cfg
         self.api_key = api_key
         self._http_factory = http_factory
@@ -163,9 +168,9 @@ def build_tts_client(
     getter = api_key_getter or _default_api_key_getter
 
     if provider == "elevenlabs":
-        key = getter("elevenlabs_api_key")
+        key = next((v for v in map(getter, key_names(_KEY_ENTRY)) if v), None)
         if not key:
-            raise MissingKeyError("elevenlabs_api_key")
+            raise MissingKeyError(canonical_name(_KEY_ENTRY))
         return ElevenLabsTTS(cfg=cfg.tts, api_key=key)
     if provider == "fake":
         return FakeTTS()

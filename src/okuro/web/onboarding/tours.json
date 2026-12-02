@@ -1,0 +1,1975 @@
+{
+  "version": "3.3.0",
+  "player": 2,
+  "bed": "audio/bed/drone.mp3",
+  "bed_loop": {"start_s": 0, "end_s": 53.092083333333335},
+  "tours": [
+    {
+      "id": "intro",
+      "title": "Intro and choice",
+      "steps": [
+        {
+          "id": "in-01",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "home",
+          "target": null,
+          "text": "Hi, I'm okuro, I'll show you what I'm capable of.",
+          "audio": "audio/intro/in-01.mp3",
+          "est_seconds": 5,
+          "cues": []
+        },
+        {
+          "id": "in-02",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "choice",
+          "target": null,
+          "text": "I'll give you three seconds to decide whether you want to see all the details or only the overview.",
+          "audio": "audio/intro/in-02.mp3",
+          "est_seconds": 7,
+          "cues": []
+        },
+        {
+          "id": "in-99",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "speak",
+          "target": null,
+          "text": "I stop here. Every tour starts again from the compass in the corner.",
+          "audio": "audio/intro/in-99.mp3",
+          "est_seconds": 5,
+          "cues": [
+            {
+              "phrase": "the compass in the corner",
+              "target": "ui:corner.tour",
+              "action": "point",
+              "at_ms": 3180
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "overview",
+      "title": "Overview",
+      "steps": [
+        {
+          "id": "ov-01",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "home",
+          "target": null,
+          "text": "Here's the overview. It takes about three minutes.",
+          "audio": "audio/overview/ov-01.mp3",
+          "est_seconds": 4,
+          "cues": []
+        },
+        {
+          "id": "ov-02",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "home",
+          "target": null,
+          "text": "Usually you'll find me here. This is the side panel, on the left of every page.",
+          "audio": "audio/overview/ov-02.mp3",
+          "est_seconds": 6,
+          "cues": []
+        },
+        {
+          "id": "ov-03",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "home",
+          "target": null,
+          "text": "Daily briefs, under me, keeps the audio summaries I make for you.",
+          "audio": "audio/overview/ov-03.mp3",
+          "est_seconds": 5,
+          "cues": [
+            {
+              "phrase": "Daily briefs",
+              "target": "ui:sidebar.briefs",
+              "action": "point",
+              "at_ms": 80
+            }
+          ]
+        },
+        {
+          "id": "ov-04",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "home",
+          "target": null,
+          "text": "The System row shows how busy this computer is. The icons below it are pages you pin, one click away. The line at the bottom shows how many assistants are at work.",
+          "audio": "audio/overview/ov-04.mp3",
+          "est_seconds": 13,
+          "cues": [
+            {
+              "phrase": "The System row",
+              "target": "ui:sidebar.system",
+              "action": "point",
+              "at_ms": 80
+            },
+            {
+              "phrase": "The icons below it",
+              "target": "ui:sidebar.pins",
+              "action": "point",
+              "at_ms": 4040
+            },
+            {
+              "phrase": "The line at the bottom",
+              "target": "ui:sidebar.meter",
+              "action": "point",
+              "at_ms": 8800
+            }
+          ]
+        },
+        {
+          "id": "ov-05",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "open_panel",
+          "target": "ui:chat.toggle",
+          "text": "This is the chat. It opens beside every page, and I move into it. The chat button opens and closes it.",
+          "audio": "audio/overview/ov-05.mp3",
+          "est_seconds": 9,
+          "cues": [
+            {
+              "phrase": "This is the chat",
+              "target": "ui:chat.toggle",
+              "action": "open_panel",
+              "at_ms": 80
+            },
+            {
+              "phrase": "The chat button",
+              "target": "ui:chat.toggle",
+              "action": "point",
+              "at_ms": 5730
+            }
+          ]
+        },
+        {
+          "id": "ov-06",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "point",
+          "target": "ui:chat.composer",
+          "text": "You type or speak your question here. Ask me about your work, or how to do something. If you ask where to make a note, I show you New note and wait for your click.",
+          "audio": "audio/overview/ov-06.mp3",
+          "est_seconds": 15,
+          "cues": [
+            {
+              "phrase": "your question here",
+              "target": "ui:chat.composer",
+              "action": "point",
+              "at_ms": 1040
+            },
+            {
+              "phrase": "New note",
+              "target": "ui:notes.new",
+              "action": "point",
+              "at_ms": 12200
+            }
+          ]
+        },
+        {
+          "id": "ov-07",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "point",
+          "target": "ui:chat.on-the-page",
+          "text": "This switch lets me move on the page while I work.",
+          "audio": "audio/overview/ov-07.mp3",
+          "est_seconds": 5,
+          "cues": [
+            {
+              "phrase": "This switch",
+              "target": "ui:chat.on-the-page",
+              "action": "point",
+              "at_ms": 80
+            }
+          ]
+        },
+        {
+          "id": "ov-08",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "point",
+          "target": "ui:chat.menu",
+          "text": "This menu holds the model I use, my tools, and a new conversation.",
+          "audio": "audio/overview/ov-08.mp3",
+          "est_seconds": 6,
+          "cues": [
+            {
+              "phrase": "This menu",
+              "target": "ui:chat.menu",
+              "action": "point",
+              "at_ms": 80
+            }
+          ]
+        },
+        {
+          "id": "ov-09",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "speak",
+          "target": null,
+          "text": "Your AI assistants start every conversation knowing nothing about you. I give all of them one shared memory. What one session learns, the next one knows.",
+          "audio": "audio/overview/ov-09.mp3",
+          "est_seconds": 11,
+          "cues": []
+        },
+        {
+          "id": "ov-10",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/start/inbox",
+          "action": "point",
+          "target": "ui:shell.topics",
+          "text": "This is Start. It shows what needs you.",
+          "audio": "audio/overview/ov-10.mp3",
+          "est_seconds": 4,
+          "cues": [
+            {
+              "phrase": "This is Start",
+              "target": "ui:shell.topics",
+              "action": "point",
+              "at_ms": 90
+            }
+          ]
+        },
+        {
+          "id": "ov-11",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/start/inbox",
+          "action": "open_page",
+          "target": "page:start.inbox",
+          "text": "Inbox is one ranked list of questions, decisions and to-dos from every project. Nothing becomes a rule without your OK.",
+          "audio": "audio/overview/ov-11.mp3",
+          "est_seconds": 10,
+          "cues": [
+            {
+              "phrase": "Inbox",
+              "target": "page:start.inbox",
+              "action": "open_page",
+              "at_ms": 80
+            },
+            {
+              "phrase": "one ranked list",
+              "target": "ui:inbox.queue",
+              "action": "point",
+              "at_ms": 590
+            }
+          ]
+        },
+        {
+          "id": "ov-12",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/know/brain?view=memory",
+          "action": "point",
+          "target": "ui:shell.topics",
+          "text": "This is Know. It holds what you and your assistants know. Brain keeps what I remember, sorted by kind.",
+          "audio": "audio/overview/ov-12.mp3",
+          "est_seconds": 9,
+          "cues": [
+            {
+              "phrase": "This is Know",
+              "target": "ui:shell.topics",
+              "action": "point",
+              "at_ms": 60
+            },
+            {
+              "phrase": "Brain",
+              "target": "page:know.brain.memory",
+              "action": "open_page",
+              "at_ms": 4960
+            }
+          ]
+        },
+        {
+          "id": "ov-13",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/work/projects",
+          "action": "point",
+          "target": "ui:shell.topics",
+          "text": "This is Work. It's where jobs run. Projects shows where you left off in each one.",
+          "audio": "audio/overview/ov-13.mp3",
+          "est_seconds": 7,
+          "cues": [
+            {
+              "phrase": "This is Work",
+              "target": "ui:shell.topics",
+              "action": "point",
+              "at_ms": 90
+            },
+            {
+              "phrase": "Projects",
+              "target": "page:work.projects",
+              "action": "open_page",
+              "at_ms": 3560
+            }
+          ]
+        },
+        {
+          "id": "ov-14",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/work/tasks",
+          "action": "open_page",
+          "target": "page:work.tasks",
+          "text": "Tasks takes bigger jobs. I plan the steps, give each step to the right expert, and ask you only where the decision is yours.",
+          "audio": "audio/overview/ov-14.mp3",
+          "est_seconds": 10,
+          "cues": [
+            {
+              "phrase": "Tasks",
+              "target": "page:work.tasks",
+              "action": "open_page",
+              "at_ms": 90
+            }
+          ]
+        },
+        {
+          "id": "ov-15",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/deliver/prism",
+          "action": "point",
+          "target": "ui:shell.topics",
+          "text": "This is Deliver. It shapes finished work for the person who reads it. Prism turns the same content into a short summary for one reader and a deep dive for another.",
+          "audio": "audio/overview/ov-15.mp3",
+          "est_seconds": 13,
+          "cues": [
+            {
+              "phrase": "This is Deliver",
+              "target": "ui:shell.topics",
+              "action": "point",
+              "at_ms": 70
+            },
+            {
+              "phrase": "Prism",
+              "target": "page:deliver.prism",
+              "action": "open_page",
+              "at_ms": 5560
+            }
+          ]
+        },
+        {
+          "id": "ov-16",
+          "min_edition": "advanced",
+          "air_text": "Running AI models on this computer needs a graphics card. This one has none, so I use your cloud assistants instead.",
+          "route": "/deliver/produce",
+          "action": "open_page",
+          "target": "page:deliver.produce",
+          "text": "Produce runs open AI models on this computer: pictures, video, speech, music and text.",
+          "audio": "audio/overview/ov-16.mp3",
+          "est_seconds": 8,
+          "cues": [
+            {
+              "phrase": "Produce",
+              "target": "page:deliver.produce",
+              "action": "open_page",
+              "at_ms": 80
+            }
+          ]
+        },
+        {
+          "id": "ov-17",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/system/settings",
+          "action": "point",
+          "target": "ui:shell.topics",
+          "text": "This is System. It's my own setup. Settings holds how you like your answers. Every assistant reads it first. You change it under Communication.",
+          "audio": "audio/overview/ov-17.mp3",
+          "est_seconds": 11,
+          "cues": [
+            {
+              "phrase": "This is System",
+              "target": "ui:shell.topics",
+              "action": "point",
+              "at_ms": 70
+            },
+            {
+              "phrase": "Settings",
+              "target": "page:system.settings",
+              "action": "open_page",
+              "at_ms": 3170
+            },
+            {
+              "phrase": "Communication",
+              "target": "ui:settings.communication",
+              "action": "point",
+              "at_ms": 9304
+            }
+          ]
+        },
+        {
+          "id": "ov-18",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "speak",
+          "target": null,
+          "text": "That's the end of the overview. Every tour starts again from the compass in the corner.",
+          "audio": "audio/overview/ov-18.mp3",
+          "est_seconds": 7,
+          "cues": [
+            {
+              "phrase": "the compass in the corner",
+              "target": "ui:corner.tour",
+              "action": "point",
+              "at_ms": 4273
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "full",
+      "title": "All details",
+      "steps": [
+        {
+          "id": "fu-01",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "home",
+          "target": null,
+          "text": "Here's the full tour. It takes about ten minutes.",
+          "audio": "audio/full/fu-01.mp3",
+          "est_seconds": 4,
+          "cues": []
+        },
+        {
+          "id": "fu-02",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "home",
+          "target": null,
+          "text": "Usually you'll find me here. This is the side panel, on the left of every page.",
+          "audio": "audio/full/fu-02.mp3",
+          "est_seconds": 6,
+          "cues": []
+        },
+        {
+          "id": "fu-03",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "home",
+          "target": null,
+          "text": "Daily briefs, under me, keeps the audio summaries I make for you.",
+          "audio": "audio/full/fu-03.mp3",
+          "est_seconds": 5,
+          "cues": [
+            {
+              "phrase": "Daily briefs",
+              "target": "ui:sidebar.briefs",
+              "action": "point",
+              "at_ms": 80
+            }
+          ]
+        },
+        {
+          "id": "fu-04",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "home",
+          "target": null,
+          "text": "The System row shows how busy this computer is. The icons below it are pages you pin, one click away. The line at the bottom shows how many assistants are at work.",
+          "audio": "audio/full/fu-04.mp3",
+          "est_seconds": 13,
+          "cues": [
+            {
+              "phrase": "The System row",
+              "target": "ui:sidebar.system",
+              "action": "point",
+              "at_ms": 80
+            },
+            {
+              "phrase": "The icons below it",
+              "target": "ui:sidebar.pins",
+              "action": "point",
+              "at_ms": 4040
+            },
+            {
+              "phrase": "The line at the bottom",
+              "target": "ui:sidebar.meter",
+              "action": "point",
+              "at_ms": 8800
+            }
+          ]
+        },
+        {
+          "id": "fu-05",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "open_panel",
+          "target": "ui:chat.toggle",
+          "text": "This is the chat. It opens beside every page, and I move into it. The chat button opens and closes it.",
+          "audio": "audio/full/fu-05.mp3",
+          "est_seconds": 9,
+          "cues": [
+            {
+              "phrase": "This is the chat",
+              "target": "ui:chat.toggle",
+              "action": "open_panel",
+              "at_ms": 80
+            },
+            {
+              "phrase": "The chat button",
+              "target": "ui:chat.toggle",
+              "action": "point",
+              "at_ms": 5730
+            }
+          ]
+        },
+        {
+          "id": "fu-06",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "point",
+          "target": "ui:chat.composer",
+          "text": "You type or speak your question here. Ask me about your work, or how to do something. If you ask where to make a note, I show you New note and wait for your click.",
+          "audio": "audio/full/fu-06.mp3",
+          "est_seconds": 15,
+          "cues": [
+            {
+              "phrase": "your question here",
+              "target": "ui:chat.composer",
+              "action": "point",
+              "at_ms": 1040
+            },
+            {
+              "phrase": "New note",
+              "target": "ui:notes.new",
+              "action": "point",
+              "at_ms": 12200
+            }
+          ]
+        },
+        {
+          "id": "fu-07",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "point",
+          "target": "ui:chat.on-the-page",
+          "text": "This switch lets me move on the page while I work. When it's off, I stay in the chat.",
+          "audio": "audio/full/fu-07.mp3",
+          "est_seconds": 7,
+          "cues": [
+            {
+              "phrase": "This switch",
+              "target": "ui:chat.on-the-page",
+              "action": "point",
+              "at_ms": 80
+            }
+          ]
+        },
+        {
+          "id": "fu-08",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "point",
+          "target": "ui:chat.all-tools",
+          "text": "The first switch gives me all my tools, not only the ones for this page.",
+          "audio": "audio/full/fu-08.mp3",
+          "est_seconds": 6,
+          "cues": [
+            {
+              "phrase": "The first switch",
+              "target": "ui:chat.all-tools",
+              "action": "point",
+              "at_ms": 80
+            }
+          ]
+        },
+        {
+          "id": "fu-09",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "point",
+          "target": "ui:chat.menu",
+          "text": "This menu holds the model I use, my tools, and a new conversation.",
+          "audio": "audio/full/fu-09.mp3",
+          "est_seconds": 6,
+          "cues": [
+            {
+              "phrase": "This menu",
+              "target": "ui:chat.menu",
+              "action": "point",
+              "at_ms": 80
+            }
+          ]
+        },
+        {
+          "id": "fu-10",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/start/inbox",
+          "action": "point",
+          "target": "ui:shell.topics",
+          "text": "Across the top are the sections and their pages. There are five sections, and I go through them from left to right.",
+          "audio": "audio/full/fu-10.mp3",
+          "est_seconds": 9,
+          "cues": [
+            {
+              "phrase": "the sections and their pages",
+              "target": "ui:shell.topics",
+              "action": "point",
+              "at_ms": 1060
+            }
+          ]
+        },
+        {
+          "id": "fu-11",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "speak",
+          "target": null,
+          "text": "At the bottom right are tools for every page. Search finds any page or item, and Control K opens it from anywhere. Read aloud reads a part of the page to you. Plus starts a new task. The bell lists what isn't running as it should, each problem with its fix. The compass starts a tour again.",
+          "audio": "audio/full/fu-11.mp3",
+          "est_seconds": 24,
+          "cues": [
+            {
+              "phrase": "Search",
+              "target": "ui:corner.search",
+              "action": "point",
+              "at_ms": 3440
+            },
+            {
+              "phrase": "Read aloud",
+              "target": "ui:voice.read-aloud-button",
+              "action": "point",
+              "at_ms": 9810
+            },
+            {
+              "phrase": "Plus",
+              "target": "ui:corner.new-task",
+              "action": "point",
+              "at_ms": 12320
+            },
+            {
+              "phrase": "The bell",
+              "target": "ui:corner.health",
+              "action": "point",
+              "at_ms": 15450
+            },
+            {
+              "phrase": "The compass",
+              "target": "ui:corner.tour",
+              "action": "point",
+              "at_ms": 21520
+            }
+          ]
+        },
+        {
+          "id": "fu-12",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/start/inbox",
+          "action": "point",
+          "target": "ui:shell.topics",
+          "text": "This is Start. It shows what needs you. Inbox is one ranked list of questions, decisions and to-dos from every project. Each question comes with a recommended answer, and nothing becomes a rule without your OK.",
+          "audio": "audio/full/fu-12.mp3",
+          "est_seconds": 17,
+          "cues": [
+            {
+              "phrase": "This is Start",
+              "target": "ui:shell.topics",
+              "action": "point",
+              "at_ms": 70
+            },
+            {
+              "phrase": "Inbox",
+              "target": "page:start.inbox",
+              "action": "open_page",
+              "at_ms": 3730
+            },
+            {
+              "phrase": "one ranked list",
+              "target": "ui:inbox.queue",
+              "action": "point",
+              "at_ms": 4321
+            }
+          ]
+        },
+        {
+          "id": "fu-13",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/start/inbox",
+          "action": "open_page",
+          "target": "page:start.inbox.staging",
+          "text": "Staging holds items that aren't urgent yet. Board shows all work by project and progress.",
+          "audio": "audio/full/fu-13.mp3",
+          "est_seconds": 7,
+          "cues": [
+            {
+              "phrase": "Staging",
+              "target": "page:start.inbox.staging",
+              "action": "open_page",
+              "at_ms": 80
+            },
+            {
+              "phrase": "Board",
+              "target": "page:start.inbox.board",
+              "action": "open_page",
+              "at_ms": 3360
+            }
+          ]
+        },
+        {
+          "id": "fu-14",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/start/now",
+          "action": "walk",
+          "target": "page:start.now",
+          "text": "Now shows what's happening at this moment: the assistants at work, what needs you, and where to pick up your last task.",
+          "audio": "audio/full/fu-14.mp3",
+          "est_seconds": 9,
+          "cues": [
+            {
+              "phrase": "Now",
+              "target": "page:start.now",
+              "action": "walk",
+              "at_ms": 80
+            }
+          ]
+        },
+        {
+          "id": "fu-15",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/know/repos",
+          "action": "point",
+          "target": "ui:shell.topics",
+          "text": "This is Know. It holds what you and your assistants know. Repos holds the code projects I copy and index, so your assistants find their way around your code.",
+          "audio": "audio/full/fu-15.mp3",
+          "est_seconds": 13,
+          "cues": [
+            {
+              "phrase": "This is Know",
+              "target": "ui:shell.topics",
+              "action": "point",
+              "at_ms": 90
+            },
+            {
+              "phrase": "Repos",
+              "target": "page:know.repos",
+              "action": "open_page",
+              "at_ms": 4360
+            }
+          ]
+        },
+        {
+          "id": "fu-16",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/know/cortex",
+          "action": "open_page",
+          "target": "page:know.cortex",
+          "text": "Cortex searches all that code: by meaning, by exact text, or by the files that own an idea.",
+          "audio": "audio/full/fu-16.mp3",
+          "est_seconds": 8,
+          "cues": [
+            {
+              "phrase": "Cortex",
+              "target": "page:know.cortex",
+              "action": "open_page",
+              "at_ms": 90
+            },
+            {
+              "phrase": "by meaning",
+              "target": "ui:cortex.mode",
+              "action": "point",
+              "at_ms": 1780
+            }
+          ]
+        },
+        {
+          "id": "fu-17",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/know/notes",
+          "action": "open_page",
+          "target": "page:know.notes",
+          "text": "Notes is your notebook. You write or dictate, and link one note to another with double square brackets. New note makes a new one.",
+          "audio": "audio/full/fu-17.mp3",
+          "est_seconds": 10,
+          "cues": [
+            {
+              "phrase": "Notes",
+              "target": "page:know.notes",
+              "action": "open_page",
+              "at_ms": 80
+            },
+            {
+              "phrase": "New note",
+              "target": "ui:notes.new",
+              "action": "point",
+              "at_ms": 7490
+            }
+          ]
+        },
+        {
+          "id": "fu-18",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/know/knowledge",
+          "action": "open_page",
+          "target": "page:know.knowledge",
+          "text": "Knowledge shows everything your assistants learned, decided and delivered, in one place.",
+          "audio": "audio/full/fu-18.mp3",
+          "est_seconds": 7,
+          "cues": [
+            {
+              "phrase": "Knowledge",
+              "target": "page:know.knowledge",
+              "action": "open_page",
+              "at_ms": 70
+            }
+          ]
+        },
+        {
+          "id": "fu-19",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/know/brain",
+          "action": "open_page",
+          "target": "page:know.brain",
+          "text": "Brain keeps what I remember, sorted by kind. Sessions shows what each assistant did. Thoughts keeps captured ideas. Memory keeps the facts your assistants wrote down. Progress shows where each project stands.",
+          "audio": "audio/full/fu-19.mp3",
+          "est_seconds": 18,
+          "cues": [
+            {
+              "phrase": "Brain",
+              "target": "page:know.brain",
+              "action": "open_page",
+              "at_ms": 60
+            },
+            {
+              "phrase": "Sessions",
+              "target": "page:know.brain.sessions",
+              "action": "open_page",
+              "at_ms": 3980
+            },
+            {
+              "phrase": "Thoughts",
+              "target": "page:know.brain.thoughts",
+              "action": "open_page",
+              "at_ms": 7910
+            },
+            {
+              "phrase": "Memory",
+              "target": "page:know.brain.memory",
+              "action": "open_page",
+              "at_ms": 10340
+            },
+            {
+              "phrase": "Progress",
+              "target": "page:know.brain.progress",
+              "action": "open_page",
+              "at_ms": 14480
+            }
+          ]
+        },
+        {
+          "id": "fu-20",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/know/lessons",
+          "action": "open_page",
+          "target": "page:know.lessons",
+          "text": "Lessons lists mistakes I found in past sessions, each with a proposed fix. None becomes a rule until you approve it.",
+          "audio": "audio/full/fu-20.mp3",
+          "est_seconds": 10,
+          "cues": [
+            {
+              "phrase": "Lessons",
+              "target": "page:know.lessons",
+              "action": "open_page",
+              "at_ms": 90
+            }
+          ]
+        },
+        {
+          "id": "fu-21",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/know/corpora",
+          "action": "open_page",
+          "target": "page:know.corpora",
+          "text": "Corpora makes wikis, documentation sites and folders searchable for your assistants. You add one here.",
+          "audio": "audio/full/fu-21.mp3",
+          "est_seconds": 8,
+          "cues": [
+            {
+              "phrase": "Corpora",
+              "target": "page:know.corpora",
+              "action": "open_page",
+              "at_ms": 80
+            },
+            {
+              "phrase": "You add one here",
+              "target": "ui:corpora.add",
+              "action": "point",
+              "at_ms": 6300
+            }
+          ],
+          "text_change": {
+            "from": "docs sites",
+            "to": "documentation sites",
+            "why": "STT round trip: 'docs sites' heard as 'doc sites' in takes 1-2 (WER 0.200/0.133)"
+          }
+        },
+        {
+          "id": "fu-22",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/know/corpora?view=files",
+          "action": "open_page",
+          "target": "page:know.corpora.files",
+          "text": "Files takes documents, slides, recordings and videos. I read them and show the page or minute an answer comes from.",
+          "audio": "audio/full/fu-22.mp3",
+          "est_seconds": 9,
+          "cues": [
+            {
+              "phrase": "Files",
+              "target": "page:know.corpora.files",
+              "action": "open_page",
+              "at_ms": 80
+            }
+          ]
+        },
+        {
+          "id": "fu-23",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "open_page",
+          "target": "page:know.corpora.gaps",
+          "text": "Gaps shows what your files don't cover yet. Compare shows where sources disagree. Discover finds open books and papers to add.",
+          "audio": "audio/full/fu-23.mp3",
+          "est_seconds": 10,
+          "cues": [
+            {
+              "phrase": "Gaps",
+              "target": "page:know.corpora.gaps",
+              "action": "open_page",
+              "at_ms": 90
+            },
+            {
+              "phrase": "Compare",
+              "target": "page:know.corpora.compare",
+              "action": "open_page",
+              "at_ms": 3420
+            },
+            {
+              "phrase": "Discover",
+              "target": "page:know.corpora.discover",
+              "action": "open_page",
+              "at_ms": 6510
+            }
+          ]
+        },
+        {
+          "id": "fu-24",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/know/sources",
+          "action": "open_page",
+          "target": "page:know.sources",
+          "text": "Sources follows creators, links and collections. You paste a link here, and I scan what's new, transcribe it, and turn what matters into to-dos.",
+          "audio": "audio/full/fu-24.mp3",
+          "est_seconds": 11,
+          "cues": [
+            {
+              "phrase": "Sources",
+              "target": "page:know.sources",
+              "action": "open_page",
+              "at_ms": 80
+            },
+            {
+              "phrase": "paste a link here",
+              "target": "ui:sources.add",
+              "action": "point",
+              "at_ms": 3760
+            }
+          ]
+        },
+        {
+          "id": "fu-25",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/work/bridge",
+          "action": "point",
+          "target": "ui:shell.topics",
+          "text": "This is Work. It's where jobs run. Bridge decides which AI provider answers what. Routing sets that for each kind of request. Budget shows how much of each subscription is used.",
+          "audio": "audio/full/fu-25.mp3",
+          "est_seconds": 14,
+          "cues": [
+            {
+              "phrase": "This is Work",
+              "target": "ui:shell.topics",
+              "action": "point",
+              "at_ms": 90
+            },
+            {
+              "phrase": "Bridge",
+              "target": "page:work.bridge",
+              "action": "open_page",
+              "at_ms": 3600
+            },
+            {
+              "phrase": "Routing",
+              "target": "ui:bridge.routing",
+              "action": "point",
+              "at_ms": 7230
+            },
+            {
+              "phrase": "Budget",
+              "target": "ui:bridge.budget",
+              "action": "point",
+              "at_ms": 10000
+            }
+          ]
+        },
+        {
+          "id": "fu-26",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/work/workflows",
+          "action": "open_page",
+          "target": "page:work.workflows",
+          "text": "Workflows lets you draw a process by hand, part by part, and turn it into a plan I can run.",
+          "audio": "audio/full/fu-26.mp3",
+          "est_seconds": 8,
+          "cues": [
+            {
+              "phrase": "Workflows",
+              "target": "page:work.workflows",
+              "action": "open_page",
+              "at_ms": 80
+            }
+          ]
+        },
+        {
+          "id": "fu-27",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/work/flow",
+          "action": "open_page",
+          "target": "page:work.flow",
+          "text": "Flow holds diagrams that explain how something works: boxes and arrows, kept in folders.",
+          "audio": "audio/full/fu-27.mp3",
+          "est_seconds": 7,
+          "cues": [
+            {
+              "phrase": "Flow",
+              "target": "page:work.flow",
+              "action": "open_page",
+              "at_ms": 60
+            }
+          ]
+        },
+        {
+          "id": "fu-28",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/work/agents",
+          "action": "open_page",
+          "target": "page:work.agents",
+          "text": "Agents shows the assistants at work right now. Roles holds the experts they can become. Tools lists everything I offer them.",
+          "audio": "audio/full/fu-28.mp3",
+          "est_seconds": 9,
+          "cues": [
+            {
+              "phrase": "Agents",
+              "target": "page:work.agents",
+              "action": "open_page",
+              "at_ms": 80
+            },
+            {
+              "phrase": "Roles",
+              "target": "page:work.agents.roles",
+              "action": "open_page",
+              "at_ms": 3300
+            },
+            {
+              "phrase": "Tools",
+              "target": "page:work.agents.tools",
+              "action": "open_page",
+              "at_ms": 6530
+            }
+          ]
+        },
+        {
+          "id": "fu-29",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/work/tasks",
+          "action": "open_page",
+          "target": "page:work.tasks",
+          "text": "Tasks takes bigger jobs. I plan the steps, give each step to the right expert, and ask you only where the decision is yours. Create a task starts one. You open a run to follow it, stop it or continue it.",
+          "audio": "audio/full/fu-29.mp3",
+          "est_seconds": 20,
+          "cues": [
+            {
+              "phrase": "Tasks",
+              "target": "page:work.tasks",
+              "action": "open_page",
+              "at_ms": 80
+            },
+            {
+              "phrase": "Create a task",
+              "target": "ui:tasks.create",
+              "action": "point",
+              "at_ms": 12640
+            },
+            {
+              "phrase": "a run",
+              "target": "ui:tasks.runs",
+              "action": "point",
+              "at_ms": 16054
+            }
+          ]
+        },
+        {
+          "id": "fu-30",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/work/projects",
+          "action": "open_page",
+          "target": "page:work.projects",
+          "text": "Projects shows where you left off in each one, so you can move between them without explaining yourself again.",
+          "audio": "audio/full/fu-30.mp3",
+          "est_seconds": 8,
+          "cues": [
+            {
+              "phrase": "Projects",
+              "target": "page:work.projects",
+              "action": "open_page",
+              "at_ms": 80
+            }
+          ]
+        },
+        {
+          "id": "fu-31",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/work/chat",
+          "action": "open_page",
+          "target": "page:work.chat",
+          "text": "Chat is this conversation on a full page. Conversations lists every past one.",
+          "audio": "audio/full/fu-31.mp3",
+          "est_seconds": 8,
+          "cues": [
+            {
+              "phrase": "Chat",
+              "target": "page:work.chat",
+              "action": "open_page",
+              "at_ms": 60
+            },
+            {
+              "phrase": "Conversations",
+              "target": "ui:conversations.list",
+              "action": "point",
+              "at_ms": 4250
+            }
+          ]
+        },
+        {
+          "id": "fu-32",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/deliver/resonance",
+          "action": "point",
+          "target": "ui:shell.topics",
+          "text": "This is Deliver. It shapes finished work for the person who reads it. Resonance starts from a goal and the person it's for. I ask what's missing, then make a deck or a site.",
+          "audio": "audio/full/fu-32.mp3",
+          "est_seconds": 13,
+          "cues": [
+            {
+              "phrase": "This is Deliver",
+              "target": "ui:shell.topics",
+              "action": "point",
+              "at_ms": 80
+            },
+            {
+              "phrase": "Resonance",
+              "target": "page:deliver.resonance",
+              "action": "open_page",
+              "at_ms": 5130
+            },
+            {
+              "phrase": "a goal",
+              "target": "ui:resonance.goal",
+              "action": "point",
+              "at_ms": 6250
+            },
+            {
+              "phrase": "the person it's for",
+              "target": "ui:resonance.recipient",
+              "action": "point",
+              "at_ms": 6977
+            }
+          ]
+        },
+        {
+          "id": "fu-33",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/deliver/assets",
+          "action": "open_page",
+          "target": "page:deliver.assets",
+          "text": "Assets holds the icon library, searchable by meaning.",
+          "audio": "audio/full/fu-33.mp3",
+          "est_seconds": 5,
+          "cues": [
+            {
+              "phrase": "Assets",
+              "target": "page:deliver.assets",
+              "action": "open_page",
+              "at_ms": 70
+            },
+            {
+              "phrase": "searchable by meaning",
+              "target": "ui:assets.search",
+              "action": "point",
+              "at_ms": 2500
+            }
+          ]
+        },
+        {
+          "id": "fu-34",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/deliver/podcast",
+          "action": "open_page",
+          "target": "page:deliver.podcast",
+          "text": "Podcast makes an audio summary on a topic you name, for one person, once or as a recurring brief.",
+          "audio": "audio/full/fu-34.mp3",
+          "est_seconds": 7,
+          "cues": [
+            {
+              "phrase": "Podcast",
+              "target": "page:deliver.podcast",
+              "action": "open_page",
+              "at_ms": 90
+            },
+            {
+              "phrase": "a topic you name",
+              "target": "ui:podcast.topic",
+              "action": "point",
+              "at_ms": 1880
+            }
+          ]
+        },
+        {
+          "id": "fu-35",
+          "min_edition": "advanced",
+          "air_text": "Running AI models on this computer needs a graphics card. This one has none, so I use your cloud assistants instead.",
+          "route": "/deliver/produce",
+          "action": "open_page",
+          "target": "page:deliver.produce",
+          "text": "Produce runs open AI models on this computer: pictures, video, speech, music and text. You pick what to make, describe it in your own words, and choose quick or best.",
+          "audio": "audio/full/fu-35.mp3",
+          "est_seconds": 14,
+          "cues": [
+            {
+              "phrase": "Produce",
+              "target": "page:deliver.produce",
+              "action": "open_page",
+              "at_ms": 80
+            },
+            {
+              "phrase": "what to make",
+              "target": "ui:produce.what",
+              "action": "point",
+              "at_ms": 8750
+            },
+            {
+              "phrase": "describe it in your own words",
+              "target": "ui:produce.words",
+              "action": "point",
+              "at_ms": 9446
+            },
+            {
+              "phrase": "quick or best",
+              "target": "ui:produce.quality",
+              "action": "point",
+              "at_ms": 12304
+            }
+          ]
+        },
+        {
+          "id": "fu-36",
+          "min_edition": "advanced",
+          "air_text": null,
+          "route": "/deliver/produce?view=made",
+          "action": "open_page",
+          "target": "page:deliver.produce.made",
+          "text": "Made keeps every result, newest first. Folders keeps them sorted.",
+          "audio": "audio/full/fu-36.mp3",
+          "est_seconds": 6,
+          "cues": [
+            {
+              "phrase": "Made",
+              "target": "page:deliver.produce.made",
+              "action": "open_page",
+              "at_ms": 60
+            },
+            {
+              "phrase": "Folders",
+              "target": "ui:produce.made-folders",
+              "action": "point",
+              "at_ms": 3680
+            }
+          ]
+        },
+        {
+          "id": "fu-37",
+          "min_edition": "advanced",
+          "air_text": null,
+          "route": "/deliver/produce?view=abilities",
+          "action": "open_page",
+          "target": "page:deliver.produce.abilities",
+          "text": "Abilities shows what this computer can do. New for you lists models I could add, and I go through each licence with you before I add one.",
+          "audio": "audio/full/fu-37.mp3",
+          "est_seconds": 11,
+          "cues": [
+            {
+              "phrase": "Abilities",
+              "target": "page:deliver.produce.abilities",
+              "action": "open_page",
+              "at_ms": 80
+            },
+            {
+              "phrase": "New for you",
+              "target": "ui:produce.new-for-you",
+              "action": "point",
+              "at_ms": 3830
+            }
+          ]
+        },
+        {
+          "id": "fu-38",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/deliver/slides",
+          "action": "open_page",
+          "target": "page:deliver.slides",
+          "text": "Slides makes decks. New deck starts a blank one, and I can write one from a topic. Then you edit and present it.",
+          "audio": "audio/full/fu-38.mp3",
+          "est_seconds": 9,
+          "cues": [
+            {
+              "phrase": "Slides",
+              "target": "page:deliver.slides",
+              "action": "open_page",
+              "at_ms": 80
+            },
+            {
+              "phrase": "New deck",
+              "target": "ui:slides.new",
+              "action": "point",
+              "at_ms": 2140
+            }
+          ]
+        },
+        {
+          "id": "fu-39",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/deliver/prism",
+          "action": "open_page",
+          "target": "page:deliver.prism",
+          "text": "Prism turns the same content into a short summary for one reader and a deep dive for another. It makes documents and moving decks. Redline shows two versions side by side, with their changes.",
+          "audio": "audio/full/fu-39.mp3",
+          "est_seconds": 16,
+          "cues": [
+            {
+              "phrase": "Prism",
+              "target": "page:deliver.prism",
+              "action": "open_page",
+              "at_ms": 80
+            },
+            {
+              "phrase": "moving decks",
+              "target": "ui:prism.new-deck",
+              "action": "point",
+              "at_ms": 8920
+            },
+            {
+              "phrase": "Redline",
+              "target": "page:deliver.prism.redline",
+              "action": "open_page",
+              "at_ms": 10960
+            }
+          ]
+        },
+        {
+          "id": "fu-40",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/deliver/people",
+          "action": "open_page",
+          "target": "page:deliver.people",
+          "text": "People holds everyone you work with, and your own hats: the roles you speak in. Compose takes one text, and each person gets it in their own shape.",
+          "audio": "audio/full/fu-40.mp3",
+          "est_seconds": 13,
+          "cues": [
+            {
+              "phrase": "People",
+              "target": "page:deliver.people",
+              "action": "open_page",
+              "at_ms": 90
+            },
+            {
+              "phrase": "your own hats",
+              "target": "page:deliver.people.hats",
+              "action": "open_page",
+              "at_ms": 2440
+            },
+            {
+              "phrase": "Compose",
+              "target": "page:deliver.people.compose",
+              "action": "open_page",
+              "at_ms": 5850
+            }
+          ]
+        },
+        {
+          "id": "fu-41",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/system/about",
+          "action": "point",
+          "target": "ui:shell.topics",
+          "text": "This is System. It's my own setup. About shows who built me. Tiers shows which tier this computer runs at: Air, Advanced or Pro, set by its graphics card.",
+          "audio": "audio/full/fu-41.mp3",
+          "est_seconds": 14,
+          "cues": [
+            {
+              "phrase": "This is System",
+              "target": "ui:shell.topics",
+              "action": "point",
+              "at_ms": 70
+            },
+            {
+              "phrase": "About",
+              "target": "page:system.about",
+              "action": "open_page",
+              "at_ms": 2268
+            },
+            {
+              "phrase": "Tiers",
+              "target": "page:system.about.tiers",
+              "action": "open_page",
+              "at_ms": 5030
+            },
+            {
+              "phrase": "which tier this computer runs at",
+              "target": "ui:about.your-tier",
+              "action": "point",
+              "at_ms": 5482
+            }
+          ]
+        },
+        {
+          "id": "fu-42",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/system/settings",
+          "action": "open_page",
+          "target": "page:system.settings",
+          "text": "Settings holds how you like your answers: short or detailed, options or one recommendation. Every assistant reads it first. You change it under Communication. Keys holds what I need to sign in to AI providers and services. Keyring holds the passwords your assistants use by name only. The other sections hold backups, models and notifications.",
+          "audio": "audio/full/fu-42.mp3",
+          "est_seconds": 25,
+          "cues": [
+            {
+              "phrase": "Settings",
+              "target": "page:system.settings",
+              "action": "open_page",
+              "at_ms": 80
+            },
+            {
+              "phrase": "Communication",
+              "target": "ui:settings.communication",
+              "action": "point",
+              "at_ms": 9520
+            },
+            {
+              "phrase": "Keys",
+              "target": "ui:settings.keys",
+              "action": "point",
+              "at_ms": 11300
+            },
+            {
+              "phrase": "Keyring",
+              "target": "ui:settings.keyring",
+              "action": "point",
+              "at_ms": 15990
+            },
+            {
+              "phrase": "The other sections",
+              "target": "ui:settings.sections",
+              "action": "point",
+              "at_ms": 20250
+            }
+          ]
+        },
+        {
+          "id": "fu-43",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/system/stacks",
+          "action": "open_page",
+          "target": "page:system.stacks",
+          "text": "Stacks holds recipes for software projects: a brand's design, its building blocks, and which libraries are allowed.",
+          "audio": "audio/full/fu-43.mp3",
+          "est_seconds": 8,
+          "cues": [
+            {
+              "phrase": "Stacks",
+              "target": "page:system.stacks",
+              "action": "open_page",
+              "at_ms": 80
+            }
+          ]
+        },
+        {
+          "id": "fu-44",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/system/scheduled",
+          "action": "open_page",
+          "target": "page:system.scheduled",
+          "text": "Scheduled lists everything that runs on a clock. Here you add a recurring run, and an expert role does it every time.",
+          "audio": "audio/full/fu-44.mp3",
+          "est_seconds": 9,
+          "cues": [
+            {
+              "phrase": "Scheduled",
+              "target": "page:system.scheduled",
+              "action": "open_page",
+              "at_ms": 80
+            },
+            {
+              "phrase": "add a recurring run",
+              "target": "ui:scheduled.new",
+              "action": "point",
+              "at_ms": 4140
+            }
+          ]
+        },
+        {
+          "id": "fu-45",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/system/health",
+          "action": "open_page",
+          "target": "page:system.health",
+          "text": "Health shows whether anything is broken. Checks covers me. Machine covers this computer. Storage shows how full each disk is.",
+          "audio": "audio/full/fu-45.mp3",
+          "est_seconds": 10,
+          "cues": [
+            {
+              "phrase": "Health",
+              "target": "page:system.health",
+              "action": "open_page",
+              "at_ms": 60
+            },
+            {
+              "phrase": "Checks",
+              "target": "ui:health.checks",
+              "action": "point",
+              "at_ms": 1982
+            },
+            {
+              "phrase": "Machine",
+              "target": "page:system.health.machine",
+              "action": "open_page",
+              "at_ms": 3850
+            },
+            {
+              "phrase": "Storage",
+              "target": "ui:health.mounts",
+              "action": "point",
+              "at_ms": 6310
+            }
+          ]
+        },
+        {
+          "id": "fu-46",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/system/services",
+          "action": "open_page",
+          "target": "page:system.services",
+          "text": "Services lists my background programs. You start, stop or restart each one here.",
+          "audio": "audio/full/fu-46.mp3",
+          "est_seconds": 6,
+          "cues": [
+            {
+              "phrase": "Services",
+              "target": "page:system.services",
+              "action": "open_page",
+              "at_ms": 80
+            },
+            {
+              "phrase": "each one here",
+              "target": "ui:services.list",
+              "action": "point",
+              "at_ms": 4100
+            }
+          ]
+        },
+        {
+          "id": "fu-47",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/system/design",
+          "action": "open_page",
+          "target": "page:system.design",
+          "text": "Design lets you pick a look for the whole app, and see every part wear it before you save.",
+          "audio": "audio/full/fu-47.mp3",
+          "est_seconds": 8,
+          "cues": [
+            {
+              "phrase": "Design",
+              "target": "page:system.design",
+              "action": "open_page",
+              "at_ms": 80
+            },
+            {
+              "phrase": "pick a look",
+              "target": "ui:design.systems",
+              "action": "point",
+              "at_ms": 1091
+            }
+          ]
+        },
+        {
+          "id": "fu-48",
+          "min_edition": "advanced",
+          "air_text": null,
+          "route": "/system/gpu",
+          "action": "open_page",
+          "target": "page:system.gpu",
+          "text": "GPU shows what each graphics card is doing, who is using it, and the plan for the next hours.",
+          "audio": "audio/full/fu-48.mp3",
+          "est_seconds": 8,
+          "cues": [
+            {
+              "phrase": "GPU",
+              "target": "page:system.gpu",
+              "action": "open_page",
+              "at_ms": 80
+            },
+            {
+              "phrase": "each graphics card",
+              "target": "ui:gpu.cards",
+              "action": "point",
+              "at_ms": 1740
+            },
+            {
+              "phrase": "the plan",
+              "target": "ui:gpu.plan",
+              "action": "point",
+              "at_ms": 5470
+            }
+          ]
+        },
+        {
+          "id": "fu-49",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "speak",
+          "target": null,
+          "text": "That's the end of the full tour. Every tour starts again from the compass in the corner.",
+          "audio": "audio/full/fu-49.mp3",
+          "est_seconds": 7,
+          "cues": [
+            {
+              "phrase": "the compass in the corner",
+              "target": "ui:corner.tour",
+              "action": "point",
+              "at_ms": 4205
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "whatsnew",
+      "title": "What's new in 3.3",
+      "steps": [
+        {
+          "id": "wn-01",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "open_panel",
+          "target": "ui:chat.toggle",
+          "text": "Hi again. Here's what's new in version 3.3. It takes about two minutes.",
+          "audio": "audio/whatsnew/wn-01.mp3",
+          "est_seconds": 6,
+          "cues": []
+        },
+        {
+          "id": "wn-02",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "speak",
+          "target": null,
+          "text": "I now work beside you in this chat, on your computer and phone. Ask how to do something, and I show you where. This switch lets me move on the page.",
+          "audio": "audio/whatsnew/wn-02.mp3",
+          "est_seconds": 13,
+          "cues": [
+            {
+              "phrase": "this chat",
+              "target": "ui:chat.toggle",
+              "action": "open_panel",
+              "at_ms": 1300
+            },
+            {
+              "phrase": "This switch",
+              "target": "ui:chat.on-the-page",
+              "action": "point",
+              "at_ms": 10040
+            }
+          ]
+        },
+        {
+          "id": "wn-03",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/know/corpora?view=files",
+          "action": "open_page",
+          "target": "page:know.corpora.files",
+          "text": "Files turns your documents, slides and recordings into knowledge. I show the page or minute an answer comes from.",
+          "audio": "audio/whatsnew/wn-03.mp3",
+          "est_seconds": 9,
+          "cues": [
+            {
+              "phrase": "Files",
+              "target": "page:know.corpora.files",
+              "action": "open_page",
+              "at_ms": 60
+            }
+          ]
+        },
+        {
+          "id": "wn-04",
+          "min_edition": "advanced",
+          "air_text": "Pictures, video and new models need a graphics card. This computer has none, so those changes don't apply here.",
+          "route": "/deliver/produce?view=abilities",
+          "action": "open_page",
+          "target": "page:deliver.produce.abilities",
+          "text": "Abilities now has New for you: models this computer can run. I test one, licence first, and you decide whether to keep it.",
+          "audio": "audio/whatsnew/wn-04.mp3",
+          "est_seconds": 10,
+          "cues": [
+            {
+              "phrase": "Abilities",
+              "target": "page:deliver.produce.abilities",
+              "action": "open_page",
+              "at_ms": 80
+            },
+            {
+              "phrase": "New for you",
+              "target": "ui:produce.new-for-you",
+              "action": "point",
+              "at_ms": 1000
+            }
+          ]
+        },
+        {
+          "id": "wn-05",
+          "min_edition": "advanced",
+          "air_text": null,
+          "route": "/deliver/produce?view=made",
+          "action": "open_page",
+          "target": "page:deliver.produce.made",
+          "text": "Made keeps every picture and clip your graphics card makes. Folders keeps them sorted.",
+          "audio": "audio/whatsnew/wn-05.mp3",
+          "est_seconds": 7,
+          "cues": [
+            {
+              "phrase": "Made",
+              "target": "page:deliver.produce.made",
+              "action": "open_page",
+              "at_ms": 70
+            },
+            {
+              "phrase": "Folders",
+              "target": "ui:produce.made-folders",
+              "action": "point",
+              "at_ms": 4450
+            }
+          ]
+        },
+        {
+          "id": "wn-06",
+          "min_edition": "advanced",
+          "air_text": null,
+          "route": "/system/gpu",
+          "action": "open_page",
+          "target": "page:system.gpu",
+          "text": "GPU says in plain words what each graphics card is doing. When a card is busy, work waits its turn instead of failing.",
+          "audio": "audio/whatsnew/wn-06.mp3",
+          "est_seconds": 10,
+          "cues": [
+            {
+              "phrase": "GPU",
+              "target": "page:system.gpu",
+              "action": "open_page",
+              "at_ms": 80
+            },
+            {
+              "phrase": "each graphics card",
+              "target": "ui:gpu.cards",
+              "action": "point",
+              "at_ms": 2180
+            }
+          ]
+        },
+        {
+          "id": "wn-07",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "speak",
+          "target": null,
+          "text": "Before your assistant shortens a long conversation, I save where the work stands and load it back.",
+          "audio": "audio/whatsnew/wn-07.mp3",
+          "est_seconds": 8,
+          "cues": []
+        },
+        {
+          "id": "wn-08",
+          "min_edition": "air",
+          "air_text": null,
+          "route": "/start/now",
+          "action": "open_page",
+          "target": "page:start.now",
+          "text": "Now and Inbox put what needs you first. Board shows all work by progress.",
+          "audio": "audio/whatsnew/wn-08.mp3",
+          "est_seconds": 6,
+          "cues": [
+            {
+              "phrase": "Now",
+              "target": "page:start.now",
+              "action": "open_page",
+              "at_ms": 80
+            },
+            {
+              "phrase": "Inbox",
+              "target": "page:start.inbox",
+              "action": "open_page",
+              "at_ms": 520
+            },
+            {
+              "phrase": "Board",
+              "target": "page:start.inbox.board",
+              "action": "open_page",
+              "at_ms": 3110
+            }
+          ]
+        },
+        {
+          "id": "wn-09",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "point",
+          "target": "ui:corner.health",
+          "text": "The bell lists what isn't running as it should, each problem with its fix.",
+          "audio": "audio/whatsnew/wn-09.mp3",
+          "est_seconds": 6,
+          "cues": [
+            {
+              "phrase": "The bell",
+              "target": "ui:corner.health",
+              "action": "point",
+              "at_ms": 80
+            }
+          ]
+        },
+        {
+          "id": "wn-10",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "speak",
+          "target": null,
+          "text": "Background jobs have a hard limit on paid AI calls. Your assistants use passwords by name only, and the value never reaches the AI. They live in Settings, under Keyring.",
+          "audio": "audio/whatsnew/wn-10.mp3",
+          "est_seconds": 14,
+          "cues": [
+            {
+              "phrase": "Settings",
+              "target": "page:system.settings",
+              "action": "open_page",
+              "at_ms": 10980
+            },
+            {
+              "phrase": "Keyring",
+              "target": "ui:settings.keyring",
+              "action": "point",
+              "at_ms": 12080
+            }
+          ]
+        },
+        {
+          "id": "wn-11",
+          "min_edition": "air",
+          "air_text": null,
+          "route": null,
+          "action": "speak",
+          "target": null,
+          "text": "That's the end of what's new. Every tour starts again from the compass in the corner.",
+          "audio": "audio/whatsnew/wn-11.mp3",
+          "est_seconds": 7,
+          "cues": [
+            {
+              "phrase": "the compass in the corner",
+              "target": "ui:corner.tour",
+              "action": "point",
+              "at_ms": 4341
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

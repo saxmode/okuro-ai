@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 
@@ -207,6 +206,7 @@ def extract_facet(read, capability: str = "fast") -> FacetResult:
     configured (haiku on claude). ``tool=True`` strips agent context and
     extended thinking — this is a mechanical classification, not reasoning.
     """
+    from okuro.bridge import spend_guard
     from okuro.bridge.invoke import invoke
 
     result = FacetResult(session_id=read.session_id)
@@ -234,6 +234,9 @@ def extract_facet(read, capability: str = "fast") -> FacetResult:
     output = reply.get("output") or ""
     result.output_chars = len(output)
 
+    if spend_guard.refused(reply):
+        result.error = "budget_deferred"   # the spend guard's bound, not the provider
+        return result
     if not reply.get("success"):
         result.error = f"invoke_failed: {str(reply.get('error'))[:200]}"
         return result
@@ -365,7 +368,22 @@ def embed_facet(db, read, facet: dict) -> bool:
 # session, so nothing was sent and nothing came back. Counting it would park
 # the tail of the backlog for the crime of being at the back of the queue,
 # which is precisely what the re-queue clause exists to prevent.
-NON_ATTEMPT_REFUSALS = frozenset({"budget_exhausted"})
+#
+# `invoke_failed` (2026-10-05): the provider did not answer — an outage, not
+# this session's fault. Counting it parked every session an outage touched
+# after MAX_FACET_ATTEMPTS nights: three bad nights and they were never mapped.
+#
+# `budget_deferred` (2026-10-13): the bridge spend guard refused the call
+# (okuro.bridge.spend_guard) — the run's bound, like `budget_exhausted`.
+NON_ATTEMPT_REFUSALS = frozenset({"budget_exhausted", "budget_deferred", "invoke_failed"})
+#: Refusals that are a bound working — deferred to the next run, never failed.
+DEFERRED_REFUSALS = frozenset({"budget_exhausted", "budget_deferred"})
+
+
+def is_attempt(reason: str) -> bool:
+    """Whether a refusal counts against the session (``reason`` may carry
+    detail after a colon: ``invoke_failed: <error>``)."""
+    return reason.split(":", 1)[0].strip() not in NON_ATTEMPT_REFUSALS
 
 
 def record_facet_failure(db, session_id: str, error: str) -> int:
@@ -498,6 +516,8 @@ def run_tier1(reads, db=None, capability: str = "fast",
     evidence the pool is actually running in parallel, and the pilot prints
     both.
     """
+    from okuro.bridge import spend_guard
+
     if db is None:
         from okuro.db import get_db
 
@@ -516,6 +536,8 @@ def run_tier1(reads, db=None, capability: str = "fast",
         if not result.ok:
             reason = result.error or "unknown"
             run.refuse(reason)
+            if not is_attempt(reason):
+                return  # provider down: the session comes back next pass
             # A real attempt was made and it failed. Count it, so a transcript
             # that fails the same way every night eventually stops costing a
             # model call every night. Exactly once per attempt: this runs on
@@ -529,60 +551,49 @@ def run_tier1(reads, db=None, capability: str = "fast",
         else:
             run.refuse("embed_failed")
 
-    # `invoke(tool=True)` does a read-modify-restore on the process-global
-    # MAX_THINKING_TOKENS (bridge/invoke.py), which is not thread-safe: with N
-    # workers the restore can leave the variable holding another thread's saved
-    # value. Every worker here sets the SAME value, so the in-flight effect is
-    # benign — but the leak would outlive the run and reach the next non-tool
-    # invoke in this process, which for the daemon is another task entirely.
-    # Snapshotting around the whole pool converts "possibly leaked" into
-    # "restored exactly", without reaching into a bridge that has other callers.
-    prev_think = os.environ.get("MAX_THINKING_TOKENS")
-
     pending: set = set()
     stream = iter(reads)
     exhausted = False
-    try:
-        with ThreadPoolExecutor(
-            max_workers=concurrency, thread_name_prefix="distill-facet"
-        ) as pool:
-            while True:
-                while not exhausted and len(pending) < concurrency:
-                    read = next(stream, None)
-                    if read is None:
-                        exhausted = True
-                        break
-                    run.considered += 1
-                    if (char_budget is not None
-                            and run.prompt_chars + run.output_chars >= char_budget):
-                        # NOT an attempt — see NON_ATTEMPT_REFUSALS. Nothing was
-                        # sent, so this session must come back next pass rather
-                        # than burn a life. Deliberately does NOT break: the
-                        # remaining reads still need counting and refusing.
-                        run.refuse("budget_exhausted")
-                        continue
-                    pending.add(pool.submit(_extract_one, read, capability))
-
-                if not pending:
+    with ThreadPoolExecutor(
+        max_workers=concurrency, thread_name_prefix="distill-facet"
+    ) as pool:
+        while True:
+            while not exhausted and len(pending) < concurrency:
+                read = next(stream, None)
+                if read is None:
+                    exhausted = True
                     break
+                run.considered += 1
+                if (char_budget is not None
+                        and run.prompt_chars + run.output_chars >= char_budget):
+                    # NOT an attempt — see NON_ATTEMPT_REFUSALS. Nothing was
+                    # sent, so this session must come back next pass rather
+                    # than burn a life. Deliberately does NOT break: the
+                    # remaining reads still need counting and refusing.
+                    run.refuse("budget_exhausted")
+                    continue
+                if spend_guard.exhausted():
+                    # The spend guard refused a call: every later one is
+                    # refused too. Same accounting as budget_exhausted.
+                    run.refuse("budget_deferred")
+                    continue
+                pending.add(pool.submit(_extract_one, read, capability))
 
-                done, pending = wait(pending, return_when=FIRST_COMPLETED)
-                for future in done:
-                    try:
-                        read, result = future.result()
-                    except Exception as exc:  # noqa: BLE001 — _extract_one
-                        # already guards; this covers a failure of the future
-                        # machinery itself so one bad future cannot discard the
-                        # results sitting beside it in `done`.
-                        log.warning("distill facet future failed: %s", exc)
-                        run.refuse("future_failed")
-                        continue
-                    _apply(read, result)
-    finally:
-        if prev_think is None:
-            os.environ.pop("MAX_THINKING_TOKENS", None)
-        else:
-            os.environ["MAX_THINKING_TOKENS"] = prev_think
+            if not pending:
+                break
+
+            done, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                try:
+                    read, result = future.result()
+                except Exception as exc:  # noqa: BLE001 — _extract_one
+                    # already guards; this covers a failure of the future
+                    # machinery itself so one bad future cannot discard the
+                    # results sitting beside it in `done`.
+                    log.warning("distill facet future failed: %s", exc)
+                    run.refuse("future_failed")
+                    continue
+                _apply(read, result)
 
     return run
 
@@ -601,7 +612,18 @@ def cluster_corpus(db=None, k: int | None = None, seed: int | None = None):
 
         db = get_db()
 
-    rows = db.fetchall(f"SELECT id, embedding FROM {VEC_TABLE} ORDER BY id")
+    # A non-work session's vector (embedded before it was classified) stays out
+    # of the map: a cluster id is what mining profiles.
+    excluded = {
+        r["session_id"]
+        for r in db.fetchall(
+            "SELECT session_id FROM distill_facets WHERE non_work IS NOT NULL"
+        )
+    }
+    rows = [
+        r for r in db.fetchall(f"SELECT id, embedding FROM {VEC_TABLE} ORDER BY id")
+        if r["id"] not in excluded
+    ]
     if not rows:
         return kmeans([], k=0)
 

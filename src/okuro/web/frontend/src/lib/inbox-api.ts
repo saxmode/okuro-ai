@@ -20,6 +20,28 @@ import { api } from "./api";
  * them. The gate exists so kind ten cannot land the same way.
  */
 export type InboxKind =
+  // THE HUMAN QUEUE (okuro/sense/human_queue.py): a run stopped until the
+  // owner answers, an open question a run's AI put to him, an agent's prose
+  // resume line waiting on his word, and a parked model a job needed (its
+  // link is "Bring back", to its row on the Models page). They lead the list
+  // by salience.
+  | "gate"
+  | "question"
+  | "ask"
+  | "model"
+  // a role text waiting for the owner's release to public (its link is
+  // "Release", to the text on WORK · Agents) — okuro.roles.release
+  | "role"
+  // a project charter an agent proposed, waiting for the owner's approval (its
+  // link is "Review", to the text on WORK · Projects) — okuro.sense.charter_proposals
+  | "charter"
+  // a problem okuro reported to the owner, ONE item per problem (its link is
+  // "Show", to the okuro place with the action) — okuro.notify.owner
+  | "notice"
+  // one of the week's five mined lessons (its link is "Decide", to the lesson
+  // on KNOW · Lessons, where Approve and Reject live) —
+  // okuro.sense.distill.review_batch
+  | "lesson"
   | "continue"
   | "note"
   | "commitment"
@@ -95,6 +117,26 @@ export interface InboxItem {
   has_detail?: boolean;
   /** Present when this row's producer explained itself. See TagBlock. */
   tags?: TagBlock | null;
+  /**
+   * Where this row's verb goes, when it is not a disposition. Human-queue
+   * rows: "Answer" → the run's task page (gate, question); "Open" → the
+   * project on the resume board (ask, which has no answer path). A todo whose
+   * detail is one in-app address: "Open" → that address. Server-built
+   * (`human_queue.link_for`, `sense/inbox.in_app_link` — same origin only),
+   * never derived here.
+   */
+  link?: InboxLink | null;
+  /** todos only: the session already working on it (reopened, not restarted). */
+  claimed_session_id?: string | null;
+}
+
+export interface InboxLink {
+  href: string;
+  /** Answer → a run's task page · Open → a project, or a todo's in-app address · Bring back → a parked
+   *  model's row on the Models page · Release → a role's text · Show → the
+   *  okuro place an owner notice's action names · Decide → a lesson of the
+   *  week on the Lessons page (okuro/sense/human_queue.py link_for) */
+  label: "Answer" | "Open" | "Bring back" | "Release" | "Show" | "Decide";
 }
 
 export const inboxApi = {
@@ -123,6 +165,24 @@ export const inboxApi = {
    * real until-picker later needs no backend change and no re-decision; it
    * just does not pretend to exist in the client until something calls it.
    */
+  /**
+   * THE SHOWING PANE'S STATEMENT THAT THESE ITEMS WERE ON SCREEN — the only
+   * writer of the engagement readout's "views" (2026-11-20). `list` is a pure
+   * read now; call this through `useInboxImpression`, never directly, so it
+   * fires once per activation of a VISIBLE pane and never from a mounted but
+   * inactive one. The server drops it for automation (okuro.sense.attention).
+   */
+  impression: (body: {
+    surface: "inbox" | "now" | "task";
+    item_ids: string[];
+    state?: InboxState;
+    kind?: InboxKind | null;
+  }) =>
+    api<{ logged: boolean; reason?: string }>(`/api/inbox/impression`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
   dispose: (id: string, action: InboxAction) =>
     api<InboxItem>(`/api/inbox/${id}/dispose`, {
       method: "POST",

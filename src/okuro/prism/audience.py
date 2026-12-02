@@ -9,6 +9,8 @@
 #   def score_modules
 #   def module_policy
 #   def policy_prompt_clause
+#   def resolve_entry_rung
+#   def shallowest_entry
 # AGENT_HEADER_END -->
 """okuro·prism audience module policy — the deepest recipient differentiator.
 
@@ -343,146 +345,11 @@ def quant_render_clause(policy: dict[str, Any] | None) -> str:
     return "\n".join(lines)
 
 
-# How each axis aggregates across a group. Anything unlisted takes the mean —
-# a neutral default for axes where no member is harmed by the middle.
-#
-#   MIN  — the least-capable member sets the floor, because overshooting LOSES
-#          that reader entirely and undershooting costs the others almost
-#          nothing (Pareto-safe: a gist + an icon array is still readable to
-#          the numerate).
-#   POLE — a genuinely bimodal group gets BOTH treatments, not their average;
-#          the mean of "why" and "how" is a document that serves neither.
-_AGGREGATE_MIN = ("jargon", "density", "numeracy", "graph_literacy")
-_AGGREGATE_POLE = ("construal", "regulatory_focus")
-
-
-def aggregate_members(
-    vecs: list[dict[str, Any]] | None,
-    usages: list[dict[str, str]] | None = None,
-) -> dict[str, Any]:
-    """THE group-aggregation policy. One rule set, three former call sites.
-
-    Three incompatible policies shipped simultaneously and which one applied
-    depended on the entry point:
-
-      * target_groups.resolve_audience  — MEAN of every axis
-      * prism.audience.group_policy     — MIN + pole detection, with a
-                                          docstring stating the mean is wrong
-      * prism.composer.resolve_audience_layout — picked the single min-jargon
-                                          MEMBER and used that member's WHOLE
-                                          vector, a third semantics again
-
-    Returns ``{"sliders": {...}, "policy": {...}}``:
-
-      ``sliders`` — a merged vector, ALWAYS a dict. The return type is load-
-        bearing: four consumers read ``resolve_audience()["sliders"]`` as a
-        vector (handover/registry, prism/personas, and two sites in
-        target_groups), so this shape cannot become the categorical knobs.
-      ``policy``  — the categorical knobs (floors, dual/split flags). ``{}``
-        for fewer than two profiled members, preserving group_policy's
-        "not a group" contract exactly.
-
-    A value a person marked ``required`` NEVER FLOORS. ``usages`` is the
-    parallel list of their per-value declarations
-    (``cognitive.value_usage``): one person saying "expert vocabulary is not
-    a preference, it is a requirement" must survive the merge instead of
-    being quietly lowered to the group's weakest member.
-
-    That rule is about the PER-VALUE annotation, NOT the axis-level ``usage``
-    in the registry — the registry says what a consumer must do with an axis
-    in general and nothing about how a group merges. Conflating them makes
-    ``jargon`` (axis-level "required") skip the very floor that protects the
-    least-technical reader.
-
-    A required value ABOVE the group floor is a genuine conflict — one
-    reader needs what another cannot follow. It is surfaced in
-    ``policy["usage_conflicts"]`` rather than silently resolved, because the
-    honest answers are "split the audience" or "refuse", and neither is this
-    function's call to make.
-    """
-    vecs = [v for v in (vecs or []) if isinstance(v, dict) and v]
-    if not vecs:
-        return {"sliders": {}, "policy": {}}
-    usages = list(usages or [])
-
-    axes: dict[str, list[float]] = {}
-    # {axis: [values its owner declared non-negotiable]}
-    required: dict[str, list[float]] = {}
-    for i, vec in enumerate(vecs):
-        declared = usages[i] if i < len(usages) and isinstance(usages[i], dict) else {}
-        for axis, value in vec.items():
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                axes.setdefault(axis, []).append(float(value))
-                if declared.get(axis) == "required":
-                    required.setdefault(axis, []).append(float(value))
-
-    merged: dict[str, int] = {}
-    conflicts: list[str] = []
-    for axis, values in axes.items():
-        if axis in _AGGREGATE_MIN:
-            floor = min(values)
-            must_hold = max(required.get(axis) or [floor])
-            if must_hold > floor:
-                conflicts.append(axis)
-            merged[axis] = int(round(max(floor, must_hold)))
-        elif axis in _AGGREGATE_POLE:
-            # A split group keeps the neutral midpoint; `policy` carries the
-            # instruction to render BOTH poles. A mean would look identical
-            # to a genuinely neutral group, which is the information loss.
-            merged[axis] = 3 if (max(values) - min(values)) >= 1.6 else \
-                int(round(sum(values) / len(values)))
-        else:
-            merged[axis] = int(round(sum(values) / len(values)))
-
-    policy = group_policy([{"sliders": v} for v in vecs])
-    if conflicts and policy:
-        # Only meaningful for an actual group; group_policy is {} below two
-        # profiled members and must stay that way.
-        policy["usage_conflicts"] = sorted(conflicts)
-    return {"sliders": merged, "policy": policy}
-
-
-def group_policy(members: list[dict[str, Any]] | None) -> dict[str, Any]:
-    """Resolve a heterogeneous audience GROUP into ONE deck's knobs — the group is
-    NOT the average of member sliders (each knob has its own aggregation rule):
-
-      * jargon / expertise → MIN (floor to the LEAST-technical member so everyone
-        can follow; a wrong-too-high floor loses a reader). + progressive
-        disclosure when the group spans novice→expert (experts' depth goes deeper,
-        never on the surface — Kalyuga expertise-reversal forbids scaffolding an
-        expert on the glance).
-      * density / WM load → MIN (the lowest tolerance sets the surface; overload
-        is unrecoverable for that member).
-      * construal → DUAL when members span the poles (a why-section for the
-        strategic reader AND a how-section for the implementer).
-      * regulatory focus → SPLIT/neutral when mixed (a wrong single gain/loss
-        frame is worse than a neutral one).
-
-    ``members`` = list of ``{"sliders": {...}}`` PII-firewalled profiles. Fewer
-    than 2 profiled members → ``{}`` (not a group; caller treats as no policy)."""
-    vecs = [m["sliders"] for m in (members or [])
-            if isinstance(m, dict) and isinstance(m.get("sliders"), dict) and m["sliders"]]
-    if len(vecs) < 2:
-        return {}
-    def sig(axis: str) -> list[float]:
-        return [_signal(v.get(axis)) for v in vecs]
-    jarg, dens, constr, reg = sig("jargon"), sig("density"), sig("construal"), sig("regulatory_focus")
-    num, gl = sig("numeracy"), sig("graph_literacy")
-    jmin = min(jarg)
-    floor_jargon = "plain" if jmin <= -0.3 else "technical" if jmin >= 0.3 else "balanced"
-    return {
-        "n": len(vecs),
-        "floor_jargon": floor_jargon,
-        "floor_density": "dense" if min(dens) >= 0.3 else "airy",
-        "dual_construal": max(constr) >= 0.3 and min(constr) <= -0.3,
-        "split_regulatory": max(reg) >= 0.3 and min(reg) <= -0.3,
-        # experts + novices in the same room → keep the surface simple, depth deeper.
-        "progressive_disclosure": (max(jarg) - min(jarg)) >= 0.8,
-        # numeracy / graph-literacy → MIN: the least-numerate member sets how numbers
-        # render (an icon-array + gist is Pareto-safe, so it costs the numerate nothing).
-        "quant_floor": bool(min(num) <= -0.3),
-        "graph_floor": bool(min(gl) <= -0.3),
-    }
+# The group-merge policy (aggregate_members, group_policy) belongs to people:
+# merging readers is knowledge about readers. It moved to peer.group_merge and
+# is re-exported here unchanged, so engine A (assemble.build_deck) and
+# compiler/profile.py call exactly the code they called before.
+from okuro.peer.group_merge import aggregate_members, group_policy  # noqa: E402,F401 — re-export
 
 
 def group_policy_clause(policy: dict[str, Any] | None) -> str:
@@ -523,6 +390,75 @@ def group_policy_clause(policy: dict[str, Any] | None) -> str:
             + " (an icon-array + gist costs the numerate reader nothing)."
         )
     return "\n".join(lines)
+
+
+# information_depth -> the rung a reader ENTERS the deck at (L1-L4 display
+# vocabulary). Pole 1 = "detailed", 5 = "high-level concept", so the scale runs
+# the other way to the ladder: symmetric around the neutral 3 -> L2, which is
+# also the no-profile default, so an observed neutral and an absent profile
+# land in the same place. 5 clamps to L1, the shallowest rung there is.
+_DEPTH_TO_ENTRY = {1: "L4", 2: "L3", 3: "L2", 4: "L1", 5: "L1"}
+
+
+def resolve_entry_rung(profile: dict[str, Any] | None) -> str:
+    """The rung ONE reader enters a deck at, in L1-L4 display vocabulary.
+
+    ENGINE B's port of ``prism.generate.resolve_depth_default`` (engine A is
+    sealed: its copy is frozen, never extended). Extended the way P5.1 designed
+    it (memory b5be0d57):
+
+      * ``information_depth`` governs ALONE once it is observed — per-axis
+        ``slider_confidence`` >= PRIOR_CONFIDENCE_THRESHOLD (0.6), the same
+        line person_lens and engagement_resolve use to call an axis
+        unconfirmed. The old table read expert VOCABULARY as depth appetite;
+        jargon now governs wording only. Measured on the first real respondent
+        (information_depth=3 @ 0.75, jargon=5): entry L3 -> L2.
+      * otherwise the original density+jargon 5-row table, unchanged.
+      * no sliders at all -> "L2".
+
+    Takes the FIREWALLED profile (``cognitive_profile_for_llm`` output, or a
+    member entry of the same shape), never a person id: the caller already
+    holds the projection, and a second read would be a second read path.
+    """
+    from okuro.peer.cognitive_profile import PRIOR_CONFIDENCE_THRESHOLD
+
+    sliders = (profile or {}).get("sliders") or {}
+    confidence = (profile or {}).get("slider_confidence") or {}
+    depth = sliders.get("information_depth")
+    rating = confidence.get("information_depth")
+    if (isinstance(depth, int) and not isinstance(depth, bool) and depth in _DEPTH_TO_ENTRY
+            and isinstance(rating, (int, float)) and not isinstance(rating, bool)
+            and rating >= PRIOR_CONFIDENCE_THRESHOLD):
+        return _DEPTH_TO_ENTRY[depth]
+
+    density, jargon = sliders.get("density"), sliders.get("jargon")
+    if density is None or jargon is None:
+        return "L2"
+    density_bucket = "concise" if density <= 2 else ("detailed" if density >= 4 else "balanced")
+    jargon_bucket = "plain" if jargon <= 2 else ("technical" if jargon >= 4 else "balanced")
+    if density_bucket == "concise":
+        return "L1"
+    if density_bucket == "balanced":
+        return "L3" if jargon_bucket == "technical" else "L2"
+    return "L4" if jargon_bucket == "technical" else "L3"
+
+
+def shallowest_entry(rungs: list[str], ceiling: str = "") -> str:
+    """A group's entry rung: SHALLOWEST-WINS, then clamped to the ceiling.
+
+    Only real signals vote — an empty string (a reader with no person behind
+    it: an archetype, a web guess, a group with no profiled members) is
+    skipped rather than counted as the default. No signal at all -> "L2".
+    The entry never sits below ``ceiling`` (the deepest rung the audience
+    should see), so a deck cannot open deeper than it is allowed to go.
+    """
+    from okuro.prism.rungs import RUNGS
+
+    signals = [r for r in rungs if r in RUNGS]
+    entry = min(signals, key=RUNGS.index) if signals else "L2"
+    if ceiling in RUNGS and RUNGS.index(entry) > RUNGS.index(ceiling):
+        return ceiling
+    return entry
 
 
 def layout_profile(profile: dict[str, Any] | None) -> dict[str, Any]:
@@ -569,4 +505,6 @@ __all__ = [
     "quant_render_clause",
     "group_policy",
     "group_policy_clause",
+    "resolve_entry_rung",
+    "shallowest_entry",
 ]

@@ -44,9 +44,14 @@ renders, it never computes a colour. The one arithmetic it does perform is
 px -> rem against the 50 % root, which is a size, not a colour -- and against
 that root a rem IS the factor.
 
-WHAT IS OPEN. An image ground carries a lightness and no colour (P0 q7), so it
-has no key and no literal palette; those elements travel the blur-background
-route and the sheet does not yet emit them. See the P2 report.
+OVER MEDIA. An image ground carries a lightness and no colour (P0 q7), so it
+has no key and no literal palette. What sits on media travels the blur-background
+route instead: `.ds-blur-background` is the ONE rule in this sheet that stays
+translucent, because it is the one surface whose underlay the engine cannot
+know. Its contrast is therefore gated at the worst case -- over pure white and
+pure black (`colour.worst_contrast_over_media`) -- and its text is the ground's
+PRIMARY foreground only. Every other surface is baked, because only where the
+engine knows every layer can contrast be calculated (owner, 2026-11-20).
 """
 
 from __future__ import annotations
@@ -275,7 +280,22 @@ class _Writer:
 # -- the pieces -------------------------------------------------------------
 
 
-def _font_face_rules(brand: Brand, sources: dict[str, str] | None) -> list[str]:
+_FONT_FORMATS: dict[str, str] = {
+    ".otf": "opentype",
+    ".woff2": "woff2",
+    ".woff": "woff",
+}
+"""A served file's `format()` hint, by suffix; anything else is truetype."""
+
+
+def _font_format(url: str) -> str:
+    suffix = url[url.rfind("."):].lower() if "." in url.rsplit("/", 1)[-1] else ""
+    return _FONT_FORMATS.get(suffix, "truetype")
+
+
+def _font_face_rules(
+    brand: Brand, sources: dict[str, dict[str, str]] | None
+) -> list[str]:
     """One `@font-face` per face the family actually ships.
 
         "the font files installed on a Mac or on a Linux machine render things
@@ -285,27 +305,78 @@ def _font_face_rules(brand: Brand, sources: dict[str, str] | None) -> list[str]:
 
     So the sheet is where the descriptor becomes the number: the slot holds
     "ExtraBold", the face table says 800, and `@font-face` binds the two. The
-    numbers come from the faces (P0 q5), never from a guess -- `sources` is
-    authored by the kit, because the emitter does no I/O and does not go
+    numbers come from the faces (P0 q5), never from a guess.
+
+    `sources` is family -> {descriptor -> URL}, resolved by the caller
+    (`font_serving.sources`) because the emitter does no I/O and does not go
     looking for fonts.
+
+    THE SERVER IS THE TRUTH (owner, 2026-11-27): a served file comes FIRST, so
+    every client renders the server's face -- a remote browser has no reason to
+    have the family installed, and one that has an older cut of it must not win.
+    `local()` follows as the fallback for a sheet opened where the URL cannot
+    load (a `file://` copy, a server with the font removed).
     """
-    faces = brand.font.faces or {}
     out: list[str] = []
-    for descriptor, weight in sorted(faces.items(), key=lambda kv: kv[1]):
-        url = (sources or {}).get(descriptor)
-        srcs = [f'local("{brand.font.family} {descriptor}")']
-        srcs.append(f'local("{brand.font.family.replace(" ", "")}-{descriptor}")')
-        if url:
-            srcs.append(f'url("{url}") format("truetype")')
-        out.append(
-            "@font-face { "
-            f'font-family: "{brand.font.family}"; '
-            "font-style: normal; "
-            f"font-weight: {weight}; "
-            f"src: {', '.join(srcs)}; "
-            "font-display: swap; }"
-        )
+    # EVERY FAMILY THE BRAND STATES (2026-11-25): main, then the second one when
+    # there is one, each with the files of its OWN family -- a second family's
+    # "Bold" is a different file from the main family's "Bold".
+    for _field, font in brand.authored_fonts():
+        faces = font.faces or {}
+        urls = (sources or {}).get(font.family) or {}
+        for descriptor, weight in sorted(faces.items(), key=lambda kv: kv[1]):
+            url = urls.get(descriptor)
+            srcs = [f'url("{url}") format("{_font_format(url)}")'] if url else []
+            srcs.append(f'local("{font.family} {descriptor}")')
+            srcs.append(f'local("{font.family.replace(" ", "")}-{descriptor}")')
+            out.append(
+                "@font-face { "
+                f'font-family: "{font.family}"; '
+                "font-style: normal; "
+                f"font-weight: {weight}; "
+                f"src: {', '.join(srcs)}; "
+                "font-display: swap; }"
+            )
     return out
+
+
+PREVIEW_FAMILY_PREFIX = "okuro-preview:"
+"""The name a typeface picker preview draws a family under.
+
+A NAME OF ITS OWN, so the preview sheet can never change how the rest of the app
+resolves a family: a page that names `Inter` keeps the engine sheet's `Inter`
+(or the client's own), and only the picker -- which asks for
+`"okuro-preview:Inter", "Inter"` -- reaches these faces. Mirrored by the
+picker (`components/ds-engine-codex/font-picker.tsx`)."""
+
+
+def preview_family(family: str) -> str:
+    """A family's preview name. Quotes and backslashes are dropped on both sides
+    (the picker does the same), so no family name can break out of its string."""
+    return PREVIEW_FAMILY_PREFIX + family.replace('"', "").replace("\\", "")
+
+
+def preview_font_faces(sources: dict[str, dict[str, tuple[int, str]]]) -> str:
+    """The typeface picker's sheet: one `@font-face` per face of every family.
+
+    `sources` is family -> {descriptor -> (weight, URL)}, resolved by the caller
+    (`font_serving.preview_sources`). Served files only, no `local()`: the point
+    of a preview is to show the SERVER's face on any client (todo 523a90ac), and
+    the picker names the plain family as its own fallback anyway.
+    """
+    out: list[str] = []
+    for family, faces in sources.items():
+        name = preview_family(family)
+        for _descriptor, (weight, url) in sorted(faces.items(), key=lambda kv: kv[1][0]):
+            out.append(
+                "@font-face { "
+                f'font-family: "{name}"; '
+                "font-style: normal; "
+                f"font-weight: {weight}; "
+                f'src: url("{url}") format("{_font_format(url)}"); '
+                "font-display: swap; }"
+            )
+    return "\n".join(out) + ("\n" if out else "")
 
 
 def _ladder_rules(
@@ -388,12 +459,7 @@ def _palette_rules(
     _ladder_rules(w, "alt-inverse", palette.alternate_inverse, indent, scope)
 
     w.comment('"blur background needs to be background, which will be alternate inverse always"')
-    assert palette.blur_background.over is not None
-    w.rule(
-        _scoped(".ds-blur-background", scope),
-        {"background-color": palette.blur_background.over},
-        indent,
-    )
+    w.rule(_scoped(".ds-blur-background", scope), glass_declarations(palette), indent)
 
     w.comment("signals: foregrounds by contrast against the signal colour")
     for role, value in palette.signal_backgrounds.items():
@@ -409,6 +475,33 @@ def _palette_rules(
     w.comment('"DISABLED ... 40%" / "OFF ... 64%"')
     w.rule(".ds-disabled", {"opacity": f"{palette.disabled:g}"}, indent)
     w.rule(".ds-off", {"opacity": f"{palette.off:g}"}, indent)
+
+
+def glass_declarations(palette: Palette) -> dict[str, str]:
+    """`.ds-blur-background`: the glass a surface wears OVER MEDIA.
+
+    THE ONE TRANSLUCENT FILL IN THE SHEET, and why. Every other ladder rung is
+    emitted COMPOSITED, because the engine knows the ground it sits on and can
+    measure the result. Glass sits on a picture, a video, a canvas -- an
+    underlay the engine never sees -- so the composited literal would paint an
+    opaque ground over the very thing the blur is meant to show. Owner ruling
+    2026-11-20: the two-fill runtime rule is dropped for UI surfaces and kept
+    for this case only. So the rung travels as `AlphaStep.css` -- the brand's
+    alternate-inverse ink at 80 %, an rgba LITERAL, never a var() -- and the
+    browser composites it over whatever is really there. The blur and the light
+    shadow come from `.ds-elevated-blurred`, which the element also carries.
+
+    TEXT ON GLASS IS PRIMARY ONLY. `color` is this ground's foreground, the one
+    ink whose worst case over ANY media is gated
+    (`colour.worst_contrast_over_media`, tests/design_engine/test_over_media.py).
+    Secondary and tertiary are not offered here: they are composited literals
+    measured against the ground, not against glass over an unknown picture, so
+    their worst case is reported by the test and never guaranteed.
+    """
+    return {
+        "background-color": palette.blur_background.css,
+        "color": palette.foreground,
+    }
 
 
 def _rgba(colour: str, alpha: float) -> str:
@@ -1065,8 +1158,10 @@ def _root_rules(w: _Writer, resolver: Resolver, rungs: ViewportRungs) -> None:
         "body",
         {
             "margin": "0",
-            "font-family": f'"{brand.font.family}", {brand.font.stack}',
-            "font-weight": str(brand.font.numeric(brand.weights.paragraphs)),
+            # The PARAGRAPHS band's family and weight -- body text is copy. On a
+            # one-family brand that is the main family, as it always was.
+            "font-family": brand.band_family_css("paragraphs"),
+            "font-weight": str(brand.band_weight("paragraphs")),
             "font-size": _rem(sizing.text_size(brand, body_rung, BODY_STYLE)),
             "line-height": f"{schema.line_height(BODY_STYLE):g}",
         },
@@ -1132,6 +1227,30 @@ def _additional_rules(w: _Writer, brand: Brand, scope: str | None) -> None:
     # only one root and it belongs to the host. Custom properties inherit, so the
     # guest's subtree reads the guest's palette and nothing above it changes.
     w.rule(scope or ":root", decls)
+
+
+def _category_rules(w: _Writer, brand: Brand, scope: str | None) -> None:
+    """The standard category set (owner ruling 2026-10-05), each with its ink.
+
+    Exactly the `_additional_rules` contract -- ground-independent values, a
+    computed `-foreground` per entry, positional names, a guest declares its own
+    on its entry element -- because categories and additional colours are one
+    palette to a consumer: the five every kit carries, then the brand's extras.
+    Unlike `additional` this is never empty: every brand has the five.
+    """
+    decls: dict[str, str] = {}
+    for row in brand.category_colours():
+        decls[f"--{row['name']}"] = row["value"]
+        decls[f"--{row['name']}-foreground"] = row["foreground"]
+    w.comment("--- the standard category set, each with its computed ink -------")
+    w.rule(scope or ":root", decls)
+    # The media set (owner ruling 2026-11-24): the same contract, named by kind.
+    media: dict[str, str] = {}
+    for row in brand.media_colours():
+        media[f"--{row['name']}"] = row["value"]
+        media[f"--{row['name']}-foreground"] = row["foreground"]
+    w.comment("--- the media set (items and properties), each with its ink -----")
+    w.rule(scope or ":root", media)
 
 
 def _portal_rules(
@@ -1425,16 +1544,22 @@ def _size_rules(w: _Writer, brand: Brand, rungs: ViewportRungs) -> None:
     # would also mean 8 rungs x 21 styles x 2 scales copies of a value that does
     # not move with the rung -- and a brand whose weight is keyed by band while its
     # case is keyed by style is a system with two type vocabularies again.
-    w.comment("type bands: the authored weight slot and the authored case, per band")
+    #
+    # THE FAMILY JOINS ONLY WHEN THERE ARE TWO (owner, 2026-11-25). With one
+    # family every band inherits it from `body`, so the rule stays what it was and
+    # a one-family sheet is byte-identical. With two, EVERY band states its family
+    # -- including the main ones -- because `body` wears the paragraphs band's,
+    # and a main-family title under a second-family body would otherwise inherit
+    # the wrong face.
+    two_families = brand.font_second is not None
+    w.comment("type bands: the authored family, weight slot and case, per band")
     for band in schema.TYPE_BANDS:
-        slot = getattr(brand.weights, band)
-        w.rule(
-            f".ds-{band}",
-            {
-                "font-weight": str(brand.font.numeric(slot)),
-                "text-transform": brand.case.css(band),
-            },
-        )
+        decls: dict[str, str] = {}
+        if two_families:
+            decls["font-family"] = brand.band_family_css(band)
+        decls["font-weight"] = str(brand.band_weight(band))
+        decls["text-transform"] = brand.case.css(band)
+        w.rule(f".ds-{band}", decls)
 
     w.comment("motion: speeds and curves are authored; a curve is a brand signature")
     for name, ms in brand.motion.speeds.items():
@@ -1482,11 +1607,90 @@ def _brand_blocks(
         w.close_block()
 
 
+def _guest_rules(w: _Writer, guest: Brand, host_grounds: list[Ground]) -> tuple[list[str], list]:
+    """One guest brand's own system, scoped to `[data-brand="<id>"]` and seeded
+    with the host's grounds. Shared by `emit(guests=...)` and `guest_sheet`, so
+    a guest is rendered by exactly one code path whichever sheet carries it."""
+    guest_resolver = Resolver(guest)
+    guest_grounds = reachable_grounds(guest_resolver, extra_seeds=tuple(host_grounds))
+    scope = f'[data-brand="{guest.id}"]'
+    w.blank()
+    w.comment(f"--- guest brand {guest.id}: its own system, inside this one ---")
+    _category_rules(w, guest, scope=scope)
+    _additional_rules(w, guest, scope=scope)
+    _brand_blocks(w, guest_resolver, guest_grounds, scope=scope)
+    w.blank()
+    _portal_rules(w, guest_resolver, guest_grounds, scope=scope)
+    return ([ground_key(g) for g in guest_grounds],
+            [f for g in guest_grounds for f in guest_resolver.palette(g).flags])
+
+
+def guest_sheet(
+    host: Brand,
+    guest: Brand,
+    *,
+    font_sources: dict[str, dict[str, str]] | None = None,
+) -> Sheet:
+    """ONLY the guest's blocks, for a page that already loaded the host's sheet.
+
+    The app paints itself from `/engine.css` (the host, the active kit). A
+    surface that shows something belonging to ANOTHER brand -- the okuro-flow
+    reader showing an artifact of a project bound to a brand -- adds this sheet
+    and marks its root `data-brand="<guest id>"`. Everything inside then reads
+    the guest's colours on whichever host ground it stands on (light or dark),
+    by the same rule `emit(guests=...)` uses; nothing outside changes.
+
+    The guest's TYPE FAMILY travels too: the host's `:root` publishes
+    `--font-family-base` / `--font-mono`, and a guest that reads as its own
+    brand needs its own face. Declared on the entry element, so it inherits
+    into the subtree exactly like the colours.
+
+    AND ITS FACES TRAVEL AS FILES: the host's sheet declares only the host's
+    families, so without its own `@font-face` rules a guest's family rendered
+    only where it happened to be installed. `font_sources` is the same mapping
+    `emit` takes.
+    """
+    resolver = Resolver(host)
+    grounds = reachable_grounds(resolver)
+    w = _Writer()
+    w.comment(f"okuro design engine -- guest sheet: {guest.id} inside {host.id}. Do not edit.")
+    faces = _font_face_rules(guest, font_sources)
+    if faces:
+        w.lines.extend(faces)
+        w.rules += len(faces)
+    keys, flags = _guest_rules(w, guest, grounds)
+    # The guest's copy face, as the host's base is (adapter: base = paragraphs).
+    family = guest.band_family_css("paragraphs")
+    # Each app type role's family travels too: the host's `:root` publishes
+    # `--type-{role}-family` as the HOST's literal, and `.type-*` reads it.
+    role_families = {
+        f"--type-{role}-family": guest.band_family_css(adapter.family_band(role))
+        for role in adapter.TYPE_ROLES
+    }
+    w.rule(f'[data-brand="{guest.id}"]', {
+        "--font-family-base": family,
+        "--font-mono": family,
+        **role_families,
+        "font-family": "var(--font-family-base)",
+    })
+    # A guest with TWO families also needs its band classes re-stated: the host's
+    # `.ds-{band}` carries the host's face once the host has two. Scoped, so the
+    # guest's rule wins on specificity inside its subtree and nowhere else.
+    if guest.font_second is not None:
+        for band in schema.TYPE_BANDS:
+            w.rule(f'[data-brand="{guest.id}"] .ds-{band}', {
+                "font-family": guest.band_family_css(band),
+                "font-weight": str(guest.band_weight(band)),
+            })
+    return Sheet(css=w.text(), ground_keys=tuple(dict.fromkeys(keys)),
+                 container_blocks=w.blocks, rules=w.rules, flags=tuple(flags))
+
+
 def emit(
     brand: Brand,
     *,
     rungs: ViewportRungs | None = None,
-    font_sources: dict[str, str] | None = None,
+    font_sources: dict[str, dict[str, str]] | None = None,
     guests: tuple[Brand, ...] = (),
 ) -> Sheet:
     """Render a brand's whole system as one static sheet.
@@ -1504,8 +1708,9 @@ def emit(
     and reads no profile -- resolving the rung is the caller's job precisely so
     that this stays true and a sheet reproduces byte for byte.
 
-    `font_sources` maps a face descriptor to a URL. It is authored by the kit
-    and not discovered here.
+    `font_sources` maps family -> {descriptor -> URL}, for the host's families
+    and every guest's. The caller resolves it (`font_serving.sources`); it is
+    not discovered here.
 
     `guests` are brands nested INSIDE this one -- the case he insists the system
     must express: "we have nested brands inside light / dark or even branded
@@ -1527,7 +1732,13 @@ def emit(
     w.comment("does not compute. The one custom property is --ground.")
     w.blank()
 
-    faces = _font_face_rules(brand, font_sources)
+    # The host's faces, then each guest's -- a guest's family is declared nowhere
+    # else. One rule per face, so a guest sharing the host's family adds nothing.
+    faces = list(dict.fromkeys(
+        rule
+        for b in (brand, *guests)
+        for rule in _font_face_rules(b, font_sources)
+    ))
     if faces:
         w.comment("the family's own faces -- the descriptor becomes the number here")
         w.lines.extend(faces)
@@ -1538,6 +1749,7 @@ def emit(
     _root_rules(w, resolver, rungs)
     w.blank()
 
+    _category_rules(w, brand, scope=None)
     _additional_rules(w, brand, scope=None)
     w.blank()
 
@@ -1549,17 +1761,9 @@ def emit(
     flags: list = [f for g in grounds for f in resolver.palette(g).flags]
 
     for guest in guests:
-        guest_resolver = Resolver(guest)
-        guest_grounds = reachable_grounds(guest_resolver, extra_seeds=tuple(grounds))
-        scope = f'[data-brand="{guest.id}"]'
-        w.blank()
-        w.comment(f"--- guest brand {guest.id}: its own system, inside this one ---")
-        _additional_rules(w, guest, scope=scope)
-        _brand_blocks(w, guest_resolver, guest_grounds, scope=scope)
-        w.blank()
-        _portal_rules(w, guest_resolver, guest_grounds, scope=scope)
-        ground_keys.extend(ground_key(g) for g in guest_grounds)
-        flags.extend(f for g in guest_grounds for f in guest_resolver.palette(g).flags)
+        keys, guest_flags = _guest_rules(w, guest, grounds)
+        ground_keys.extend(keys)
+        flags.extend(guest_flags)
 
     w.blank()
     w.comment("--- portals: the ground travels on the element -------------------")

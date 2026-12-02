@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState } from "react";
-import { Network, Grid3X3, Table as TableIcon, Clock, Loader2, Boxes, MapPin, SlidersHorizontal } from "lucide-react";
-import { SidePanel, MobilePanelTrigger } from "@/components/ui/side-panel";
+import { Network, Grid3X3, Table as TableIcon, Clock, Loader2, Boxes, MapPin } from "lucide-react";
+import { SidePanel } from "@/components/ui/side-panel";
 import { Segmented } from "@/components/ui/segmented";
 import { EmptyState } from "@/components/ui/empty-state";
 import { useKnowledgeGraph } from "@/hooks/use-knowledge";
@@ -87,6 +87,7 @@ export function KnowledgePage({ view: section, onSelectView }: Partial<LeafViewP
   const [filters, setFilters] = useState<FilterState>({});
   const [tourOpen, setTourOpen] = useState(false);
   const [facetsOpen, setFacetsOpen] = useState(false);
+  const pageRef = useRef<HTMLDivElement | null>(null);
 
   const types = filters.entityType ? [filters.entityType] : undefined;
   const { data, isLoading, isError, error } = useKnowledgeGraph({
@@ -167,8 +168,23 @@ export function KnowledgePage({ view: section, onSelectView }: Partial<LeafViewP
   );
   useSectionTitle(header);
 
+  /* THE GRAPH LENS FILLS THE LEAF BOX — a canvas pans, it never scrolls, so
+     its height is whatever the leaf has left below the stats and chips.
+     `.sh-bounded` (globals.css) is that box on the desktop plane and flows on
+     a phone (phone.css), where the canvas row carries its own height below.
+     The facet list scrolls in its own column while the graph lens is open.
+     The other three lenses stay one scrolling document. */
+  const fill = activeTab === "graph";
+
   return (
-    <div className="page-shell space-y-6">
+    <div
+      ref={pageRef}
+      // positioned: the saved views' Dock is placed in the page (saved-query-chips.tsx)
+      className={cn("page-shell relative space-y-6", fill && "sh-bounded flex flex-col")}
+      // the graph lens is a canvas: it reaches the window's bottom and its
+      // controls clear the corner actions (shell.css, data-fills-frame)
+      data-fills-frame={fill ? "" : undefined}
+    >
       {/* R1 (86b8f1f0) — THE LEAF TITLE IS THE SHELL'S. `TopicBar` renders
           `<h1 class="c-title">Knowledge</h1>` above this pane. The subtitle
           stays as the lead: it says what the node set IS, which the one-word
@@ -189,18 +205,20 @@ export function KnowledgePage({ view: section, onSelectView }: Partial<LeafViewP
       />
 
       <SavedQueryChips
+        surfaceRef={pageRef}
         currentFilters={filters}
         onApply={setFilters}
         hasActive={Object.values(filters).some((v) => v !== undefined && v !== null && v !== "")}
       />
 
-      <div className="flex gap-6">
+      <div className={cn("flex gap-6", fill && "min-h-0 flex-1")}>
         <SidePanel
           side="left"
           desktopClassName="w-56 shrink-0 overflow-y-auto border-r border-border-subtle pr-4"
           open={facetsOpen}
           onOpenChange={setFacetsOpen}
           title="Filters"
+          opener="filters"
         >
           <FacetSidebar
             facets={data?.facets ?? null}
@@ -210,13 +228,7 @@ export function KnowledgePage({ view: section, onSelectView }: Partial<LeafViewP
           />
         </SidePanel>
 
-        <div className="min-w-0 flex-1">
-      <MobilePanelTrigger
-        icon={<SlidersHorizontal className="h-3 w-3" />}
-        label="Filters"
-        onClick={() => setFacetsOpen(true)}
-        className="mb-3"
-      />
+        <div className={cn("min-w-0 flex-1", fill && "flex min-h-0 flex-col")}>
         <div hidden={activeTab !== "gallery"} className="pt-4">
           {isError ? (
             <EmptyState
@@ -278,7 +290,7 @@ export function KnowledgePage({ view: section, onSelectView }: Partial<LeafViewP
             shipped before step 3b; the alternative is a graph that opens
             wrongly framed every first time, which is worse and is not what
             keeping state was for. */}
-        <div hidden={activeTab !== "graph"} className="pt-4">
+        <div hidden={activeTab !== "graph"} className={cn("pt-4", fill && "flex min-h-0 flex-1 flex-col")}>
           {activeTab !== "graph" ? null : isError ? (
             <EmptyState
               title="Couldn't load knowledge"
@@ -289,7 +301,7 @@ export function KnowledgePage({ view: section, onSelectView }: Partial<LeafViewP
           ) : (data?.nodes ?? []).length === 0 ? (
             <EmptyState title="No knowledge yet" description="Empty graph." />
           ) : (
-            <div className="flex gap-3">
+            <div className="flex min-h-0 flex-1 gap-3 max-md:h-[calc(var(--sh-leaf-height,100dvh)*0.8)] max-md:flex-none">
               {tourOpen && (
                 <TourPanel
                   project={filters.project}

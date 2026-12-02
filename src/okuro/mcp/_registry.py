@@ -33,10 +33,12 @@ into production.
 import ast
 import importlib
 import inspect
+import json
 import logging
 import os
+import re
 import time as _time
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 
 
 def _iso_now() -> str:
@@ -72,6 +74,71 @@ def _session_is_agentic(session_id: str) -> bool:
         agentic = False
     _AGENTIC_SESSION_CACHE[session_id] = agentic
     return agentic
+
+
+# Cache: session_id -> is a chat (session_type chat|panel). Immutable after
+# create like is_agentic; a missing row is NOT cached (it may race the INSERT).
+_CHAT_SESSION_CACHE: dict[str, bool] = {}
+
+
+def _session_is_chat(session_id: str) -> bool:
+    """True for a chat-page or side-panel conversation (tool_tiers chat layer).
+
+    False on any error or missing row — the matrix's own, stricter policy then
+    stays in force (the fail-safe direction).
+    """
+    cached = _CHAT_SESSION_CACHE.get(session_id)
+    if cached is not None:
+        return cached
+    try:
+        from okuro.db import get_db
+        from okuro.sense.tool_tiers import is_chat_session_type
+
+        row = get_db().fetchone(
+            "SELECT session_type FROM sessions_inline WHERE id = ?",
+            (session_id,),
+        )
+    except Exception:
+        return False
+    if not row:
+        return False
+    chat = is_chat_session_type(row["session_type"])
+    _CHAT_SESSION_CACHE[session_id] = chat
+    return chat
+
+
+# Cache: session_id -> parsed approval_overrides. Same immutability argument
+# as _AGENTIC_SESSION_CACHE (written once at create, never updated) — but a
+# MISSING row is not cached, so a lookup that races the INSERT is re-read on
+# the next call instead of pinning "no overrides" for the process lifetime.
+_SESSION_OVERRIDES_CACHE: dict[str, dict] = {}
+
+
+def _session_approval_overrides(session_id: str) -> dict:
+    """The session's validated ``approval_overrides`` (see tool_tiers).
+
+    Empty on any error or missing row — which leaves the matrix's own policy
+    in force, the fail-safe direction: an override can only ever be LOST
+    here, never invented.
+    """
+    cached = _SESSION_OVERRIDES_CACHE.get(session_id)
+    if cached is not None:
+        return cached
+    try:
+        from okuro.db import get_db
+        from okuro.sense.tool_tiers import parse_session_overrides
+
+        row = get_db().fetchone(
+            "SELECT approval_overrides FROM sessions_inline WHERE id = ?",
+            (session_id,),
+        )
+    except Exception:
+        return {}
+    if not row:
+        return {}
+    parsed = parse_session_overrides(row["approval_overrides"])
+    _SESSION_OVERRIDES_CACHE[session_id] = parsed
+    return parsed
 
 from mcp.server import Server
 from mcp.types import CallToolResult, Tool, TextContent
@@ -120,10 +187,61 @@ def _error(msg: str) -> "ToolResult":
 
 from okuro.sense.approval_gate import (
     current_inline_session_id,
-    get_gate,
+    declined_detail,
     record_invocation,
     update_invocation,
 )
+# THE GATE IS LOOKED UP PER CALL, through the module — never bound here. A
+# `from … import get_gate` froze whatever the getter was at THIS module's first
+# import: a test that patched it and imported _registry inside the patch left
+# every later call consulting that test's private gate (2026-11-28, the merge
+# gate's tests/bridge run: the e2e ask went to a dead gate and timed out).
+import okuro.sense.approval_gate as _approval_gate
+import contextvars as _contextvars
+
+#: The CLIENT's id for the call being dispatched (``_meta`` of tools/call).
+current_provider_call_id: "_contextvars.ContextVar[str | None]" = _contextvars.ContextVar(
+    "okuro_provider_call_id", default=None
+)
+
+#: ``_meta`` keys a client names its own call id under. claude sends
+#: ``claudecode/toolUseId`` = the ``toolu_…`` id of its tool_use block
+#: (measured 2026-10-14, claude 2.1.299: ``{"progressToken": 4,
+#: "claudecode/toolUseId": "toolu_012z…"}``); okuro's local loop sends
+#: ``okuro/providerCallId``.
+PROVIDER_CALL_ID_META_KEYS: tuple[str, ...] = ("claudecode/toolUseId", "okuro/providerCallId")
+
+
+def provider_call_id_from_meta(meta: object) -> str | None:
+    """The client's call id from a tools/call ``_meta``, or None. Never raises.
+
+    WHY OKURO WANTS IT. okuro announces its own tools' cards keyed by its
+    ``invocation_id`` (``okuro.bridge.streaming.announce``), but the
+    client's argument fragments (``tool_input_delta``) stream BEFORE the call
+    reaches okuro and can only carry the client's id. Stamped on okuro's
+    card as ``provider_call_id``, it lets the browser hand the growing draft
+    to the real card instead of drawing two.
+    """
+    try:
+        if meta is None:
+            return None
+        data = meta if isinstance(meta, dict) else (
+            getattr(meta, "model_dump", lambda: {})() or {}
+        )
+        if not isinstance(data, dict):
+            return None
+        extra = getattr(meta, "model_extra", None)
+        if isinstance(extra, dict):
+            data = {**data, **extra}
+        for key in PROVIDER_CALL_ID_META_KEYS:
+            value = data.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()[:200]
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
 from okuro.sense.mcp_middleware import (
     _prepend_warning,
     _text,
@@ -131,7 +249,20 @@ from okuro.sense.mcp_middleware import (
     pre_tool_call,
 )
 from okuro.features import withheld_tools as features_withheld_tools
+from okuro.mcp import tool_scope as _tool_scope
+from okuro.mcp._offload import run_handler_off_loop
+from okuro.mcp._progress import heartbeat as progress_heartbeat
+from okuro.mcp.relay_identity import (
+    RelayRefusal,
+    bind_relay_identity,
+    is_relay_request,
+    parse_relay_headers,
+)
+from okuro.mcp import external_servers as _external
+from okuro.mcp.tool_args import unknown_argument_refusal
 from okuro.sense.tool_tiers import (
+    apply_session_overrides,
+    chat_tool_policy,
     load_tier_overrides,
     merge_tier_rules,
     resolve_tool_policy,
@@ -144,6 +275,7 @@ logger = logging.getLogger(__name__)
 # is the one tool guaranteed to load even when every downstream module fails.
 _MODULES = {
     "health":  "okuro.mcp.health_tool",
+    "jobs":    "okuro.mcp.jobs_tools",
     "sense":   "okuro.sense.mcp_tools",
     "cortex":  "okuro.cortex.mcp_tools",
     "keyring": "okuro.keyring.mcp_tools",
@@ -163,9 +295,132 @@ _MODULES = {
     "prism": "okuro.prism.mcp_tools",
     "prism_library": "okuro.prism.library.mcp_tools",
     "prism_workflow": "okuro.prism.workflow.mcp_tools",
+    "prism_stage": "okuro.prism.stage.mcp_tools",
     "handover": "okuro.handover.mcp_tools",
     "critic": "okuro.critic.mcp_tools",
+    "sources": "okuro.sources.mcp_tools",
+    "files":   "okuro.files.mcp_tools",
+    "library": "okuro.library.mcp_tools",
+    "library_consensus": "okuro.library.mcp_consensus",
+    "library_discover": "okuro.library.mcp_discover",
+    "infra":   "okuro.sense.infra_tools",
 }
+
+# THE TOOLS THAT STAY ON THE SERVING LOOP. Everything else is dispatched to a
+# worker thread with its own event loop (okuro.mcp._offload), so one long call
+# can no longer hold the connection. Two reasons put a tool back on the loop,
+# and every entry states which:
+#
+#   (a) LOOP-BOUND STATE — the handler awaits an asyncio primitive that binds
+#       to the first loop that touches it. A module-level Lock, or a queue the
+#       daemon's HTTP surface drives on the serving loop. A fresh loop would
+#       raise "attached to a different loop".
+#   (b) A LONG COOPERATIVE WAIT — the handler awaits rather than blocks, so it
+#       never held the loop in the first place. Offloading it would park a
+#       worker thread for the whole wait and exhaust a bounded pool, which is
+#       the outage this fix exists to prevent, one layer down.
+#
+# tests/mcp/test_dispatch_offload.py re-derives category (a) from the source
+# of every registered tool module and fails when a new module-level primitive
+# appears that is not accounted for here.
+SERVING_LOOP_TOOLS: dict[str, str] = {
+    "bridge_invoke": (
+        "(a) module-level _BRIDGE_INVOKE_LOCK serialises nested CLI "
+        "subprocesses; already offloads its own blocking work via "
+        "asyncio.to_thread, so it never held the loop"
+    ),
+    "critique": (
+        "(a) module-level _CRITIQUE_LOCK, same nested-CLI reason as "
+        "bridge_invoke; already offloads via asyncio.to_thread"
+    ),
+    "bridge_stream_start": "(a) StreamRegistry adapter queues — see below",
+    "bridge_stream_event": "(a) StreamRegistry adapter queues — see below",
+    "bridge_stream_input": "(a) StreamRegistry adapter queues — see below",
+    "bridge_stream_cancel": "(a) StreamRegistry adapter queues — see below",
+    "bridge_stream_approve": "(a) StreamRegistry adapter queues — see below",
+    "job_start": (
+        "(a) a job IS an asyncio.Task on the serving loop; created on a "
+        "worker's throwaway loop it would die when that call returned"
+    ),
+    "job_status": "(a) reads the same loop's tasks — see job_start",
+    "job_result": "(a) awaits the same loop's tasks — see job_start",
+    "await_review": (
+        "(b) waits on a review verdict for up to 1800s. review_queue IS "
+        "cross-loop safe (it records each waiter's loop and wakes it with "
+        "call_soon_threadsafe), so this is a thread-budget call, not a "
+        "correctness one"
+    ),
+    "local_agent_run": (
+        "(b) already hands its whole body to asyncio.to_thread, so it never "
+        "held the loop; offloading it again would occupy two worker threads "
+        "for one call"
+    ),
+}
+# TOOLS WHOSE RESULT IS ANOTHER TOOL'S RESULT. The compliance wrapper and the
+# empty-reason annotation both edit the payload a handler returns. A job's
+# result was already dispatched through this same function and already carries
+# both, so wrapping it again prints the rules banner twice with a `---` between
+# them — measured on the first live job_result. Declared rather than hardcoded
+# at the call site, because the next tool that relays a stored tool result
+# inherits the same hole.
+PASSTHROUGH_TOOLS: frozenset[str] = frozenset({"job_result"})
+
+#: How much of a tool's result the ``tool_call_done`` EVENT carries. Separate
+#: from the audit row's own 2,000-character preview — see the two caps beside
+#: ``update_invocation`` in ``call_tool_impl``.
+_EVENT_RESULT_CHARS = 16_000
+
+#: THE IDS A CUT RESULT NAMES ARE NOT CUT (co-presence, 2026-11-06). The page
+#: follows what the research reads by the ids it names (a task's subtask ids
+#: name its steps), and a task's snapshot spends 12,000 of the event's 16,000
+#: characters on its description: the steps' ids fell past the cut (measured,
+#: task-20261105-034339: 2 of 6 left). A result longer than the cut also
+#: sends the values of its id fields — ``id``, ``ids``, ``*_id``, ``*_ids`` —
+#: in document order, at most this many. Values only, never a field's prose.
+_EVENT_RESULT_IDS = 200
+_ID_KEY = re.compile(r"(^|_)ids?$", re.IGNORECASE)
+_ID_FIELD = re.compile(r'"(id|ids|[A-Za-z0-9]+_ids?)"\s*:\s*"([^"\n]{1,80})"')
+
+
+def _result_ids(body: str) -> list[str]:
+    """The values of ``body``'s id fields, in order, unique, capped. JSON is
+    walked; anything else is read for ``"…_id": "…"`` pairs. Never raises."""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def add(v: Any) -> None:
+        if isinstance(v, str):
+            s = v.strip()
+            if 1 <= len(s) <= 80 and s not in seen and len(out) < _EVENT_RESULT_IDS:
+                seen.add(s)
+                out.append(s)
+
+    def walk(v: Any, depth: int) -> None:
+        if depth > 12 or len(out) >= _EVENT_RESULT_IDS:
+            return
+        if isinstance(v, dict):
+            for k, x in v.items():
+                if isinstance(k, str) and _ID_KEY.search(k):
+                    for y in x if isinstance(x, list) else [x]:
+                        add(y)
+                walk(x, depth + 1)
+        elif isinstance(v, list):
+            for x in v:
+                walk(x, depth + 1)
+
+    try:
+        walk(json.loads(body), 0)
+    except (ValueError, TypeError, RecursionError):
+        for m in _ID_FIELD.finditer(body):
+            add(m.group(2))
+    return out
+
+# The five bridge_stream_* tools share one reason: each adapter holds an
+# asyncio.Queue/Lock/Event created when its session starts, and the SAME
+# registry is driven by web/session_sse.py and orchestrator/api/chat_sessions.py
+# on the daemon's serving loop. Split those across two loops and the queue
+# raises on whichever touches it second. They are thin bookkeeping calls, so
+# there is nothing to gain by moving them.
 
 # One line per module, keyed exactly as ``_MODULES``. Lives here, next to
 # the module map, so adding a module and forgetting its description is a
@@ -174,6 +429,7 @@ _MODULES = {
 # there is no second hand-maintained copy to go stale.
 _MODULE_DESCRIPTIONS = {
     "health":         "registry health + the live catalogue of this tool surface",
+    "jobs":           "run any okuro tool in the background — start, status, result",
     "sense":          "bootstrap, memory, artifacts, progress, todos, reminders, people, orchestrator, KG",
     "cortex":         "codebase search/navigation/read (semantic + literal)",
     "keyring":        "encrypted secrets vault",
@@ -193,13 +449,23 @@ _MODULE_DESCRIPTIONS = {
     "prism":          "prism decks — build, gather, author, assemble",
     "prism_library":  "prism component library",
     "prism_workflow": "prism deck workflow steps",
+    "prism_stage":    "prism motion decks — open, build, render check, fact check, results page, launch",
     "handover":       "cross-agent handover targets + send",
     "critic":         "the uninformed-critic pass — instance-vs-class verdict on your own work",
+    "sources":        "followed creators, links, collections — scan, transcribe, mine into todos",
+    "files":          "uploaded files as knowledge — ingest (pdf/slides/audio/video), search with locators, rebuild",
+    "library":        "the file library seen per project — gap map: what a project asks that no ingested file covers",
+    "library_consensus": "compare sources on one topic — agreements, contradictions, open questions, with citations",
+    "library_discover": "find open-licence books, papers, standards for a project; ingest them; watch for new releases",
+    "infra":          "the installation map — GPUs, runtime images per arch with doors and capabilities, the model store; what provides a node class / loader option / CLI",
 }
 
 # Populated lazily on first call.
 _dispatch: dict[str, tuple[str, Callable[[str, dict], Awaitable[list[TextContent]]]]] = {}
 _all_tools: list[Tool] = []
+# Each registered tool's input schema, by name: the one source of the argument
+# names a call may carry (okuro.mcp.tool_args), checked before the handler.
+_schemas: dict[str, Any] = {}
 _loaded = False
 
 # Public diagnostics (read via getters; mcp_health serializes them).
@@ -438,6 +704,7 @@ def _load_all() -> None:
                 continue
             seen_names[tool.name] = mod_key
             _dispatch[tool.name] = (mod_key, handler)
+            _schemas[tool.name] = getattr(tool, "inputSchema", None)
             _all_tools.append(tool)
             registered += 1
 
@@ -612,20 +879,245 @@ def _reset_for_tests() -> None:
     global _loaded
     _dispatch.clear()
     _all_tools.clear()
+    _schemas.clear()
     LOADED_MODULES.clear()
     FAILED_MODULES.clear()
     DUPLICATE_TOOL_NAMES.clear()
     WITHHELD_TOOL_NAMES.clear()
     EMPTY_MODULE_NAMES.clear()
+    _SESSION_OVERRIDES_CACHE.clear()
     _loaded = False
 
 
 async def list_tools_impl() -> list[Tool]:
+    """okuro's own tools, plus the allowlisted tools of any external server.
+
+    THE EXTERNAL HALF IS PER SESSION. ``current_inline_session_id`` is set by
+    the ``/mcp/v1`` middleware before this runs, so a server the user switched
+    off for this conversation is not listed to the model at all. A stdio CLI
+    session (contextvar None) sees whatever the install's config enables — the
+    switch narrows a conversation, it is not an install-wide setting.
+    """
     _load_all()
-    return _all_tools
+    session_id = current_inline_session_id.get()
+    try:
+        extra = await _external.list_external_tools(session_id)
+    except Exception:  # noqa: BLE001 — an outside server never breaks the surface
+        logger.exception("external MCP listing failed — serving okuro's tools only")
+        extra = []
+    tools = [*_all_tools, *extra] if extra else _all_tools
+    # THE SESSION'S TOOL SCOPE (okuro.mcp.tool_scope, owner ruling 2): a
+    # scoped chat session is LISTED only its core + section tools. Enforced
+    # on the call too (call_tool_impl), so the listing is not the only wall.
+    allow = _tool_scope.session_allow(session_id) if session_id else None
+    if allow is not None:
+        tools = [t for t in tools if _tool_scope.allowed(t.name, allow)]
+    # A CONVERSATION'S OWN TOOLS LOAD UPFRONT (no ToolSearch round trip). Claude
+    # Code defers every MCP tool; the panel's ui_* tools are what almost every panel
+    # turn opens with, so their schemas ride the first prompt. A per-listing COPY —
+    # `_all_tools` is shared by every session and must not carry the mark.
+    if session_id and _session_is_chat(session_id):
+        tools = [
+            _load_upfront(t) if t.name in _tool_scope.PANEL_UPFRONT_TOOLS else t
+            for t in tools
+        ]
+    return tools
+
+
+def _load_upfront(tool: Tool) -> Tool:
+    """``tool`` with ``_meta["anthropic/alwaysLoad"] = true`` (a copy)."""
+    meta = dict(tool.meta or {})
+    meta[_tool_scope.ALWAYS_LOAD_META_KEY] = True
+    return tool.model_copy(update={"meta": meta})
+
+
+def tool_names() -> list[str]:
+    """Every okuro tool name this registry serves (no outside servers)."""
+    _load_all()
+    return [t.name for t in _all_tools]
+
+
+def _announce_call_start(
+    invocation_id: str | None,
+    session_id: str | None,
+    tool_name: str,
+    args: dict,
+    tier: str,
+    policy: str,
+    provider_call_id: str | None = None,
+) -> None:
+    """Open THE card for this call on the event stream. Never raises.
+
+    ONE ANNOUNCER PER CALL. The provider's stream adapter announces the
+    tool calls the CLI runs itself; okuro announces the ones that reach
+    this dispatcher, and the adapters suppress those (see
+    ``okuro.bridge.streaming.announce``). Emitted at the TOP of
+    ``call_tool_impl`` — before the middleware, before the gate — because
+    "reached okuro" is the boundary, not "was gated": a call the
+    middleware refuses and a call in an agentic session both reach here
+    and neither is ever gated, and both used to end up with no card of
+    okuro's at all.
+    """
+    if not invocation_id or not session_id:
+        return
+    try:
+        from okuro.sense.approval_gate import get_gate
+
+        get_gate().emit_call_start(
+            invocation_id=invocation_id,
+            session_id=session_id,
+            tool_name=tool_name,
+            args=args,
+            tier=tier,
+            policy=policy,
+            provider_call_id=provider_call_id,
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "tool_call_start emit failed (session=%s tool=%s)", session_id, tool_name
+        )
+
+
+def _announce_call_done(
+    invocation_id: str | None,
+    session_id: str | None,
+    tool_name: str,
+    outcome: str,
+    duration_ms: int | None,
+    result: str | None,
+    error: str | None,
+    provider_call_id: str | None = None,
+    result_ids: list[str] | None = None,
+) -> None:
+    """Close a gate-announced tool call on the event stream. Never raises.
+
+    Observability must not be able to fail a tool call, so every failure
+    mode here is a log line — the same discipline the ``agentic_auto``
+    audit INSERT above follows.
+    """
+    if not invocation_id or not session_id:
+        return
+    try:
+        from okuro.sense.approval_gate import get_gate
+
+        get_gate().emit_call_done(
+            invocation_id=invocation_id,
+            session_id=session_id,
+            tool_name=tool_name,
+            outcome=outcome,
+            duration_ms=duration_ms,
+            result=result,
+            error=error,
+            provider_call_id=provider_call_id,
+            result_ids=result_ids,
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "tool_call_done emit failed (session=%s tool=%s)", session_id, tool_name
+        )
+
+
+def _redact_result(result: Any) -> Any:
+    """``result`` with every keyring value in its text blocks replaced by
+    ``[secret:<name>]`` (okuro.keyring.redact). Keeps the list's type and its
+    ``is_error``; non-text blocks pass through. Never raises."""
+    if not isinstance(result, list):
+        return result
+    try:
+        from okuro.keyring.redact import redact_text
+
+        changed = False
+        out = []
+        for block in result:
+            text = getattr(block, "text", None)
+            if isinstance(text, str):
+                masked = redact_text(text)
+                if masked != text:
+                    block = block.model_copy(update={"text": masked})
+                    changed = True
+            out.append(block)
+        if not changed:
+            return result
+        redacted = type(result)(out) if isinstance(result, ToolResult) else out
+        if isinstance(result, ToolResult):
+            redacted.is_error = result.is_error
+        return redacted
+    except Exception:  # noqa: BLE001
+        # Fail CLOSED: a result we could not check must not reach the model.
+        logger.warning("tool result redaction failed — result withheld")
+        return _error("the tool's result could not be checked for secret values and was withheld")
 
 
 async def call_tool_impl(name: str, arguments: dict) -> list[TextContent]:
+    """Every okuro tool result, on its way back to the MODEL, passes the
+    redaction seam — the return-path half of "no secret value in model
+    context" (owner rules 98357b4c + 2e01d825).
+
+    The persistence seam (okuro.keyring.redact at each writer) masks what okuro
+    STORES; this masks what the model RECEIVES, which no store-side redaction
+    can take back: the provider has it, and the CLI writes it into its own
+    session files. A handler that resolves a secret by name
+    (okuro.keyring.refs.resolve) and echoes it by accident — an API error
+    that quotes the Authorization header, a file that holds a hardcoded key —
+    still returns ``[secret:<name>]``. Every exit of the dispatcher is covered,
+    error paths included, because the wrapper sits outside all of them.
+
+    The same seam bounds the reply's SIZE (okuro.mcp.reply_limit): one reply
+    over the client's line buffer makes it drop the whole okuro connection, so
+    no tool may send more than the ceiling. Bounded after redaction, so the
+    cut never splits a secret's mask from its value.
+    """
+    return _bound_result(_redact_result(await _call_tool_impl_unredacted(name, arguments)), name)
+
+
+def _bound_result(result: Any, tool: str) -> Any:
+    """``result`` cut to :data:`okuro.mcp.reply_limit.REPLY_CEILING_BYTES`.
+
+    Under the ceiling it is returned as it is (the normal path costs one size
+    measurement per text block). Over it, blocks are kept in order until the
+    budget runs out, the crossing text block is cut to fit, later blocks are
+    dropped, and a note says what was cut and how to narrow the call. Keeps the
+    list's type and ``is_error``. A reply whose size cannot be measured is
+    withheld rather than risked: sending it could drop the connection.
+    """
+    if not isinstance(result, list):
+        return result
+    try:
+        from okuro.mcp import reply_limit as rl
+
+        sizes = [
+            rl.encoded_size(block.text) if isinstance(getattr(block, "text", None), str)
+            else len(block.model_dump_json())
+            for block in result
+        ]
+        total = sum(sizes)
+        if total <= rl.REPLY_CEILING_BYTES:
+            return result
+        budget = rl.REPLY_CEILING_BYTES - rl.NOTE_RESERVE_BYTES
+        out = []
+        for block, size in zip(result, sizes):
+            if size <= budget:
+                out.append(block)
+                budget -= size
+                continue
+            text = getattr(block, "text", None)
+            if isinstance(text, str) and budget > 2:
+                out.append(block.model_copy(update={"text": rl.cut_to_encoded(text, budget)}))
+            budget = 0
+        out.append(TextContent(type="text", text=rl.ceiling_note(tool, total)))
+        logger.warning("reply of %s cut: %d bytes encoded, ceiling %d", tool, total,
+                       rl.REPLY_CEILING_BYTES)
+        bounded = type(result)(out) if isinstance(result, ToolResult) else out
+        if isinstance(result, ToolResult):
+            bounded.is_error = result.is_error
+        return bounded
+    except Exception:  # noqa: BLE001
+        logger.warning("reply size check failed for %s — reply withheld", tool)
+        return _error("the tool's reply could not be size-checked and was withheld; "
+                      "an oversized reply would drop the okuro connection")
+
+
+async def _call_tool_impl_unredacted(name: str, arguments: dict) -> list[TextContent]:
     """Dispatch one tool call through the middleware chain.
 
     The current session id must already be set in the contextvar (by the
@@ -644,12 +1136,105 @@ async def call_tool_impl(name: str, arguments: dict) -> list[TextContent]:
     t0 = _time.time()
     ok = True
     inline_session_id = current_inline_session_id.get()
+    provider_call_id = current_provider_call_id.get()
     invocation_id: str | None = None
+    card_closed = False
+    # Resolved once, at the top, for every inline session — the card shows
+    # the tier, and the gate branch below reuses these rather than
+    # resolving a second time (two resolutions is two answers waiting to
+    # drift). Only the external-server tier override needs a value the
+    # middleware has not produced yet, and it is applied where it is known.
+    tier = "read"
+    policy = "auto"
+    merged_rules: dict[str, Any] = {}
+    policy_overrides: dict[str, Any] = {}
+
+    def _close_card(
+        outcome: str, *, result: str | None = None, error: str | None = None,
+        result_ids: list[str] | None = None,
+    ) -> None:
+        """Close THIS call's card exactly once, whatever the exit."""
+        nonlocal card_closed
+        if card_closed or not invocation_id:
+            return
+        card_closed = True
+        _announce_call_done(
+            invocation_id,
+            inline_session_id,
+            name,
+            outcome,
+            int((_time.time() - t0) * 1000),
+            result,
+            error,
+            provider_call_id,
+            result_ids,
+        )
 
     try:
+        if inline_session_id:
+            import uuid as _uuid
+
+            invocation_id = _uuid.uuid4().hex
+            try:
+                rule_overrides, policy_overrides = load_tier_overrides()
+                merged_rules = merge_tier_rules(rule_overrides)
+                tier, policy = resolve_tool_policy(
+                    name,
+                    arguments,
+                    rule_overrides=merged_rules,
+                    policy_overrides=policy_overrides,
+                )
+                # okuro's OWN tools in a CHAT run without a card, except the
+                # irreversible / outward-facing ask-set (owner ruling
+                # 2026-10-14, tool_tiers.chat_tool_policy). `name in _dispatch`
+                # is what makes it okuro's: an external server's tool is not.
+                if name in _dispatch and _session_is_chat(inline_session_id):
+                    policy = chat_tool_policy(name, tier, policy)
+                policy = apply_session_overrides(
+                    name, policy, _session_approval_overrides(inline_session_id)
+                )
+            except Exception:  # noqa: BLE001 — a card label never blocks a call
+                logger.warning("tier resolution for the card failed (tool=%s)", name)
+            _announce_call_start(
+                invocation_id, inline_session_id, name, arguments, tier, policy,
+                provider_call_id,
+            )
+
+        # OUT OF SCOPE is refused before anything runs — a tool the session
+        # was never listed (okuro.mcp.tool_scope) cannot be reached by a model
+        # that remembers its name. The card says why.
+        if inline_session_id:
+            scope_allow = _tool_scope.session_allow(inline_session_id)
+            if scope_allow is not None and not _tool_scope.allowed(name, scope_allow):
+                ok = False
+                detail = (
+                    f"`{name}` is outside this chat's tool scope. The user can "
+                    "widen it with the \"All okuro tools\" switch at the top of "
+                    "the chat panel (or /tools all)."
+                )
+                _close_card("error", error=detail)
+                return _text({"error": "tool_out_of_scope", "tool_name": name, "detail": detail})
+
+        # AN ARGUMENT THE SCHEMA DOES NOT NAME is refused before anything runs
+        # — middleware, approval gate, handler. A handler that splats
+        # **arguments raised a raw TypeError on it; one that reads args.get()
+        # dropped it silently (todo 373f7803). okuro's own tools only: an
+        # outside server validates against its own schema.
+        if name in _dispatch:
+            refusal = unknown_argument_refusal(name, _schemas.get(name), arguments)
+            if refusal:
+                ok = False
+                _close_card("error", error=refusal)
+                return _error(refusal)
+
         allow, message = pre_tool_call(name, arguments)
         if not allow:
             ok = False
+            # The refusal IS the outcome of this call. Before the card was
+            # opened up here it was announced by nobody on okuro's side —
+            # only the CLI adapter's own card carried it, and suppressing
+            # that card without this would have made a refusal invisible.
+            _close_card("error", error=message or f"Tool `{name}` rejected.")
             # A rejection is a failure to execute, so it carries isError too.
             # Without this the gate masks the isError fix entirely: any tool
             # called before bootstrap — including a NONEXISTENT one — is
@@ -657,11 +1242,57 @@ async def call_tool_impl(name: str, arguments: dict) -> list[TextContent]:
             # cannot tell a typo'd tool name from a legitimate gate refusal.
             return _error(message or f"Tool `{name}` rejected by middleware.")
 
-        if name not in _dispatch:
-            ok = False
-            return _error(f"Unknown tool: {name}")
-
-        mod_key, handler = _dispatch[name]
+        # AN OUTSIDE SERVER'S TOOL IS DISPATCHED HERE AND NOWHERE ELSE, on
+        # purpose. Everything below this line — the tier matrix, the approval
+        # gate, the tool_invocations row, the tool_call_start/done events the
+        # browser renders — is written against `name`, so a proxied tool
+        # inherits all of it by being one more name in this function. Giving a
+        # CLI its own mcpServers entry instead would have bypassed every one.
+        external: Any = None
+        if name in _dispatch:
+            mod_key, handler = _dispatch[name]
+            # keyring_get needs no session-type switch here: its handler
+            # answers {name, exists, updated_at, usage} and never a value, for
+            # EVERY session (okuro.keyring.refs — secrets by name, 2e01d825).
+        else:
+            try:
+                external = _external.resolve(name)
+            except _external.ExternalRefusal as refusal:
+                ok = False
+                _close_card("error", error=f"{refusal.code}: {refusal.detail}")
+                return _text({
+                    "error": refusal.code,
+                    "detail": refusal.detail,
+                    "tool_name": name,
+                })
+            if external is None:
+                ok = False
+                _close_card("error", error=f"Unknown tool: {name}")
+                return _error(f"Unknown tool: {name}")
+            # The per-session switch is enforced on the CALL as well as on the
+            # listing: a model that remembers a name from before the user
+            # turned the server off must not still reach it.
+            if inline_session_id and external.server.name in _external.session_disabled_servers(
+                inline_session_id
+            ):
+                ok = False
+                _close_card(
+                    "error",
+                    error=(
+                        f"the external MCP server {external.server.name!r} is "
+                        "switched off for this conversation"
+                    ),
+                )
+                return _text({
+                    "error": "tool_surface_disabled",
+                    "detail": (
+                        f"the external MCP server {external.server.name!r} is "
+                        "switched off for this conversation"
+                    ),
+                    "tool_name": name,
+                    "mcp_server": external.server.name,
+                })
+            mod_key, handler = f"external:{external.server.name}", _external.call_external_tool
 
         # Tier-based approval gate (inline sessions only).
         # SKIP for agentic sessions — there is no human at the gate for
@@ -672,27 +1303,53 @@ async def call_tool_impl(name: str, arguments: dict) -> list[TextContent]:
         # artifact_write / log_progress / session_report from a subagent
         # waited 300s for human approval that never came.
         if inline_session_id and not _session_is_agentic(inline_session_id):
-            rule_overrides, policy_overrides = load_tier_overrides()
-            merged_rules = merge_tier_rules(rule_overrides)
-            tier, policy = resolve_tool_policy(
-                name,
-                arguments,
-                rule_overrides=merged_rules,
-                policy_overrides=policy_overrides,
-            )
-            decision = await get_gate().consult(
+            # ``tier`` / ``policy`` / ``merged_rules`` / ``policy_overrides``
+            # were resolved at the top of this function (the card needed
+            # them). Only the external-server override is added here — it
+            # depends on ``external``, which the middleware pass above
+            # resolves.
+            #
+            # A server may declare the tier its own tools sit at (default
+            # `write`, so the gate asks). An EXACT-name entry in the user's
+            # tool_tiers.yaml still wins — that is the documented precedence
+            # and the only way to pin one outside tool differently.
+            if external is not None and name not in merged_rules:
+                from okuro.sense.tool_tiers import TIERS, default_policy_for_tier
+
+                if external.server.tier in TIERS:
+                    tier = external.server.tier
+                    policy = policy_overrides.get(tier, default_policy_for_tier(tier))
+                    # The per-SESSION layer (sessions_inline.approval_overrides)
+                    # sits ON TOP of the server's tier, same precedence as for
+                    # okuro's own tools: named tools lifted or tightened for
+                    # this session only, and an `@ask` fallback that turns every
+                    # remaining ask into a deny when nobody is at the gate.
+                    # Never lifts a deny — see tool_tiers.
+                    policy = apply_session_overrides(
+                        name, policy, _session_approval_overrides(inline_session_id)
+                    )
+            decision = await _approval_gate.get_gate().consult(
                 session_id=inline_session_id,
                 tool_name=name,
                 args=arguments,
                 tier=tier,
                 policy=policy,
+                invocation_id=invocation_id,
             )
             invocation_id = decision.invocation_id
             if not decision.allow:
                 ok = False
+                # ``denied`` and ``timeout`` are the card's own vocabulary
+                # (types/inline.ts) — passed through rather than flattened
+                # so a timeout still reads as a timeout.
+                _close_card(
+                    decision.status,
+                    error=f"approval_{decision.status}",
+                )
                 return _text(
                     {
                         "error": "approval_denied",
+                        "detail": declined_detail(name, decision.status),
                         "invocation_id": decision.invocation_id,
                         "tool_name": name,
                         "tier": tier,
@@ -716,8 +1373,13 @@ async def call_tool_impl(name: str, arguments: dict) -> list[TextContent]:
             # stamped with executed_at / result / cost_ms below — same
             # code path the consult flow uses, just minted up-front
             # with no human-approval round-trip.
-            import uuid as _uuid
-            invocation_id = _uuid.uuid4().hex
+            #
+            # The id is the one minted at the top of this function, so the
+            # audit row, the card opened before the middleware and the card
+            # closed after the handler are all one identity. An agentic
+            # session used to mint a SECOND id here, which is why its
+            # `tool_call_done` referred to a start that never existed and
+            # the browser's reducer dropped it.
             try:
                 record_invocation(
                     invocation_id=invocation_id,
@@ -737,10 +1399,32 @@ async def call_tool_impl(name: str, arguments: dict) -> list[TextContent]:
                     "tool=%s): %r — proceeding with handler",
                     inline_session_id, name, _exc,
                 )
-                invocation_id = None
+                # The LEDGER lost this call; the CARD must not. The id
+                # stays so the stream still closes it — the later
+                # update_invocation simply matches no row, exactly the
+                # empty ledger this branch already produced.
+
+        # NO SECRET VALUE INTO A STORE OR OUT OF THE MACHINE: an okuro tool
+        # that is not tier `read` gets its string arguments redacted before
+        # its handler runs (okuro.keyring.write_seam; keyring tools exempt).
+        # After the gate, so an edited approval is what gets redacted.
+        if external is None:
+            from okuro.keyring.write_seam import redact_tool_write_args
+
+            arguments = redact_tool_write_args(name, arguments)
 
         try:
-            result = await handler(name, arguments)
+            # THE HANDLER DOES NOT GET TO HOLD THE SERVING LOOP. Nearly every
+            # tool body is synchronous work inside an ``async def``, so it
+            # never yields and the connection answers nothing else until it
+            # returns — measured 45m32s for one prism_deck_author, against a
+            # 1800s host silence timeout, which killed the whole session's
+            # tool surface. See okuro.mcp._offload for the numbers and for
+            # why a fresh loop per call rather than one shared worker loop.
+            if name in SERVING_LOOP_TOOLS:
+                result = await handler(name, arguments)
+            else:
+                result = await run_handler_off_loop(handler, name, arguments)
         except Exception as e:
             ok = False
             logger.exception("Tool %s (module %s) failed", name, mod_key)
@@ -752,17 +1436,38 @@ async def call_tool_impl(name: str, arguments: dict) -> list[TextContent]:
                     error=str(e),
                     cost_ms=latency,
                 )
+            _close_card("error", error=str(e))
             return _error(f"Error: {e}")
 
         if invocation_id:
             latency = int((_time.time() - t0) * 1000)
-            preview = result[0].text[:2000] if result and result[0].text else None
+            body = result[0].text if result and result[0].text else None
+            # TWO CAPS, BECAUSE THE TWO READERS WANT DIFFERENT THINGS.
+            #
+            # The audit row is a ledger: 2,000 characters is enough to tell what
+            # a call returned when you are reading history, and the column is
+            # written for every call the install ever makes.
+            #
+            # The EVENT is rendered. The card parses it — a web_search result
+            # becomes sources and links, an image result becomes an image — and
+            # a JSON object cut at 2,000 characters parses as nothing, so the
+            # browser printed a fragment of raw JSON instead. One session's
+            # transcript is a bounded thing; give it room to arrive whole.
+            preview = body[:2000] if body else None
+            event_result = body[:_EVENT_RESULT_CHARS] if body else None
             update_invocation(
                 invocation_id=invocation_id,
                 executed_at=_iso_now(),
                 result=preview,
                 cost_ms=latency,
             )
+            # The AUDIT ROW was the only record of a finished call; the event
+            # stream heard the start and never the end, so the browser's card
+            # stayed "Running" forever and the tool's RESULT never reached it.
+            # Emitted here, beside the row, so the two records cannot drift.
+            # Cut: the ids it names still reach the page (_EVENT_RESULT_IDS).
+            cut_ids = _result_ids(body) if body and len(body) > _EVENT_RESULT_CHARS else None
+            _close_card("auto", result=event_result, result_ids=cut_ids or None)
 
         # An empty result must say WHY it is empty, before anything else
         # wraps it. Four recorded sessions read a bare `[]` as evidence of
@@ -775,7 +1480,13 @@ async def call_tool_impl(name: str, arguments: dict) -> list[TextContent]:
         #
         # Sits ahead of the compliance wrapper so the two compose: the
         # annotation lands inside the payload, the warning around it.
-        if result and result[0].text:
+        #
+        # Both are skipped for a PASSTHROUGH tool: its payload is another
+        # tool's result, which already came through here and already carries
+        # both. See PASSTHROUGH_TOOLS.
+        passthrough = name in PASSTHROUGH_TOOLS
+
+        if result and result[0].text and not passthrough:
             trailing = list(result[1:])
             try:
                 import json
@@ -791,7 +1502,7 @@ async def call_tool_impl(name: str, arguments: dict) -> list[TextContent]:
             except Exception:  # noqa: BLE001 — a diagnostic never breaks dispatch
                 logger.warning("empty_reason annotation failed for %s", name)
 
-        if message and result:
+        if message and result and not passthrough:
             if result and result[0].text:
                 # The warning attaches to the FIRST block, and every block
                 # after it is carried through untouched. Both branches used to
@@ -825,8 +1536,13 @@ async def call_tool_impl(name: str, arguments: dict) -> list[TextContent]:
     except Exception as e:
         ok = False
         logger.exception("Dispatch failed for tool %s", name)
+        _close_card("error", error=str(e))
         return _error(f"Error: {e}")
     finally:
+        # A card opened here is closed here, on every exit — including one
+        # nobody wrote a branch for. Idempotent, so the ordinary paths above
+        # have already had their say and this changes nothing for them.
+        _close_card("error", error="the call ended without reporting an outcome")
         latency = int((_time.time() - t0) * 1000)
         post_tool_call(name, arguments, latency_ms=latency, ok=ok)
 
@@ -865,26 +1581,95 @@ def build_mcp_server() -> Server:
         # Stdio has no request → sid stays None → the "stdio" default is correct.
         _sid_tok = None
         _bound_tok = None
+        _relay_reset = None
+        _pcid_tok = current_provider_call_id.set(
+            provider_call_id_from_meta(getattr(server.request_context, "meta", None))
+            if _has_request_context(server) else None
+        )
+
+        # THE RELAY (/mcp/relay, stateless). Its identity is not optional and
+        # its failure is not swallowed: the "never fail a call over session
+        # plumbing" fallback below lands on the process-wide "stdio" dict, which
+        # under the daemon is shared by every relay client — so a relay call
+        # that cannot say whose it is gets refused, in a sentence, instead.
+        _req = (
+            getattr(server.request_context, "request", None)
+            if _has_request_context(server) else None
+        )
+        if is_relay_request(_req):
+            try:
+                _relay_reset = bind_relay_identity(parse_relay_headers(_req.headers))
+            except RelayRefusal as refusal:
+                current_provider_call_id.reset(_pcid_tok)
+                logger.warning("relay call to %s refused: %s", name, refusal.code)
+                return CallToolResult(
+                    content=[TextContent(type="text", text=refusal.sentence)],
+                    isError=True,
+                )
+            except Exception:  # noqa: BLE001 — fail CLOSED, never onto "stdio"
+                current_provider_call_id.reset(_pcid_tok)
+                logger.exception("relay identity binding failed for %s", name)
+                return CallToolResult(
+                    content=[TextContent(
+                        type="text",
+                        text="The okuro relay could not bind this call to its "
+                             "session and refused it rather than run it as "
+                             "another session. Retry the call; if it repeats, "
+                             "the daemon log names the cause.",
+                    )],
+                    isError=True,
+                )
+
         try:
             from okuro.sense.session_state import (
                 current_session_id,
+                state_key_for_call,
                 transport_bound_session,
             )
             req = getattr(server.request_context, "request", None)
             sid = req.headers.get("mcp-session-id") if req is not None else None
+            if _relay_reset is not None:
+                # Bound above. A stateless request carries no mcp-session-id,
+                # and must not be re-keyed by one if a client sent it anyway.
+                sid = None
             if sid:
-                _sid_tok = current_session_id.set(sid)
+                # Key on the bearer-verified AGENT when the inline mount
+                # authenticated one, not on the transport session: a client
+                # reconnect mints a new mcp-session-id for the same agent and
+                # would otherwise land on an empty, un-bootstrapped dict.
+                _sid_tok = current_session_id.set(
+                    state_key_for_call(sid, current_inline_session_id.get())
+                )
                 # Declare it BOUND, or pre_tool_call's adopt_caller_identity
                 # immediately overwrites what we just set with the local hook
                 # file's contents — reproduced: an HTTP session id becomes
                 # "stdio" (empty file) or "agent:<whoever wrote last>", and
                 # every concurrent session shares one state dict again.
                 _bound_tok = transport_bound_session.set(True)
+            # ATTRIBUTION FALLBACK (class fix): stamp the session with the MCP
+            # client's handshake name so a client that never bootstraps is still
+            # identifiable in telemetry and every DB row it writes. Bootstrap wins.
+            try:
+                _sess = getattr(server.request_context, "session", None)
+                _cinfo = getattr(getattr(_sess, "client_params", None), "clientInfo", None)
+                _cname = getattr(_cinfo, "name", None)
+                if _cname:
+                    from okuro.sense.session_state import note_client_name
+                    note_client_name(_cname)
+            except Exception:  # noqa: BLE001 — never fail a call over attribution
+                pass
         except Exception:  # noqa: BLE001 — never fail a call over session plumbing
             pass
 
         try:
-            result = await call_tool_impl(name, arguments)
+            # A long call must not look like a dead server. The heartbeat is
+            # a coroutine on the serving loop, so it is only schedulable now
+            # that the handler runs off it — see okuro.mcp._offload. It lives
+            # HERE rather than in call_tool_impl because a progressToken is a
+            # transport fact: the in-process callers of call_tool_impl have no
+            # MCP request to carry one.
+            async with progress_heartbeat(server, name):
+                result = await call_tool_impl(name, arguments)
             # Translate the in-process error flag into a real protocol-level
             # failure. Doing it HERE keeps call_tool_impl's return type
             # homogeneous for every Python caller while still giving clients,
@@ -893,9 +1678,21 @@ def build_mcp_server() -> Server:
                 return CallToolResult(content=list(result), isError=True)
             return result
         finally:
+            current_provider_call_id.reset(_pcid_tok)
             if _sid_tok is not None:
                 current_session_id.reset(_sid_tok)
             if _bound_tok is not None:
                 transport_bound_session.reset(_bound_tok)
+            if _relay_reset is not None:
+                _relay_reset()
 
     return server
+
+
+def _has_request_context(server: Server) -> bool:
+    """``server.request_context`` raises LookupError outside a request."""
+    try:
+        server.request_context  # noqa: B018
+    except LookupError:
+        return False
+    return True

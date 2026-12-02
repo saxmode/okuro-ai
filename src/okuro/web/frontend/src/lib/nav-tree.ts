@@ -60,6 +60,9 @@ export const NAV_TREE: NavGroup[] = [
       { to: "/cortex", label: "CORTEX" },
       { to: "/repos", label: "REPOS" },
       { to: "/corpora", label: "CORPORA" },
+      // a section of CORPORA in the shell (`shell/views/sections.ts`)
+      { to: "/files", label: "FILES" },
+      { to: "/sources", label: "SOURCES" },
     ],
   },
   {
@@ -77,9 +80,8 @@ export const NAV_TREE: NavGroup[] = [
     children: [
       { to: "/prism", label: "PRISM", create: { label: "New prism" } },
       { to: "/slides", label: "SLIDES" },
-      { to: "/studio", label: "STUDIO" },
+      { to: "/studio", label: "PRODUCE" },
       { to: "/media", label: "PODCAST" },
-      { to: "/assets?view=media", label: "MEDIA" },
       { to: "/assets", label: "ASSETS" },
       { to: "/resonance", label: "RESONANCE" },
       { to: "/people", label: "PEOPLE" },
@@ -91,7 +93,6 @@ export const NAV_TREE: NavGroup[] = [
       { to: "/services", label: "SERVICES" },
       { to: "/health", label: "HEALTH" },
       { to: "/scheduled", label: "SCHEDULED" },
-      { to: "/models", label: "MODELS" },
       { to: "/stack", label: "STACK" },
       { to: "/ds-engine-codex", label: "DESIGN" },
       { to: "/settings", label: "SETTINGS" },

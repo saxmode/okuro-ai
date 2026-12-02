@@ -130,10 +130,57 @@ def get_tools() -> list[Tool]:
                         "type": "string",
                         "description": (
                             "Stack profile name, e.g. 'nextjs-shadcn'. "
-                            "Omit to list installed stacks."
+                            "Omit to list installed and built-in stacks (okuro-web = okuro's own UI)."
                         ),
                     }
                 },
+            },
+        ),
+        Tool(
+            name="stack_design_rules",
+            description=(
+                "The owner's DESIGN RULEBOOK for okuro's UI — the one source "
+                "for which type role each page element takes, the seven page "
+                "templates and their regions, where a pane collapses, the "
+                "hierarchy thresholds, page rules and every component's "
+                "when / never / tune. Each rule carries its reason and who "
+                "ruled it. Read before designing or building any okuro page; "
+                "never copy a rule into prose — cite its id."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["role", "binding", "pair", "template", "collapse",
+                                 "threshold", "rule", "component"],
+                        "description": "Only this kind of rule. Omit for all.",
+                    },
+                    "history": {"type": "boolean", "default": False,
+                                "description": "Also return the latest changes with their reasons."},
+                },
+            },
+        ),
+        Tool(
+            name="stack_design_rule_set",
+            description=(
+                "Change ONE rule in the owner's design rulebook — ONLY when the "
+                "owner asked for this change in his own words. Sets, adds or "
+                "(value=null) retires a rule; revert=true returns it to the "
+                "shipped default. The whole book is re-checked (a binding can "
+                "never point at a missing role) and every change is logged "
+                "with its reason."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "rule_id": {"type": "string", "description": "<kind>.<slug>, e.g. 'binding.row-title'."},
+                    "value": {"description": "The rule's new value, shaped like stack_design_rules shows it; null retires it."},
+                    "reason": {"type": "string", "description": "Why — quote the owner where you can."},
+                    "ruled_by": {"type": "string", "default": "owner"},
+                    "revert": {"type": "boolean", "default": False},
+                },
+                "required": ["rule_id", "reason"],
             },
         ),
         Tool(
@@ -386,6 +433,31 @@ async def handle_tool(name: str, arguments: dict) -> list[TextContent]:
             from okuro.stack.components import stack_components
 
             return _text(stack_components(arguments.get("profile")))
+
+        if name == "stack_design_rules":
+            from okuro.design_engine import rulebook
+
+            rows = rulebook.current()
+            if arguments.get("kind"):
+                rows = [r for r in rows if r["kind"] == arguments["kind"]]
+            out: dict = {"rules": rows}
+            if arguments.get("history"):
+                out["history"] = rulebook.history(limit=20)
+            return _text(out)
+
+        if name == "stack_design_rule_set":
+            from okuro.design_engine import rulebook
+
+            try:
+                if arguments.get("revert"):
+                    return _text(rulebook.revert(
+                        arguments["rule_id"], reason=arguments["reason"],
+                        ruled_by=arguments.get("ruled_by", "owner")))
+                return _text(rulebook.set_rule(
+                    arguments["rule_id"], arguments.get("value"), reason=arguments["reason"],
+                    ruled_by=arguments.get("ruled_by", "owner")))
+            except rulebook.RuleError as exc:
+                return _text(f"REFUSED: {exc}")
 
         if name == "stack_profile":
             resolved = stk.resolve_profile(arguments["name"])

@@ -6,7 +6,7 @@
 #   bridge_invoke. Scorer CANNOT soften a load-bearing Critic FAIL —
 #   that override is enforced in pipeline.run_review, but the prompt
 #   here is also explicit so the LLM doesn't waste budget arguing.
-# index: imports | _build_prompt | _parse_scorer | run_scorer
+# index: imports | _build_prompt | SCORER_SCHEMA | _normalize_scorer | run_scorer
 # AGENT_HEADER_END -->
 """Scorer — weighed verdict + rubric.
 
@@ -25,9 +25,7 @@ cannot withdraw on Critic's behalf.
 
 from __future__ import annotations
 
-import json
 import logging
-import re
 from typing import Any, Optional
 
 log = logging.getLogger(__name__)
@@ -167,44 +165,25 @@ def _build_prompt(
     )
 
 
-_JSON_BLOCK_RE = re.compile(r"\{(?:[^{}]|(?:\{(?:[^{}]|(?:\{[^{}]*\}))*\}))*\}", re.DOTALL)
-_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
-
-
-def _parse_scorer(raw: str) -> dict:
-    if not raw:
-        return {"verdict": "FAIL", "rubric": {}, "error": "empty output"}
-    # Robust extraction (mirrors critic._parse_findings): tolerate a chatty
-    # preamble before a ```json fence and braces nested inside string values.
-    # The scorer payload (nested rubric + weighed_findings) defeats the
-    # one-level _JSON_BLOCK_RE, so without this a preamble → default FAIL →
-    # wasted retry round — the exact churn this guards against.
-    from okuro.orchestrator.reviewer.critic import _extract_balanced_object
-
-    candidates: list[str] = [m.group(1) for m in _FENCED_JSON_RE.finditer(raw)]
-    candidates.append(
-        re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.MULTILINE)
-    )
-    candidates.append(raw)
-    balanced = _extract_balanced_object(raw)
-    if balanced:
-        candidates.append(balanced)
-    for candidate in candidates:
-        try:
-            obj = json.loads(candidate)
-        except (json.JSONDecodeError, TypeError):
-            continue
-        if isinstance(obj, dict) and obj.get("verdict"):
-            return _normalize_scorer(obj)
-    for m in _JSON_BLOCK_RE.finditer(raw):
-        try:
-            obj = json.loads(m.group(0))
-            if isinstance(obj, dict) and obj.get("verdict"):
-                return _normalize_scorer(obj)
-        except json.JSONDecodeError:
-            continue
-    log.warning("scorer: failed to parse JSON; defaulting to FAIL")
-    return {"verdict": "FAIL", "rubric": {}, "error": "parse failed", "raw": raw[:400]}
+SCORER_SCHEMA: dict = {
+    "type": "object",
+    "required": ["verdict", "rubric"],
+    "properties": {
+        "verdict": {"type": "string", "enum": ["PASS", "CONDITIONAL", "FAIL"]},
+        "rubric": {
+            "type": "object",
+            "required": ["factual", "consistency", "completeness", "scope_fit",
+                         "acceptance_criteria_met"],
+            "properties": {k: {"type": "integer"} for k in (
+                "factual", "consistency", "completeness", "scope_fit",
+                "acceptance_criteria_met")},
+        },
+        "load_bearing_count": {"type": "integer"},
+        "cosmetic_count": {"type": "integer"},
+        "weighed_findings": {"type": "array", "items": {"type": "object"}},
+        "rationale": {"type": "string"},
+    },
+}
 
 
 def _normalize_scorer(obj: dict) -> dict:
@@ -272,7 +251,6 @@ def run_scorer(
         deterministic_results=deterministic_results,
         deliverable_text=deliverable_text,
     )
-    from okuro.bridge.invoke import invoke as bridge_invoke
     from pathlib import Path as _Path
 
     # Stream Scorer thinking into the task's .activity.jsonl alongside
@@ -295,9 +273,15 @@ def run_scorer(
         except Exception:
             activity_sink = None
 
+    from okuro.bridge.structured import invoke_structured
+
     _prov = provider or "claude"
-    res = bridge_invoke(
-        prompt=prompt,
+    res = invoke_structured(
+        prompt,
+        SCORER_SCHEMA,
+        allowed_tools=[],          # the scorer weighs what it is handed
+        reasks=1,
+        transport_retries=1,
         capability=None,
         provider=_prov,
         # Reviewer default — see critic.run_critic. Claude → cheap "haiku";
@@ -308,12 +292,16 @@ def run_scorer(
         subtask_id=sink_subtask or None,
         role="scorer",
     )
-    if not res.get("success"):
-        return {
-            "verdict": "FAIL",
-            "rubric": {},
-            "error": res.get("error") or "bridge_invoke failed",
-            "rationale": "Scorer bridge call failed — defaulting to FAIL.",
-        }
-    parsed = _parse_scorer((res.get("output") or "").strip())
-    return parsed
+    if res.ok:
+        return _normalize_scorer(res.data)
+    # No judgement. Typed as infra so the pipeline fails the review as a
+    # reviewer fault: an ordinary {"verdict": "FAIL"} used to be floored to
+    # CONDITIONAL by the pipeline — a broken scorer passed the work.
+    return {
+        "verdict": "FAIL",
+        "rubric": {},
+        "infra_error": True,
+        "failure": res.failure,
+        "error": f"scorer {res.failure} failure after {res.attempts} attempt(s): {res.error}",
+        "rationale": "The scorer produced no usable verdict.",
+    }

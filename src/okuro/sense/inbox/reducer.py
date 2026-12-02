@@ -81,7 +81,9 @@ _FORGOTTEN_AGE_HOURS = 24.0 * 14  # 14 days
 def _curated_kind_by_prefix() -> dict[str, str]:
     from okuro.yu.conventions import get_convention
 
-    table = {"notes-extract:": "note"}
+    # 'sources:' is okuro's own sources pipeline (okuro/sources/ingest.py) —
+    # creators and collections the user chose to follow, so curated, not firehose.
+    table = {"notes-extract:": "note", "sources:": "saved"}
     table.update(get_convention("inbox.curated_kind_by_prefix", {}) or {})
     return table
 
@@ -98,8 +100,15 @@ def _curated_kind(source_event_id: str) -> str | None:
     return None
 
 
-def reduce_once(max_rows: int = 6000) -> dict:
-    """Run one inbox-reduce pass. See module docstring."""
+def reduce_once(max_rows: int = 6000, only: tuple[str, ...] | None = None) -> dict:
+    """Run one inbox-reduce pass. See module docstring.
+
+    ``only`` restricts the pass to those ref_tables — the human queue's own
+    5-minute refresh (``QUEUE_TABLES``) uses it so a parked or answered run
+    shows within minutes without re-reading every producer. Supersession stays
+    scoped to the tables actually enumerated, so a partial pass can never
+    retire another producer's rows.
+    """
     db = get_db()
 
     rows: list[dict] = []
@@ -121,6 +130,10 @@ def reduce_once(max_rows: int = 6000) -> dict:
     # an EMPTY batch is a complete enumeration (the producer has no active
     # rows), and that is exactly the case supersede exists to handle. Inferring
     # the table from batch[0] would silently skip it.
+    # The human queue's four pulls read ONE scan per pass (it walks every
+    # orchestrator task, ~2.4 s measured 2026-10-29); the memo is local to
+    # this pass so a later pass always rescans.
+    queue_memo: dict = {}
     pulls = (
         (_pull_reminders, "reminders"),
         (_pull_commitments, "commitments"),
@@ -128,15 +141,37 @@ def reduce_once(max_rows: int = 6000) -> dict:
         (_pull_suggestions, "reminder_suggestions"),
         (_pull_todos, "todos"),
         (_pull_thoughts, "thoughts"),
+        (_queue_pull("gate", queue_memo), "orch_gates"),
+        (_queue_pull("question", queue_memo), "orch_questions"),
+        (_queue_pull("ask", queue_memo), "progress"),
+        (_queue_pull("model", queue_memo), "parked_models"),
+        (_queue_pull("role", queue_memo), "role_releases"),
+        (_queue_pull("charter", queue_memo), "charter_proposals"),
+        (_queue_pull("notice", queue_memo), "owner_notices"),
+        (_queue_pull("lesson", queue_memo), "lesson_reviews"),
     )
+    if only is not None:
+        pulls = tuple(p for p in pulls if p[1] in only)
+        if not pulls:
+            raise ValueError(f"reduce_once(only=...) names no known table: {only!r}")
     # ROUND 1 — every pull gets the same floor share. Ask for one MORE than
     # the share: a batch that comes back over it proves more exists, which a
     # batch exactly at it does not.
     base = max(1, max_rows // len(pulls))
     batches: dict[str, list[dict]] = {}
     hungry: list[tuple] = []          # pulls that had more to give
+    unread: set[str] = set()          # pulls that raised PullIncomplete
     for pull, table in pulls:
-        batch = pull(db, base + 1)
+        try:
+            batch = pull(db, base + 1)
+        except PullIncomplete as exc:
+            # The producer could not be read this pass. Its rows are neither
+            # refreshed nor superseded — silence from a failed read is not
+            # evidence that the work is gone.
+            log.warning("inbox reduce_once: %s not enumerated: %s", table, exc)
+            batches[table] = []
+            unread.add(table)
+            continue
         if len(batch) > base:
             hungry.append((pull, table))
             batches[table] = batch[:base]
@@ -155,7 +190,12 @@ def reduce_once(max_rows: int = 6000) -> dict:
             extra = -(-leftover // len(hungry))   # ceiling, so nobody gets 0
             for pull, table in hungry:
                 limit = base + extra
-                batch = pull(db, limit + 1)
+                try:
+                    batch = pull(db, limit + 1)
+                except PullIncomplete as exc:
+                    # Keep round 1's rows; the table stays incomplete.
+                    log.warning("inbox reduce_once: %s not re-read: %s", table, exc)
+                    continue
                 if len(batch) > limit:
                     batches[table] = batch[:limit]
                 else:
@@ -164,7 +204,8 @@ def reduce_once(max_rows: int = 6000) -> dict:
 
     for _, table in pulls:
         rows.extend(batches[table])
-    truncated = len(complete_tables) < len(pulls)
+    # An unread producer is not a budget truncation — it had nothing to cut.
+    truncated = len(complete_tables | unread) < len(pulls)
 
     # A final guard: rounding up in round 2 can overshoot the ceiling by a few
     # rows. Trim deterministically, and any table the trim touches is no longer
@@ -267,6 +308,19 @@ def reduce_once(max_rows: int = 6000) -> dict:
 # salience; the rest stay in the 'staging' tray. Reminders are time-critical
 # and effectively uncapped (there are few). DP07: tune from dismiss behaviour.
 _KIND_SURFACE_CAP = {
+    # THE HUMAN QUEUE IS NEVER CAPPED. Each row is something only the owner
+    # can close (a stopped run, a question put to him, an agent waiting on his
+    # word) — staging one would hide it exactly where hiding costs the most.
+    # Bounded by construction: one row per run / schedule / project (measured
+    # 2026-10-29: 6 gates, 6 question rows, 16 asks).
+    "gate": 9999,
+    "question": 9999,
+    "ask": 9999,
+    "model": 9999,
+    "role": 9999,
+    "charter": 9999,
+    "notice": 9999,
+    "lesson": 9999,  # five a week by construction (review_batch.BATCH_SIZE)
     "commitment": 10,
     "continue": 10,
     "reminder": 9999,
@@ -457,6 +511,37 @@ def surface_pass(db=None, budget: int = 60) -> dict:
         "kept_staging": kept,
         "deferred": False,
     }
+
+
+#: The human queue's inbox tables — the values of human_queue.REF_TABLES,
+#: spelled out so importing the reducer never imports the orchestrator.
+#: tests/sense/test_human_queue.py holds the two equal.
+QUEUE_TABLES = ("orch_gates", "orch_questions", "progress", "parked_models", "role_releases",
+                "charter_proposals", "owner_notices", "lesson_reviews")
+_QUEUE_KINDS = ("gate", "question", "ask", "model", "role", "charter", "notice", "lesson")
+
+
+def surface_queue(db=None) -> int:
+    """Put every staged human-queue row on the shelf. Returns how many moved.
+
+    The queue kinds are uncapped, so the leaderboard in :func:`surface_pass`
+    always elects them — this applies that outcome without the leaderboard,
+    and without its defer-when-busy: deferral protects the CAPPED kinds from
+    churn while a session works, and an uncapped kind cannot displace anyone.
+    A run that parks while a chat session is open still reaches NOW.
+    """
+    if db is None:
+        db = get_db()
+    marks = ",".join("?" for _ in _QUEUE_KINDS)
+    with db.write() as conn:
+        cur = conn.execute(
+            f"UPDATE inbox SET state='surfaced', "
+            f"surfaced_at=COALESCE(surfaced_at, datetime('now')), "
+            f"updated_at=datetime('now') "
+            f"WHERE state='new' AND kind IN ({marks})",
+            _QUEUE_KINDS,
+        )
+        return cur.rowcount or 0
 
 
 # ── supersession ──────────────────────────────────────────────────────
@@ -991,6 +1076,82 @@ def _pull_thoughts(db, limit: int) -> list[dict]:
         out.append(_score(t["id"], "thoughts", kind, title,
                           importance, trust, t.get("created_at"), t.get("project")))
     return out
+
+
+class PullIncomplete(RuntimeError):
+    """A pull could not enumerate its producer this pass.
+
+    Raised instead of returning ``[]``: an empty batch means "the producer has
+    no active rows" and supersedes every row of that table, while a failed
+    read means nothing at all. reduce_once leaves an incomplete table's rows
+    exactly as they were.
+    """
+
+
+# Importance of a human-queue row, by kind. Gates carry their age in
+# importance because GRAVITY 0 gives them no age term: a stale gate sorts
+# above a fresh one (position announces staleness — decision c726381f point 4),
+# and a gate a newer run of its schedule has overtaken sorts below live ones.
+_GATE_IMPORTANCE = {"stale": 1.0, "live": 0.9, "overtaken": 0.5}
+# A parked model a job needs ranks after live gates and before asks: the job
+# cannot go on, but nothing is parked on an answer — "Bring back" is a button.
+# A role text waiting for release stops a commit or a release, not a run:
+# just below a parked model, above an ask.
+# A lesson of the week stops nothing; it sits below the asks and above the
+# run questions.
+# A charter proposal is doctrine every session will read: just below a role
+# release, still above an ask.
+_QUEUE_IMPORTANCE = {"model": 0.85, "role": 0.83, "charter": 0.82, "ask": 0.8,
+                     "lesson": 0.7, "question": 0.5}
+# An owner notice ranks by its severity (human_queue._rank_key): urgent right
+# below the live gates, a warning below a role release, the rest below asks.
+_NOTICE_IMPORTANCE = {"urgent": 0.89, "warning": 0.82, "normal": 0.79, "info": 0.79}
+# Within one tier the longest-waiting gate goes first. Bounded far below the
+# gap between tiers (0.1), so the order of tiers can never flip.
+_GATE_WAIT_TIEBREAK = 1e-6
+
+
+def _queue_pull(kind: str, memo: dict):
+    """A pull over ONE kind of the human queue, sharing one scan per pass."""
+
+    def pull(db, limit: int) -> list[dict]:
+        if "queue" not in memo:
+            from okuro.sense import human_queue
+
+            memo["queue"] = human_queue.collect(db)
+        queue = memo["queue"]
+        store = {"ask": "progress", "model": "models", "role": "roles", "charter": "charters",
+                 "notice": "notices", "lesson": "lessons"}.get(kind, "tasks")
+        failed = [e for e in queue.get("errors") or [] if e.startswith(store)]
+        if failed:
+            raise PullIncomplete("; ".join(failed))
+        items = [i for i in queue["items"] if i["kind"] == kind]
+        return [_queue_row(i) for i in items[:limit]]
+
+    pull.__name__ = f"_pull_queue_{kind}"
+    return pull
+
+
+def _queue_row(item: dict) -> dict:
+    kind = item["kind"]
+    if kind == "gate":
+        tier = ("overtaken" if item.get("overtaken_by")
+                else "stale" if item.get("stale") else "live")
+        waited = min(float(item.get("waiting_hours") or 0.0), 9_999.0)
+        importance = _GATE_IMPORTANCE[tier] + waited * _GATE_WAIT_TIEBREAK
+    elif kind == "notice":
+        importance = _NOTICE_IMPORTANCE.get(str(item.get("severity")), _NOTICE_IMPORTANCE["normal"])
+    else:
+        importance = _QUEUE_IMPORTANCE[kind]
+    from okuro.sense.human_queue import REF_TABLES
+
+    ref_table = REF_TABLES[kind]
+    row = _score(item["ref_id"], ref_table, kind, item["title"], importance,
+                 scorer.source_trust(None, kind), item.get("since"), item.get("project"))
+    # Never collapsed by title: two parked runs with the same words are two
+    # runs to answer or stop, not one item seen twice.
+    row["dedup_key"] = ""
+    return row
 
 
 def _score(ref_id, ref_table, kind, title, importance, trust, anchor, project) -> dict:

@@ -6,7 +6,8 @@
 #   Backend resolves to bundled Kokoro-82M ONNX on CPU; no GPU required.
 #   THE seam: every voice okuro speaks leaves here, so the house post-fx chain
 #   (voice_fx.house) is applied here — once, for every engine.
-# index: imports | def available | def list_voices | def synth | def _synth_raw |
+# index: imports | class Speech | def speech_end | def join | def speakable |
+#   def available | def list_voices | def synth | def _synth_raw | def _finish |
 #   def synth_many | def _model_paths | def _ensure_models | def _engine
 #   | def _download
 # AGENT_HEADER_END -->
@@ -44,9 +45,12 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import tempfile
 import urllib.request
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable, Optional
 
 log = logging.getLogger(__name__)
 
@@ -65,6 +69,94 @@ _MODEL_FILES = {
 }
 
 _ENGINE = None  # lazy Kokoro singleton (load is ~0.7s; reuse across lines)
+
+
+# ----------------------------------------------------------------------
+# What the seam hands back — samples, where the speech ends, spoken text
+# ----------------------------------------------------------------------
+
+class Speech(tuple):
+    """One synthesized clip. Unpacks as ``(samples, sr)``, as every caller
+    reads it, and also carries ``speech_end``: the sample index where the voice
+    ends. ``samples`` runs on past it by the house-fx tail (the delay and
+    reverb ringing out), so a timeline places the NEXT turn at
+    ``speech_end + gap`` and lets the tail sound under the gap — not at
+    ``len(samples)``, which would add the tail to every pause.
+
+    A tuple subclass with extra attributes, like ``os.stat_result``: the
+    ~10 call sites that unpack two values keep working unchanged.
+    """
+
+    def __new__(cls, samples, sr, speech_end: int | None = None):
+        self = super().__new__(cls, (samples, sr))
+        n = len(samples)
+        self.speech_end = n if speech_end is None else max(0, min(int(speech_end), n))
+        return self
+
+    @property
+    def samples(self):
+        return self[0]
+
+    @property
+    def sr(self) -> int:
+        return self[1]
+
+
+def speech_end(clip) -> int:
+    """Where the voice in ``clip`` ends — a :class:`Speech`'s mark, else the
+    length of a plain ``(samples, sr)`` pair (no tail to skip)."""
+    mark = getattr(clip, "speech_end", None)
+    return int(mark) if mark is not None else len(clip[0])
+
+
+def join(clips, sr: int, gap_s: float, *, trailing_gap: bool = False):
+    """Lay clips end to end on one timeline → mono float32 array.
+
+    Each clip starts ``gap_s`` after the previous one's SPEECH ends
+    (:func:`speech_end`); the previous tail rings on under the gap and is
+    summed, never cut. Voices never overlap: a clip's start is at or after the
+    previous clip's speech end. ``trailing_gap`` keeps ``gap_s`` of room after
+    the last speech (the brief/summary join had one). Empty clips are skipped.
+    """
+    import numpy as np
+
+    placed, cursor, gap = [], 0, int(round(gap_s * sr))
+    for clip in clips:
+        x = np.asarray(clip[0], dtype="float32").reshape(-1)
+        if not x.size:
+            continue
+        placed.append((cursor, x))
+        cursor += speech_end(clip) + gap
+    if not placed:
+        return np.zeros(0, dtype="float32")
+    total = max(start + len(x) for start, x in placed)
+    if trailing_gap:
+        total = max(total, cursor)
+    buf = np.zeros(total, dtype="float32")
+    for start, x in placed:
+        buf[start:start + len(x)] += x
+    return buf
+
+
+def speakable(text: str) -> str:
+    """``text`` as the engine should read it: okuro's pronunciation lexicon
+    applied (``tts_settings.lexicon()``), whole words, case-blind. Applied at
+    the seam for every engine, so product words sound the same on any tier.
+    Never raises — a fault speaks the text as written."""
+    if not text:
+        return text
+    try:
+        from okuro.peer.delivery import tts_settings as _ts
+
+        lex = {str(k).lower(): str(v) for k, v in (_ts.lexicon() or {}).items() if k and v}
+    except Exception as exc:  # noqa: BLE001
+        log.warning("pronunciation lexicon skipped (%s)", exc)
+        return text
+    if not lex:
+        return text
+    words = "|".join(re.escape(w) for w in sorted(lex, key=len, reverse=True))
+    return re.sub(rf"(?<!\w)({words})(?!\w)", lambda m: lex[m.group(1).lower()],
+                  text, flags=re.IGNORECASE)
 
 # ----------------------------------------------------------------------
 # Engine selection — Qwen3-TTS is the pro voice; Kokoro is the universal
@@ -98,6 +190,67 @@ _QWEN_FALLBACK = {
     "host_b": "aiden",
     "narrator": "sohee",
 }
+
+
+# ----------------------------------------------------------------------
+# Engine roster as DATA, not an if-ladder
+# ----------------------------------------------------------------------
+# Every engine okuro can speak through is a ROW in ``_ENGINES``, not a new
+# ``if engine ==`` branch in the dispatch. ``active_engine`` (selection),
+# ``_synth_raw`` (one line) and ``synth_many`` (a batch) all resolve the row
+# and drive off its fields — so adding an engine is a ``register_engine`` call
+# plus a thin backend adapter, never an edit to the dispatch.
+#
+# This replaced the hardcoded qwen/kokoro if-ladder (Phase 3B). The BACKENDS
+# themselves are untouched: ``synth_line`` / ``synth_batch`` call exactly the
+# code the old branches did, so qwen and kokoro synthesise byte-for-byte as
+# before. The house post-fx + levelling still apply ONCE at the seam
+# (:func:`synth` / :func:`synth_many`), engine-agnostic — an adapter returns
+# RAW samples and never touches the fx chain.
+FLOOR_ENGINE = "kokoro"   # the universal fallback every fault degrades to
+
+
+@dataclass(frozen=True)
+class TTSEngine:
+    """One TTS backend, described as data.
+
+    ``synth_line(text, *, voice, speed, lang, role) -> (samples, sr)`` renders
+    one line RAW. ``synth_batch(items) -> [(samples, sr), ...]`` renders many
+    against one model load, RAW, or is None when the engine has no batch
+    advantage (the seam then loops ``synth_line``). ``available()`` is a cheap
+    probe. ``auto_editions`` / ``auto_priority`` drive :func:`active_engine`'s
+    auto pick (highest priority available engine whose edition matches wins);
+    ``floor`` marks the universal fallback, which is chosen when nothing else
+    fits and is the engine every mid-call degradation lands on.
+    """
+
+    name: str
+    sample_rate: int
+    synth_line: Callable[..., tuple]
+    available: Callable[[], bool]
+    role_voices: dict = field(default_factory=dict)
+    synth_batch: Optional[Callable[[list], list]] = None
+    auto_editions: tuple = ()
+    auto_priority: int = 0
+    floor: bool = False
+
+
+_ENGINES: dict[str, "TTSEngine"] = {}
+
+
+def register_engine(engine: "TTSEngine") -> None:
+    """Add (or replace, by name) an engine row. A new engine is one call here."""
+    _ENGINES[engine.name] = engine
+
+
+def engine_spec(name: str | None) -> Optional["TTSEngine"]:
+    """The registered engine row, or None (an unknown/retired name)."""
+    return _ENGINES.get(name) if name else None
+
+
+def registered_engines() -> tuple[str, ...]:
+    """Names of the currently-registered engines (diagnostics/tests)."""
+    return tuple(_ENGINES)
 
 
 _EDITION = None  # cached okuro edition for this process (hardware is stable/run)
@@ -146,21 +299,23 @@ def active_engine() -> str:
     mid-call (HR-C3).
     """
     pref = os.environ.get("OKURO_TTS_ENGINE", "auto").strip().lower()
-    if pref in ("kokoro", "qwen"):
+    if pref in _ENGINES:
         return pref
-    if pref in ("moss", "orpheus"):
+    if pref not in ("", "auto"):
+        # A pin that names no REGISTERED engine — a stale OKURO_TTS_ENGINE=moss/
+        # orpheus (both retired), or a typo. Degrade to the auto roster rather
+        # than honour a dead backend and route audio to a removed bug.
         log.warning(
-            "OKURO_TTS_ENGINE=%s names a retired engine — using the auto "
-            "roster (qwen/kokoro) instead. Unset it.", pref,
+            "OKURO_TTS_ENGINE=%s names no registered TTS engine — using the "
+            "auto roster instead. Unset it.", pref,
         )
-    if _edition() == "pro":
-        try:
-            from okuro.peer.delivery import tts_qwen
-            if tts_qwen.available():
-                return "qwen"
-        except Exception:
-            pass
-    return "kokoro"
+    edition = _edition()
+    candidates = sorted(
+        (e for e in _ENGINES.values()
+         if not e.floor and edition in e.auto_editions and e.available()),
+        key=lambda e: e.auto_priority, reverse=True,
+    )
+    return candidates[0].name if candidates else FLOOR_ENGINE
 
 
 def _configured_role_voice(role: str, engine: str) -> str | None:
@@ -221,24 +376,25 @@ def synth_many(items: list[dict], *, engine: str | None = None,
     nothing — every clip would silently come back in the wrong engine's default
     voice, and the user would audition a roster that does not exist.
 
-    Every returned clip carries the house fx exactly once AND leaves levelled:
-    the batch path applies both here, the loop path gets them from :func:`synth`.
-    Both paths must stay in step — the batch path is the one a podcast uses, so a
-    miss here is exactly where an unlevelled dialogue would come from.
+    Every returned clip is a :class:`Speech` that carries the house fx exactly
+    once, leaves levelled and marks its speech end, and every text went through
+    the lexicon (:func:`speakable`): the batch path does all of it here, the loop
+    path gets it from :func:`synth`. Both paths must stay in step — the batch
+    path is the one a podcast uses, so a miss here is exactly where an
+    unlevelled dialogue would come from.
     """
-    from okuro.peer.delivery import voice_fx
-
     engine = engine or active_engine()
-    if engine == "qwen":
+    spec = engine_spec(engine)
+    if spec is not None and spec.synth_batch is not None:
         try:
-            from okuro.peer.delivery import tts_qwen
-            return [(_level(voice_fx.house(s, sr)), sr)
-                    for s, sr in tts_qwen.synth_many(items)]
+            spoken = [{**it, "text": speakable(it.get("text") or "")} for it in items]
+            return [_finish(s, sr) for s, sr in spec.synth_batch(spoken)]
         except Exception as exc:
             if not fallback:
                 raise
-            log.warning("qwen batch synth failed (%s) — falling back to Kokoro", exc)
-            engine = "kokoro"
+            log.warning("%s batch synth failed (%s) — falling back to %s",
+                        engine, exc, FLOOR_ENGINE)
+            engine = FLOOR_ENGINE
     return [
         synth(it.get("text") or "", it.get("voice"), speed=it.get("speed") or 1.0,
               role=it.get("role"), engine=engine)
@@ -455,17 +611,28 @@ def synth(text: str, voice: str | None = None, *, speed: float = 1.0,
 
     The returned samples wear okuro's house post-fx (``voice_fx.house``) and
     leave at a consistent loudness (:func:`_level`) — every engine, one
-    application point, globally switchable via ``voice_fx.enabled``.
+    application point, globally switchable via ``voice_fx.enabled``. The
+    result is a :class:`Speech`: it unpacks as ``(samples, sr)``; its
+    ``speech_end`` marks where the voice ends and the fx tail begins. The text
+    is read through okuro's pronunciation lexicon (:func:`speakable`).
 
     Never leaves the caller without audio when Kokoro is installed: any Orpheus
     fault (missing weights, load/synth error) logs and degrades to Kokoro
     (HR-C3). Raises only if the final Kokoro backend is also unavailable.
     """
-    from okuro.peer.delivery import voice_fx
-
     samples, sr = _synth_raw(text, voice, speed=speed, lang=lang, engine=engine,
                              role=role)
-    return _level(voice_fx.house(samples, sr)), sr
+    return _finish(samples, sr)
+
+
+def _finish(samples, sr) -> "Speech":
+    """RAW engine samples → the clip the seam hands back: house fx (which rings
+    on past the voice), levelling, and the speech-end mark at the raw length —
+    an engine returns the voice and nothing after it."""
+    from okuro.peer.delivery import voice_fx
+
+    voiced = len(samples)
+    return Speech(_level(voice_fx.house(samples, sr)), sr, speech_end=voiced)
 
 
 def _synth_raw(text: str, voice: str | None = None, *, speed: float = 1.0,
@@ -474,45 +641,46 @@ def _synth_raw(text: str, voice: str | None = None, *, speed: float = 1.0,
     """:func:`synth` without the house fx — engine dispatch only.
 
     Split out so the fx chain has exactly ONE application point despite the
-    engine ladder's several return paths (qwen / moss / orpheus each degrade to
-    Kokoro mid-call). Internal: callers want :func:`synth`.
+    dispatch's several return paths (a non-floor engine can degrade to the
+    floor mid-call). Data-driven: the engine name resolves a :class:`TTSEngine`
+    row and this calls its ``synth_line`` — no ``if engine ==`` branch.
+    Internal: callers want :func:`synth`.
     """
     import numpy as np
 
-    text = (text or "").strip()
+    text = speakable((text or "").strip())
     if not text:
         return np.zeros(0, dtype="float32"), SAMPLE_RATE
 
     engine = engine or active_engine()
+    spec = engine_spec(engine)
+    if spec is None:
+        # A caller-supplied engine name that names no REGISTERED backend — a
+        # retired moss/orpheus, or a typo. Route it to the floor rather than to
+        # a dead backend, and remap the voice: an id like "leo" (Orpheus) or a
+        # [S1]/[S2] tag (MOSS) is meaningless to the floor engine.
+        log.warning("synth(engine=%r) names no registered engine — using %s",
+                    engine, FLOOR_ENGINE)
+        engine = FLOOR_ENGINE
+        spec = engine_spec(FLOOR_ENGINE)
+        voice = role_voice(role or "narrator", FLOOR_ENGINE)
     if voice is None:
         voice = role_voice(role or "narrator", engine)
 
-    if engine == "qwen":
-        # Qwen renders the whole passed text in one model load (worker one-shots,
-        # per-sentence fallback). Any fault degrades to Kokoro (HR-C3).
+    # A NON-floor engine renders through its adapter; any fault degrades to the
+    # floor mid-call (HR-C3), remapping the voice to the floor's roster. The
+    # floor engine itself is never wrapped — if it cannot render there is no
+    # further fallback, and the caller is told (its exception propagates).
+    if not spec.floor:
         try:
-            from okuro.peer.delivery import tts_qwen
-            return tts_qwen.synth(text, role=role or "narrator")
+            return spec.synth_line(text, voice=voice, speed=speed, lang=lang,
+                                   role=role)
         except Exception as exc:
-            log.warning("qwen synth failed (%s) — falling back to Kokoro", exc)
-            engine = "kokoro"
-            voice = role_voice(role or "narrator", "kokoro")
-
-    if engine in ("moss", "orpheus"):
-        # Retired engines. active_engine() can no longer return either, but
-        # `engine=` is a caller-supplied string, so a stale call site could
-        # still name one — route it to the floor rather than to a retired
-        # backend. Remap the voice too: an id like "leo" (Orpheus) or a
-        # [S1]/[S2] tag (MOSS) is meaningless to Kokoro.
-        log.warning(
-            "synth(engine=%r) names a retired engine — using Kokoro", engine,
-        )
-        engine = "kokoro"
-        voice = role_voice(role or "narrator", "kokoro")
-
-    eng = _engine()
-    samples, sr = eng.create(text, voice=_resolve_voice(eng, voice), speed=speed, lang=lang)
-    return np.asarray(samples, dtype="float32"), int(sr)
+            log.warning("%s synth failed (%s) — falling back to %s",
+                        engine, exc, FLOOR_ENGINE)
+            spec = engine_spec(FLOOR_ENGINE)
+            voice = role_voice(role or "narrator", FLOOR_ENGINE)
+    return spec.synth_line(text, voice=voice, speed=speed, lang=lang, role=role)
 
 
 def synth_dialogue(script: str, *, engine: str | None = None, seed: int | None = None):
@@ -541,3 +709,77 @@ def synth_dialogue(script: str, *, engine: str | None = None, seed: int | None =
         f"synth_dialogue has no engine (engine={engine!r}); MOSS was retired "
         f"2026-07-16 — use the per-line synth() loop"
     )
+
+
+# ----------------------------------------------------------------------
+# Engine backend adapters + registration (the DATA rows)
+#
+# Each adapter is a thin wrapper over the SAME backend code the old if-ladder
+# called, returning RAW samples (the seam applies house fx + levelling once).
+# They live at the bottom so the functions they close over (``_engine``,
+# ``_resolve_voice``, ``available``) are already defined; the two
+# ``register_engine`` calls run at import, so the registry is populated before
+# any synth. A third engine is another adapter + one more ``register_engine``.
+# ----------------------------------------------------------------------
+
+def _kokoro_synth_line(text: str, *, voice, speed: float = 1.0,
+                       lang: str = "en-us", role: str | None = None):
+    """Kokoro-82M ONNX (the floor): the exact ``eng.create`` call the old
+    kokoro branch made, byte-for-byte."""
+    import numpy as np
+
+    eng = _engine()
+    samples, sr = eng.create(text, voice=_resolve_voice(eng, voice),
+                             speed=speed, lang=lang)
+    return np.asarray(samples, dtype="float32"), int(sr)
+
+
+def _qwen_synth_line(text: str, *, voice=None, speed: float = 1.0,
+                     lang: str = "en-us", role: str | None = None):
+    """Qwen3-TTS CustomVoice (pro voice): one model load renders the whole text
+    (worker one-shots, per-sentence fallback). Identical to the old qwen
+    branch — the voice comes from the role via tts_settings inside the worker,
+    so the passed ``voice`` is unused here, exactly as before."""
+    from okuro.peer.delivery import tts_qwen
+    return tts_qwen.synth(text, role=role or "narrator")
+
+
+def _qwen_synth_batch(items: list):
+    """Qwen batch: one ~47s model load across the whole line list (9.7x vs
+    per-line). RAW — the seam applies fx + levelling. Identical to the old
+    ``tts_qwen.synth_many(items)`` call the qwen batch branch made."""
+    from okuro.peer.delivery import tts_qwen
+    return tts_qwen.synth_many(items)
+
+
+def _qwen_available() -> bool:
+    """Cheap probe: is the isolated qwen-tts venv + worker installed?"""
+    try:
+        from okuro.peer.delivery import tts_qwen
+        return tts_qwen.available()
+    except Exception:
+        return False
+
+
+register_engine(TTSEngine(
+    name="kokoro",
+    sample_rate=SAMPLE_RATE,
+    synth_line=_kokoro_synth_line,
+    available=available,
+    role_voices=_KOKORO_ROLE_VOICES,
+    synth_batch=None,               # no batch advantage — the seam loops
+    auto_editions=("air", "advanced", "pro"),
+    auto_priority=0,
+    floor=True,                     # the universal fallback
+))
+
+register_engine(TTSEngine(
+    name="qwen",
+    sample_rate=24_000,
+    synth_line=_qwen_synth_line,
+    available=_qwen_available,
+    role_voices=_QWEN_FALLBACK,
+    synth_batch=_qwen_synth_batch,  # amortise the ~47s model load
+    auto_editions=("pro",),         # pro edition only
+    auto_priority=10,               # preferred over the floor when available
+))

@@ -43,7 +43,19 @@ logger = logging.getLogger("okuro.orchestrator.api.proposals")
 
 STATE_FILE = os.path.expanduser("~/.cache/okuro-signal/opportunities.json")
 # OKURO_ROOT resolved at import time from environment or parent directory
-OKURO_ROOT = Path(os.environ.get("OKURO_ROOT", Path(__file__).parent.parent.resolve()))
+def _default_root() -> Path:
+    """src/okuro/orchestrator of the CHECKOUT: a serving tree is replaced on
+    every deploy, so a file written into it would be lost."""
+    here = Path(__file__).parent.parent.resolve()
+    try:
+        from okuro.system.serving import source_checkout
+
+        return source_checkout(here.parents[2]) / "src" / "okuro" / "orchestrator"
+    except Exception:  # noqa: BLE001
+        return here
+
+
+OKURO_ROOT = Path(os.environ.get("OKURO_ROOT", _default_root()))
 OVERRIDES_FILE = OKURO_ROOT / "signals" / "overrides.json"
 
 BAND_DEFINITIONS = {
@@ -460,34 +472,27 @@ async def snooze_proposal(signal_id: str, body: Optional[ProposalSnooze] = None)
 
 
 def _create_task_from_proposal(opp: dict) -> str:
-    """Create an okuro task from a proposal. Returns task_id."""
+    """Create an okuro task from a proposal. Returns task_id.
+
+    B9 — through ``state.create_task``, the one writer of a new task (it
+    used to write task.yaml by hand). The signal id is the task's ``source``
+    ref; the rest of the old ``metadata`` block (channel, score, question)
+    had no reader anywhere in the tree.
+    """
+    import re as _re
     from datetime import datetime as _dt
+
+    from okuro.orchestrator.run_options import RunOptions
+    from okuro.orchestrator.state import create_task
 
     task_id = f"task-{_dt.now().strftime('%Y%m%d-%H%M%S')}"
     tasks_dir = OKURO_ROOT / "tasks"
-    task_dir = tasks_dir / task_id
-    task_dir.mkdir(parents=True, exist_ok=True)
 
     description = opp.get("suggested_action", opp.get("question", ""))
     source_signal = opp.get("signal_id", "")
-
-    task_yaml = {
-        "id": task_id,
-        "description": description,
-        "status": "pending",
-        "created_at": _dt.now(timezone.utc).isoformat(),
-        "source": f"proposal:{source_signal}",
-        "metadata": {
-            "origin": "proposals-api",
-            "signal_id": source_signal,
-            "signal_channel": opp.get("channel", ""),
-            "signal_score": opp.get("score", 0),
-            "original_question": opp.get("question", ""),
-        },
-    }
-
-    from okuro.orchestrator.state import atomic_dump_yaml
-    atomic_dump_yaml(task_dir / "task.yaml", task_yaml, default_flow_style=False, sort_keys=False)
+    ref = _re.sub(r"[^A-Za-z0-9_.:/@-]", "-", str(source_signal))[:200]
+    opts = RunOptions(source=f"proposal:{ref}" if ref else "proposal")
+    create_task(description, tasks_dir, task_id=task_id, **opts.validated().create_kwargs())
 
     logger.info("Created task %s from proposal %s", task_id, source_signal)
     return task_id

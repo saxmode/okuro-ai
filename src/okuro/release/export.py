@@ -109,8 +109,9 @@ def stage_export(repo: Path, dest: Path, ref: str = "HEAD") -> ExportResult:
         more = f"\n  … and {len(dirty) - 20} more" if len(dirty) > 20 else ""
         raise ExportError(
             f"working tree is dirty on the manifest surface — an export from "
-            f"{sha[:12]} would not match what this machine runs. Commit or "
-            f"stash first:\n  {listing}{more}"
+            f"{sha[:12]} would not match what this machine runs. Commit "
+            f"first (WIP on your own branch is fine; never git stash — one "
+            f"stack for every worktree):\n  {listing}{more}"
         )
 
     if dest.exists() and any(dest.iterdir()):

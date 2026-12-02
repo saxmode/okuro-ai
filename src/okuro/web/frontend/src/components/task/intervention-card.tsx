@@ -1,11 +1,12 @@
 import { memo, useState } from "react";
-import { MessageSquare, MessageSquarePlus, Trash2, Check, X } from "lucide-react";
+import { MessageSquare, MessageSquarePlus } from "lucide-react";
 import {
   Dialog,
   DialogContent,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { dockRow } from "@/components/ui/dock";
 import { formatTime } from "@/lib/format";
 import type { Intervention } from "@/types/api";
 
@@ -28,29 +29,28 @@ function shorten(text: string): string {
  */
 export const InterventionCard = memo(function InterventionCard({
   intervention,
-  onDelete,
+  deletable = false,
 }: {
   intervention: Intervention;
   /**
-   * When supplied, a hover-revealed trash button appears on the card.
-   * Only wired by the pipeline for *trailing* (queued, not-yet-started)
-   * continuations — the only kind the BE permits deleting. Two-step:
-   * the first click arms a confirm row, the second fires onDelete.
+   * A queued (not-yet-started) continuation — the only kind the BE permits deleting. The card is
+   * then an element of the pipeline's Dock (element mode, owner 2026-11-27): a click still opens
+   * the full text AND picks it; right-click picks it only; Delete (Undo) is the Dock's. The card
+   * carries no trash of its own (it was a hover-revealed button with a confirm row).
    */
-  onDelete?: (interventionId: string) => void;
+  deletable?: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const [confirming, setConfirming] = useState(false);
   const isInitial = intervention.kind === "initial";
   const Icon = isInitial ? MessageSquare : MessageSquarePlus;
   const label = isInitial ? "PROMPT" : "INTERVENTION";
 
   return (
     <>
-      <div className="group relative">
+      <div className="relative">
       <button
         type="button"
-        onClick={() => setOpen(true)}
+        {...(deletable ? dockRow(`prompt:${intervention.id}`, { onOpen: () => setOpen(true), shape: "native" }) : { onClick: () => setOpen(true) })}
         // The connection-svg overlay finds nodes via `data-subtask-id` —
         // interventions piggyback on that attribute so the same renderer
         // can route bezier paths through them, keeping the prompt cards
@@ -75,39 +75,6 @@ export const InterventionCard = memo(function InterventionCard({
         <p className="text-xs text-fg-muted">{shorten(intervention.text)}</p>
       </button>
 
-      {onDelete &&
-        (confirming ? (
-          <div className="absolute -right-1 -top-1 z-20 flex items-center gap-0.5 rounded border border-border bg-surface-elevated px-0.5 py-0.5 shadow-sm">
-            <button
-              type="button"
-              onClick={() => {
-                setConfirming(false);
-                onDelete(intervention.id);
-              }}
-              className="rounded p-1 text-error transition-colors hover:bg-error/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-error/50"
-              aria-label="Confirm delete queued prompt"
-            >
-              <Check className="h-3 w-3" aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setConfirming(false)}
-              className="rounded p-1 text-fg-muted transition-colors hover:bg-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
-              aria-label="Cancel delete"
-            >
-              <X className="h-3 w-3" aria-hidden="true" />
-            </button>
-          </div>
-        ) : (
-          <button
-            type="button"
-            onClick={() => setConfirming(true)}
-            className="absolute -right-1 -top-1 z-20 rounded border border-border bg-surface-elevated p-1 text-fg-muted opacity-0 shadow-sm transition-opacity hover:text-error focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-error/50 group-hover:opacity-100"
-            aria-label="Delete queued prompt"
-          >
-            <Trash2 className="h-3 w-3" aria-hidden="true" />
-          </button>
-        ))}
       </div>
 
       <Dialog open={open} onOpenChange={setOpen}>

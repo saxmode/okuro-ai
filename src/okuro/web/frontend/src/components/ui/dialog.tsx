@@ -84,6 +84,12 @@ function DialogOverlay({
   )
 }
 
+/** A press on okuro's own layer (`[data-okuro-layer]`) or on a toast (a Dock action's Undo — pressing it
+ *  must not close the dialog the action was made in). */
+function okuroOwns(target: EventTarget | null): boolean {
+  return target instanceof Element && !!target.closest("[data-okuro-layer], [data-sonner-toast]")
+}
+
 function DialogContent({
   className,
   children,
@@ -129,6 +135,25 @@ function DialogContent({
             className
           )}
           {...props}
+          // okuro's own layer (its guide's step card: Stop, Back, Skip) is
+          // never "outside": a press there must not close the dialog the
+          // user is working in (shell/chat/guide.ts — a step can be in one).
+          onPointerDownOutside={(e) => {
+            if (okuroOwns(e.target)) e.preventDefault()
+            props.onPointerDownOutside?.(e)
+          }}
+          onInteractOutside={(e) => {
+            if (okuroOwns(e.target)) e.preventDefault()
+            props.onInteractOutside?.(e)
+          }}
+          // a Dock pick inside the dialog: the first Esc lets go of the pick (the selection hook), the
+          // next one closes the dialog — Radix hears Esc first, so it is told to wait here
+          onEscapeKeyDown={(e) => {
+            const t = e.target instanceof Element ? e.target : null
+            const picked = t?.closest('[data-slot="dialog-content"]')?.querySelector("[data-dock-focus]")
+            if (picked && t && picked.contains(t)) e.preventDefault()
+            props.onEscapeKeyDown?.(e)
+          }}
         >
           {children}
           {showCloseButton && (

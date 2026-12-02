@@ -17,23 +17,34 @@ binary: claude
 provider_id: claude
 
 install:
+  # Primary = Anthropic's "Native Install (Recommended)" for macOS, Linux and
+  # WSL (https://code.claude.com/docs/en/setup, fetched 2026-12-01). The
+  # script needs only bash + curl (or wget), installs as the user — no root,
+  # no Node — to ~/.local/bin/claude (a symlink into
+  # ~/.local/share/claude/versions/), auto-updates, and refuses to run under
+  # sudo. It does NOT edit PATH (troubleshoot-install docs); cli_probe falls
+  # back to that dir when the user's shell does not list it.
+  # Fallback = npm: the package needs Node.js 22+ and a WRITABLE global
+  # prefix. Ubuntu's npm package (9.2.0~ds3-1) ships prefix=/usr/local, and
+  # /usr/local/lib/node_modules is root:root 755 — measured 2026-12-01, so
+  # `npm install -g` as a normal user cannot write there. Before this, linux
+  # was npm-only and a host with Node but no npm got missing_prereq.
   linux:
     prerequisites:
-      - name: node
-        min_version: "18"
-        detect: "node --version"
-        install_hint: "Ubuntu: `sudo apt install nodejs npm`  |  Fedora: `sudo dnf install nodejs`"
-    command: "npm install -g @anthropic-ai/claude-code"
+      - name: curl
+        detect: "curl --version"
+        install_hint: "Ubuntu: `sudo apt install curl`  |  Fedora: `sudo dnf install curl`"
+    command: "curl -fsSL https://claude.ai/install.sh | bash"
+    alt_command: "npm install -g @anthropic-ai/claude-code"
     post_install_check: "claude --version"
   darwin:
     prerequisites:
-      - name: node
-        min_version: "18"
-        detect: "node --version"
-        install_hint: "`brew install node`"
-    command: "npm install -g @anthropic-ai/claude-code"
+      - name: curl
+        detect: "curl --version"
+        install_hint: "curl ships with macOS"
+    command: "curl -fsSL https://claude.ai/install.sh | bash"
+    alt_command: "npm install -g @anthropic-ai/claude-code"
     post_install_check: "claude --version"
-    alt_command: "curl -fsSL https://claude.ai/install.sh | bash"
 
 authenticate:
   command: "claude /login"

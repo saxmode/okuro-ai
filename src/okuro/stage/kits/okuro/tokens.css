@@ -1,0 +1,40 @@
+/* okuro monochrome: ink on near-black, one light (--accent). The kit contract every stage deck may
+   rely on: --bg --ink --ink2 --ink3 --ink4 --line --panel --panel2 --accent --accent2 --accent3
+   --sans --mono, the type classes below and .brandmark. A kit replaces this file, never the names. */
+:root {
+  --bg: #030303;
+  --ink: #e8e8e8;
+  --ink2: #a3a3a3;
+  --ink3: #737373;
+  --ink4: #3f3f3f;
+  --line: #1c1c1c;
+  --panel: #0d0d0d;
+  --panel2: #161616;
+  --accent: #fafafa;
+  --accent2: rgba(250, 250, 250, .16);
+  --accent3: rgba(250, 250, 250, .5);
+  --sans: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  color-scheme: dark;
+}
+
+/* ---------- type ---------- */
+.eb { font: 700 20px/1 var(--sans); letter-spacing: .16em; text-transform: uppercase; color: var(--ink3); }
+.eb b { color: var(--accent); font-weight: 700; }
+.mega { font: 800 168px/.9 var(--sans); letter-spacing: -.02em; text-transform: uppercase; margin: 0; }
+html:lang(de) .mega { font-size: 136px; }   /* German lines run about 25 % longer */
+.h1 { font: 800 120px/1 var(--sans); letter-spacing: -.03em; text-wrap: balance; }
+.h2 { font: 800 84px/1.04 var(--sans); letter-spacing: -.024em; text-wrap: balance; }
+.h3 { font: 700 52px/1.12 var(--sans); letter-spacing: -.014em; text-wrap: balance; }
+.lede { font: 400 34px/1.35 var(--sans); color: var(--ink2); text-wrap: pretty; }
+.y { color: var(--accent); }
+.dim { color: var(--ink3); }
+.mono { font-family: var(--mono); }
+.chip { display: inline-flex; align-items: center; gap: 8px; height: 30px; padding: 0 12px; border-radius: 7px; border: 1px solid var(--ink4);
+  font: 600 14px/1 var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--ink2); white-space: nowrap; }
+.chip.y { color: var(--accent); border-color: var(--accent3); background: color-mix(in srgb, var(--accent) 6%, transparent); }
+.chip i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+
+/* ---------- brand mark: touches the top edge, left on the slide's text start (engine.js: data-tx) ---------- */
+.brandmark { position: absolute; left: 160px; top: 0; width: 80px; height: 80px; pointer-events: none; }
+.blackout .scene, .blackout #field, .blackout .rail, .blackout .brandmark { opacity: 0 !important; transition: opacity .6s; }

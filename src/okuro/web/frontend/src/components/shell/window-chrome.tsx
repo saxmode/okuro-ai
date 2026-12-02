@@ -195,6 +195,7 @@ function EdgeHandle({ edge, className, onStart }: { edge: Edge; className: strin
   return (
     <div
       aria-hidden
+      data-window-edge={edge}
       onMouseDown={(e) => onStart(edge, e)}
       className={cn(
         "fixed z-[9999] select-none",
@@ -205,12 +206,60 @@ function EdgeHandle({ edge, className, onStart }: { edge: Edge; className: strin
   );
 }
 
+/** Where the strips sit: under the onboarding screen's 32 px chrome row, or
+ *  flush with the window's edges in the app's own frame (see `AppWindowEdges`)
+ *  — desktop or phone frame. */
+type EdgeLayout = "below-chrome" | "flush" | "phone";
+
+const EDGE_PLACES: Record<EdgeLayout, Partial<Record<Edge, string>>> = {
+  // Top edge + NW/NE corners start at top-8 (32 px — same as the chrome row)
+  // so they don't overlap the min/max/close buttons and steal their clicks.
+  // e/w strips start at top-10 (40 px) for the same reason.
+  "below-chrome": {
+    n: "top-8 left-4 right-4 h-2",
+    s: "bottom-0 left-4 right-4 h-2",
+    e: "top-10 bottom-4 right-0 w-2",
+    w: "top-10 bottom-4 left-0 w-2",
+    nw: "top-8 left-0 w-4 h-4",
+    ne: "top-8 right-0 w-4 h-4",
+    sw: "bottom-0 left-0 w-4 h-4",
+    se: "bottom-0 right-0 w-4 h-4",
+  },
+  // The app's desktop frame (mounted inside `.app`, whose tokens these read)
+  // keeps an inset on every side (`--sh-inset`) and its top line's hit
+  // targets begin below it, so half-inset strips and inset-square corners at
+  // the very edge cover nothing a click is meant for — except the sidebar's
+  // head, a button that reaches the top edge: the top strip starts where the
+  // window's drag region starts, right of the sidebar (shell.css,
+  // `.pywebview-drag-region`).
+  flush: {
+    n: "top-0 right-[var(--sh-inset)] h-[var(--sh-s-8)] left-[calc(var(--sh-inset)+var(--sh-sidebar-w))]",
+    s: "bottom-0 left-[var(--sh-inset)] right-[var(--sh-inset)] h-[var(--sh-s-8)]",
+    e: "top-[var(--sh-inset)] bottom-[var(--sh-inset)] right-0 w-[var(--sh-s-8)]",
+    w: "top-[var(--sh-inset)] bottom-[var(--sh-inset)] left-0 w-[var(--sh-s-8)]",
+    nw: "top-0 left-0 w-[var(--sh-inset)] h-[var(--sh-inset)]",
+    ne: "top-0 right-0 w-[var(--sh-inset)] h-[var(--sh-inset)]",
+    sw: "bottom-0 left-0 w-[var(--sh-inset)] h-[var(--sh-inset)]",
+    se: "bottom-0 right-0 w-[var(--sh-inset)] h-[var(--sh-inset)]",
+  },
+  // The phone frame (a window under 768 px; mounted inside `.ph`) puts its
+  // tab bar flush on the bottom edge, so the bottom belongs to the tabs: no
+  // bottom strip, and the side strips stop above the footer (`--ph-foot-h`).
+  phone: {
+    n: "top-0 left-[var(--sh-inset)] right-[var(--sh-inset)] h-[var(--sh-s-8)]",
+    e: "top-[var(--sh-inset)] bottom-[var(--ph-foot-h)] right-0 w-[var(--sh-s-8)]",
+    w: "top-[var(--sh-inset)] bottom-[var(--ph-foot-h)] left-0 w-[var(--sh-s-8)]",
+    nw: "top-0 left-0 w-[var(--sh-inset)] h-[var(--sh-inset)]",
+    ne: "top-0 right-0 w-[var(--sh-inset)] h-[var(--sh-inset)]",
+  },
+};
+
 // Frameless GTK windows lose WM-assisted edge-resize on GNOME Mutter. We
 // paint eight invisible strips along the viewport edges, listen for pointer
 // drags, and drive window.resize / window.move through the pywebview bridge.
 // Only renders inside pywebview — in a normal browser the handles would be
 // meaningless (and would fight the browser's own resize).
-function WindowResizeEdges() {
+function WindowResizeEdges({ layout }: { layout: EdgeLayout }) {
   const dragRef = useRef<null | {
     edge: Edge;
     start: Bounds;
@@ -287,22 +336,31 @@ function WindowResizeEdges() {
   // were the right size for a wireframe but impossible to hit — the user
   // would sweep the cursor past them with no signal that resize existed.
   // Electron/Tauri/browser scrollbars all use 8-16 px hit zones. We match.
-  //
-  // Top edge + NW/NE corners start at top-8 (32 px — same as the chrome
-  // row) so they don't overlap the min/max/close buttons and steal their
-  // clicks. e/w strips start at top-10 (40 px) for the same reason.
+  const at = EDGE_PLACES[layout];
   return (
     <>
-      <EdgeHandle edge="n" className="top-8 left-4 right-4 h-2" onStart={onStart} />
-      <EdgeHandle edge="s" className="bottom-0 left-4 right-4 h-2" onStart={onStart} />
-      <EdgeHandle edge="e" className="top-10 bottom-4 right-0 w-2" onStart={onStart} />
-      <EdgeHandle edge="w" className="top-10 bottom-4 left-0 w-2" onStart={onStart} />
-      <EdgeHandle edge="nw" className="top-8 left-0 w-4 h-4" onStart={onStart} />
-      <EdgeHandle edge="ne" className="top-8 right-0 w-4 h-4" onStart={onStart} />
-      <EdgeHandle edge="sw" className="bottom-0 left-0 w-4 h-4" onStart={onStart} />
-      <EdgeHandle edge="se" className="bottom-0 right-0 w-4 h-4" onStart={onStart} />
+      {(Object.entries(at) as [Edge, string][]).map(([edge, place]) => (
+        <EdgeHandle key={edge} edge={edge} className={place} onStart={onStart} />
+      ))}
     </>
   );
+}
+
+/**
+ * THE SAME EIGHT EDGES FOR THE APP'S OWN WINDOW (owner batch 2 item 6, option
+ * A, 2026-11-28; todo 5f8dc4e8). `web_launcher.py` opens the main window
+ * frameless, so the OS draws no border to drag — and until now only the
+ * onboarding screen (`WindowChrome` below) mounted these strips. Mounted in
+ * BOTH frames — `shell/App.tsx` (desktop) and `shell/phone/PhoneShell.tsx` — so a
+ * window dragged narrow enough to show the phone frame can still be dragged
+ * wide again, and each frame's strips read that frame's tokens. Nothing in a
+ * normal browser tab, and nothing while maximized or fullscreen.
+ */
+export function AppWindowEdges({ phone = false }: { phone?: boolean }) {
+  const ready = usePywebviewReady();
+  const maximized = useMaximized();
+  if (!ready || maximized) return null;
+  return <WindowResizeEdges layout={phone ? "phone" : "flush"} />;
 }
 
 /**
@@ -317,7 +375,7 @@ function WindowResizeEdges() {
  * Detection is heuristic: if window.inner{Width,Height} matches screen.avail
  * dimensions within 2 px, we're maximized. Polling on window resize event is
  * enough — WM-initiated maximize fires a resize; button-initiated maximize
- * fires it too once pywebview processes the GTK Window.maximize() call.
+ * fires it too once pywebview processes the backend's maximize call.
  */
 function useMaximized(): boolean {
   const [maximized, setMaximized] = useState<boolean>(() => _detect());
@@ -411,7 +469,7 @@ export function WindowChrome() {
           fullscreen. In a maximized window they used to intercept clicks
           on NavBar tabs (3rd onward) and the pulse fullscreen toggle at
           y≈30-40 because of their z-[9999] fixed position. */}
-      {!maximized && <WindowResizeEdges />}
+      {!maximized && <WindowResizeEdges layout="below-chrome" />}
     </>
   );
 }

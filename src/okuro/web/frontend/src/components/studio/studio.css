@@ -1,0 +1,61 @@
+/* PRODUCE · Studio (design v2): the workbench — one Library panel on the
+   left, the full-bleed canvas, the Dock (components/ui/dock). Engine tokens only. */
+.studio2 { display: flex; height: 100%; min-height: 0; position: relative; container: studio2 / inline-size; }
+/* THE LIBRARY ON A NARROW PANE (rulebook collapse.side-nav-drills, 720 px): docked beside the
+   canvas from 720 px, the whole pane under it; opened and closed from the Dock */
+.studio2-library[hidden] { display: none; }
+.studio2-library-head { display: none; }
+.studio2-library { width: 300px; flex: none; border-right: 1px solid var(--color-border); overflow: hidden; display: flex; flex-direction: column; padding: 12px; gap: 8px; }
+/* the Tabs root is the column between the panel and its pane: without a height of its
+   own the pane grew to its content and the panel clipped it — nothing scrolled (F13) */
+.studio2-library-tabs { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
+/* only the pane gives way: the Items / Nodes switch keeps its height (tester R1) */
+.studio2-library-tabs > [role="tablist"] { flex-shrink: 0; }
+.studio2-library-pane { flex: 1 1 auto; display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow: auto; }
+.studio2-library-pane[hidden], .studio2-library-pane[data-state="inactive"] { display: none; }
+.studio2-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.studio2-grid { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.studio2-tile { display: block; width: 100%; aspect-ratio: 1; padding: 0; border: 1px solid var(--color-border-subtle); border-radius: var(--radius-sm); overflow: hidden; background: var(--color-surface-elevated); cursor: grab; }
+.studio2-tile img, .studio2-tile video { width: 100%; height: 100%; object-fit: cover; display: block; }
+/* Nodes (§7): groups Make · Write · Finish; a one-line card — icon in the output's
+   colour, name, input dots → output dot, models, Add */
+.studio2-node-groups { display: flex; flex-direction: column; gap: 10px; }
+.studio2-node-groups h3 { margin: 0 0 4px; }
+.studio2-nodes { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.studio2-node-row { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 4px 4px 4px 8px; border: 1px solid var(--color-border-subtle); border-radius: var(--radius-sm); cursor: grab; }
+.studio2-node-row[data-ready="false"] { cursor: default; }
+.studio2-node-icon { flex: none; width: 16px; height: 16px; }
+/* a long name wraps to a second line rather than being cut */
+.studio2-node-name { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.studio2-node-row[data-ready="false"] { flex-wrap: wrap; }
+.studio2-node-row[data-ready="false"] .studio2-node-count { flex-basis: 100%; padding-left: 22px; white-space: normal; }
+.studio2-node-dots { flex: none; display: inline-flex; align-items: center; gap: 2px; }
+.studio2-dot { width: 8px; height: 8px; border-radius: 50%; border: 2px solid; background: var(--color-surface); }
+.studio2-arrow { padding: 0 1px; }
+.studio2-node-count { flex: none; white-space: nowrap; }
+.studio2-more { display: flex; justify-content: center; padding: 4px 0 8px; }
+.studio2-grid-note { grid-column: 1 / -1; }
+.studio2-canvas { position: relative; flex: 1; min-width: 0; }
+/* a task takes one node: the wires fade with the other nodes (his canvas, Tasks) */
+.studio2-canvas .react-flow__edge { transition: opacity var(--motion-medium) var(--motion-easing); }
+.studio2-canvas.has-task .react-flow__edge { opacity: 0.12; }
+/* the Dock (component.dock) is the page's one instrument: while it is at a node the wires
+   dim with the other nodes */
+.studio2-canvas[data-dock-focus] .react-flow__edge { opacity: 0.42; }
+/* the start cards sit centred in the canvas ABOVE the Dock's home (bottom-centre: 64 + 20 px) */
+.studio2-start { position: absolute; left: 0; right: 0; top: 12px; bottom: calc(64px + 20px + 16px); margin: auto; height: fit-content; width: min(560px, calc(100% - 24px)); z-index: 4; display: flex; flex-direction: column; gap: 12px; align-items: center; text-align: center; }
+.studio2-start-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: center; }
+.studio2-start-grid { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+.studio2-tile { position: relative; }
+.studio2-mark { position: absolute; left: 4px; bottom: 4px; padding: 1px 4px; border-radius: var(--radius-sm); }
+.studio2-sound { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; padding: 6px; text-align: center; overflow: hidden; background: var(--color-surface); border-left: 3px solid var(--media-sound); }
+@container studio2 (max-width: 719px) {
+  .studio2-library { position: absolute; inset: 0; width: auto; z-index: 20; border-right: 0; }
+  .studio2-library-head { display: flex; justify-content: flex-end; flex: none; }
+}
+/* a refused save waits for his choice in a toast of its own: the words wrap on their own
+   lines, the two answers under them (owner 2026-11-25 "A") */
+/* fills the toast sonner already sizes — never sonner's internal --width (tests/design_engine/test_drift.py) */
+.studio2-held { display: flex; flex-direction: column; gap: 8px; padding: 12px; width: 100%; box-sizing: border-box; }
+.studio2-held-words { margin: 0; overflow-wrap: anywhere; }
+.studio2-held-answers { display: flex; flex-wrap: wrap; gap: 6px; }

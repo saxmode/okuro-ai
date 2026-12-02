@@ -5,8 +5,8 @@
 #   axis. One typed entry per axis (id, poles, polarity, scope, default,
 #   usage, consumer operation). Every other surface — the Pydantic gate, the
 #   MCP contract, the typed accessor, the labels — is GENERATED from here.
-# index: Usage | Axis | AXES | AXIS_BY_ID | axis_ids | axis_labels |
-#   axis_defaults | axis | deprecated_axes
+# index: Usage | Reversal | Axis | AXES | AXIS_BY_ID | axis_ids | axis_labels |
+#   axis_defaults | axis | deprecated_axes | prohibited_axes | pending_reversal_axes
 # AGENT_HEADER_END -->
 """The cognitive axis registry.
 
@@ -52,6 +52,24 @@ from typing import Literal
 # separates "the user cannot use this without it" from "nice to have".
 Usage = Literal["required", "preferred", "optionally_use", "prohibited"]
 
+# THE REVERSAL ADMISSION TEST (charter + V5; research Q1, artifact 656a08ff):
+# a per-person axis earns its slot only when the best choice REVERSES between
+# people. Universal best practice helps everyone and belongs in an always-on
+# default, not in a person's profile.
+#   reverses             — evidence of a crossover; stays per person
+#   universal            — evidence that one choice is best for all; a
+#                          candidate to demote to an always-on default
+#   pending_owner_ruling — 656a08ff does not settle it; the reason carries the
+#                          evidence so far, and the owner rules
+#   superseded           — usage "prohibited"; drives no output either way
+# RECORDED, NOT ENFORCED: no consumer reads this yet. Demoting an axis changes
+# output, so each demotion is the owner's ruling, applied separately.
+Reversal = Literal["reverses", "universal", "pending_owner_ruling", "superseded"]
+
+_Q1 = "656a08ff"
+_Q1_REJECTED = f"{_Q1} §DIMENSION CATALOG, Rejected (pace/jargon/format as per-person sliders)"
+_PENDING_Q1_SILENT = f"{_Q1} does not assess it."
+
 
 @dataclass(frozen=True)
 class Axis:
@@ -65,47 +83,108 @@ class Axis:
     operation: str          # what a consumer does with it — prose, for humans
     scope: str = "global"   # "global" | "per_area" (jargon has area overrides)
     deprecated_by: str | None = None   # axis that absorbed this one
+    # PA3.4 — the reversal admission test. See ``Reversal``. Every axis says
+    # where it stands and why; the default is the explicit "not ruled yet".
+    reversal: Reversal = "pending_owner_ruling"
+    reversal_reason: str = ""
+    reversal_source: str = ""
 
 
 # Appended, never inserted. See the module docstring.
 AXES: tuple[Axis, ...] = (
     Axis("information_depth", "detailed", "high-level concept", 3, "required",
-         "sizes the structure — section/slide count, level ceiling"),
+         "sizes the structure — section/slide count, level ceiling",
+         reversal="pending_owner_ruling",
+         reversal_reason=f"{_PENDING_Q1_SILENT} 8438ff05 §3a: depth/scaffolding reverses "
+                         "with PRIOR KNOWLEDGE (META, Tetzlaff 2025), which is per topic; "
+                         "this axis is global."),
     Axis("format", "prose", "tables / bullets", 3, "preferred",
-         "block type for body content"),
+         "block type for body content",
+         reversal="universal",
+         reversal_reason="No reversal: universal best practice, so not a per-person slider.",
+         reversal_source=_Q1_REJECTED),
     Axis("decision_framing", "options first", "recommendation first", 3, "preferred",
-         "order of the ask relative to its alternatives"),
+         "order of the ask relative to its alternatives",
+         reversal="pending_owner_ruling",
+         reversal_reason=f"{_PENDING_Q1_SILENT} 8438ff05 §3a 'Order': frame-first is "
+                         "universal; verdict-first has no trait study (inference)."),
     Axis("time_horizon", "tactical", "strategic", 3, "optionally_use",
-         "framing altitude; derived from construal"),
+         "framing altitude; derived from construal",
+         reversal="pending_owner_ruling",
+         reversal_reason=f"{_PENDING_Q1_SILENT} Derived from construal, whose "
+                         "person-level fit is a single study (8438ff05 §1)."),
     Axis("risk_framing", "upside first", "downside first", 3, "prohibited",
          "superseded — regulatory_focus carries this",
-         deprecated_by="regulatory_focus"),
+         deprecated_by="regulatory_focus",
+         reversal="superseded",
+         reversal_reason="Superseded by regulatory_focus; usage prohibited.",
+         reversal_source="deprecated_by"),
     Axis("jargon", "layman", "expert", 3, "required",
          "vocabulary floor; per-area overrides win where present",
-         scope="per_area"),
+         scope="per_area",
+         reversal="reverses",
+         reversal_reason="PER AREA ONLY: prior domain knowledge is the one true reversal "
+                         "(Tetzlaff et al. 2025 meta-analysis, 60 studies, 176 effects). "
+                         "The GLOBAL jargon value fails the same test.",
+         reversal_source=f"{_Q1} §PSYCHOLOGY 'Prior domain knowledge'; {_Q1_REJECTED}"),
     Axis("lead_with", "context", "answer", 4, "preferred",
-         "whether a TLDR precedes the body; derived from NfC + closure"),
+         "whether a TLDR precedes the body; derived from NfC + closure",
+         reversal="pending_owner_ruling",
+         reversal_reason=f"{_PENDING_Q1_SILENT} 8438ff05 §7: no direct trait study; "
+                         "frame-first is universal."),
     Axis("pace", "one deep thread", "parallel scan", 3, "preferred",
-         "bullet density per section"),
+         "bullet density per section",
+         reversal="universal",
+         reversal_reason="No reversal: universal best practice, so not a per-person slider.",
+         reversal_source=_Q1_REJECTED),
     Axis("certainty", "caveated / probabilistic", "definitive / assertive", 3,
          "prohibited", "superseded — decision_framing carries this",
-         deprecated_by="decision_framing"),
+         deprecated_by="decision_framing",
+         reversal="superseded",
+         reversal_reason="Superseded by decision_framing; usage prohibited.",
+         reversal_source="deprecated_by"),
     Axis("rational", "low analysis reliance", "high analysis reliance", 3,
-         "preferred", "weight on explicit reasoning and quantitative support"),
+         "preferred", "weight on explicit reasoning and quantitative support",
+         reversal="pending_owner_ruling",
+         reversal_reason=f"{_PENDING_Q1_SILENT} 8438ff05 §3a 'Register': cognitive vs "
+                         "affective register reverses with NFC/REI (REPL, Haddock 2008)."),
     Axis("experiential", "low intuition reliance", "high intuition reliance", 3,
-         "optionally_use", "weight on narrative and concrete example"),
+         "optionally_use", "weight on narrative and concrete example",
+         reversal="pending_owner_ruling",
+         reversal_reason=f"{_PENDING_Q1_SILENT} 8438ff05 §3a 'Register': the affective "
+                         "pole of the same crossover as rational (REPL)."),
     Axis("need_for_cognition", "just the conclusion", "the full reasoning", 3,
-         "required", "how much justification survives compression"),
+         "required", "how much justification survives compression",
+         reversal="pending_owner_ruling",
+         reversal_reason="656a08ff ADOPTS it for evidence FORM, yet names prior knowledge "
+                         "the only true reversal (See/Petty/Evans 2009: no crossover). "
+                         "8438ff05 §3a counts register x NFC as a crossover (REPL)."),
     Axis("density", "one idea at a time", "dense / packed", 3, "required",
-         "chunking — ideas per slide or paragraph"),
+         "chunking — ideas per slide or paragraph",
+         reversal="pending_owner_ruling",
+         reversal_reason="656a08ff: segmenting applies universally; reading density as "
+                         "segmenting is an inference. 8438ff05 §3a: UNIVERSAL, ordinal "
+                         "(low working memory gains most, high is not harmed)."),
     Axis("construal", "concrete / how", "abstract / why", 3, "preferred",
-         "steps-vs-strategy framing; also derives time_horizon"),
+         "steps-vs-strategy framing; also derives time_horizon",
+         reversal="pending_owner_ruling",
+         reversal_reason=f"{_PENDING_Q1_SILENT} 8438ff05 §1: abstraction tracks distance "
+                         "(META, a state); person-level fit is a single study."),
     Axis("regulatory_focus", "guard against risk", "chase the opportunity", 3,
-         "preferred", "gain-frame vs loss-frame of the same fact"),
+         "preferred", "gain-frame vs loss-frame of the same fact",
+         reversal="pending_owner_ruling",
+         reversal_reason=f"{_PENDING_Q1_SILENT} 8438ff05 §3a: regulatory-focus fit "
+                         "reverses (META, Motyka 2014) — for persuasion, not comprehension."),
     Axis("numeracy", "low numeracy (needs gist)", "high numeracy (fluent with numbers)",
-         3, "required", "raw numbers vs gist; drives quant_render_policy"),
+         3, "required", "raw numbers vs gist; drives quant_render_policy",
+         reversal="pending_owner_ruling",
+         reversal_reason=f"{_PENDING_Q1_SILENT} 8438ff05 §1: visual aids help nearly "
+                         "everyone; low numeracy gains more — ordinal, not crossover."),
     Axis("graph_literacy", "low graph literacy", "fluent chart reader", 3,
-         "required", "chart vs table vs sentence; drives quant_render_policy"),
+         "required", "chart vs table vs sentence; drives quant_render_policy",
+         reversal="pending_owner_ruling",
+         reversal_reason=f"{_PENDING_Q1_SILENT} 8438ff05 §1: same row as numeracy — "
+                         "ordinal, not crossover; chart choice follows content."),
 )
 
 AXIS_BY_ID: dict[str, Axis] = {a.axis_id: a for a in AXES}
@@ -155,8 +234,24 @@ def deprecated_axes() -> dict[str, str]:
     return {a.axis_id: a.deprecated_by for a in AXES if a.deprecated_by}
 
 
+def prohibited_axes() -> frozenset[str]:
+    """Axes with ``usage='prohibited'`` — stored for back-compat, never output.
+
+    Every projection that renders axes into model-bound text drops these
+    (``cognitive_profile.prompt_axes``). Keyed on ``usage``, not on
+    ``deprecated_by``: the usage is the contract, the successor is history.
+    """
+    return frozenset(a.axis_id for a in AXES if a.usage == "prohibited")
+
+
+def pending_reversal_axes() -> frozenset[str]:
+    """Axes whose reversal verdict still waits on the owner's ruling (PA3.4)."""
+    return frozenset(a.axis_id for a in AXES if a.reversal == "pending_owner_ruling")
+
+
 __all__ = [
     "Axis",
+    "Reversal",
     "Usage",
     "AXES",
     "AXIS_BY_ID",
@@ -165,4 +260,6 @@ __all__ = [
     "axis_ids",
     "axis_labels",
     "deprecated_axes",
+    "pending_reversal_axes",
+    "prohibited_axes",
 ]

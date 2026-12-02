@@ -63,6 +63,8 @@ export interface VariantsResponse {
  */
 export function tokenizeApiSrc(src?: string): string | undefined {
   if (!src || !src.startsWith("/api/")) return src;
+  // already carries one (a src handed on to another viewer): keep it as is
+  if (/[?&]token=/.test(src)) return src;
   const t = cachedToken();
   if (t) return `${src}${src.includes("?") ? "&" : "?"}token=${encodeURIComponent(t)}`;
   void getToken().catch(() => {});

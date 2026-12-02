@@ -34,6 +34,8 @@ Names keep their leading underscore and are re-exported from
 `okuro.sense.mcp_middleware`, where existing callers import them from.
 """
 
+from contextvars import ContextVar
+
 from okuro.sense.guard_log import guard_failed as _guard_failed
 from okuro.sense.session_state import get_session_state
 
@@ -297,6 +299,14 @@ def _nudge_bootstrap_missing() -> str | None:
     )
 
 
+#: True while the current call is itself the close-out: session_report, session_closeout, or a step
+#: session_closeout runs. Telling such a call to "call session_report before ending" asks for what it is doing — or,
+#: on session_report's own result, for a call that can no longer land in the session it names (measured 2026-11-22:
+#: the reminder rode on session_report's result and on every step inside session_closeout). Set by
+#: mcp_middleware.pre_tool_call; the reminder still fires on every other call.
+session_end_suppressed: ContextVar[bool] = ContextVar("okuro_session_end_suppressed", default=False)
+
+
 def _nudge_session_end() -> str | None:
     """Fires on EVERY tool call after threshold until session_report is called.
 
@@ -321,6 +331,8 @@ def _nudge_session_end() -> str | None:
       complete piece of work arrives as silence.
     """
     if get_session_state().get("session_reported"):
+        return None
+    if session_end_suppressed.get():
         return None
     n = get_session_state()["tool_calls"]
     if n < _SESSION_END_THRESHOLD:

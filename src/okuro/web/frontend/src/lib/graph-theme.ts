@@ -32,11 +32,11 @@
  * `@xyflow/react` mounts in okuro pass this hook; there is no seventh:
  *
  *   components/graph/canvas/flow-canvas.tsx      WORK x3           adopted
- *   components/people/PeopleGraph.tsx            DELIVER/PEOPLE    adopted
  *   components/knowledge/unified-graph.tsx       KNOW/KNOWLEDGE    adopted (was the literal "dark")
  *   components/notes/note-graph.tsx              KNOW/NOTES        adopted
  *   components/repos/repo-code-graph.tsx         KNOW/REPOS        adopted
  *   components/prism/graph-block.tsx             DELIVER/PRISM     adopted
+ *   components/people-ng/RoleMapView.tsx         DELIVER/PEOPLE-NG adopted at birth (2026-10-29, the seventh)
  *
  * `flow-canvas.tsx` is the one that matters most and it is now inside the
  * shared module: FLOW, WORKFLOWS and TASKS?view=gantt all mount it, so one

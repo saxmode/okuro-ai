@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "okuro"
-version = "3.1.1"
+version = "3.3.0"
 description = "Okuro — personal AI agent infrastructure"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -16,10 +16,24 @@ authors = [
 dependencies = [
     "click>=8.1",
     "rich>=13.0",
-    "fastapi>=0.110",
+    # <0.137: 0.137.0 wraps an included router in app.routes (_IncludedRouter)
+    # instead of listing its routes, and okuro's route-order contract and its
+    # SPA fallback's method lookup walk that list (bisected 2026-11-25: 0.136.3
+    # passes, 0.137.0 fails, both on starlette 1.10.0). Lift it with a port.
+    "fastapi>=0.110,<0.137",
     "uvicorn[standard]>=0.27",
+    # the design engine measures font weights with it (design_engine/api.py:96);
+    # without it a fresh install reports fontconfig's scale instead
+    "fonttools>=4.40",
     "httpx>=0.27",
+    "picklescan>=0.0.21",  # soft code-safety scan of pulled pickle files (ai_models.safety)
     "psutil>=5.9",
+    # NVIDIA's own NVML binding (pure ctypes, installs and imports on any host;
+    # without a driver every okuro GPU read falls back to nvidia-smi or "no GPU").
+    # okuro.system.nvml keeps ONE session per process: a spawned nvidia-smi per
+    # question cost 42 ms-0.5 s and held the driver against the desktop
+    # (measured 2026-11-15). 12.535 is the first with the v2 memory struct.
+    "nvidia-ml-py>=12.535",
     "pyyaml>=6.0",
     "pydantic>=2.0",
     "watchdog>=4.0",
@@ -29,6 +43,11 @@ dependencies = [
     # okuro MCP server uses. A fresh venv resolved 2.2.0 on 2026-09-12 and the
     # orchestrator's MCP server failed to build. Lock says 1.27.
     "mcp>=1.0,<2",
+    # Imported directly by ai_models (acquire, ingest, better, byte_cap) and
+    # hooked by the Try permission's byte cap (progress.update before
+    # temp_file.write, proven on 1.10.1). It only arrived transitively before.
+    # <2: an untested major version must not reach the cap. Lock says 1.10.1.
+    "huggingface_hub>=1.10,<1.18",  # 1.18+ deletes a failed download's partial file: capped and stopped pulls could no longer resume (measured 2026-11-20)
     "cryptography>=41.0",
     "keyring>=25.0",
     "tomlkit>=0.12",
@@ -36,6 +55,14 @@ dependencies = [
     "pathspec>=0.11",
     "pywebview>=6.2",
     "pdfplumber>=0.11",
+    "pypdf>=4",
+    # Imported directly (media/review_aid sheets + measure, media/make outpaint
+    # padding, inference run records, prism scene + geometry lint). It only
+    # arrived transitively through pdfplumber — and on a host whose system
+    # dist-packages leaked into the venv it never arrived at all: the system
+    # copy satisfied pdfplumber, then broke when the Ubuntu 26.04 upgrade
+    # rebuilt it for Python 3.14 (okuro on 3.12, 2026-10-27). 13.0.0 proven.
+    "Pillow>=10.2",
     # Cold trace archive (sense/distill/archive.py). The archive is the ONLY
     # remaining copy of an agent_events session once the retention gate has
     # deleted it, so the codec is a durability decision, not a size one:
@@ -58,16 +85,6 @@ dependencies = [
     # wheel stays small. soundfile writes the mixed WAV.
     "kokoro-onnx>=0.4",
     "soundfile>=0.12",
-    # RETIRED 2026-07-16 — Orpheus is unreachable by any route (active_engine
-    # rejects the pin, synth remaps to Kokoro, role_voice no longer resolves
-    # its ids). It was never "the primary" in practice: auto-selecting it on
-    # mere importability, with no GPU check, is what made podcasts hang —
-    # Orpheus-3B is a 3B LLM doing TTS CPU-bound via llama.cpp, minutes per
-    # line. The roster is Qwen3-TTS (pro) + Kokoro (universal floor).
-    # DEAD WEIGHT: this dep only still exists because peer/delivery/
-    # tts_orpheus.py imports it. Drop both together — pending an owner's call,
-    # since removing a dependency changes every install.
-    "orpheus-cpp>=0.0.3",
     # AST-aware code chunking (cAST, audit F10) makes tree-sitter a CORE
     # chunking dependency, so the parser stack is PROMOTED from the
     # [project.optional-dependencies] code-graph extra into core deps. okuro
@@ -81,17 +98,24 @@ dependencies = [
     # ships no cp313 wheel (and 1.10.2 won't build from sdist on 3.13), so a
     # Python 3.13 install hard-failed with "no matching distribution". Gate the
     # old stack to <3.13 — cortex.cast/codegraph import get_parser lazily and
-    # degrade gracefully when it's absent (code-graph off on 3.13). The real
-    # fix is migrating to tree-sitter-language-pack (tree-sitter 0.25 API);
-    # tracked as a follow-up so 3.13 regains code-graph.
+    # degrade gracefully when it's absent (code-graph off on 3.13).
+    #
+    # python_version >= "3.13": tree-sitter-language-pack (todo 0c710a29). Both
+    # readers already fall back to it; measured 2026-11-29 in a scratch 3.13
+    # venv (tree-sitter 0.27.0 + language-pack 1.28.0): parse(bytes) works and
+    # cAST chunks + code-graph facts are byte-identical to the 0.21 stack on
+    # five okuro files. tests/cortex/test_cast.py holds every supported Python
+    # to a declared stack.
     "tree-sitter==0.21.3; python_version < '3.13'",
     "tree-sitter-languages==1.10.2; python_version < '3.13'",
-    # pywebview on macOS drives WKWebView via these pyobjc frameworks. pywebview
-    # lists them as extras rather than hard deps, so a clean pip install can
-    # land without them and crash at window creation. Gated on Darwin so Linux
-    # installs don't pull ~20MB of Apple-only wheels.
+    "tree-sitter-language-pack>=1.28,<2; python_version >= '3.13'",
+    # okuro's OWN AppKit calls on macOS: web_launcher sets the Dock name and
+    # icon through Foundation/AppKit, and those still run under the Qt window.
+    # pyobjc-framework-webkit is gone: it served the WKWebView window, which
+    # okuro no longer opens (memory 126242d4), and no okuro code imports WebKit.
+    # pywebview>=6.2 still pulls both itself on Darwin (its own requirements),
+    # so this line is what okuro needs, not what ends up installed.
     "pyobjc-framework-cocoa>=10.0; platform_system=='Darwin'",
-    "pyobjc-framework-webkit>=10.0; platform_system=='Darwin'",
     # pywebview's Windows backend (edgechromium) drives the Microsoft Edge
     # WebView2 control via .NET interop, which needs pythonnet. Without it
     # pywebview silently falls back to the legacy mshtml (IE) engine. Gated
@@ -139,19 +163,38 @@ embed-cpu-fast = ["onnxruntime>=1.18", "optimum>=1.16"]     # ONNX int8 (pair wi
 # NEVER PyQt5-WebEngine: Qt 5.15 ships Chromium 87, which has neither
 # `container-type` nor `:has()`. shell.css uses both, 6x and 7x.
 #
-# Addons is required and Essentials is not enough — QtWebEngine lives in
-# Addons. Both are named explicitly so a resolver cannot drop one.
-desktop     = ["PySide6-Essentials>=6.8", "PySide6-Addons>=6.8", "qtpy>=2.4"]
+# Since Qt for Python 6.12, QtWebEngine is its OWN wheel (PySide6-WebEngine,
+# versioned 6.12.0.<chromium>, pinning PySide6-Addons==6.12.0); Addons alone
+# no longer carries it. Measured 2026-11-13: a fresh Mac install resolved
+# Essentials/Addons 6.12.0 without WebEngine, so there was no app window and
+# the launcher crashed. All three are named, from 6.12 on, so a resolver can
+# neither drop one nor mix a pre-split Addons with the split WebEngine.
+desktop     = ["PySide6-Essentials>=6.12", "PySide6-Addons>=6.12",
+               "PySide6-WebEngine>=6.12", "qtpy>=2.4"]
 browser     = ["playwright>=1.58"]                          # URL scraper, visual evaluation, output review
 tui         = ["textual>=0.50"]                             # terminal UIs — not used in core, optional
-voice       = ["faster-whisper>=1.0"]                       # local CPU STT (faster-whisper int8) for okuro-notes dictation — no GPU, no cloud
+voice       = ["faster-whisper>=1.0",                       # local CPU STT (faster-whisper int8) for okuro-notes dictation — no GPU, no cloud
+               # faster-whisper 1.2.1 (newest) opens audio with av.open(...,
+               # metadata_errors=...), which PyAV 19 removed: TypeError on every
+               # file/bytes transcription, CPU and GPU (measured 2026-11-30, av 19.0.2).
+               "av>=11,<19"]
+# GPU Whisper on an NVIDIA host: ctranslate2's CUDA wheels (Linux x86_64, Windows
+# amd64) load cuBLAS 12 by name and bundle none; okuro loads it from this wheel
+# (okuro.system.native_deps.prepare_gpu_whisper). Installers add it next to
+# `voice` when an NVIDIA driver is present — ~580 MB, never on a Mac or CPU box.
+voice-cuda  = ["nvidia-cublas-cu12; (sys_platform == 'linux' and platform_machine == 'x86_64') or (sys_platform == 'win32' and platform_machine == 'AMD64')"]
+# okuro sources (feature "sources"): yt-dlp lists/downloads creator posts; TikTok needs its
+# curl_cffi impersonation and yt-dlp accepts only curl_cffi 0.10-0.14 (newer = silently
+# unavailable -> "IP blocked"). Playwright lists logged-in collections. ASR comes from [voice].
+sources     = ["yt-dlp[default]>=2026.7", "curl_cffi>=0.10,<0.15", "playwright>=1.58"]
 # Tree-sitter parsers for the code-graph ingestor (cortex.codegraph) AND the
 # cAST chunker (cortex.cast). Pinned to the 0.21 API + tree-sitter-languages
 # 1.10 bundle — TS 0.25 broke everything into methods and
 # tree-sitter-language-pack lags. These are ALSO core deps now (cAST needs them
 # for chunking); the extra is kept as a back-compat alias so existing
 # `pip install okuro[code-graph]` invocations keep resolving the same pins.
-code-graph  = ["tree-sitter==0.21.3; python_version < '3.13'", "tree-sitter-languages==1.10.2; python_version < '3.13'"]
+code-graph  = ["tree-sitter==0.21.3; python_version < '3.13'", "tree-sitter-languages==1.10.2; python_version < '3.13'",
+               "tree-sitter-language-pack>=1.28,<2; python_version >= '3.13'"]
 # SMART / disk-health MIT-licensed fallback collector (system.smart). Pure-python,
 # zero-dep, cross-platform. Optional: the primary path shells out to smartctl
 # (smartmontools) as a separate program — no GPL is bundled either way.

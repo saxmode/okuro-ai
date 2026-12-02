@@ -40,6 +40,10 @@ _URGENCY_MAP = {
 def _resolve_session_env() -> dict[str, str]:
     """Resolve graphical session env for headless contexts (systemd timers)."""
     env = os.environ.copy()
+    if not hasattr(os, "getuid"):
+        # Windows: no per-UID DBus bus, no X/Wayland display to find, no
+        # notify-send — the channel reads as unavailable instead of failing.
+        return env
     uid = os.getuid()
 
     if "DBUS_SESSION_BUS_ADDRESS" not in env:

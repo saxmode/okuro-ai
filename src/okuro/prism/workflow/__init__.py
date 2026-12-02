@@ -4,9 +4,10 @@
 # purpose: okuro·prism TOP-DOWN WORKFLOW package — the recipient-driven deck loop
 #   that orchestrates prism's existing primitives (solver render, compose_ladder,
 #   faithfulness gate, prism_library, studio, matrix) instead of rebuilding them.
-#   Public surface: PrismWorkflow / run_phase_b + the workflow IR.
+#   Public surface: PrismWorkflow / run_phase_b + the workflow IR + launch (the
+#   orchestrator "prism-deck" workflow).
 # index: PrismWorkflow | run_phase_b | NODE_ORDER | Understanding | RecipientBrief
-#   | TopicMap
+#   | TopicMap | launch
 # AGENT_HEADER_END -->
 """okuro·prism top-down, recipient-driven deck workflow.
 
@@ -32,6 +33,7 @@ from typing import TYPE_CHECKING
 from okuro._lazy import install as _install
 
 if TYPE_CHECKING:  # static analysers still see the full surface
+    from okuro.prism.workflow.launcher import launch
     from okuro.prism.workflow.run import (
         NODE_ORDER,
         PrismWorkflow,
@@ -57,6 +59,9 @@ if TYPE_CHECKING:  # static analysers still see the full surface
 _RUN = "okuro.prism.workflow.run"
 _TYPES = "okuro.prism.workflow.types"
 _EXPORTS = {
+    # The one build path, as an orchestrator run (P1.6). Behind the seal: no
+    # product door calls it yet.
+    "launch": ("okuro.prism.workflow.launcher", "launch"),
     "NODE_ORDER": (_RUN, "NODE_ORDER"),
     "PrismWorkflow": (_RUN, "PrismWorkflow"),
     "run_phase_b": (_RUN, "run_phase_b"),
@@ -71,6 +76,7 @@ _EXPORTS = {
 __getattr__, __dir__ = _install(globals(), _EXPORTS)
 
 __all__ = [
+    "launch",
     "NODE_ORDER",
     "PrismWorkflow",
     "run_phase_b",

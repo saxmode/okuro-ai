@@ -25,8 +25,10 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import html as _html
 import http.server
 import json
+import re
 import socket
 import socketserver
 import threading
@@ -48,25 +50,199 @@ _CSS = ["board/tokens.css", "board/theme.css", "board/components.css",
         "board/components-ext.css", "board/zoom-stage.css", "gallery/composed.css"]
 
 
-def _cell_content(unit_idx, plan, claims, col_span: int = 12) -> str:
+def unit_content(unit_idx, plan, claims, col_span: int = 12) -> dict:
+    """The content one placed unit hands its builder — never ``synthetic``."""
     u = plan.units[unit_idx]
     items = u.resolved_items(claims)
     chars = u.resolved_chars(claims)
     text = " ".join(claims[c].text for c in u.claim_ids if c in claims)
-    # REAL per-item content (engine 2): the unit's claims' mined (label,detail,meta)
-    # triples, truncated to what this level renders (N of M). Empty -> builders fall
-    # back to synthetic fill. col_span drives width-aware orphan-free tiling.
-    cells: list[tuple[str, str, str]] = []
+    # REAL per-item content (engine 2): the unit's claims' mined rows, truncated
+    # to what this level renders (N of M). Empty -> the builder renders an empty
+    # slot, never fixture fill (P1.5); compose_ladder reports the unit so
+    # prism.strict can refuse it. col_span drives orphan-free tiling. Rows go in
+    # at FULL width with the table's ``columns`` (P1.8): a table component renders
+    # them all, a triple component binds the first three.
+    cells: list[tuple[str, ...]] = []
+    columns: tuple[str, ...] = ()
     for cid in u.claim_ids:
         if cid in claims:
-            cells.extend(claims[cid].content_items())
-    return build(u.component, {"items": items, "chars": chars, "text": text,
-                              "col_span": col_span, "cells": cells[:items]})
+            cells.extend(claims[cid].rows())
+            columns = columns or claims[cid].columns
+    return {"items": items, "chars": chars, "text": text,
+            "col_span": col_span, "cells": cells[:items], "columns": list(columns)}
+
+
+def _cell_content(unit_idx, plan, claims, col_span: int = 12) -> str:
+    content = unit_content(unit_idx, plan, claims, col_span)
+    frag = build(plan.units[unit_idx].component, content)
+    # has_cells: does the unit carry items at all (not only the ones this level
+    # renders) -- the same test the sentence rule used before the split.
+    u = plan.units[unit_idx]
+    has_cells = any(claims[c].content_items() for c in u.claim_ids if c in claims)
+    frag = _with_sentence(frag, content["text"], has_cells)
+    return frag + hidden_marker(frag, content["cells"])
+
+
+_TAG = re.compile(r"<[^>]+>")
+_WS = re.compile(r"\s+")
+
+
+def _plain(s: str) -> str:
+    return _WS.sub(" ", _html.unescape(_TAG.sub(" ", s))).strip().lower()
+
+
+def _with_sentence(frag: str, text: str, has_cells: bool) -> str:
+    """The unit's own sentence, reaching the cell.
+
+    Item components (card-set, matrix, beat-list, persona-row, ...) render their
+    cells and nothing else, so a unit that SAYS something and also carries items
+    lost the sentence here — 46 % of the authored L1-L3 text on the 2026-09-22
+    rack-NAS proof run. When the component did not render the sentence itself,
+    the cell carries it as a line of kit prose above the items. A component that
+    renders ``text`` (statement, callout, prose, ...) is left untouched, and so is
+    a text-only unit, which item builders already render as its one row.
+    """
+    sentence = (text or "").strip()
+    if not (sentence and has_cells):
+        return frag
+    head = _plain(sentence)[:60]
+    if head and head in _plain(frag):
+        return frag
+    return f'<div class="prose"><p>{_html.escape(sentence)}</p></div>{frag}'
+
+
+#: The attribute that marks the "n of m shown" line. ``cell_fidelity`` drops the
+#: element before scoring — it is the deck speaking, not the source.
+HIDDEN_ATTR = "data-prism-hidden"
+_WORDCH = re.compile(r"\w")
+
+
+def _occurrences(needle: str, hay: str) -> int:
+    """Whole-token occurrences, so a hidden "4" is not "shown" by "RS814"."""
+    return len(re.findall(rf"(?<!\w){re.escape(needle)}(?!\w)", hay))
+
+
+def visible_values(frag: str, rows: list) -> tuple[int, int, int, int]:
+    """``(rows_shown, rows, values_shown, values)`` — MEASURED on the fragment.
+
+    A value is every non-empty cell of every row the unit handed its component
+    (a cell with no letter or digit, like "—", carries nothing and is not
+    counted). It is shown when its text appears in the rendered fragment, the
+    unit's own sentence line included; each occurrence covers one value, so five
+    "n/a" cells need five. Measured rather than declared per builder: a slot
+    table beside 37 builders is a second truth that drifts, and this reads what
+    the reader actually gets.
+    """
+    text = _plain(frag)
+    need: dict[str, int] = {}
+    norm_rows: list[list[str]] = []
+    for row in rows:
+        vals = [_WS.sub(" ", str(v)).strip().lower() for v in row]
+        vals = [v for v in vals if v and _WORDCH.search(v)]
+        if vals:
+            norm_rows.append(vals)
+            for v in vals:
+                need[v] = need.get(v, 0) + 1
+    found = {v: min(k, _occurrences(v, text)) for v, k in need.items()}
+    shown = sum(found.values())
+    rows_shown = sum(1 for vals in norm_rows if any(found[v] for v in vals))
+    return rows_shown, len(norm_rows), shown, sum(need.values())
+
+
+#: The marker's own paint. `.muted` is a SHIPPED kit class (board/tokens.css:83
+#: -> --fg-tertiary); the rest is inline because the deck viewer bakes the kit
+#: CSS at build time (memory 4fe27938), so a NEW class would reach the reader
+#: unstyled in every deck already deployed — and a demotion that renders as
+#: unstyled body text is not a demotion.
+#:
+#: 14px and --fg-tertiary are the kit's OWN floors, not a taste: its numeric
+#: gate (kit/tests/gate_harness.py) fails tertiary/muted text below 14px, and
+#: --fg-muted (#616161) on --bg-base measures 3.4:1, under the 4.5 it also
+#: enforces. --fg-tertiary (#7d7d7d) measures 5.2:1. The quiet version has to
+#: stay legible or the demotion just trades one defect for a P3.5 one.
+_MARKER_STYLE = "margin-top:10px;font-size:14px;line-height:1.4"
+
+
+def hidden_marker(frag: str, rows: list) -> str:
+    """A quiet "n of m shown" note for whatever the component left out, or "".
+
+    Nothing drops silently (B12): a component that renders two of a row's three
+    values, or one row of six, says so on the slide itself — so the marker is in
+    every paint of the cell (viewer, export, measure) and its height is measured
+    with the layout.
+
+    P3.4 DEMOTED IT, and did not delete it. Measured on the 2026-09-23 deck: 34
+    of these across 17 slides, each drawn as a ``.chart-annotation`` — the kit's
+    treatment for a chart's CAPTION, with a 2px accent left rule. A caption is
+    something the author wrote; this is the deck's own accounting, and 34 of
+    them wearing the accent read as the machine talking over the document. The
+    accent rule is the part that shouted, so that is the part that goes: same
+    words, same element, same ``HIDDEN_ATTR`` (``cell_fidelity`` drops it
+    before scoring and ``compose_ladder`` counts on that), now a footnote.
+
+    The information stays REACHABLE, which is what P1.8 requires — the count is
+    on the slide, in the export and in the measured height, exactly as before,
+    and the title says where the rest of it lives. What changed is that it no
+    longer outranks the content it annotates.
+    """
+    rows_shown, n_rows, shown, total = visible_values(frag, rows)
+    if shown >= total:
+        return ""
+    text = f"{shown} of {total} values shown"
+    if rows_shown < n_rows:
+        text = f"{rows_shown} of {n_rows} rows · {text}"
+    # Where the rest of it is, on hover — the affordance half. P1.8's promise is
+    # that nothing is hidden silently, and "the full table in L4" is the half a
+    # bare count does not give.
+    return (f'<div class="muted" {HIDDEN_ATTR}="{total - shown}" '
+            f'style="{_MARKER_STYLE}" '
+            f'title="{_html.escape(text)} — every value is in this topic\'s L4">'
+            f"{_html.escape(text)}</div>")
+
+
+def headline_band(plan: SlidePlan, gutter_px: int) -> str:
+    """The slide's leading ASSERTION as a composed row, or "" (P3.1).
+
+    Emitted as a full-width ``composed-cell`` carrying
+    ``data-component="statement-title"``, because that is the selector the
+    SHIPPED kit CSS already styles, level-aware
+    (``kit/gallery/composed.css``: a commanding hero band at L1, a compact
+    header strip with an accent underline at L2/L3). No new class, no new
+    stylesheet — the deck viewer bakes the kit CSS at build time, so a band that
+    needed new CSS would render unstyled in every deck already deployed.
+
+    It is CHROME, not a unit: ``plan.units`` is untouched, so the focal-count
+    validator, the fit-sets, the emphasis quotas and the beam's column budget
+    all see exactly what they saw before. Its height IS measured — the measure
+    browser renders this same function (``SlideRenderer.measure``) — so the band
+    cannot overflow a slide behind the overflow gate's back.
+    """
+    head = (getattr(plan, "headline", "") or "").strip()
+    if not head:
+        return ""
+    sub = (getattr(plan, "subhead", "") or "").strip()
+    brow = (getattr(plan, "eyebrow", "") or "").strip()
+    num = (getattr(plan, "eyebrow_num", "") or "").strip()
+    inner = ""
+    if brow:
+        # `.slide-eyebrow` + `.slide-num` are shipped kit classes
+        # (board/components.css:77) — the numbered dot and tracked uppercase of
+        # the reference anatomy, with no CSS of our own.
+        dot = f'<span class="slide-num">{_html.escape(num)}</span>' if num else ""
+        inner += f'<div class="slide-eyebrow">{dot}{_html.escape(brow)}</div>'
+    inner += f'<div class="slide-title">{_html.escape(head)}</div>'
+    if sub:
+        inner += f'<p class="slide-lede">{_html.escape(sub)}</p>'
+    return (f'<div class="composed-row" data-arrangement="" data-spans="12" '
+            f'style="gap:{gutter_px}px; margin-bottom:{gutter_px}px;">'
+            f'<div class="composed-cell" style="grid-column: span 12;" '
+            f'data-component="statement-title" data-span="12" '
+            f'data-emphasis="focal">{inner}</div></div>')
 
 
 def compose_slide_html(
     p: Placement, plan: SlidePlan, claims: dict[str, Claim], brand: str,
-    css_base: str | None,
+    css_base: str | None, theme_css: str = "",
 ) -> str:
     """HTML for one composed slide, rendered by the SAME kit builders as the gallery.
 
@@ -75,7 +251,12 @@ def compose_slide_html(
     ``.composed-slide`` fragment (no <html>/<head>/<link>) for embedding in a host
     that already loads the kit CSS — the deck2 viewer's ComposedCell. Same markup
     either way, so what ships is byte-identical to what the gallery/contract test
-    verifies (no re-render, no cross-language drift)."""
+    verifies (no re-render, no cross-language drift).
+
+    ``theme_css`` (standalone documents only) is the deck's baked kit theme as a
+    ``:root{}`` block, placed AFTER the kit sheets so it wins over the default
+    ``theme.css`` exactly as the viewer's ``:host{}`` block does. Without it a
+    deck painted in a customer's typeface was measured in okuro's."""
     fam = get_family(plan.family)
     rows_html = []
     for r in p.rows:
@@ -105,7 +286,9 @@ def compose_slide_html(
             f'data-spans="{"|".join(str(s) for s in r.spans)}" style="{gap}">'
             + "".join(cells) + "</div>"
         )
-    body = "\n".join(rows_html)
+    # P3.1: the assertion leads. Prepended, so it is the first thing in the
+    # flex column and the first thing the reader's eye lands on.
+    body = "\n".join([headline_band(plan, fam.gutter_px)] + rows_html).strip()
     # data-archetype="composed" makes the composed slide a first-class citizen of
     # the numeric gate, which keys its per-slide checks off `[data-archetype]`.
     # Additive only: the gate reads composed-ness from the CSS class, so a slide
@@ -118,8 +301,9 @@ def compose_slide_html(
     if css_base is None:
         return slide  # embeddable fragment: host supplies the kit CSS + theme root
     links = "\n".join(f'<link rel="stylesheet" href="{css_base}/{c}">' for c in _CSS)
+    theme = f"<style>{theme_css}</style>" if theme_css else ""
     return (f'<!doctype html><html lang="en" data-theme="{brand}"><head>'
-            f'<meta charset="utf-8">{links}</head><body>{slide}</body></html>')
+            f'<meta charset="utf-8">{links}{theme}</head><body>{slide}</body></html>')
 
 
 # ── measurement JS ────────────────────────────────────────────────────────────
@@ -199,6 +383,17 @@ class SlideRenderer:
     def __init__(self, page, base: str) -> None:
         self.page = page
         self.base = base
+        #: The deck's baked kit theme as a `:root{}` block ("" = the kit's
+        #: default theme.css). Set once per deck via `use_theme`.
+        self.theme_css = ""
+
+    def use_theme(self, tokens: dict[str, str] | None) -> None:
+        """Measure every following slide in THIS deck's paint — the same
+        tokens the viewer injects, so a height is measured in the typeface and
+        sizes the reader will see."""
+        from okuro.prism.theme import tokens_css
+
+        self.theme_css = tokens_css(tokens or {}, ":root") if tokens else ""
 
     def _load(self, html: str) -> None:
         self.page.set_content(html, wait_until="networkidle")
@@ -209,7 +404,7 @@ class SlideRenderer:
         viewport: int = 1920,
     ) -> dict:
         self.page.set_viewport_size({"width": viewport, "height": 1080})
-        self._load(compose_slide_html(p, plan, claims, brand, self.base))
+        self._load(compose_slide_html(p, plan, claims, brand, self.base, self.theme_css))
         return self.page.evaluate(_MEASURE_JS)
 
     def screenshot(
@@ -217,7 +412,7 @@ class SlideRenderer:
         out_path: Path, viewport: int = 1920,
     ) -> None:
         self.page.set_viewport_size({"width": viewport, "height": 1080})
-        self._load(compose_slide_html(p, plan, claims, brand, self.base))
+        self._load(compose_slide_html(p, plan, claims, brand, self.base, self.theme_css))
         el = self.page.query_selector(".composed-slide")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         el.screenshot(path=str(out_path))
@@ -232,7 +427,7 @@ class SlideRenderer:
         returns the PNG in memory so the linter can measure without touching disk.
         """
         self.page.set_viewport_size({"width": viewport, "height": 1080})
-        self._load(compose_slide_html(p, plan, claims, brand, self.base))
+        self._load(compose_slide_html(p, plan, claims, brand, self.base, self.theme_css))
         el = self.page.query_selector(".composed-slide")
         return el.screenshot(type="png")
 
@@ -245,7 +440,7 @@ class SlideRenderer:
         re-render is a second sample: fonts settle, and the two legs would then
         describe different images."""
         self.page.set_viewport_size({"width": viewport, "height": 1080})
-        self._load(compose_slide_html(p, plan, claims, brand, self.base))
+        self._load(compose_slide_html(p, plan, claims, brand, self.base, self.theme_css))
         boxes = self.page.evaluate(_MEASURE_JS)
         el = self.page.query_selector(".composed-slide")
         return boxes, el.screenshot(type="png")
@@ -345,5 +540,5 @@ def check_solver_contract(renderer: SlideRenderer) -> list[str]:
 
 __all__ = [
     "compose_slide_html", "SlideRenderer", "make_measure_fn", "serving_kit",
-    "check_solver_contract", "KIT_ROOT",
+    "check_solver_contract", "KIT_ROOT", "unit_content",
 ]

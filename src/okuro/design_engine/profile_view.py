@@ -41,6 +41,7 @@ that reads it before it was written:
     visual.typography.primary    peer/delivery/theme.py:194
     visual.typography.fallback   peer/delivery/theme.py:195
     visual.layout.spacing        peer/delivery/theme.py:200
+    visual.layout.radius_*       prism/theme.py::_radii  (sm, md, lg)
 
 WHAT IT DELIBERATELY DOES NOT CARRY: ``language``. Tone, casing, locale and
 terminology were in v0's design profile and are now the brand's ``voice`` slot
@@ -217,17 +218,35 @@ def visual_block(resolver: Resolver, ground) -> dict[str, Any]:
                 "lg": f"{brand.radius.base * 2:g}px",
                 "xl": f"{brand.radius.base * 4:g}px",
             },
+            # THE RADIUS LADDER, which the kit authors and nothing read. Prism's
+            # deck theme reads `layout.radius_sm/md/lg` (prism/theme.py
+            # `_radii`); with no such key here every deck took the kit-neutral
+            # 4/8/14px whatever the kit said — a kit with 1px corners and
+            # okuro-ds's 8px ones painted the same. Read from `outer`, the
+            # method the emitted `--radius-sm/md/lg` come from.
+            "radius_sm": f"{brand.radius.outer('S'):g}px",
+            "radius_md": f"{brand.radius.outer('M'):g}px",
+            "radius_lg": f"{brand.radius.outer('L'):g}px",
         },
     }
 
 
-def profile_view(kit_id: str) -> dict[str, Any] | None:
+def profile_view(kit_id: str, appearance: str = APP_APPEARANCE) -> dict[str, Any] | None:
     """A saved kit, shaped like the design profile its consumers expect.
 
     Returns None when the kit does not exist, so a brand slot pointing at a
     missing kit reports ``{missing: true}`` exactly as it did for a missing v0
     profile -- the UI's broken-slot state is unchanged.
+
+    ``appearance`` picks the ground the projection describes. It defaults to the
+    one okuro renders at (see below), which is the right answer for "what does
+    okuro look like". A DELIVERY asks a different question -- what does this
+    kit look like on the ground the recipient's deck is painted on -- and a
+    light deck in a customer's kit was unreachable while the ground was
+    pinned.
     """
+    if appearance not in ("light", "dark"):
+        raise ValueError(f"appearance must be 'light' or 'dark', got {appearance!r}")
     try:
         brand = store.load(kit_id)
     except (FileNotFoundError, ValueError):
@@ -250,8 +269,10 @@ def profile_view(kit_id: str) -> dict[str, Any] | None:
     #
     # A KIT IS NOT DARK OR LIGHT; it emits both and the appearance chooses. So
     # this is not an opinion about the brand, it is the projection answering the
-    # question its consumers are really asking: what does okuro LOOK like.
-    ground = resolver.root(APP_APPEARANCE)
+    # question its consumers are really asking: what does okuro LOOK like. That
+    # is why APP_APPEARANCE stays the default; a delivery that paints on another
+    # ground (prism's deck theme) passes its own.
+    ground = resolver.root(appearance)
     return {
         "id": brand.id,
         "name": brand.id,

@@ -25,6 +25,9 @@ VALID_TASK_STATUSES = frozenset({
     # Ran to the end of what was reachable, but something failed permanently
     # or was stranded behind a failure. Terminal, and deliberately NOT `done`.
     "completed_partial",
+    # B4 — the owner ended the run (rejected plan, a stop answer, a cancel).
+    # Terminal, and deliberately NOT `done` (state.TASK_STOPPED).
+    "stopped",
 })
 
 # Quality-review outcome — orthogonal to VALID_SUBTASK_STATUSES. A review
@@ -36,13 +39,19 @@ VALID_REVIEW_STATES = frozenset({
 VALID_SUBTASK_STATUSES = frozenset({
     "pending", "running", "done", "failed", "skipped", "approved", "waiting_approval",
     "superseded", "rejected",
+    # O5 — an engine job step waiting on its durable okuro.jobs unit.
+    "waiting_job",
 })
 # Gate 2 §C6 — dead enum values removed. "active" was declared but no engine
 # code path ever assigns it to phase.status (phases flip pending → done or
 # pending → blocked_review only). "skipped" was declared on position nodes
 # but only ever written to subtasks; position nodes terminate via
 # "dismissed" (deliberation.py:270).
-VALID_PHASE_STATUSES = frozenset({"pending", "done", "blocked_review"})
+# B4 — a closed phase says how it closed (state.CLOSED_PHASE_STATUSES):
+# done (its work ran), replaced (a plan change superseded it), stopped (an
+# owner stop ended the task before it ran), skipped (an answer skipped it).
+VALID_PHASE_STATUSES = frozenset({"pending", "done", "blocked_review",
+                                  "replaced", "stopped", "skipped"})
 VALID_NODE_TYPES = frozenset({"position", "discussion", "execution"})
 VALID_POSITION_STATUSES = frozenset({"pending", "running", "done", "failed", "dismissed"})
 VALID_DISCUSSION_STATUSES = frozenset({"proposed", "positions_running", "awaiting_user", "resolved", "superseded"})

@@ -130,6 +130,16 @@ MD_BODY_PAD_B = 10.0  # CSS .fd-mdnote-body:1081
 MD_BODY_FS = 12.0  # CSS .fd-mdnote-body:1082 font-size
 MD_BODY_LH = 1.5  # heuristic: shared markdown rhythm, compact variant
 
+# -- node media (flow_designer/media.py): icon decorator + screenshot thumb ----
+# CSS = graph.css .fd-icon / .fd-shots (added with the media fields).
+ICON_PX = 14.0  # CSS .fd-icon width/height
+ICON_GAP = 6.0  # CSS .fd-ndhead gap (icon beside the chip, standard card)
+THUMB_H = 96.0  # CSS .fd-shots height — fixed, so the estimate is exact
+THUMB_MT = 4.0  # CSS .fd-shots margin-top (standard card, after the 3px gap)
+THUMB_MIN_W = STD_MIN_W - 2 * STD_PAD_X  # CSS .fd-shots min-width: 182px
+LR_THUMB_PAD_X = 11.0  # CSS .fd-nd.lr .fd-shots-wrap `padding: 6px 11px 0`
+LR_THUMB_PAD_T = 6.0  # CSS .fd-nd.lr .fd-shots-wrap
+
 # -- group node --------------------------------------------------------------
 GRP_MIN_W = 230.0  # TSX GroupNode Resizer:989 minW
 GRP_MIN_H = 96.0  # TSX GroupNode Resizer:989 minH
@@ -262,14 +272,28 @@ def _side_label_w(ports: list[dict], side: str) -> float:
     return w
 
 
+def _has_icon(data: dict) -> bool:
+    return isinstance(data.get("icon"), str) and bool(data.get("icon"))
+
+
+def _has_images(data: dict) -> bool:
+    imgs = data.get("images")
+    return isinstance(imgs, list) and any(isinstance(i, dict) and i.get("id") for i in imgs)
+
+
 def _std_size(data: dict, ports: list[dict]) -> tuple[float, float]:
-    """Standard card: chip / title / sub stacked in .fd-ndinner, ports on the
-    four sides as absolutely-positioned handles + labels."""
+    """Standard card: [icon] chip / title / sub / screenshot thumbnail stacked
+    in .fd-ndinner, ports on the four sides as absolutely-positioned handles +
+    labels."""
     chip_w = 0.0
     chip_h = 0.0
     if not data.get("hideChip") and data.get("tag"):
         chip_w = _text_w(data.get("tag"), CHIP_FS, CHAR_W_MONO) + 2 * CHIP_PAD_X
         chip_h = CHIP_FS * CHIP_LH + 2 * CHIP_PAD_Y
+    if _has_icon(data):
+        # the icon sits on the chip's row; alone when the chip is hidden
+        chip_w += ICON_PX + (ICON_GAP if chip_w else 0.0)
+        chip_h = max(chip_h, ICON_PX)
     title_w = 0.0
     title_h = 0.0
     if not data.get("hideTitle"):
@@ -285,7 +309,12 @@ def _std_size(data: dict, ports: list[dict]) -> tuple[float, float]:
     if sub:
         sub_h = _lines(sub, SUB_FS, max(content_w, 1.0)) * SUB_FS * SUB_LH
 
-    parts = [h for h in (chip_h, title_h, sub_h) if h > 0]
+    thumb_h = 0.0
+    if _has_images(data):
+        content_w = max(content_w, THUMB_MIN_W)
+        thumb_h = THUMB_H + THUMB_MT
+
+    parts = [h for h in (chip_h, title_h, sub_h, thumb_h) if h > 0]
     content_h = sum(parts) + STD_GAP * max(0, len(parts) - 1)
 
     w = content_w + 2 * STD_PAD_X + 2 * BORDER
@@ -320,6 +349,8 @@ def _lr_size(data: dict, ports: list[dict]) -> tuple[float, float]:
     outs column side by side (TSX renderLR:679)."""
     hd_w = 2 * LR_HD_PAD_X
     hd_inner = 0.0
+    if _has_icon(data):
+        hd_inner += ICON_PX + LR_HD_GAP
     if not data.get("hideChip") and data.get("tag"):
         hd_inner += _text_w(data.get("tag"), LR_TAG_FS, CHAR_W_MONO) + 2 * LR_TAG_PAD_X + LR_HD_GAP
     if not data.get("hideTitle"):
@@ -349,8 +380,12 @@ def _lr_size(data: dict, ports: list[dict]) -> tuple[float, float]:
         body_w = 2 * LR_PROW_INSET + in_w + out_w + LR_BODY_GAP
         body_h = rows * PORT_ROW_H + LR_BODY_PAD_T + LR_BODY_PAD_B
 
+    thumb_h = 0.0
+    if _has_images(data):
+        thumb_h = THUMB_H + LR_THUMB_PAD_T
+
     w = max(LR_MIN_W, hd_w, sub_w, body_w) + 2 * BORDER
-    h = max(STD_MIN_H, hd_h + sub_h + body_h + 2 * BORDER)
+    h = max(STD_MIN_H, hd_h + sub_h + thumb_h + body_h + 2 * BORDER)
     return w, h
 
 
@@ -372,6 +407,8 @@ def _title_size(data: dict) -> tuple[float, float]:
 def _mdnote_size(data: dict) -> tuple[float, float]:
     """`mdnote` cat: markdown body under a coloured header (TSX:849)."""
     hd_w = 2 * MD_HD_PAD_X
+    if _has_icon(data):
+        hd_w += ICON_PX + MD_HD_GAP
     if not data.get("hideChip") and data.get("tag"):
         hd_w += _text_w(data.get("tag"), CHIP_FS, CHAR_W_MONO) + 2 * CHIP_PAD_X + MD_HD_GAP
     if not data.get("hideTitle"):

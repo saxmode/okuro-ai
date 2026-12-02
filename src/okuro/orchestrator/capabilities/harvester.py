@@ -154,7 +154,8 @@ def _call_llm(prompt: str) -> str:
     """Call okuro.bridge to get LLM analysis."""
     try:
         from okuro.bridge import invoke
-        result = invoke(prompt=prompt, capability="fast-draft")
+        # R3 — stateless extraction: tool mode (no agent session, no tools).
+        result = invoke(prompt=prompt, capability="fast-draft", tool=True)
         if isinstance(result, dict):
             if not result.get("success"):
                 logger.error("okuro.bridge failure: %s", result.get("error"))

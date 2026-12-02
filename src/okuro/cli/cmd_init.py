@@ -5,6 +5,7 @@
 # index:
 #   imports
 #   def init
+#   def _claim_ports
 #   def _setup_cortex
 #   def _detect_environment
 #   def _setup_database
@@ -34,7 +35,8 @@ from .output import console, ok, warn, fail, heading, info
 @click.option("--no-browser", is_flag=True, help="Web mode, but print the URL instead of opening a browser.")
 @click.option("--port", default=None, type=int, help="Port to bind the wizard server (default: 13335).")
 @click.option("--host", default="127.0.0.1", help="Host to bind (default: 127.0.0.1 — loopback only).")
-def init(migrate, cli_mode, non_interactive, no_browser, port, host):
+@click.option("--accept-terms", is_flag=True, help="Accept the terms of use without being asked (scripted installs).")
+def init(migrate, cli_mode, non_interactive, no_browser, port, host, accept_terms):
     """Set up Okuro — opens the web wizard by default.
 
     Default (recommended): launches a local web server and opens the onboarding
@@ -46,6 +48,10 @@ def init(migrate, cli_mode, non_interactive, no_browser, port, host):
     (useful over SSH — tunnel the port back to your laptop).
     """
     from okuro import __version__
+
+    from .cmd_terms import require_terms
+
+    require_terms("okuro init", accept_flag=accept_terms)
 
     # Rename the process so `ps` / `top` show "okuro-init" while the
     # wizard is running — matches the orchestrator/daemon/embed
@@ -84,22 +90,7 @@ def _run_web_init(host: str, port: int | None, no_browser: bool) -> None:
         info("Try --cli for diagnostic output")
         raise SystemExit(1)
 
-    # Claim a free port set for THIS install before anything binds. On a host
-    # that already carries another okuro install (a second account, a test
-    # account, a container) the canonical 13333/13334/309x set is taken, and
-    # without this the fresh install inherits the same constants and loses the
-    # race at every boot from then on. Idempotent: an install that has already
-    # declared its ports keeps them.
-    try:
-        from okuro.system.port_assign import ensure_install_ports
-
-        claimed = ensure_install_ports()
-        ok(
-            "Ports: orchestrator {orchestrator}, embed {embed}, "
-            "daemon {daemon}".format(**claimed)
-        )
-    except Exception as exc:  # noqa: BLE001
-        warn(f"Port allocation failed ({exc}) — falling back to defaults")
+    _claim_ports()
 
     # The wizard MUST avoid every port the persistent services own:
     # 13333 (orchestrator) and 13334 (embed). If the wizard squats on either
@@ -135,12 +126,46 @@ def _run_web_init(host: str, port: int | None, no_browser: bool) -> None:
         web_launcher.serve_until_signal()
     else:
         console.print(f"  [dim]Opening Okuro — close the window to stop the wizard[/dim]\n")
-        # private_mode=True for the wizard: prevents WKWebView from
-        # restoring back-forward-cache state (including scroll position)
-        # on a re-launch after a failed first install attempt. Audit
+        # private_mode=True for the wizard: prevents the webview from
+        # restoring back-forward-cache state (including scroll position) on a
+        # re-launch after a failed first install attempt — first seen in the
+        # WKWebView window okuro used to open on macOS. Audit
         # 2026-04-27: this was the macOS-only "wizard opens on page 5"
         # symptom — pywebview restored cached scroll, browser didn't.
         web_launcher.open_in_webview(url, title="Okuro — Setup", private_mode=True)
+
+
+def _claim_ports() -> None:
+    """Claim this install's service ports, then point this process at them.
+
+    Both init branches, BEFORE anything calls a service. On a host that
+    already carries another okuro install (a second account, a test account,
+    a container) the canonical 13333/13334/309x set is taken; without the
+    claim this install inherits the same constants and loses the race at
+    every boot. Idempotent: an install that has declared its ports — in its
+    config or, predating that, in its own units — keeps them.
+
+    The headless branch skipped this (probe L1, 2026-11-30): `okuro init
+    --non-interactive` wrote 13333/13334 into a second install's units, and
+    its own embed client posted to the OTHER install's okuro-embed (401).
+    """
+    try:
+        from okuro.system.port_assign import ensure_install_ports
+
+        claimed = ensure_install_ports()
+        ok(
+            "Ports: orchestrator {orchestrator}, embed {embed}, "
+            "daemon {daemon}".format(**claimed)
+        )
+    except Exception as exc:  # noqa: BLE001
+        warn(f"Port allocation failed ({exc}) — falling back to defaults")
+        return
+    # okuro's CLI imports the embed client at startup, and the client reads
+    # its URL once, at import — before this claim. Re-resolve it, or init's
+    # own embeds (roles, cortex) go to whatever answers on the old port.
+    from okuro.embed.client import refresh_service_url
+
+    refresh_service_url()
 
 
 def _run_cli_init(non_interactive: bool, migrate: bool) -> None:
@@ -156,6 +181,10 @@ def _run_cli_init(non_interactive: bool, migrate: bool) -> None:
     if not non_interactive:
         if not click.confirm("\n  Use recommended defaults?", default=True):
             console.print("  [dim]Custom setup not yet implemented — using defaults[/dim]")
+
+    # --- Ports --- before the first step that calls a service (roles embed).
+    heading("Ports")
+    _claim_ports()
 
     # --- Database ---
     heading("Database")
@@ -327,9 +356,13 @@ def _seed_roles():
     """
     try:
         from .db_helpers import get_db
+        from okuro.roles.ship_promotions import settle as settle_ship_promotions
         from okuro.roles.vectors import backfill_missing_role_vectors
 
         db = get_db()
+        for s in settle_ship_promotions(db):
+            if s["outcome"] == "refused":
+                warn(f"Role {s['role_id']} stays draft — structure audit: {s['detail']}")
         written = backfill_missing_role_vectors(db)
         total = db.fetchone("SELECT COUNT(*) AS c FROM roles")["c"]
         db.close()
@@ -362,6 +395,31 @@ def _install_recurring_defs():
             ok("scheduled jobs already in place")
     except Exception as e:  # noqa: BLE001
         warn(f"Scheduled job install skipped: {e}")
+
+    # The drawn workflows some of those jobs RUN. Separate call because they
+    # live in a different place for a reason a definition does not share: a
+    # definition is a file the scheduler writes run counts back into, a
+    # workflow is a store row with history and a clobber guard. Same
+    # idempotence, same never-overwrite rule.
+    try:
+        from okuro.orchestrator.workflow_store import install_bundled_workflows
+
+        workflows = install_bundled_workflows()
+        if workflows:
+            ok(f"installed {len(workflows)} workflow(s): {', '.join(workflows)}")
+        # A shipped graph change reaches rows nobody edited; owner-edited
+        # rows are reported, never overwritten.
+        from okuro.orchestrator.workflow_store import refresh_bundled_workflows
+
+        refreshed = refresh_bundled_workflows()
+        if refreshed["refreshed"]:
+            ok(f"refreshed {len(refreshed['refreshed'])} workflow(s) to the shipped "
+               f"version: {', '.join(refreshed['refreshed'])}")
+        if refreshed["owner_edited"]:
+            warn("shipped workflow(s) changed but you edited your copy — not "
+                 f"refreshed: {', '.join(refreshed['owner_edited'])}")
+    except Exception as e:  # noqa: BLE001
+        warn(f"Workflow install skipped: {e}")
 
 
 def _setup_keyring(non_interactive: bool):

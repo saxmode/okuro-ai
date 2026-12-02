@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { usePaneInterval } from "@/lib/pane-active";
 import { Loader2, RefreshCw, AlertTriangle } from "lucide-react";
@@ -6,6 +7,9 @@ import type { ConsumerStatus, UnmanagedRegistration } from "@/types/api";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
 import { toast } from "@/components/ui/toast";
+import { Dock, dockRow, type DockItem, type DockSelection } from "@/components/ui/dock";
+import { InSurface, useListSelection } from "@/components/ui/dock-surface";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
 
 // Visual language mirrors settings.tsx › IntegrationsTab (StatusPill + the
 // bordered `bg-surface-elevated` section card). Kept as a standalone component because
@@ -67,41 +71,23 @@ function McpPill({ c }: { c: ConsumerStatus }) {
   );
 }
 
-function ConsumerCard({
-  consumer,
-  onRegister,
-  registering,
-}: {
-  consumer: ConsumerStatus;
-  onRegister: (target: string) => void;
-  registering: boolean;
-}) {
+/** One consumer: a Dock element (`consumer:<id>`) when okuro can act on it — its Register (or
+ *  Re-deploy) is the Dock's, never the card's (element mode, owner 2026-11-27). */
+function ConsumerCard({ consumer }: { consumer: ConsumerStatus }) {
   const c = consumer;
   return (
     <section
+      // a named group, not a button: a card of facts under its own heading
+      {...(c.actionable ? dockRow(`consumer:${c.id}`, { shape: "group", label: c.name }) : {})}
       data-testid={`consumer-${c.id}`}
       data-actionable={c.actionable}
-      className="rounded border border-border bg-surface-elevated p-4 space-y-3"
+      className={`rounded border border-border bg-surface-elevated p-4 space-y-3${c.actionable ? " cursor-pointer" : ""}`}
     >
       <header className="flex items-center justify-between gap-4">
         <div className="flex items-center gap-3 min-w-0">
           <h3 className="text-sm font-semibold text-fg truncate">{c.name}</h3>
           <Pill tone="muted">{c.kind}</Pill>
         </div>
-        {c.actionable && (
-          <Button
-            size="sm"
-            onClick={() => onRegister(c.provider_id)}
-            disabled={registering}
-          >
-            {registering ? (
-              <Loader2 className="animate-spin" />
-            ) : (
-              <RefreshCw />
-            )}
-            {c.stale ? "Re-deploy" : "Register"}
-          </Button>
-        )}
       </header>
 
       <div className="flex flex-wrap items-center gap-2">
@@ -152,9 +138,8 @@ function UnmanagedWarnings({ items }: { items: UnmanagedRegistration[] }) {
   );
 }
 
-export function ConsumersPanel() {
-  const qc = useQueryClient();
-  const q = useQuery({
+function useConsumers() {
+  return useQuery({
     queryKey: ["onboarding", "consumers"],
     queryFn: onboardingApi.consumers,
         // L4 / T9 — Law 3 keeps all five topic panes mounted, so an unguarded
@@ -162,8 +147,11 @@ export function ConsumersPanel() {
     // guard; see the pass report for the A/B.
     refetchInterval: usePaneInterval(15_000),
   });
+}
 
-  const deploy = useMutation({
+function useDeploy() {
+  const qc = useQueryClient();
+  return useMutation({
     mutationFn: (targets?: string[]) => onboardingApi.canonDeploy(targets),
     onSuccess: () => {
       toast.success("okuro surface deployed");
@@ -171,7 +159,42 @@ export function ConsumersPanel() {
     },
     onError: (e) => toast.error(e instanceof Error ? e.message : "deploy failed"),
   });
+}
 
+export function ConsumersPanel() {
+  const q = useConsumers();
+  const deploy = useDeploy();
+
+  const { ref: coConsumerActions } = useCopresenceTarget("ui:settings.consumer-actions", "Consumer functions");
+  const ownRef = useRef<HTMLDivElement | null>(null);
+  const { surface, sel } = useListSelection(ownRef);
+  const pickedId = sel.selected?.key.startsWith("consumer:") ? sel.selected.key.slice("consumer:".length) : null;
+  const picked = pickedId ? q.data?.consumers.find((c) => c.id === pickedId && c.actionable) : undefined;
+  const items: DockItem[] = picked ? [
+    { id: "el:register", icon: RefreshCw, primary: true, busy: deploy.isPending, member: "ui:settings.consumer-actions",
+      label: picked.stale ? `Re-deploy okuro's MCP surface to ${picked.name}` : `Register okuro's MCP surface with ${picked.name}`,
+      onSelect: () => deploy.mutate([picked.provider_id]) },
+  ] : [];
+  const dockSelection: DockSelection | null = sel.selected && picked
+    ? { key: sel.selected.key, element: sel.selected.element, items, onClear: (how) => sel.clear(how) }
+    : null;
+
+  return (
+    // one root from the first paint: the Dock selection finds its surface through it
+    <div ref={ownRef}>
+      <ConsumersBody q={q} deploy={deploy} />
+      <InSurface surface={surface}>
+          <Dock id="consumers" label="Consumer functions" containerRef={surface} groups={[]}
+            selection={dockSelection} rootRef={coConsumerActions} />
+        </InSurface>
+    </div>
+  );
+}
+
+function ConsumersBody({ q, deploy }: {
+  q: ReturnType<typeof useConsumers>;
+  deploy: ReturnType<typeof useDeploy>;
+}) {
   if (q.isLoading) {
     return (
       <div className="flex items-center gap-2 text-sm text-tertiary">
@@ -233,12 +256,7 @@ export function ConsumersPanel() {
       ) : (
         <div className="space-y-3">
           {consumers.map((c) => (
-            <ConsumerCard
-              key={c.id}
-              consumer={c}
-              registering={deploy.isPending}
-              onRegister={(target) => deploy.mutate([target])}
-            />
+            <ConsumerCard key={c.id} consumer={c} />
           ))}
         </div>
       )}

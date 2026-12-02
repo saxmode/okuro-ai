@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # <!-- AGENT_HEADER
 # role: code
-# purpose: okuro features — read the release maturity switch from a terminal.
-# index: imports | def features | def _withholds
+# purpose: okuro features — read the feature switches from a terminal, and
+#   flip one (a feature with a warning asks for confirmation first).
+# index: imports | def features | def _list | def _state_cell | def _withholds |
+#   def enable | def disable | def _interactive | def _who
 # AGENT_HEADER_END -->
-"""okuro features — which preview surfaces are on for this install.
+"""okuro features — which switchable surfaces are on for this install.
 
 The switch is deliberately invisible: a withheld tool is absent from the MCP
 list, a withheld command is absent from ``okuro --help``, a withheld route
@@ -18,19 +20,33 @@ The job case is why the ``withholds`` column exists. The other three surfaces
 announce themselves by being asked for and not answering; a job that is not
 running produces no symptom at all until someone notices a table has stopped
 filling up, which can take weeks.
+
+``enable`` / ``disable`` write the switch (``okuro.features.set_feature``).
+A feature that carries a WARNING — the Antigravity route and Google's terms —
+prints it and turns on only after the person answers yes at an interactive
+terminal: there is no flag that skips the question, so an agent's shell (no
+TTY) cannot opt the owner in. ``disable`` never asks.
 """
 
 from __future__ import annotations
 
+import sys
+
 import click
 
-from .output import console, data_table, heading, info
+from .output import console, data_table, fail, heading, info, ok
 
 
-@click.command(name="features")
-def features():
+@click.group(name="features", invoke_without_command=True)
+@click.pass_context
+def features(ctx):
     """List every declared feature, whether it is on, and where that came from."""
-    from okuro.features import FEATURES, _config_features, feature_enabled
+    if ctx.invoked_subcommand is None:
+        _list()
+
+
+def _list() -> None:
+    from okuro.features import FEATURES, _config_features, _switch, feature_enabled
 
     heading("Feature switches")
     if not FEATURES:
@@ -50,12 +66,13 @@ def features():
     for name in sorted(FEATURES):
         spec = FEATURES[name]
         raw = configured.get(name)
-        source = "config" if isinstance(raw, bool) else "default"
+        source = "config" if _switch(raw) is not None else "default"
+        on = feature_enabled(name)
         rows.append([
             name,
-            "on" if feature_enabled(name) else "off",
+            _state_cell(on, raw, spec),
             source,
-            _withholds(spec) if not feature_enabled(name) else "—",
+            _withholds(spec) if not on else "—",
             spec.summary,
         ])
 
@@ -63,9 +80,19 @@ def features():
         data_table(["feature", "state", "source", "withholds", "summary"], rows)
     )
     console.print()
-    info("Turn one on by adding it to ~/.okuro/config.yaml:")
-    console.print("    features:\n      <name>: true")
+    info("Turn one on:  okuro features enable <name>   (off: okuro features disable <name>)")
     info("A feature that is not listed above is not gated — it is simply on.")
+
+
+def _state_cell(on: bool, raw, spec) -> str:
+    """``on`` / ``off``, plus when a warning feature was confirmed — or why a
+    hand-edited ``true`` did not turn it on."""
+    if on:
+        at = raw.get("at") if isinstance(raw, dict) else None
+        return f"on (since {at})" if at else "on"
+    if spec.warning and (raw is True or (isinstance(raw, dict) and raw.get("enabled") is True)):
+        return "off (needs confirming: okuro features enable)"
+    return "off"
 
 
 def _withholds(spec) -> str:
@@ -91,3 +118,54 @@ def _withholds(spec) -> str:
         if count:
             parts.append(f"{count} {noun}{'s' if count != 1 else ''}")
     return " · ".join(parts) or "nothing"
+
+
+def _interactive() -> bool:
+    """A person at a terminal. Its own function so a test can stand one in."""
+    return sys.stdin.isatty()
+
+
+def _who() -> str:
+    return "owner (okuro features enable, terminal)"
+
+
+@features.command("enable")
+@click.argument("name")
+def enable(name: str):
+    """Turn feature NAME on. A feature with a warning shows it and asks first."""
+    from okuro.features import FEATURES, set_feature
+
+    spec = FEATURES.get(name)
+    if spec is None:
+        fail(f"unknown feature {name!r}. Known: {', '.join(sorted(FEATURES))}")
+        sys.exit(2)
+    if spec.warning:
+        console.print()
+        console.print(f"[bold]Turning on {name}[/bold]")
+        console.print()
+        console.print(spec.warning, markup=False, highlight=False)
+        console.print()
+        if not _interactive():
+            fail("This needs your yes at an interactive terminal — run it yourself, "
+                  "not from a script or an agent.")
+            sys.exit(1)
+        if not click.confirm("Turn it on?", default=False):
+            info(f"{name} stays off.")
+            return
+        record = set_feature(name, True, confirmed=True, by=_who())
+    else:
+        record = set_feature(name, True, by="okuro features enable")
+    ok(f"{name} is on (recorded {record['at']}).")
+
+
+@features.command("disable")
+@click.argument("name")
+def disable(name: str):
+    """Turn feature NAME off. Never asks."""
+    from okuro.features import FEATURES, set_feature
+
+    if name not in FEATURES:
+        fail(f"unknown feature {name!r}. Known: {', '.join(sorted(FEATURES))}")
+        sys.exit(2)
+    record = set_feature(name, False, by="okuro features disable")
+    ok(f"{name} is off (recorded {record['at']}).")

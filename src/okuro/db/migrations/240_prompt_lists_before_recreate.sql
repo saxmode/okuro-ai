@@ -1,0 +1,31 @@
+-- <!-- AGENT_HEADER
+-- role: code
+-- purpose: 240_prompt_lists_before_recreate — "Recreate" on an AI list asks
+--   the AI again and REPLACES the list's items (owner 2026-11-04: "delete /
+--   edit / recreate lists in okuro make"). The list as it was before the last
+--   recreate is kept as ONE step of history, so "Undo recreate" can bring it
+--   back. One nullable column, no new table.
+-- index: content
+-- AGENT_HEADER_END -->
+--
+-- NUMBER. Next free at merge; renumber if another lands first. 240 is the
+-- next number after main (239); the runner refuses a gap (db/sqlite.py
+-- _check_gap). feat/owner-notices holds an unmerged 240 too: whichever merges
+-- second renames its ONE file to the next number. Nothing refers to this
+-- number — the tests find the file by its name after the number.
+--
+-- before_recreate   JSON {items, request, asked, got, provider, model,
+--                   checked_at, at} — the list's items and AI record as they
+--                   were before the last recreate (``at`` = when it was
+--                   recreated); NULL = nothing to undo. A second recreate
+--                   replaces it; "Undo recreate" restores it and clears it.
+--                   Written only by okuro.media.prompt_sets.library. An
+--                   isolation's store gets the column from okuro.db
+--                   (extensions/isolation _top_up).
+--
+-- Additive: no row changes, NULL for every list there is.
+
+ALTER TABLE prompt_lists ADD COLUMN before_recreate TEXT;
+
+-- ROLLBACK (statement, not a file — this repo has no rollback files):
+--   ALTER TABLE prompt_lists DROP COLUMN before_recreate;

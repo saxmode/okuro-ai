@@ -15,12 +15,25 @@ import { api } from "@/lib/api";
  * to avoid.
  */
 
+/** The recorded choice of a feature with a warning — who switched it, when. */
+export interface FeatureChoice {
+  enabled: boolean;
+  /** ISO timestamp (UTC, offset included). */
+  at: string;
+  by: string;
+  confirmed?: boolean;
+}
+
 export interface FeatureInfo {
   enabled: boolean;
   /** Human sentence — what the feature is. Shown when a URL is refused. */
   summary: string;
   /** This feature's OWN route prefixes — what makes the owner resolvable. */
   routes: string[];
+  /** A feature with a RISK (the Antigravity route — Google's terms): the
+   *  words shown, and confirmed, before it turns on. */
+  warning?: string;
+  choice?: FeatureChoice | null;
 }
 
 export interface FeaturesResponse {
@@ -41,6 +54,18 @@ export const FEATURES_OPEN: FeaturesResponse = {
 
 export function fetchFeatures(): Promise<FeaturesResponse> {
   return api<FeaturesResponse>("/api/features");
+}
+
+/**
+ * Switch one feature (`POST /api/features/{name}`). Turning a feature with a
+ * `warning` ON needs `confirm: true` — the person read the warning — and the
+ * owner's session; turning anything OFF never asks.
+ */
+export function setFeature(name: string, enabled: boolean, confirm = false): Promise<FeatureInfo> {
+  return api<FeatureInfo>(`/api/features/${encodeURIComponent(name)}`, {
+    method: "POST",
+    body: JSON.stringify({ enabled, confirm }),
+  });
 }
 
 /**

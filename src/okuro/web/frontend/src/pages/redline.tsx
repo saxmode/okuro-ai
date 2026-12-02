@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useSearchParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { CheckCheck, RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Dock, dockRow, type DockItem } from "@/components/ui/dock";
+import { useElementDock } from "@/hooks/use-element-dock";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
 import { EmptyState } from "@/components/ui/empty-state";
 import { toast } from "@/components/ui/toast";
 import { cn } from "@/lib/utils";
@@ -95,7 +99,6 @@ export function RedlinePage() {
   const [pending, setPending] = useState<Anchor | null>(null);
   const [draft, setDraft] = useState("");
   const [highlight, setHighlight] = useState<string | null>(null);
-  const [resolving, setResolving] = useState<string | null>(null);
   const [note, setNote] = useState("");
 
   const seqParam = searchParams.get("v");
@@ -307,15 +310,14 @@ export function RedlinePage() {
     }
   }
 
-  async function markDone(commentId: string) {
-    if (!note.trim()) {
+  async function markDone(commentId: string, text: string) {
+    if (!text.trim()) {
       toast.error("marking done requires a note — the schema refuses an empty one");
       return;
     }
     try {
-      const res = await redlineApi.resolve(commentId, note.trim());
+      const res = await redlineApi.resolve(commentId, text.trim());
       if (res.warning) toast.message(res.warning);
-      setResolving(null);
       setNote("");
       refreshComments();
     } catch (err) {
@@ -331,6 +333,27 @@ export function RedlinePage() {
       toast.error(err instanceof Error ? err.message : "could not reopen");
     }
   }
+
+  // ── element mode (owner 2026-11-27): a comment card carries no buttons; a click still
+  // focuses its element on the page AND picks the card, and the panel's Dock comes to it —
+  // an open comment: Done (a done needs a note — the field opens in the bar, ✓ saves it);
+  // a done one: Reopen.
+  const { ref: coCommentActions } = useCopresenceTarget("ui:prism.redline-comment-actions", "Comment functions");
+  const panelDock = useElementDock((key): DockItem[] | null => {
+    const c = key.startsWith("comment:") ? comments.find((x) => `comment:${x.id}` === key) : undefined;
+    if (!c) return null;
+    const m = "ui:prism.redline-comment-actions";
+    return c.status === "open" ? [
+      { id: "el:done", icon: CheckCheck, label: "Done — with a note: what did you change?", primary: true, member: m,
+        onSelect: () => setNote(""),
+        open: () => ({ kind: "search", value: note, placeholder: "what did you change?", label: "Mark done — what did you change?",
+          onChange: setNote, onSubmit: (v) => void markDone(c.id, v) }) },
+    ] : [
+      { id: "el:reopen", icon: RotateCcw, label: "Reopen this comment", primary: true, member: m,
+        onSelect: () => void reopen(c.id) },
+    ];
+  });
+  const setPanel = (el: HTMLDivElement | null) => { panelRef.current = el; panelDock.scroller(el); };
 
   // ── render ─────────────────────────────────────────────────────────
 
@@ -453,9 +476,10 @@ export function RedlinePage() {
           )}
         </div>
 
+        <div ref={panelDock.surface} className="relative flex w-[380px] shrink-0 border-l border-border">
         <div
-          ref={panelRef}
-          className="flex w-[380px] shrink-0 flex-col overflow-y-auto border-l border-border"
+          ref={setPanel}
+          className="flex min-w-0 flex-1 flex-col overflow-y-auto"
         >
           {!isCurrent && (
             <div className="border-b border-border px-3 py-2 text-xs text-tertiary">
@@ -531,7 +555,7 @@ export function RedlinePage() {
             <div
               key={comment.id}
               id={`redline-item-${comment.id}`}
-              onClick={() => focusComment(comment)}
+              {...dockRow(`comment:${comment.id}`, { onOpen: () => focusComment(comment), shape: "tile" })}
               className={cn(
                 "cursor-pointer border-b border-border-subtle p-3",
                 highlight === comment.id && "ring-1 ring-fg",
@@ -560,41 +584,11 @@ export function RedlinePage() {
               {comment.status === "done" && comment.done_note && (
                 <div className="mt-1 text-xs text-tertiary">done: {comment.done_note}</div>
               )}
-              <div className="mt-2 flex gap-2" onClick={(e) => e.stopPropagation()}>
-                {comment.status === "open" ? (
-                  resolving === comment.id ? (
-                    <>
-                      <input
-                        autoFocus
-                        value={note}
-                        onChange={(e) => setNote(e.target.value)}
-                        placeholder="what did you change?"
-                        className="min-w-0 flex-1 border border-border bg-surface px-2 py-1 text-xs text-fg"
-                      />
-                      <Button size="xs" onClick={() => void markDone(comment.id)}>
-                        done
-                      </Button>
-                    </>
-                  ) : (
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      onClick={() => {
-                        setResolving(comment.id);
-                        setNote("");
-                      }}
-                    >
-                      mark done
-                    </Button>
-                  )
-                ) : (
-                  <Button size="xs" variant="outline" onClick={() => void reopen(comment.id)}>
-                    reopen
-                  </Button>
-                )}
-              </div>
             </div>
           ))}
+        </div>
+        <Dock id="redline" label="Comment functions" containerRef={panelDock.containerRef} groups={[]} selection={panelDock.selection}
+          rootRef={panelDock.key ? coCommentActions : undefined} />
         </div>
       </div>
     </div>

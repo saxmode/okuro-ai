@@ -64,7 +64,7 @@ def compute_coverage() -> dict:
         stale = 0
         try:
             for dirpath, dirnames, fnames in os.walk(root, onerror=lambda _e: None):
-                dirnames[:] = [d for d in dirnames if not matcher.is_pruned_dir(d)]
+                dirnames[:] = matcher.prune_dirs(dirpath, dirnames)
                 d_path = Path(dirpath)
                 entries = load_sidecar(d_path) if SIDECAR_FILENAME in fnames else {}
                 for fname in fnames:

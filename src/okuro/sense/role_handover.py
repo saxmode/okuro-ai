@@ -42,7 +42,12 @@ from typing import Any
 log = logging.getLogger(__name__)
 
 
-_ALLOWED_STATUS = {"success", "partial", "failed"}
+#: The outcomes a role-handover records: the CHECK in migration 035, and the one
+#: list every other place reads — the MCP schemas (sense/mcp_tools.py) and the
+#: review-loop brief (review_queue.prompt_rule). Not "blocked": a blocked
+#: subtask hands over as "partial" with open_questions naming what blocks it.
+HANDOVER_OUTCOMES = ("success", "partial", "failed")
+_ALLOWED_STATUS = frozenset(HANDOVER_OUTCOMES)
 _BRIEF_REQUIRED = {"summary", "outcome"}
 _EMBED_BODY_PREFIX_CHARS = 500
 
@@ -187,38 +192,15 @@ def write_role_handover(
                 (supersedes,),
             )
 
-        # C12 — write-epoch fence. If a supersede sweep already ran for
-        # this (task_id, subtask_id) AFTER the writer's declared epoch,
-        # the writer is a straggler from a prior dispatch generation;
-        # land its row at confidence=0.1 so list_role_handovers's
-        # ``include_superseded=False`` default skips it. Reads the max
-        # ``consumed_at`` across already-superseded rows — that column
-        # is bumped by ``supersede_role_handovers_for_subtask`` every
-        # time the engine advances the dispatch epoch for this slot.
-        # ``created_at`` would NOT work because the supersede sweep
-        # updates an existing row in place — the row's creation
-        # timestamp predates the epoch advance.
-        if (dispatch_epoch and resolved_task_id and subtask_id):
-            try:
-                sweep_row = db.fetchone(
-                    """SELECT MAX(consumed_at) AS ts FROM role_handovers
-                           WHERE task_id = ? AND subtask_id = ?
-                             AND confidence <= 0.1""",
-                    (resolved_task_id, subtask_id),
-                )
-                sweep_ts = (
-                    sweep_row["ts"] if isinstance(sweep_row, dict)
-                    else (sweep_row[0] if sweep_row else None)
-                ) if sweep_row else None
-                if sweep_ts and sweep_ts > dispatch_epoch:
-                    confidence = 0.1
-            except Exception:
-                # Defence in depth — failing the watermark probe must
-                # not block the primary insert. Worst case is the
-                # straggler lands at full confidence (original V7
-                # behaviour) and gets superseded on the next retry
-                # cycle, not an integrity regression.
-                pass
+        # C12 — write-epoch fence, same rule and same watermark as
+        # artifacts (sense/artifacts.py): the engine's own sweep stamp in
+        # subtask_sweeps. consumed_at is NOT a sweep signal — a downstream
+        # step consuming a handover sets it too.
+        if dispatch_epoch and resolved_task_id and subtask_id:
+            from okuro.sense.artifacts import swept_after_epoch
+
+            if swept_after_epoch(db, resolved_task_id, subtask_id, dispatch_epoch):
+                confidence = 0.1
 
         db.execute(
             """INSERT INTO role_handovers (
@@ -434,8 +416,11 @@ def supersede_role_handovers_for_subtask(task_id: str, subtask_id: str) -> int:
     path keeps both behaviours uniform.
     """
     from okuro.db import get_db
+    from okuro.sense.artifacts import stamp_sweep
+
     db = get_db()
     with db.write():
+        stamp_sweep(db, task_id, subtask_id)
         cursor = db.execute(
             "UPDATE role_handovers SET confidence = 0.1, "
             "consumed_at = datetime('now') "

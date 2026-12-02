@@ -88,6 +88,7 @@ PROJECT_SECTIONS: tuple[str, ...] = (
     "memory",
     "project",
     "intake",
+    "provisional_closeouts",
     "todos",
     "reminders",
     "memory_index",
@@ -107,6 +108,64 @@ PROJECT_SECTIONS: tuple[str, ...] = (
 # EXACTLY the assembler's builder set — a new builder that lands in neither half
 # would otherwise be silently unreachable.
 ALL_SECTIONS: tuple[str, ...] = CORE_SECTIONS + PROJECT_SECTIONS
+
+# ---------------------------------------------------------------------------
+# The SUBAGENT slice — sections a dispatched subagent's packet omits
+# ---------------------------------------------------------------------------
+#
+# A dispatched subagent (session type "subagent", bound to its sessions_inline
+# row at spawn and resolved per request by the inline transport) is headless:
+# no user reads its replies, and its role arrives in the subtask prompt. These
+# sections address the USER or duplicate the prompt, and every spawn re-reads
+# them on every turn (~30x per spawn). Measured 2026-10-08, slug okuro, with
+# the assembler's own builders: people 3,048 · recent 1,966 · distill 892 ·
+# reminders 502 · thoughts 412 · tunnels 85 · roles 1,411 chars.
+#
+#   people / reminders / distill_candidates / recent — user-facing queues and
+#       cross-project news; nothing a subtask acts on.
+#   intake — HARMFUL for a subagent: it instructs the agent to put P0
+#       questions to a user who is not there.
+#   thoughts / tunnels — low-relevance discovery surfaces.
+#   roles — the catalogue + "adopt via roles_match" rules. The dispatched
+#       prompt already names the assigned role and the roles_get call
+#       (dispatcher.build_role_prompt), and the M5+ server gate refuses every
+#       tool until that roles_get lands. Measured: one roles_get(<assigned>)
+#       per spawn, no roles_match.
+#
+# KEPT on purpose: hardware (MANDATORY_SECTIONS; GPU roles use it), and every
+# gate-critical / never-truncate section. The contract test asserts this set
+# never intersects MANDATORY_SECTIONS or RESERVED_FIRST.
+SUBAGENT_SESSION_TYPE: str = "subagent"
+SUBAGENT_OMITTED_SECTIONS: frozenset[str] = frozenset({
+    "people", "recent", "distill_candidates", "reminders",
+    "thoughts", "tunnels", "intake",
+    "roles",
+    # Another session's closeout is the project's agent to confirm, not a
+    # dispatched subtask's (lesson 676).
+    "provisional_closeouts",
+})
+
+# Sub-blocks the subagent slice CONDENSES rather than omits: still listed, as
+# one-line pointers with a read_memory handle, bodies on demand.
+#
+#   project.learnings — the project section's top-10 project memories
+#       (sense/projects.get_project: confidence DESC, created_at DESC, every
+#       topic, bodies cut at 500 chars, NO id). Measured 2026-10-08 on the
+#       film lever-discovery spawn (task-20261008-183516, slug okuro-produce):
+#       5,193 of the 21,806-char project half; 2 of its 10 memories also in
+#       the Agent Memory pointers, and one of the 8 others (the lever-discovery
+#       gotcha) was the most task-relevant memory in the packet — so dropping
+#       the block would hide it, while pointers keep all 10 and add the handle
+#       the full form never had.
+#
+# Telemetry names the cut as "<block>_bodies" in omitted_sections.
+SUBAGENT_LEARNINGS: str = "pointers"
+#   project.charter — the owner-authored charter (7,943 of the 14,549-char
+#       project section on the 2026-10-08 okuro-produce spawn). The subagent
+#       gets its first paragraph — what the project is FOR — and a pointer to
+#       get_project_charter; owner decision 2026-10-09 (executed on request).
+SUBAGENT_CHARTER: str = "lead"
+SUBAGENT_CONDENSED_BLOCKS: tuple[str, ...] = ("project.learnings", "project.charter")
 
 # ---------------------------------------------------------------------------
 # The envelope — measured in CHARS, never in estimated tokens

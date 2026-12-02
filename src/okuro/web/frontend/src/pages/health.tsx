@@ -16,6 +16,7 @@ import { usePaneInterval } from "@/lib/pane-active";
 import { sectionSlugs } from "@/shell/views/sections";
 import type { LeafViewProps } from "@/shell/views/registry";
 import { useSectionTitle } from "@/shell/components/PageTitle";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
 
 interface DoctorCheck {
   name: string;
@@ -168,6 +169,9 @@ export function HealthPage({
 }
 
 function ServicesTab() {
+  // CO-PRESENCE: the counts and the checks are parts of the page okuro's guide reads out.
+  const { ref: coSummaryRef } = useCopresenceTarget("ui:health.summary", "OK, warn and fail counts");
+  const { ref: coChecksRef } = useCopresenceTarget("ui:health.checks", "The health checks");
   const { data: status } = useSystemStatus();
   const { data: doctor, isLoading } = useQuery({
     queryKey: ["doctor"],
@@ -193,24 +197,27 @@ function ServicesTab() {
 
   return (
     <div className="space-y-6">
-      <div className="grid grid-cols-3 gap-3">
+      <div ref={coSummaryRef} className="grid grid-cols-3 gap-3">
         <MetricCard label="OK" value={doctor.passed} />
         <MetricCard label="Warn" value={doctor.warned} accent={doctor.warned > 0} />
         <MetricCard label="Fail" value={doctor.failed} accent={doctor.failed > 0} />
       </div>
 
-      {(["CORE", "AGENTS", "OTHER"] as const)
-        .filter((g) => grouped[g] && grouped[g].length > 0)
-        .map((g) => (
-          <section key={g}>
-            <SectionLabel className="mb-2">{g}</SectionLabel>
-            <div className="rounded-md border border-border divide-y divide-border">
-              {grouped[g].map((c) => (
-                <CheckRow key={c.name} check={c} />
-              ))}
-            </div>
-          </section>
-        ))}
+      {/* one element around every group, so the guide can point at "the checks" */}
+      <div ref={coChecksRef} className="space-y-6">
+        {(["CORE", "AGENTS", "OTHER"] as const)
+          .filter((g) => grouped[g] && grouped[g].length > 0)
+          .map((g) => (
+            <section key={g}>
+              <SectionLabel className="mb-2">{g}</SectionLabel>
+              <div className="rounded-md border border-border divide-y divide-border">
+                {grouped[g].map((c) => (
+                  <CheckRow key={c.name} check={c} />
+                ))}
+              </div>
+            </section>
+          ))}
+      </div>
 
       {status && (
         <section>
@@ -228,15 +235,20 @@ function ServicesTab() {
 }
 
 function CheckRow({ check }: { check: DoctorCheck }) {
+  // CO-PRESENCE: a check okuro can look at (shell/chat/watch.ts).
+  const { ref: coRef } = useCopresenceTarget(`check:${check.name}`, check.name);
   const tone =
     check.status === "ok" ? "success" : check.status === "warn" ? "warning" : "error";
   return (
-    <div className="flex items-center gap-3 px-3 py-2">
+    // Phone: the fix hint takes its own line — a sentence cannot share one
+    // with a status, a name and a message (it ran 540px off a 360px screen,
+    // measured 2026-09-29). Desktop keeps the single line.
+    <div ref={coRef} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 md:flex-nowrap">
       <StatusBadge tone={tone} label={check.status} showDot />
       <span className="w-28 shrink-0 text-sm text-fg">{check.name}</span>
-      <span className="flex-1 text-xs text-fg-muted">{check.message}</span>
+      <span className="min-w-0 flex-1 text-xs text-fg-muted">{check.message}</span>
       {check.fix && (
-        <span className="text-2xs text-tertiary">{check.fix}</span>
+        <span className="min-w-0 text-2xs text-tertiary max-md:basis-full">{check.fix}</span>
       )}
     </div>
   );
@@ -252,6 +264,8 @@ function SystemTab() {
 }
 
 function StorageTab() {
+  // CO-PRESENCE: the mounts are the page okuro's guide reads out ("how full is each disk").
+  const { ref: coMountsRef } = useCopresenceTarget("ui:health.mounts", "How full each disk is");
   const { data, isLoading } = useQuery({
     queryKey: ["storage"],
     queryFn: () => api<StorageResult>("/api/storage"),
@@ -265,7 +279,7 @@ function StorageTab() {
   }
 
   return (
-    <section className="space-y-2">
+    <section ref={coMountsRef} className="space-y-2">
       <SectionLabel className="mb-2">Mounts</SectionLabel>
       <div className="space-y-2">
         {data.mounts.map((m) => (
@@ -475,13 +489,15 @@ function CortexHealthTab() {
 }
 
 function MountRow({ mount }: { mount: StorageMount }) {
+  // CO-PRESENCE: a mount by its path, and by the device the storage tool names.
+  const { ref: coRef } = useCopresenceTarget(`mount:${mount.path}`, mount.path, mount.device ? [mount.device] : undefined);
   const pct = mount.usage_percent;
   const tone =
     pct >= 90 ? "error" : pct >= 75 ? "warning" : "success";
   const fill =
     pct >= 90 ? "bg-error" : pct >= 75 ? "bg-warning" : "bg-success";
   return (
-    <div className="rounded-md border border-border bg-surface-elevated px-4 py-3">
+    <div ref={coRef} className="rounded-md border border-border bg-surface-elevated px-4 py-3">
       <div className="flex items-center justify-between">
         <span className="text-sm font-medium text-fg">{mount.path}</span>
         <StatusBadge tone={tone} label={`${Math.round(pct)}%`} />

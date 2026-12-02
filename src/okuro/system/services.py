@@ -1,17 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # <!-- AGENT_HEADER
 # role: code
-# purpose: Service health check collector.
-# index: imports | def _okuro_default_services | def get_service_health
+# purpose: Service health check collector (HTTP services + the Docker GPU gate,
+#          which is a unix-socket authz plugin, checked from its pieces).
+# index: imports | def _okuro_default_services | def docker_gpu_gate_health |
+#        def get_service_health
 # AGENT_HEADER_END -->
 """Service health check collector."""
 
 import json
 import logging
+import subprocess
+import sys
 import time
 import urllib.request
 from datetime import datetime, timezone
-from typing import Optional, Union
+from pathlib import Path
+from typing import Callable, Optional, Union
 
 log = logging.getLogger("okuro.system.services")
 
@@ -70,7 +75,114 @@ def _okuro_default_services() -> dict[str, dict]:
     except Exception as exc:  # noqa: BLE001
         log.debug("daemon mcp config unavailable (%s)", exc)
 
+    # The Docker GPU gate, on a host that has it (configured in dockerd or
+    # installed): not HTTP — checked by docker_gpu_gate_health().
+    if GATE_DAEMON_JSON.exists() and _gate_configured(GATE_DAEMON_JSON) or GATE_CONFIG.exists():
+        out[GATE_SERVICE] = {"check": GATE_SERVICE, "category": "gpu", "service": "docker-gpu-gate"}
+
     return out
+
+
+# ---- the Docker GPU gate --------------------------------------------------------------
+
+GATE_SERVICE = "docker-gpu-gate"
+GATE_DAEMON_JSON = Path("/etc/docker/daemon.json")
+GATE_CONFIG = Path("/etc/okuro/docker-gpu-gate.json")
+GATE_UNITS = ("okuro-docker-gpu-gate.socket", "okuro-docker-gpu-gate.service")
+
+
+def _gate_configured(daemon_json: Path) -> Optional[bool]:
+    """Is the gate in dockerd's ``authorization-plugins``? None = unreadable."""
+    from okuro.inference.docker_gate import PLUGIN_NAME
+
+    try:
+        data = json.loads(daemon_json.read_text())
+    except (OSError, ValueError):
+        return None
+    return PLUGIN_NAME in (data.get("authorization-plugins") or [])
+
+
+def _sh(argv: list[str], timeout: float = 20.0) -> tuple[int, str]:
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 127, str(exc)
+    return p.returncode, (p.stdout + p.stderr).strip()
+
+
+def docker_gpu_gate_health(*, run: Callable = _sh, daemon_json: Path = GATE_DAEMON_JSON,
+                           config_path: Path = GATE_CONFIG, clock: Callable[[], float] = time.time,
+                           python: Optional[str] = None,
+                           control_socket: Optional[str] = None) -> dict:
+    """The gate is a single point of failure both ways (Architecture v2 F11):
+    while dockerd lists it and it does not answer, dockerd refuses EVERY API
+    call; while it is in audit mode or cannot ask okuro-gpu
+    (``on_owner_down: allow``), a GPU container needs no lease. Its plugin
+    socket is root's (0600), so it is checked from its pieces, without root:
+
+    - unhealthy: listed in daemon.json but the socket unit is not active, the
+      service unit failed, or ``okuro.inference.docker_gate`` does not import
+      with okuro's python (a deploy that breaks it stops Docker);
+    - warnings: audit mode (no wall), fail-open while okuro-gpu's control
+      socket is missing, and how long ago the gate last logged a decision.
+    """
+    from okuro.inference.docker_gate import AUDIT, ENFORCE, PLUGIN_NAME, _control_socket, _parse_when
+
+    entry: dict = {"name": GATE_SERVICE, "port": 0, "category": "gpu",
+                   "url": f"unix:///run/docker/plugins/{PLUGIN_NAME}.sock"}
+    problems: list[str] = []
+    warnings: list[str] = []
+    configured = _gate_configured(daemon_json)
+    entry["configured"] = configured
+    units = {}
+    for unit in GATE_UNITS:
+        _rc, out = run(["systemctl", "is-active", unit])
+        units[unit] = out.strip() or "unknown"
+    entry["units"] = units
+    rc, out = run([python or sys.executable, "-I", "-c", "import okuro.inference.docker_gate"], timeout=60)
+    entry["imports"] = rc == 0
+    if rc != 0:
+        problems.append(f"okuro.inference.docker_gate does not import: {out[-200:]}")
+    if configured:
+        if units[GATE_UNITS[0]] != "active":
+            problems.append(f"dockerd lists {PLUGIN_NAME} but {GATE_UNITS[0]} is "
+                            f"{units[GATE_UNITS[0]]} — dockerd refuses every call it cannot ask")
+        if units[GATE_UNITS[1]] == "failed":
+            problems.append(f"{GATE_UNITS[1]} failed")
+    elif configured is False:
+        warnings.append(f"dockerd does not list {PLUGIN_NAME}: GPU containers are not gated")
+    else:
+        warnings.append(f"{daemon_json} unreadable: whether dockerd asks the gate is unknown")
+    cfg: dict = {}
+    try:
+        cfg = json.loads(config_path.read_text())
+    except (OSError, ValueError):
+        warnings.append(f"{config_path} unreadable: the gate runs in audit mode")
+    after = _parse_when(cfg.get("enforce_after"))
+    mode = ENFORCE if cfg.get("mode") == ENFORCE or (after is not None and clock() >= after) else AUDIT
+    entry["mode"] = mode
+    entry["on_owner_down"] = str(cfg.get("on_owner_down") or "allow")
+    if mode == AUDIT:
+        warnings.append("audit mode: a GPU container without a lease is logged, not refused")
+    sock = control_socket or _control_socket()
+    entry["owner_socket"] = Path(sock).is_socket()
+    if not entry["owner_socket"] and entry["on_owner_down"] != "deny":
+        warnings.append("okuro-gpu's control socket is missing: the gate cannot ask and lets "
+                        "every GPU container through (on_owner_down: allow)")
+    log_path = Path(cfg.get("log") or "")
+    if cfg.get("log") and log_path.is_file():
+        st = log_path.stat()
+        entry["log"] = {"bytes": st.st_size, "age_h": round((clock() - st.st_mtime) / 3600, 1)}
+        if st.st_size == 0:
+            warnings.append(f"the gate has logged no GPU container create since "
+                            f"{datetime.fromtimestamp(st.st_mtime).isoformat(timespec='minutes')} "
+                            f"(tests/live/probe_gpu_gate.py proves a denial)")
+    entry["status"] = "unhealthy" if problems else "healthy"
+    if problems:
+        entry["error"] = "; ".join(problems)
+    if warnings:
+        entry["warnings"] = warnings
+    return entry
 
 
 def _annotate_owner(entry: dict, raw: bytes, service: Optional[str], port: int) -> None:
@@ -155,6 +267,13 @@ def get_service_health(
     results = []
     for name in names:
         cfg = svc_map[name]
+        if cfg.get("check") == GATE_SERVICE:
+            try:
+                results.append(docker_gpu_gate_health())
+            except Exception as exc:  # noqa: BLE001 — a health read never raises
+                results.append({"name": name, "port": 0, "category": "gpu",
+                                "status": "unhealthy", "error": type(exc).__name__})
+            continue
         port = cfg.get("port", 0)
         health_path = cfg.get("health", "/health")
         url = f"http://localhost:{port}{health_path}"

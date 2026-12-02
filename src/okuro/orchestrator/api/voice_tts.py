@@ -12,6 +12,7 @@
 #   response models
 #   _require_localhost / _engine / _config_response
 #   GET /config  PUT /config  POST /previews  GET /preview/{engine}/{voice}
+#   _speakable / _tts_unavailable / POST /speak
 # AGENT_HEADER_END -->
 """Delivery-voice settings API.
 
@@ -33,17 +34,25 @@ holding a request open for two minutes.
 
 from __future__ import annotations
 
+import io
 import logging
+import re
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from okuro.peer.delivery import tts_previews, tts_settings
 
 logger = logging.getLogger("okuro.orchestrator.api.voice_tts")
 
 router = APIRouter(prefix="/api/voice/tts", tags=["voice"])
+
+#: Hard cap on one spoken passage. Kokoro renders ~4x real time on CPU, so
+#: 4000 characters is already ~4 minutes of audio behind a single request.
+#: Past this the passage is cut at a sentence boundary and the response says
+#: so in ``X-TTS-Truncated`` — silently speaking half a reply would be worse.
+SPEAK_MAX_CHARS = 4000
 
 
 # ── response models ─────────────────────────────────────────────────────
@@ -89,11 +98,29 @@ class TTSConfigUpdate(BaseModel):
     fx_enabled: bool | None = None
 
 
+class SpeakRequest(BaseModel):
+    """One passage to read aloud in okuro's own configured voice.
+
+    No voice, engine or gender field — deliberately. Those are settings, and a
+    caller that could name them would be a second place the user's voice is
+    decided. See the ``POST /speak`` docstring.
+    """
+
+    text: str = Field(min_length=1)
+
+
+class ReadContainerRequest(BaseModel):
+    """Read a selected container aloud — either as a spoken summary or full article."""
+
+    text: str = Field(min_length=1)
+    mode: str = Field(default="summary", pattern="^(summary|full)$")
+
+
 def _require_localhost(request: Request) -> None:
-    client = request.client
-    host = client.host if client else None
-    if host not in {"127.0.0.1", "::1", "localhost"}:
-        raise HTTPException(403, "TTS voice writes are localhost-only")
+    # address alone let a same-box reverse proxy count as local (2026-10-04)
+    from okuro.keys.proxy_trust import require_local_or_owner
+
+    require_local_or_owner(request, "TTS voice writes are localhost-only")
 
 
 def _engine() -> tuple[str, str]:
@@ -202,6 +229,258 @@ def post_previews(request: Request) -> PreviewStatus:
     if started:
         logger.info("voice previews: %s batch started", engine)
     return PreviewStatus(**tts_previews.preview_status(engine))
+
+
+_FENCE = re.compile(r"```.*?```", re.DOTALL)
+_INLINE_CODE = re.compile(r"`([^`\n]*)`")
+_IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+_HEADING = re.compile(r"^\s{0,3}#{1,6}\s*", re.MULTILINE)
+_BULLET = re.compile(r"^\s{0,8}([-*+]|\d{1,3}[.)])\s+", re.MULTILINE)
+_EMPHASIS = re.compile(r"(\*\*|__|\*|_|~~)")
+_TABLE_RULE = re.compile(r"^\s*\|?[\s:|-]{4,}\|?\s*$", re.MULTILINE)
+
+
+def _speakable(raw: str) -> str:
+    """Markdown → something a voice can read without spelling out syntax.
+
+    Light on purpose. This is NOT ``morning_brief_daemon._sanitize``, which
+    drops every word containing a digit — correct for a machine-written digest
+    of model names and cron symbols, wrong for a reply that says "port 13333"
+    or "migration 168", where the number IS the answer.
+
+    A fenced code block becomes the words "code block" rather than being read
+    character by character; links keep their text and lose their URL; headings,
+    bullets, emphasis and table rules lose their markers and keep their words.
+    """
+    text = str(raw or "")
+    text = _FENCE.sub(" code block. ", text)
+    text = _IMAGE.sub(" image. ", text)
+    text = _LINK.sub(r"\1", text)
+    text = _INLINE_CODE.sub(r"\1", text)
+    text = _TABLE_RULE.sub("", text)
+    text = _HEADING.sub("", text)
+    text = _BULLET.sub("", text)
+    text = _EMPHASIS.sub("", text)
+    text = text.replace("|", ", ")
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{2,}", "\n", text)
+    return text.strip()
+
+
+def _truncate(text: str, limit: int | None = None) -> tuple[str, bool]:
+    """Cut at the last sentence end inside ``limit``; (text, was_truncated).
+
+    ``limit`` is read from the module at CALL time, not bound as a default —
+    a default argument would freeze the cap at import and make it untunable.
+    """
+    limit = SPEAK_MAX_CHARS if limit is None else limit
+    if len(text) <= limit:
+        return text, False
+    head = text[:limit]
+    cut = max(head.rfind(". "), head.rfind("! "), head.rfind("? "), head.rfind("\n"))
+    if cut > limit // 2:
+        head = head[: cut + 1]
+    return head.rstrip(), True
+
+
+def _tts_unavailable() -> str | None:
+    """Why this machine cannot speak, or None when it can.
+
+    The engine ladder degrades to the Kokoro floor on any pro-engine fault, so
+    "can okuro speak" is: the floor's package is importable, OR the pro engine
+    is installed and this is a pro edition. Plus the encoder — audio that
+    cannot be written to mp3 never reaches the browser either.
+    """
+    try:
+        import soundfile  # noqa: F401
+    except Exception as exc:  # noqa: BLE001
+        return f"the audio encoder is not installed ({exc})"
+
+    engine, _ = _engine()
+    try:
+        from okuro.peer.delivery import tts
+        if tts.available():
+            return None
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("tts availability probe failed: %s", exc)
+        return f"the speech engine could not be loaded ({exc})"
+
+    if engine == "qwen":
+        try:
+            from okuro.peer.delivery import tts_qwen
+            if tts_qwen.available():
+                return None
+        except Exception:  # noqa: BLE001
+            pass
+    return (
+        "no speech engine is installed on this machine — install okuro's voice "
+        "extra (kokoro-onnx) to hear replies read aloud"
+    )
+
+
+@router.post("/speak")
+def post_speak(body: SpeakRequest) -> Response:
+    """Render one passage as mp3 in okuro's OWN voice. Chat read-aloud calls this.
+
+    NO VOICE PARAMETERS, AND THAT IS THE POINT. The engine follows the hardware
+    edition, the voice follows the configured female/male pair, and which of the
+    pair speaks follows ``okuro_gender`` — all resolved through ``role="narrator"``
+    at the same seam a morning brief goes through, house post-fx included. A
+    ``voice=`` argument here would be a second place the user's voice is decided,
+    and the two would drift.
+
+    503 WHEN THE MACHINE CANNOT SPEAK, with the reason in ``detail``. The caller
+    is a button in a chat: it has to be able to say "this install has no voice"
+    rather than spin forever or fail as an opaque 500.
+
+    Response headers carry what was actually rendered — ``X-TTS-Engine``,
+    ``X-TTS-Voice``, ``X-TTS-Seconds``, ``X-TTS-Truncated`` — so a client (or a
+    live check) can report the real engine and voice without a second request.
+    """
+    text, truncated = _truncate(_speakable(body.text))
+    if not text:
+        raise HTTPException(422, "nothing to speak — the text is empty once markup is stripped")
+
+    reason = _tts_unavailable()
+    if reason:
+        raise HTTPException(503, reason)
+
+    from okuro.peer.delivery import tts
+
+    engine, _ = _engine()
+    voice = tts.role_voice("narrator", engine)
+    # Only the Kokoro branch of ``synth`` reads ``speed``; Qwen applies its own
+    # from the same store inside its worker. Passing the Kokoro value is therefore
+    # correct both for the floor and for a pro synth that degrades to it mid-call.
+    speed = float(getattr(tts_settings.current(), "kokoro_speed", 1.0))
+
+    try:
+        samples, sr = tts.synth(text, role="narrator", speed=speed)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("speak failed (engine=%s voice=%s): %s", engine, voice, exc)
+        raise HTTPException(503, f"speech synthesis failed ({exc})") from exc
+
+    if samples is None or len(samples) == 0:
+        raise HTTPException(503, "speech synthesis produced no audio")
+
+    import soundfile as sf
+
+    buf = io.BytesIO()
+    sf.write(buf, samples, sr, format="MP3")
+    data = buf.getvalue()
+    seconds = round(len(samples) / float(sr or 1), 2)
+    logger.info(
+        "speak: engine=%s voice=%s %.1fs %d bytes%s",
+        engine, voice, seconds, len(data), " (truncated)" if truncated else "",
+    )
+    return Response(
+        content=data,
+        media_type="audio/mpeg",
+        headers={
+            "X-TTS-Engine": engine,
+            "X-TTS-Voice": voice,
+            "X-TTS-Seconds": str(seconds),
+            "X-TTS-Truncated": "1" if truncated else "0",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+READ_FULL_MAX_CHARS = 12000
+
+
+def _summarize_for_speech(text: str) -> str:
+    """Summarize container text using okuro's audio-summary prompt chain, with deterministic fallback."""
+    from okuro.peer.delivery.channels import summary as summary_channel
+
+    cleaned, _ = _truncate(text, limit=READ_FULL_MAX_CHARS)
+    prompt = (
+        "Turn this article/section into a short, friendly spoken audio summary "
+        f"(roughly 150-300 words):\n\n{cleaned}\n\nOutput ONLY the spoken text."
+    )
+    try:
+        from okuro.bridge.isolated import invoke_isolated
+
+        result = invoke_isolated(
+            prompt,
+            capability="translate",
+            system_prompt=summary_channel._SYSTEM,
+            timeout=90,
+        )
+        if isinstance(result, dict) and result.get("success"):
+            out = _speakable(str(result.get("output") or "").strip())
+            if out:
+                return out
+    except Exception as exc:  # noqa: BLE001
+        logger.info("read summary bridge invoke failed (%s) — using deterministic fallback", exc)
+
+    # Deterministic fallback: take lead sentences up to ~1200 chars
+    fallback, _ = _truncate(cleaned, limit=1200)
+    return f"Here is a quick summary. {fallback}"
+
+
+@router.post("/read")
+def post_read_container(body: ReadContainerRequest) -> Response:
+    """Read a selected page container aloud using the audio-summary chain ('summary' or 'full')."""
+    raw_speakable = _speakable(body.text)
+    if not raw_speakable:
+        raise HTTPException(422, "nothing to speak — the text is empty once markup is stripped")
+
+    reason = _tts_unavailable()
+    if reason:
+        raise HTTPException(503, reason)
+
+    if body.mode == "summary":
+        text = _summarize_for_speech(raw_speakable)
+        truncated = False
+    else:
+        text, truncated = _truncate(raw_speakable, limit=READ_FULL_MAX_CHARS)
+
+    from okuro.peer.delivery import tts
+    from okuro.peer.delivery.channels.summary import _segments
+    import soundfile as sf
+
+    engine, _ = _engine()
+    voice = tts.role_voice("narrator", engine)
+    speed = float(getattr(tts_settings.current(), "kokoro_speed", 1.0))
+
+    segments = _segments(text, max_chars=SPEAK_MAX_CHARS) or [text]
+    clips: list = []
+    sr = tts.SAMPLE_RATE
+    try:
+        items = [{"text": seg, "role": "narrator", "speed": speed} for seg in segments]
+        rendered = tts.synth_many(items, engine=engine)
+        for clip in rendered:
+            seg_samples, seg_sr = clip
+            sr = seg_sr or sr
+            if seg_samples is not None and len(seg_samples) > 0:
+                clips.append(clip)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("read container failed (engine=%s voice=%s mode=%s): %s", engine, voice, body.mode, exc)
+        raise HTTPException(503, f"speech synthesis failed ({exc})") from exc
+
+    if not clips:
+        raise HTTPException(503, "speech synthesis produced no audio")
+
+    # 240 ms from each speech end; the fx tail rings on under the pause.
+    samples = tts.join(clips, sr, 0.24)
+    buf = io.BytesIO()
+    sf.write(buf, samples, sr, format="MP3")
+    data = buf.getvalue()
+    seconds = round(len(samples) / float(sr or 1), 2)
+    return Response(
+        content=data,
+        media_type="audio/mpeg",
+        headers={
+            "X-TTS-Engine": engine,
+            "X-TTS-Voice": voice,
+            "X-TTS-Seconds": str(seconds),
+            "X-TTS-Truncated": "1" if truncated else "0",
+            "X-TTS-Mode": body.mode,
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @router.put("/config", response_model=TTSConfigResponse)

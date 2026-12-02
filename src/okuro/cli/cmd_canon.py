@@ -131,16 +131,28 @@ def status(transport: str | None, base_home: Path | None, as_json: bool):
     is_flag=True,
     help="Print the MCP entries that would be written; touch nothing.",
 )
+@click.option(
+    "--if-consented",
+    is_flag=True,
+    help="Deploy only if the user has let okuro write into their AI tools "
+         "(the wizard's deploy step); otherwise say so and exit 0. For "
+         "automation — scripts/update.sh runs this on every update.",
+)
 def deploy(
     transport: str | None,
     base_home: Path | None,
     targets: tuple[str, ...],
     dry_run: bool,
+    if_consented: bool,
 ):
     """Deploy okuro's surface: MCP registration + instructions + hooks.
 
     The same work POST /api/onboarding/canon/deploy does — both call
     canon.deploy_surface, so install.sh and the wizard cannot drift apart.
+
+    Run by hand it IS the consent: the user asked for the write. Run by
+    update.sh it is not, so update.sh passes --if-consented — before 3.3.0
+    every update deployed, even for a user who had skipped the deploy step.
     """
     import json
 
@@ -153,6 +165,16 @@ def deploy(
     except ValueError as exc:
         fail(str(exc))
         raise SystemExit(2)
+
+    if if_consented and not dry_run:
+        from okuro.sense.providers._deployment import deploy_consented
+
+        if not deploy_consented():
+            info(
+                "canon deploy skipped — you have not allowed okuro to write "
+                "into your AI tools (Settings → re-deploy)"
+            )
+            return
 
     if dry_run:
         heading(f"canon deploy --dry-run (transport={resolved})")

@@ -1,12 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
 # <!-- AGENT_HEADER
 # role: code
-# purpose: peer.sender — P5 sender symmetry. Derives the user's own axis vector
-#   from their profile, on the SAME registry the recipient uses. Read-only.
+# purpose: peer.sender — everything about the SENDER side. v1: P5 sender
+#   symmetry (axes derived from the owner's global profile; blind check only).
+#   v2: the sender STANCE an owner hat's role class gives a channel line, and
+#   who the sender IS (the self-form's sender line and contact defaults).
 # index: UNMEASURABLE_AXES | sender_format_preferences | sender_axes |
-#   sender_block
+#   sender_block | SENDER_STANCE | stance_lines | stance_voices | sender_stance |
+#   SENDER_GAPS | owner_hat_for | owner_sender
 # AGENT_HEADER_END -->
-"""Sender symmetry — give the origin the same coordinates as the destination.
+"""The sender side of a translation, in two generations that do not mix.
+
+v1 — AXES (``sender_axes`` / ``sender_block``). Derived from the owner's
+GLOBAL profile, never per hat. Its only consumer is v1
+``translate._compose_prompt``, which only the blind check still reaches (on
+hold). The live v2 path has no sender block on purpose: the source already
+carries the sender's shape (translate.py, the v2 docstring), and
+tests/peer/test_profile_v2_compile.py pins "SENDER" out of the prompt.
+Inference, not decided: ``sender_block`` retires when the blind check is
+rebuilt on v2.
+
+v2 — STANCE (``SENDER_STANCE`` / ``sender_stance``). PEOPLE-PORT W3b, owner
+decision 2026-11-18 (memory b27442c3), wording APPROVED 2026-11-19 (memory
+13c739b5): the OWNER hat's role class — or the channel's relation, which
+outranks it — picks one protective line ("keep X", never "add X") that
+travels as a channel line through ``cognitive_profile.channel_ops_for_llm``
+into ``compile.compile_spec``. The lines are label-free: no role word reaches
+a prompt (Q5). See ``sender_stance`` for the precedence.
+
+The rest of this docstring is v1's.
 
 ``person_translate`` adapts FROM the user TO a recipient. The recipient was a
 17-axis vector; the user was five free-text strings. Half of a translation
@@ -216,9 +238,219 @@ def sender_block(profile: dict) -> str:
     return "\n".join(["## SENDER (the user)", *lines])
 
 
+# ── v2: the sender stance (PEOPLE-PORT W3b) ─────────────────────────────────
+#
+# THE APPROVED WORDING (memory 13c739b5) — verbatim; editing a line is an
+# owner decision AND a contract change (compile.contract_text lists every
+# line, so every L1 allowlist row turns stale until the probe re-runs).
+#
+# Keys: every role class of the one catalog (crm.role_class_catalog) and every
+# channels.ROLE_REQUIREMENTS key — tests/peer/test_sender_stance.py pins both.
+# ``None`` is an explicit "no line defined", never a forgotten key.
+# ``register`` is the default that fills ONLY a channel without a relation
+# (Q3 B, channels._register); None = no default.
+_GOVERNANCE_ASKS = ("Keep the sender's asks as requests or questions; do not turn them into "
+                    "operational instructions.")
+_DECISIONS = "Keep decisions the source states as decisions; do not soften them into suggestions."
+_TECHNICAL = ("Keep technical decisions as decisions and technical terms exact, unless a reader "
+              "instruction asks for plain terms.")
+
+SENDER_STANCE: dict[str, dict[str, str | None] | None] = {
+    "board": {"line": _GOVERNANCE_ASKS, "register": "formal"},
+    "board_president": {"line": _GOVERNANCE_ASKS, "register": "formal"},
+    "investor": {"line": "Keep the sender's asks as requests for information; do not turn them "
+                         "into instructions.", "register": "formal"},
+    "ceo": {"line": _DECISIONS, "register": None},
+    "top_management": {"line": _DECISIONS, "register": None},
+    "cto": {"line": _TECHNICAL, "register": None},
+    "engineer": {"line": _TECHNICAL, "register": None},
+    "client": {"line": "Keep the sender's requirements stated as requirements, not as wishes.",
+               "register": None},
+    "sales": {"line": "Keep the offer and the next step explicit.", "register": None},
+    "designer": None,
+    "marketer": None,
+    "product_manager": None,
+    "co_lead": None,
+    "evaluator": None,
+}
+
+
+def stance_lines() -> tuple[str, ...]:
+    """Every distinct stance line, in table order — the only text a channel's
+    ``sender`` op may carry (the firewall and compile both check it)."""
+    out: list[str] = []
+    for entry in SENDER_STANCE.values():
+        if entry and entry["line"] not in out:
+            out.append(entry["line"])
+    return tuple(out)
+
+
+def stance_voices() -> dict[str, str | None]:
+    """{role class: its line, or None} — what HATS shows per owner hat."""
+    return {k: (v["line"] if v else None) for k, v in SENDER_STANCE.items()}
+
+
+def sender_stance(owner_hat: dict, relation: dict | None,
+                  capacity: str) -> tuple[dict[str, str | None] | None, str]:
+    """(stance, why line) for a channel — the mirror of
+    ``channels._role_requirements``, with ONE label map for both sides:
+
+    1. a private capacity, or a private owner hat → none;
+    2. the relation's ``label_a`` (the owner's end) found in
+       ``channels._REQUIREMENT_BY_LABEL`` → that key: the relation is the
+       channel's explicit context and outranks the hat's role class;
+    3. else the owner hat's ``role_class``, when the table has it;
+    4. else none.
+
+    The stance is ``{role_class, line, register, via}``; ``line`` is None for
+    a key whose entry is an explicit None ("none defined"). Only enums drive
+    it (role_class, relation key, capacity, context) — never role text or
+    notes (privacy model 6c6f0dc6). An unknown class is never echoed into
+    the why line. Owner-facing; the model gets only ``line``, re-looked-up
+    by key in ``cognitive_profile.channel_ops_for_llm``.
+    """
+    from okuro.peer.channels import _REQUIREMENT_BY_LABEL
+
+    if capacity == "private":
+        return None, "sender stance: none, private capacity"
+    if (owner_hat or {}).get("context") == "private":
+        return None, "sender stance: none, the owner hat is private"
+    key, via = None, None
+    if relation and relation.get("label_a") in _REQUIREMENT_BY_LABEL:
+        key, via = _REQUIREMENT_BY_LABEL[relation["label_a"]], f"relation {relation['key']}"
+    elif (owner_hat or {}).get("role_class") in SENDER_STANCE:
+        key, via = owner_hat["role_class"], "your hat's role class"
+    if key is None:
+        if (owner_hat or {}).get("role_class"):
+            return None, "sender stance: none, your hat's role class has no stance"
+        return None, "sender stance: none (no role class on your hat, no governing relation)"
+    entry = SENDER_STANCE[key]
+    stance = {"role_class": key, "line": entry["line"] if entry else None,
+              "register": entry["register"] if entry else None, "via": via}
+    if not entry:
+        return stance, f"sender stance: none defined for role class {key}, from {via}"
+    return stance, f"sender stance: {key}, from {via}"
+
+
+# ── v2: who the sender IS (the self-form's sender and Responsible line) ─────
+#
+# Owner decision 2026-11-29 (memory 6a3c4062, "you know who i am and what i
+# do"): the self-form's names and contact come from what okuro already holds
+# about the owner, never typed per form. Lead ruling the same day: {sender} is
+# his full name only (it appears ~17 times in a form); his role and company go
+# ONLY into {controller}, the "Responsible:" line, once. No new store:
+#
+#   name            user_profile identity.name (Settings › Identity, Name)
+#   role, company   the owner hat ``owner_hat_for`` picks (owner_hats.role,
+#                   companies.name; People › Hats). Never a role from one
+#                   source and a company from another: with no hat, the
+#                   profile's role (the You card's role line) and no company.
+#   email           that hat's email (owner_hats.email, migration 294) — his
+#                   WORK email for a work hat. Never the profile: identity
+#                   renders into every agent bootstrap.
+#
+# A first name alone does not say who is responsible (nFADP Art. 19(2)(a)), so
+# a one-word name is reported as a gap. The owner edits each value per form in
+# the dialog; nothing here writes.
+
+#: What ``owner_sender`` can report missing, for the dialog to say where to add it.
+SENDER_GAPS: tuple[str, ...] = ("name", "hat", "role", "company", "email")
+
+
+def owner_hat_for(person_id: str | None) -> tuple[dict | None, str]:
+    """(owner hat, via) — the hat the owner speaks to ``person_id`` in:
+
+    1. the owner hats of the person's ACTIVE channels (active hats only): the
+       one hat, or the default hat when it is among several;
+    2. else the default (primary) hat, when active;
+    3. else the only active hat;
+    4. else none.
+
+    ``via`` says which rule picked it ("" for none). Reads only, through the
+    record function (owner_hats.owner_hat_list): the hat is OWNER level.
+    """
+    from okuro.db import get_db
+    from okuro.peer.owner_hats import owner_hat_list
+
+    active = [h for h in owner_hat_list() if h["status"] == "active"]
+    if person_id:
+        on_channels = {r["owner_hat_id"] for r in get_db().fetchall(
+            "SELECT owner_hat_id FROM person_channels WHERE person_id = ? AND status = 'active'",
+            (person_id,))}
+        hats = [h for h in active if h["id"] in on_channels]
+        if len(hats) == 1:
+            return hats[0], "your channel to this person"
+        default = [h for h in hats if h["is_default"]]
+        if default:
+            return default[0], "your default hat, one of your channels to this person"
+    default = [h for h in active if h["is_default"]]
+    if default:
+        return default[0], "your default hat"
+    if len(active) == 1:
+        return active[0], "your only hat"
+    return None, ""
+
+
+def _text(value: Any) -> str | None:
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def owner_sender(person_id: str | None = None) -> dict[str, Any]:
+    """What the self-form's names and contact default to, for a form to
+    ``person_id`` (None = a blank form): ``{sender, responsible, email, name,
+    role, company, hat, via, missing}``. OWNER level (it carries his email).
+
+    ``sender`` = his full name ({sender}); ``responsible`` = "<name>, <role>,
+    <company>" over the parts okuro has (the controller line's person; "" with
+    no name); ``email`` = the chosen hat's email or None; ``hat`` = {id, label,
+    context} or None; ``missing`` ⊆ SENDER_GAPS, in that order. A private hat
+    speaks as a private person: no role or company, and none is missing.
+    Never raises for absent data, never writes.
+    """
+    from okuro.yu.profile import get_profile_raw
+
+    try:
+        identity = (get_profile_raw() or {}).get("identity") or {}
+    except Exception:  # noqa: BLE001 — no profile is "nothing known", not an error
+        identity = {}
+    if not isinstance(identity, dict):
+        identity = {}
+    name = _text(identity.get("name"))
+
+    hat, via = owner_hat_for(person_id)
+    missing: list[str] = []
+    if not name or len(name.split()) < 2:
+        missing.append("name")
+    role = company = None
+    if hat is None:
+        role = _text(identity.get("role")) or _text(identity.get("profession"))
+        missing.append("hat")
+    elif hat["context"] != "private":
+        role, company = _text(hat.get("role")), _text(hat.get("company_name"))
+        missing += [k for k, v in (("role", role), ("company", company)) if not v]
+    email = _text((hat or {}).get("email"))
+    if not email:
+        missing.append("email")
+    responsible = ", ".join(p for p in (name, role, company) if p) if name else ""
+    return {
+        "sender": (name or "")[:120], "responsible": responsible[:200], "email": email,
+        "name": name, "role": role, "company": company,
+        "hat": ({"id": hat["id"], "label": hat["label"], "context": hat["context"]}
+                if hat else None),
+        "via": via, "missing": missing,
+    }
+
+
 __all__ = [
+    "SENDER_GAPS",
+    "SENDER_STANCE",
     "UNMEASURABLE_AXES",
+    "owner_hat_for",
+    "owner_sender",
     "sender_axes",
     "sender_block",
     "sender_format_preferences",
+    "sender_stance",
+    "stance_lines",
+    "stance_voices",
 ]

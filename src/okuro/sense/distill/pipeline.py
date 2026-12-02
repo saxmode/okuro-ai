@@ -140,8 +140,13 @@ def select_sessions(db, limit: int = MAX_SESSIONS_PER_RUN,
                  -- failure was retried every pass forever. Budget refusals do
                  -- NOT increment the counter — nothing was sent — so being at
                  -- the back of the queue never parks a session.
+                 --
+                 -- A non-work session (okuro.sense.interaction.nonwork) also
+                 -- sits at tier0/judge forever, by design. Without the last
+                 -- line it would be re-selected every pass, oldest first —
+                 -- ~300 of them would fill the run's slots before any work.
                  OR (f.stage = 'tier0' AND f.triage = 'judge'
-                     AND f.facet_attempts < ?)
+                     AND f.facet_attempts < ? AND f.non_work IS NULL)
                  OR f.scanned_through_ord < (
                         SELECT COALESCE(MAX(ord), -1) FROM agent_events e
                         WHERE e.session_id = s.session_id
@@ -154,6 +159,32 @@ def select_sessions(db, limit: int = MAX_SESSIONS_PER_RUN,
              MAX_FACET_ATTEMPTS, int(limit)),
         )
     ]
+
+
+def _faceted(db, session_ids) -> set[str]:
+    """The sessions among ``session_ids`` that already carry a tier-1 facet."""
+    ids = list(session_ids)
+    out: set[str] = set()
+    for i in range(0, len(ids), 500):
+        part = ids[i:i + 500]
+        out |= {r["session_id"] for r in db.fetchall(
+            f"SELECT session_id FROM distill_facets WHERE facet IS NOT NULL "
+            f"AND session_id IN ({','.join('?' * len(part))})", part)}
+    return out
+
+
+def replies_lost(read) -> bool:
+    """The session had assistant messages and none of their text is left to read (bodies nulled, no archive)."""
+    return read.assistant_messages > 0 and not any(speaker == "assistant" for speaker, _ in read.turns)
+
+
+def keep_facet(db, session_id: str) -> None:
+    """Keep a stored facet a re-extraction could only degrade; the row counts as processed at this version."""
+    from .facets import EXTRACTION_VERSION
+
+    with db.write():
+        db.execute("UPDATE distill_facets SET extraction_version = ?, facet_last_error = 'kept: replies lost', "
+                   "updated_at = datetime('now') WHERE session_id = ?", (EXTRACTION_VERSION, session_id))
 
 
 def run_distill_pipeline(limit: int | None = None,
@@ -182,8 +213,9 @@ def run_distill_pipeline(limit: int | None = None,
     # Tier-0 for every selected session, keeping the reads so tier-1 does not
     # walk agent_events a second time.
     signals = load_signals(db, session_ids)
+    faceted = _faceted(db, session_ids)
     reads = []
-    tier0 = {"unusable": 0, "to_judge": 0, "flagged": 0, "failed": 0}
+    tier0 = {"unusable": 0, "to_judge": 0, "flagged": 0, "failed": 0, "non_work": 0, "kept_facet": 0}
     for sid in session_ids:
         try:
             result, read = triage_session(db, sid, signals=signals.get(sid))
@@ -195,6 +227,16 @@ def run_distill_pipeline(limit: int | None = None,
         if result.triage == "unusable":
             tier0["unusable"] += 1
             continue  # nothing for tier-1 to summarise
+        if getattr(result, "non_work", None):
+            tier0["non_work"] += 1
+            continue  # not work: no facet, no cluster, no lesson evidence
+        if sid in faceted and replies_lost(read):
+            # Re-extracting a session whose replies are gone writes a WORSE facet than the stored one ("no
+            # assistant reply", measured on 5 of 20 codex re-extractions, todo f4d54ca4): keep it, and mark the
+            # row processed under this version so the selector does not hand it back every pass.
+            keep_facet(db, sid)
+            tier0["kept_facet"] += 1
+            continue
         tier0["to_judge"] += 1
         if result.flagged:
             tier0["flagged"] += 1
@@ -232,6 +274,24 @@ def run_distill_pipeline(limit: int | None = None,
         "distill pipeline: selected %d, tier-0 %s, tier-1 extracted %d/%d",
         run.selected, tier0, tier1.extracted, tier1.considered,
     )
+    # okuro.system.job_status: a run where sessions failed (tier-0 crash, model
+    # refusal, provider down, facet stored without a vector) is partial — all
+    # failed is a skip. A budget (ours or the bridge spend guard's) is the
+    # bound working: deferred, not a failure.
+    from okuro.system.job_status import finish
+
+    from .corpus import DEFERRED_REFUSALS
+
+    refused = {r: n for r, n in tier1.refused_by_reason.items()
+               if r not in DEFERRED_REFUSALS}
+    deferred = sum(n for r, n in tier1.refused_by_reason.items() if r in DEFERRED_REFUSALS)
+    failed = tier0["failed"] + sum(refused.values())
+    why = ", ".join(f"{n}x {r[:80]}" for r, n in sorted(refused.items()))
+    if tier0["failed"]:
+        why = f"{tier0['failed']}x tier-0 failed" + (f", {why}" if why else "")
+    finish(tier1.embedded + tier0["unusable"] + tier0["non_work"], failed,
+           "sessions", why=why[:300],
+           deferred=deferred)
     return _as_dict(run)
 
 

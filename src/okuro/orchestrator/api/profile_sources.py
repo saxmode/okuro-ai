@@ -6,8 +6,8 @@
 #   imports
 #   _MAX_USER_CONTENT
 #   def _sanitize_user_content
-#   _CLOUD_METADATA_HOSTS
 #   _MAX_REDIRECT_HOPS
+#   def _configured_host_domain / _lan_scrape_allowed
 #   def _safe_url_target
 #   _EXTRACT_PROMPT_FENCED
 #   _EXTRACT_SYSTEM_PROMPT
@@ -38,26 +38,33 @@ Prompt hardening (audit H4 / S-05):
   needed. The bridge has no per-call tool-gating parameter, so this is the
   best available prompt-level mitigation.
 
-SSRF posture (audit C9 / S-03):
-- ``_safe_url_target`` DNS-resolves the host and rejects private / loopback /
-  link-local / multicast / reserved / unspecified IPs and known cloud-metadata
-  hosts. A carve-out for internal ``.lan``/``.internal`` scrapes requires BOTH
-  ``OKURO_ALLOW_LAN_SCRAPE=1`` AND a hostname suffix that matches the user's
-  configured ``host.domain`` convention.
-- ``extract_url`` disables automatic httpx redirects and walks them manually
-  (up to ``_MAX_REDIRECT_HOPS``) so every hop passes the same guard.
+SSRF posture (audit C9 / S-03) — the rules are ``okuro.net.guard``'s, which is
+okuro's ONE validator and ONE pinned fetcher:
+- ``_safe_url_target`` normalises the URL, decides whether the user authorised
+  an internal target, and hands both to ``assert_safe_url``: private /
+  loopback / link-local / multicast / reserved / unspecified addresses and
+  cloud-metadata hosts refuse, every resolved address is checked, and an
+  unresolvable name refuses rather than passing.
+- ``extract_url`` fetches through ``guarded_get``, which walks redirects by
+  hand (up to ``_MAX_REDIRECT_HOPS``), re-validates every hop, and PINS each
+  connection to the address it validated — so no name is ever resolved a
+  second time at connect time. That second lookup was this module's real gap:
+  it checked a name and then let httpx resolve it again.
+- The carve-out for internal ``.lan``/``.internal`` scrapes is unchanged and
+  still requires BOTH ``OKURO_ALLOW_LAN_SCRAPE=1`` AND a hostname under the
+  configured ``host.domain``. It reaches private and link-local space only;
+  loopback and cloud metadata are refused with it set.
 """
 
-import ipaddress
 import json
 import logging
 import os
 import re
-import socket
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlsplit, urlunsplit
 
+import anyio.to_thread
 import httpx
 from fastapi import APIRouter, HTTPException, UploadFile, File
 from pydantic import BaseModel, Field
@@ -115,21 +122,23 @@ def _sanitize_user_content(text: str) -> str:
 
 
 # ── SSRF guard (audit C9) ───────────────────────────────────────────
-
-# Cloud-metadata hostnames that must never be reached by a scrape, even if
-# the user is on a host where they would resolve to a non-private IP.
-# 169.254.169.254 is caught by the is_link_local check; these additions
-# cover hostname-based access through DNS spoofing or local /etc/hosts.
-_CLOUD_METADATA_HOSTS = {
-    "metadata.google.internal",
-    "metadata.goog",
-    "metadata.azure.com",
-    "metadata.aws.com",
-    "169.254.169.254",
-    "fd00:ec2::254",
-}
+#
+# THE RULES LIVE IN `okuro.net.guard` NOW. This module used to carry a third
+# copy of them — its own metadata-host set, its own per-flag address checks,
+# its own manual redirect walk — beside the ones in `roles.safe_fetch` and
+# `websearch.fetch`. Three implementations of one rule is three chances to be
+# the weak one, and this was the weakest: it validated a name and then let
+# httpx resolve it again at connect time, so a record that flipped in between
+# was never seen. What is left here is the part that is genuinely this
+# surface's own: the https-by-default policy, and the decision about WHEN the
+# user has authorised reaching an internal address.
 
 _MAX_REDIRECT_HOPS = 3
+
+#: Bytes of a scraped page worth reading. The text is truncated to 6,000
+#: characters for the model a few lines further down, so anything past this is
+#: bandwidth spent on nothing.
+_MAX_SCRAPE_BYTES = 2 * 1024 * 1024
 
 
 def _configured_host_domain() -> str | None:
@@ -142,49 +151,44 @@ def _configured_host_domain() -> str | None:
         return None
 
 
-def _ip_is_blocked(addr: ipaddress._BaseAddress) -> str | None:
-    """Return a reason string if `addr` should be blocked, else None."""
-    if addr.is_loopback:
-        return "loopback address"
-    if addr.is_private:
-        return "private address (RFC1918 / ULA)"
-    if addr.is_link_local:
-        return "link-local address"
-    if addr.is_multicast:
-        return "multicast address"
-    if addr.is_reserved:
-        return "reserved address"
-    if addr.is_unspecified:
-        return "unspecified address"
-    return None
+def _lan_scrape_allowed(host: str) -> bool:
+    """Whether the USER has authorised reaching internal addresses for ``host``.
+
+    THE OPT-IN, EXPLICIT AND NARROW. Both halves are required: the operator
+    set ``OKURO_ALLOW_LAN_SCRAPE=1`` in the environment, AND the hostname sits
+    under the ``host.domain`` they configured. Neither alone is consent — an
+    env flag without a domain would open every private address on the network,
+    and a matching name without the flag is just a name an attacker can also
+    write. Loopback and cloud metadata stay refused either way; that is the
+    shared guard's rule, not this function's, and it cannot be waived here.
+    """
+    if os.environ.get("OKURO_ALLOW_LAN_SCRAPE") != "1":
+        return False
+    domain = _configured_host_domain()
+    return bool(domain and (host == domain or host.endswith("." + domain)))
 
 
 def _safe_url_target(url: str) -> str:
-    """Validate + normalize a user-supplied scrape URL. SSRF guard (audit C9).
+    """Validate + normalize a user-supplied scrape URL.
 
-    Policy:
-    - Scheme must be ``https://``. ``http://`` is allowed ONLY when the
-      hostname ends with the user's configured ``host.domain`` suffix AND
-      ``OKURO_ALLOW_LAN_SCRAPE=1`` is set.
-    - Hostname must not be a known cloud-metadata host.
-    - DNS resolution must not include any loopback / private / link-local /
-      multicast / reserved / unspecified address. Carve-out: when
-      ``OKURO_ALLOW_LAN_SCRAPE=1`` AND the hostname ends with the configured
-      ``host.domain`` suffix, private / link-local addresses are permitted
-      (for internal ``.lan``/``.internal`` dashboards the user controls).
-      Loopback is never allowed — that's a different attack surface.
+    Policy that is THIS surface's own:
+    - a schemeless input is upgraded to ``https://``;
+    - ``http://`` is allowed only for an authorised internal target, because
+      everything on the public web that is worth scraping speaks https.
 
-    Returns the normalized URL (scheme lowered, host lowered) on success,
-    or raises ``HTTPException(400, ...)`` with a specific reason on reject.
+    Everything else — the address rules, the internal-name rules, the
+    metadata hosts, the port allowlist — is :func:`okuro.net.guard.
+    assert_safe_url`, and a refusal there becomes a 400 with its own sentence.
     """
+    from okuro.net.guard import UnsafeURL, assert_safe_url
+
     if not url or not isinstance(url, str):
         raise HTTPException(400, "URL rejected: empty")
 
     url = url.strip()
-    # If the input has a scheme token (``word://``), it must already be http
-    # or https — anything else (gopher, file, ftp, ldap, jar, javascript) is
-    # rejected outright. A schemeless input (e.g. "example.com/bio") is
-    # upgraded to https://.
+    # A scheme token (``word://``) must already be http or https — anything
+    # else (gopher, file, ftp, ldap, jar, javascript) is rejected outright. A
+    # schemeless input (e.g. "example.com/bio") is upgraded to https://.
     if "://" in url:
         head = url.split("://", 1)[0].lower()
         if head not in ("http", "https"):
@@ -199,73 +203,29 @@ def _safe_url_target(url: str) -> str:
 
     scheme = (parts.scheme or "").lower()
     host = (parts.hostname or "").lower()
-
     if not host:
         raise HTTPException(400, "URL rejected: missing host")
 
-    allow_lan = os.environ.get("OKURO_ALLOW_LAN_SCRAPE") == "1"
-    domain = _configured_host_domain()
-    host_matches_lan = bool(
-        domain and (host == domain or host.endswith("." + domain))
-    )
-
-    if scheme not in ("http", "https"):
-        raise HTTPException(400, f"URL rejected: unsupported scheme '{scheme}'")
-    if scheme == "http" and not (allow_lan and host_matches_lan):
+    allow_internal = _lan_scrape_allowed(host)
+    if scheme == "http" and not allow_internal:
         raise HTTPException(
             400,
             "URL rejected: http:// requires OKURO_ALLOW_LAN_SCRAPE=1 and a host matching the configured host.domain",
         )
 
-    if host in _CLOUD_METADATA_HOSTS:
-        raise HTTPException(400, f"URL rejected: cloud-metadata host '{host}'")
-
-    # Resolve every A/AAAA record and probe each one — an attacker may point
-    # attacker.com at 127.0.0.1 or 169.254.169.254; DNS rebinding tricks pin
-    # to a single IP we already validated, but we check every record we see.
+    normalized = urlunsplit(
+        (scheme, parts.netloc.lower(), parts.path, parts.query, parts.fragment)
+    )
     try:
-        infos = socket.getaddrinfo(host, None)
-    except socket.gaierror as exc:
-        raise HTTPException(400, f"URL rejected: DNS resolution failed ({exc})")
-
-    seen: set[str] = set()
-    for info in infos:
-        sockaddr = info[4]
-        ip_str = sockaddr[0]
-        if ip_str in seen:
-            continue
-        seen.add(ip_str)
-        try:
-            addr = ipaddress.ip_address(ip_str)
-        except ValueError:
-            raise HTTPException(400, f"URL rejected: unparseable IP '{ip_str}'")
-
-        # Cloud metadata by IP (IPv4 link-local + IPv6 variant) — covered by
-        # is_link_local/is_reserved below but called out explicitly so the
-        # 400 message is precise.
-        if str(addr) in _CLOUD_METADATA_HOSTS:
-            raise HTTPException(
-                400, f"URL rejected: cloud-metadata IP '{addr}'"
-            )
-
-        reason = _ip_is_blocked(addr)
-        if reason is None:
-            continue
-
-        # Carve-out for internal LAN scrapes. Loopback is never allowed even
-        # with the env flag — /api/health, /api/auth/token and the vault
-        # endpoints all sit on loopback.
-        if allow_lan and host_matches_lan and not addr.is_loopback:
-            continue
-
-        raise HTTPException(
-            400,
-            f"URL rejected: host resolves to {reason} ({addr}); "
-            "set OKURO_ALLOW_LAN_SCRAPE=1 to permit internal .lan/.internal targets",
+        assert_safe_url(normalized, allow_internal=allow_internal)
+    except UnsafeURL as exc:
+        hint = (
+            ""
+            if allow_internal
+            else "; set OKURO_ALLOW_LAN_SCRAPE=1 and configure host.domain to "
+                 "permit internal .lan/.internal targets"
         )
-
-    # Return normalized form (scheme+host lowered, path/query/fragment kept).
-    normalized = urlunsplit((scheme, parts.netloc.lower(), parts.path, parts.query, parts.fragment))
+        raise HTTPException(400, f"URL rejected: {exc.detail}{hint}")
     return normalized
 
 
@@ -342,6 +302,9 @@ def _bridge_extract(text: str, source_type: str) -> dict:
         capability="analysis",
         system_prompt=_EXTRACT_SYSTEM_PROMPT,
         timeout=120,
+        # R3 — the content is USER-SUPPLIED. Tool mode leaves the model no
+        # tools to be steered into (it had the full agent surface).
+        tool=True,
     )
 
     if not result.get("success"):
@@ -429,7 +392,11 @@ async def extract_github(body: GitHubRequest):
     """
     handle = body.handle.strip().lstrip("@")
 
-    async with httpx.AsyncClient(timeout=15) as client:
+    # Not an SSRF surface, and not okuro.net.guard's business: the HOST is a
+    # literal here and only the PATH segment comes from the caller, so there
+    # is no address for anyone to steer. The guard exists for URLs where the
+    # host itself is attacker-controlled.
+    async with httpx.AsyncClient(timeout=15) as client:  # okuro-net: fixed-host
         # Fetch user profile
         user_resp = await client.get(
             f"https://api.github.com/users/{handle}",
@@ -506,47 +473,51 @@ async def extract_url(body: UrlRequest):
     Fetches page content via httpx, strips to visible text,
     sends to bridge_invoke for extraction.
 
-    SSRF-safe: every URL (initial + every redirect hop up to
-    ``_MAX_REDIRECT_HOPS``) passes through ``_safe_url_target`` so an attacker
-    cannot hide ``http://169.254.169.254/...`` behind a public redirector.
+    SSRF-safe through :func:`okuro.net.guard.guarded_get`: the initial URL and
+    every redirect hop are validated by okuro's one validator, and the
+    connection is PINNED to the address that was validated. The manual
+    redirect walk this route used to run was correct as far as it went, but it
+    re-validated a NAME and then let httpx resolve it again at connect time —
+    so an answer that flipped between the two was never seen. Nothing looks up
+    a name at connect time any more.
     """
-    # Initial validation. Raises 400 with a reason on reject.
+    from okuro.net.guard import UnsafeURL, guarded_get
+
+    # Initial validation + normalisation. Raises 400 with a reason on reject,
+    # and decides whether the user has authorised an internal target.
     url = _safe_url_target(body.url)
+    allow_internal = _lan_scrape_allowed((urlsplit(url).hostname or "").lower())
+
+    # Blocking call in an async route, deliberately: the guard's one fetch
+    # path is synchronous, and running the SECOND implementation of it here
+    # for the sake of `await` is exactly the duplication this change removes.
+    # A profile scrape is one request during onboarding, not a hot path.
+    def _fetch():
+        return guarded_get(
+            url,
+            allow_internal=allow_internal,
+            max_bytes=_MAX_SCRAPE_BYTES,
+            oversize="truncate",
+            total_seconds=20.0,
+            max_redirects=_MAX_REDIRECT_HOPS,
+            accept_types=("text/html", "application/xhtml+xml", "text/plain",
+                          "text/markdown", "text/xml", "application/xml"),
+            user_agent="okuro-onboarding/1.0",
+        )
 
     try:
-        async with httpx.AsyncClient(
-            timeout=20,
-            follow_redirects=False,
-            headers={"User-Agent": "okuro-onboarding/1.0"},
-        ) as client:
-            resp = await client.get(url)
-            hops = 0
-            while resp.is_redirect and hops < _MAX_REDIRECT_HOPS:
-                next_location = resp.headers.get("location", "")
-                if not next_location:
-                    break
-                # Resolve relative → absolute against the current URL before
-                # re-validating. urljoin via httpx: str(resp.next_request.url)
-                next_url = str(httpx.URL(url).join(next_location))
-                next_url = _safe_url_target(next_url)
-                hops += 1
-                resp = await client.get(next_url)
-                url = next_url
-            if resp.is_redirect:
-                raise HTTPException(
-                    502,
-                    f"Failed to fetch URL: too many redirects (>{_MAX_REDIRECT_HOPS})",
-                )
-            if resp.status_code != 200:
-                raise HTTPException(502, f"Failed to fetch URL: HTTP {resp.status_code}")
-            content_type = resp.headers.get("content-type", "")
-            if "html" not in content_type and "text" not in content_type:
-                raise HTTPException(422, f"Unsupported content type: {content_type}")
-            html = resp.text
-    except HTTPException:
-        raise
-    except httpx.HTTPError as exc:
-        raise HTTPException(502, f"Failed to fetch URL: {exc}")
+        result = await anyio.to_thread.run_sync(_fetch)
+    except UnsafeURL as exc:
+        if exc.reason == "content_type":
+            raise HTTPException(422, f"Unsupported content type: {exc.detail}")
+        if exc.reason in ("network", "timeout", "too_many_redirects", "redirect"):
+            raise HTTPException(502, f"Failed to fetch URL: {exc.detail}")
+        raise HTTPException(400, f"URL rejected: {exc.detail}")
+
+    if result.status != 200:
+        raise HTTPException(502, f"Failed to fetch URL: HTTP {result.status}")
+    url = result.final_url
+    html = result.body.decode("utf-8", "replace")
 
     # Strip HTML to visible text (lightweight, no lxml dependency)
     import re

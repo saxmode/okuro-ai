@@ -65,6 +65,40 @@ def default_db_path() -> Path:
     return okuro_home() / "okuro.db"
 
 
+#: ``backup.dir`` in config.yaml / this env var move every backup okuro
+#: writes — full backups, pre-migration snapshots, table snapshots — off the
+#: home volume (a multi-GB DB × retention filled the home disk).
+BACKUP_DIR_ENV = "OKURO_BACKUP_DIR"
+
+
+def backup_root(base: Path | str | None = None) -> Path:
+    """Directory every okuro backup for ``base`` (an okuro home) goes to.
+
+    THE one resolver: every writer and reader of backups goes through here,
+    so they cannot disagree about where backups live. Env override, then
+    ``backup.dir`` in config.yaml, then ``<base>/backups``.
+
+    The configured directory belongs to the okuro home whose config set it.
+    Any OTHER base — a test's temp home, a DB opened from a scratch path —
+    keeps ``<base>/backups``, so it can never prune or fill the real store.
+    """
+    home = okuro_home()
+    base = Path(base) if base is not None else home
+    fallback = base / "backups"
+    try:
+        if base.resolve() != home.resolve():
+            return fallback
+    except OSError:
+        return fallback
+    override = os.environ.get(BACKUP_DIR_ENV)
+    if override:
+        return Path(override).expanduser()
+    configured = (_load_config().get("backup") or {}).get("dir")
+    if configured:
+        return Path(str(configured)).expanduser()
+    return fallback
+
+
 # Test seams, NOT cached values. 83 test files monkeypatch
 # DEFAULT_DB_PATH to point at an isolated database; no source code reads
 # either name. They default to None so that "unset" is distinguishable

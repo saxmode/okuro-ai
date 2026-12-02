@@ -1,4 +1,5 @@
-import type { ComponentPropsWithoutRef, ReactNode, MouseEventHandler } from "react";
+import type { ComponentPropsWithoutRef, ReactNode, MouseEventHandler, Ref } from "react";
+import { Link } from "react-router";
 import { cn } from "@/lib/utils";
 
 interface RowProps extends Omit<ComponentPropsWithoutRef<"div">, "onClick"> {
@@ -70,5 +71,91 @@ export function Row({
     >
       {children}
     </Comp>
+  );
+}
+
+interface StackedRowProps extends Omit<ComponentPropsWithoutRef<"div">, "title"> {
+  /** Status or kind marker. Narrow: starts line 2. Wide: first cell. */
+  lead?: ReactNode;
+  /** What the reader scans for. Narrow: line 1, up to two lines. */
+  title: ReactNode;
+  /** Hover text for the title — the full string when it is clamped. */
+  titleText?: string;
+  /** Type classes for the title cell. Pass the title as TEXT and style it
+   *  here: an inline element inside the clamped cell keeps its full-text box
+   *  (60,000px on a one-line row) and reads as overflow to every measurement. */
+  titleClassName?: string;
+  /** Secondary facts (id, counts, age, badges). Narrow: line 2 after lead. */
+  meta?: ReactNode;
+  /** Row actions, outside the link, centred across both lines. */
+  actions?: ReactNode;
+  /** Makes the lead/title/meta block a router link. */
+  to?: string;
+  /** Props for that link — e.g. the one Dock's `dockRow(key, { shape: "native" })` when the link IS
+   *  the row's Dock element (a row that is one link: Files). Ignored without `to`. */
+  linkProps?: Omit<ComponentPropsWithoutRef<"a">, "href" | "className" | "children">;
+  className?: string;
+  /** The row element — e.g. a co-presence target (shell/chat/copresence.ts). */
+  ref?: Ref<HTMLDivElement>;
+  /** `auto` (default): one line on a wide container, two under 560px.
+   *  `two-line`: title on line 1, lead + meta on line 2 at every width — the
+   *  collection template's row, where the title is a lead-role name that must
+   *  not share its line with the facts (owner, 2026-11-21, Files option A). */
+  layout?: "auto" | "two-line";
+}
+
+/**
+ * A list row that STACKS when its container is narrow — the phone form of a
+ * one-line list row (class C2, phone audit 2026-09-27). On a wide container it
+ * renders the desktop line (lead | title | meta | actions); under 560px the
+ * title takes line 1 and lead + meta share line 2, so the title is never the
+ * cell that gets squeezed. Geometry lives in globals.css (`.srow*`), keyed to
+ * the container, not the viewport. Gated by test_list_titles_stay_readable.
+ */
+export function StackedRow({
+  lead,
+  title,
+  titleText,
+  titleClassName,
+  meta,
+  actions,
+  to,
+  linkProps,
+  className,
+  ref,
+  layout = "auto",
+  // the rest goes on the row element — e.g. the one Dock's `dockRow(key)` (element mode)
+  ...rest
+}: StackedRowProps) {
+  const body = (
+    <>
+      {lead != null && <span className="srow-lead">{lead}</span>}
+      <span className={cn("srow-title", titleClassName)} data-srow-title title={titleText}>
+        {title}
+      </span>
+      {meta != null && <span className="srow-meta">{meta}</span>}
+    </>
+  );
+  return (
+    <div
+      {...rest}
+      ref={ref}
+      className={cn(
+        "srow border-b border-border-subtle transition-fast last:border-b-0 hover:bg-surface-elevated",
+        layout === "two-line" && "srow-two-line",
+        className,
+      )}
+    >
+      <div className="srow-in h-row-default px-4 py-3">
+        {to ? (
+          <Link {...linkProps} to={to} className="srow-main">
+            {body}
+          </Link>
+        ) : (
+          <div className="srow-main">{body}</div>
+        )}
+        {actions != null && <div className="srow-actions">{actions}</div>}
+      </div>
+    </div>
   );
 }

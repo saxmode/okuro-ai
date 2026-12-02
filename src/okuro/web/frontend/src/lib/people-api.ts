@@ -1,22 +1,15 @@
 /**
- * People API client — /api/people/*.
+ * People API client — /api/people/* (the person record PEOPLE-NG creates,
+ * updates and erases; the handover and task pickers list it) and the public
+ * questionnaire page's /api/q/*.
  *
- * Wraps the HTTP router added alongside the frontend /people page.
- * Shape mirrors the on-disk schema: communication/cognitive/contact/tags
- * are already parsed into JSON by the server.
+ * The v1 PEOPLE page's own calls (graph, layout, presets, sources, sliders,
+ * offline survey, translate) left with that page (deleted 2026-11-08,
+ * owner-approved). Shape mirrors the on-disk schema: communication /
+ * cognitive / contact / tags are already parsed into JSON by the server.
  */
 
-import { api, getToken } from "./api";
-
-export type OfflineImportResult = {
-  ok: boolean;
-  person_id: string;
-  display_name: string;
-  created: boolean;
-  fields_updated: string[];
-  measured_axes: string[];
-  over_claim_flags: number;
-};
+import { api } from "./api";
 
 export type PersonSummary = {
   id: string;
@@ -77,15 +70,6 @@ export type PersonCognitive = {
   [key: string]: unknown;
 };
 
-export type SourceGroup = {
-  source_type: string;
-  source_ref: string | null;
-  field_count: number;
-  latest_at: string;
-  confidence: number;
-  fields: string[];
-};
-
 export type PersonContact = {
   email?: string;
   phone?: string;
@@ -104,117 +88,11 @@ export type PersonUpsert = Partial<
   Omit<PersonRecord, "id" | "created_at" | "updated_at" | "similarity">
 >;
 
-// --- Graph types ---
-
-export type GraphMe = {
-  id: "me";
-  display_name: string;
-  role?: string;
-  communication?: Record<string, unknown>;
-  cognitive?: Record<string, unknown>;
-};
-
-export type GraphNode = {
-  id: string;
-  display_name: string;
-  organization?: string | null;
-  role?: string | null;
-  relation_to_user?: string | null;
-  relation_type?: string | null;
-  communication?: PersonCommunication;
-  cognitive?: PersonCognitive;
-  tags?: string[];
-};
-
-export type GraphEdge = {
-  source: "me";
-  target: string;
-  translation_count: number;
-  last_translated_at: string | null;
-  /**
-   * Short first-person phrase describing how the agent will reshape the
-   * sender's message for this recipient (e.g. "I'll cut the wall of text
-   * + shape it as an exec brief"). Derived server-side from the profile
-   * diff — deterministic, no LLM per paint.
-   */
-  intent: string;
-};
-
-export type PeopleGraph = {
-  me: GraphMe;
-  nodes: GraphNode[];
-  edges: GraphEdge[];
-};
-
-// --- Graph layout (server-side arrangement) ---
-
-/**
- * The stored arrangement. Mirrors the client types in
- * components/people/graph-storage.ts field for field.
- *
- * `saved_at` is the hydration discriminator: null means the server has
- * never been written, so the browser's localStorage is the better source
- * and gets pushed up. Non-null means the server wins — including when a
- * collection inside is empty, which is a deliberate wipe, not an absence.
- */
-export type GraphLayout = {
-  positions: Record<string, { x: number; y: number }>;
-  groups: Array<{
-    id: string;
-    name: string;
-    memberIds: string[];
-    center?: { x: number; y: number };
-    radius?: number;
-    geomVersion?: number;
-  }>;
-  settings: { connectionStyle?: string };
-  saved_at: string | null;
-};
-
-export type GraphLayoutIn = Omit<GraphLayout, "saved_at">;
-
-// --- Translate + presets ---
-
-export type RolePresetSummary = {
-  role_id: string;
-  label: string;
-  domain?: string;
-  description?: string;
-};
-
-export type RolePresetFull = RolePresetSummary & {
-  person_preset: {
-    communication?: PersonCommunication;
-    cognitive?: PersonCognitive;
-    questionnaire_hints?: string[];
-  };
-};
-
-export type TranslateResult = {
-  success: boolean;
-  translated: string | null;
-  log_id?: string;
-  provider?: string | null;
-  model?: string | null;
-  duration_ms?: number;
-  error?: string | null;
-  person?: { id: string; display_name: string };
-};
-
-/** Authed EventSource URL for the people change-feed (bearer via query, since
- *  EventSource can't set headers — mirrors flowDesignerEventsUrl). */
-export async function peopleEventsUrl(): Promise<string> {
-  const token = await getToken();
-  return `/api/people/events?token=${encodeURIComponent(token)}`;
-}
-
 export const peopleApi = {
   list: (includeInactive = false) =>
     api<{ people: PersonSummary[] }>(
       `/api/people${includeInactive ? "?include_inactive=true" : ""}`,
     ),
-
-  get: (id: string) => api<PersonRecord>(`/api/people/${encodeURIComponent(id)}`),
 
   create: (payload: PersonUpsert & { display_name: string }) =>
     api<PersonRecord>("/api/people", {
@@ -228,205 +106,23 @@ export const peopleApi = {
       body: JSON.stringify(payload),
     }),
 
+  /** Soft (204, nothing back) or, `hard`, the erase with its receipt. */
   delete: (id: string, hard = false) =>
-    api<void>(`/api/people/${encodeURIComponent(id)}${hard ? "?hard=true" : ""}`, {
+    api<EraseReceipt | undefined>(`/api/people/${encodeURIComponent(id)}${hard ? "?hard=true" : ""}`, {
       method: "DELETE",
     }),
-
-  match: (query: string, limit = 5) =>
-    api<{ matches: PersonSummary[] }>("/api/people/match", {
-      method: "POST",
-      body: JSON.stringify({ query, limit }),
-    }),
-
-  lens: (id: string, context?: string) =>
-    api<{ person_id: string; markdown: string }>(
-      `/api/people/${encodeURIComponent(id)}/lens`,
-      {
-        method: "POST",
-        body: JSON.stringify({ context }),
-      },
-    ),
-
-  graph: () => api<PeopleGraph>("/api/people/graph"),
-
-  getLayout: () => api<GraphLayout>("/api/people/layout"),
-
-  putLayout: (layout: GraphLayoutIn) =>
-    api<{ ok: boolean; positions: number; groups: number; saved_at: string }>(
-      "/api/people/layout",
-      { method: "PUT", body: JSON.stringify(layout) },
-    ),
-
-  translate: (id: string, source: string, context?: string, provider?: string) =>
-    api<TranslateResult>(`/api/people/${encodeURIComponent(id)}/translate`, {
-      method: "POST",
-      body: JSON.stringify({ source, context, provider }),
-    }),
-
-  listPresets: () =>
-    api<{ presets: RolePresetSummary[] }>("/api/people/presets"),
-
-  getPreset: (roleId: string) =>
-    api<RolePresetFull>(`/api/people/presets/${encodeURIComponent(roleId)}`),
-
-  applyPreset: (id: string, roleQuery: string) =>
-    api<{
-      sources_written: number;
-      fields_changed: string[];
-      role_id: string | null;
-      note?: string;
-    }>(`/api/people/${encodeURIComponent(id)}/apply-preset`, {
-      method: "POST",
-      body: JSON.stringify({ role_query: roleQuery }),
-    }),
-
-  ingestSourceText: (
-    id: string,
-    text: string,
-    source_type: string = "notes",
-    source_ref?: string,
-  ) =>
-    api<{
-      sources_written: number;
-      fields_changed: string[];
-      source_type: string;
-      source_ref?: string;
-      evidence?: string;
-      note?: string;
-    }>(`/api/people/${encodeURIComponent(id)}/sources`, {
-      method: "POST",
-      body: JSON.stringify({ text, source_type, source_ref }),
-    }),
-
-  ingestSourceFile: async (id: string, file: File) => {
-    // Uploads through the same /sources endpoint but as multipart — the
-    // server dispatches by filename extension (.pdf/.eml/.txt/.md).
-    const form = new FormData();
-    form.append("file", file);
-    return api<{
-      sources_written: number;
-      fields_changed: string[];
-      source_type: string;
-      source_ref?: string;
-      evidence?: string;
-      note?: string;
-    }>(`/api/people/${encodeURIComponent(id)}/sources`, {
-      method: "POST",
-      body: form,
-    });
-  },
-
-  listSources: (id: string) =>
-    api<{
-      sources: Array<{
-        id: string;
-        source_type: string;
-        source_ref: string | null;
-        field_path: string;
-        extracted_value: unknown;
-        confidence: number;
-        applied: number;
-        created_at: string;
-      }>;
-    }>(`/api/people/${encodeURIComponent(id)}/sources`),
-
-  // Grouped provenance — one entry per uploaded file / preset / survey.
-  listSourceGroups: (id: string) =>
-    api<{ groups: SourceGroup[] }>(
-      `/api/people/${encodeURIComponent(id)}/source-groups`,
-    ),
-
-  // Remove a source group and revert the fields it set.
-  removeSource: (id: string, source_type: string, source_ref: string | null) =>
-    api<{ removed_rows: number; fields_reverted: string[] }>(
-      `/api/people/${encodeURIComponent(id)}/sources`,
-      { method: "DELETE", body: JSON.stringify({ source_type, source_ref }) },
-    ),
-
-  // ── Mode B: sliders ─────────────────────────────────────────────
-  // Fixed canonical 8-axis slider vector. Server is the source of truth
-  // for axis order + labels (GET /slider-meta) so renaming or reordering
-  // never requires a frontend redeploy.
-
-  getSliderMeta: () =>
-    api<{
-      sliders: Array<{ key: string; left_label: string; right_label: string }>;
-    }>("/api/people/slider-meta"),
-
-  getRoleDefaults: (role?: string) =>
-    api<{ role: string; sliders: Record<string, number> }>(
-      `/api/people/role-defaults${role ? `?role=${encodeURIComponent(role)}` : ""}`,
-    ),
-
-  putSliders: (id: string, sliders: Record<string, number>) =>
-    api<{ person_id: string; cognitive: { sliders: Record<string, number> } }>(
-      `/api/people/${encodeURIComponent(id)}/sliders`,
-      { method: "PUT", body: JSON.stringify(sliders) },
-    ),
-
-  mintQuestionnaire: (id: string, roleHint?: string, expiresHours: number = 72) =>
-    api<{
-      id: string;
-      token: string;
-      share_url: string;
-      expires_at: string;
-      question_count: number;
-      preset_key: string | null;
-    }>(`/api/people/${encodeURIComponent(id)}/questionnaires`, {
-      method: "POST",
-      body: JSON.stringify({ role_hint: roleHint, expires_hours: expiresHours }),
-    }),
-
-  // Which languages the survey can be served in, and which have been
-  // reviewed. `reviewed` is here so the picker can warn before the download
-  // rather than the user meeting a 409 after choosing.
-  surveyLanguages: () =>
-    api<{ languages: SurveyLanguage[] }>("/api/people/survey/languages"),
-
-  // Offline survey — download the BLANK self-identifying file (auth'd fetch
-  // then blob-download; the endpoint is bearer-gated so window.open can't be used).
-  downloadBlankSurvey: async (
-    lang = "en",
-    allowUnreviewed = false,
-  ): Promise<void> => {
-    const token = await getToken();
-    const qs = new URLSearchParams({ lang });
-    if (allowUnreviewed) qs.set("allow_unreviewed", "true");
-    const res = await fetch(`/api/people/offline/blank.html?${qs}`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (!res.ok) throw new Error("Could not download the survey");
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `okuro-survey-${lang}.html`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-  },
-
-  // Import a returned file. Self-identified ({identity,survey}) creates the
-  // person; prefilled ({person_id,survey}) re-profiles an existing one.
-  importFilledSurvey: (file: {
-    identity?: Record<string, unknown>;
-    survey: Record<string, unknown>;
-    person_id?: string;
-  }): Promise<OfflineImportResult> => {
-    if (file.person_id) {
-      return api<OfflineImportResult>(
-        `/api/people/${encodeURIComponent(file.person_id)}/survey-import`,
-        { method: "POST", body: JSON.stringify({ survey: file.survey }) },
-      );
-    }
-    return api<OfflineImportResult>("/api/people/offline/import", {
-      method: "POST",
-      body: JSON.stringify({ identity: file.identity, survey: file.survey }),
-    });
-  },
 };
+
+/**
+ * What a hard delete answers (orchestrator/api/people.py delete_person): no
+ * name — only whether the erased name could be blocked from being proposed
+ * again by the new-names finder (false when the keyring could not be read;
+ * okuro then files one nameless todo, review fe879606 m5).
+ */
+export interface EraseReceipt {
+  erased: true;
+  name_block_skipped: boolean;
+}
 
 // Public (bearerless) questionnaire API — used by the /q/:token form.
 // Recipients loading this page aren't authenticated users; we must not
@@ -472,7 +168,9 @@ export type SurveyForm = {
     seniority_labels?: Record<string, string>;
   };
   knowledge: {
+    /** Stable topic keys — a pick stores the key, never the label. */
     starter_domains: string[];
+    starter_domain_labels?: Record<string, string>;
     depth_scale: [number, number];
     depth_anchors: string[];
     depth_helpers: string[];
@@ -495,6 +193,21 @@ export type SurveyForm = {
   lang?: string;
   // Buttons, placeholders and other chrome, from the same catalogue.
   ui?: Record<string, string>;
+  // The privacy notice shown before the first question. "{sender}" in any
+  // string is replaced with the survey's sender.
+  notice?: SurveyNotice;
+};
+
+export type SurveyNotice = { version: string } & Record<string, string>;
+
+// What the respondent agreed to, and when. The server refuses answers
+// without it.
+export type SurveyConsent = {
+  agreed: true;
+  notice_version: string;
+  given_at: string;
+  lang: string;
+  sender: string;
 };
 
 export type SurveyStep = {
@@ -510,14 +223,6 @@ export type SurveyStep = {
 };
 
 export type SurveyModule = { key: string; name: string; blurb: string };
-
-export type SurveyLanguage = {
-  code: string;
-  /** Endonym — "Deutsch", not "German". */
-  label: string;
-  reviewed: boolean;
-  note: string;
-};
 
 // `value` is the datum the scorer reads and is identical in every language;
 // label and helper are the translated part.
@@ -543,7 +248,8 @@ export const questionnaireApi = {
   get: (token: string) =>
     publicFetch<{
       person_display_name: string;
-      person_role: string | null;
+      /** Who the privacy notice names as asking. */
+      sender: string;
       questions: Array<{ id: string; prompt: string }>;
       survey_form?: SurveyForm;
       structured?: boolean;
@@ -552,13 +258,13 @@ export const questionnaireApi = {
       expires_at: string | null;
     }>(`/api/q/${encodeURIComponent(token)}`),
 
-  submit: (token: string, responses: Record<string, string>) =>
+  submit: (token: string, responses: Record<string, string>, consent: SurveyConsent) =>
     publicFetch<{ ok: boolean; fields_updated: string[]; evidence?: string }>(
       `/api/q/${encodeURIComponent(token)}`,
-      { method: "POST", body: JSON.stringify({ responses }) },
+      { method: "POST", body: JSON.stringify({ responses, consent }) },
     ),
 
-  submitSurvey: (token: string, survey: StructuredSurveyResponse) =>
+  submitSurvey: (token: string, survey: StructuredSurveyResponse, consent: SurveyConsent) =>
     publicFetch<{
       ok: boolean;
       fields_updated: string[];
@@ -566,6 +272,6 @@ export const questionnaireApi = {
       over_claim_flags: number;
     }>(`/api/q/${encodeURIComponent(token)}`, {
       method: "POST",
-      body: JSON.stringify({ survey }),
+      body: JSON.stringify({ survey, consent }),
     }),
 };

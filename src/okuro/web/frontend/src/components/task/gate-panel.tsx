@@ -1,14 +1,17 @@
 import { useMemo, useState } from "react";
+import { useDraft } from "@/components/task/question-draft";
 import { useGates, useResolveGate } from "@/hooks/use-gates";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import type { DecisionGateInfo } from "@/lib/api";
 import { STEP_LOWER } from "@/lib/nouns";
+import { currentGate, skipLabel } from "@/lib/gates";
 
 /**
- * M1 gate panel — surfaces every pending DecisionGate on a task and lets
+ * M1 gate panel — surfaces the decision gate the run is waiting on and lets
  * the user lock an ADR via POST /api/tasks/{id}/gates/{gate_id}/resolve.
- * The engine's headless poll picks up the resolution within 2s.
+ * Future gates are not shown: they cannot be answered until the run gets
+ * there.
  *
  * Renders nothing when the task has gates_enabled=false or zero gates,
  * so it's safe to mount unconditionally on the task-detail page.
@@ -16,10 +19,10 @@ import { STEP_LOWER } from "@/lib/nouns";
 export function GatePanel({ taskId }: { taskId: string }) {
   const { data, isLoading } = useGates(taskId);
 
-  const pending = useMemo(
-    () => data?.gates?.filter((g) => g.status === "pending") ?? [],
-    [data],
-  );
+  const pending = useMemo(() => {
+    const g = currentGate(data?.gates);
+    return g ? [g] : [];
+  }, [data]);
   const resolved = useMemo(
     () => data?.gates?.filter((g) => g.status !== "pending") ?? [],
     [data],
@@ -113,11 +116,17 @@ function PendingGateCard({
   gate: DecisionGateInfo;
 }) {
   const recommended = gate.options.find((o) => o.recommended);
-  const [selected, setSelected] = useState<string>(
+  // The owner's answer in progress lives in the question's draft (question-draft.tsx).
+  const [selected, setSelected] = useDraft<string>(
+    "gatePanel.selected",
     recommended?.id ?? gate.options[0]?.id ?? "",
   );
-  const [rationale, setRationale] = useState("");
+  const [rationale, setRationale] = useDraft("gatePanel.rationale", "");
   const resolve = useResolveGate();
+  const stopOption =
+    gate.skip_effect === "stop"
+      ? gate.options.find((o) => o.id === gate.skip_option_id)
+      : undefined;
 
   const submit = (skip = false) => {
     if (!skip && !selected) return;
@@ -218,8 +227,13 @@ function PendingGateCard({
             size="sm"
             onClick={() => submit(true)}
             disabled={resolve.isPending}
+            title={
+              stopOption
+                ? `Same as choosing "${stopOption.label}"`
+                : `${STEP_LOWER} ${gate.phase_id} runs without a locked decision`
+            }
           >
-            Skip
+            {skipLabel(gate)}
           </Button>
           <Button
             size="sm"

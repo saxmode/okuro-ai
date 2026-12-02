@@ -1,15 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # <!-- AGENT_HEADER
 # role: code
-# purpose: The weekly source watch — nine HTTP requests and a hash comparison,
-#   with an agent spawned only when something actually moved.
+# purpose: The event predicate of the weekly source watch — when is a
+#   research run due, given what the poll found and when one last ran.
 # index:
 #   imports
-#   QUARTERLY_FLOOR_DAYS
+#   QUARTERLY_FLOOR_DAYS / TASK_PREFIX / RUN_MARKER
 #   def last_research_at
+#   def record_research_run
 #   def make_event_gate
-#   def run_watch
-#   def main
 # AGENT_HEADER_END -->
 """Decision 5 in code: poll weekly, research on an EVENT.
 
@@ -39,19 +38,23 @@ and 90 days is how long we are willing to be blind. It is measured from the
 last research run, not from a calendar quarter, so a change-triggered run in
 August pushes the floor to November rather than firing again in October.
 
-**It does not duplicate the spawn.** Everything after the poll — the
-cross-process claim, the in-flight scan, the contract read, the description,
-the run marker — is
-``okuro.orchestrator.api.roles_structure.run_structure_research``, the same
-function the button calls. The only thing this module adds is the predicate.
+**ONLY THE PREDICATE IS LEFT (S5, 2026-09-30).** ``run_watch`` and ``main``
+called ``roles_structure.run_structure_research``, the dispatch half of the
+deleted structural-maintenance engine, and went with it. What stays is the
+part that was never duplicated: the rule that decides whether a research run
+is due. The replacement flow poses the same question — it is Decision 5, and
+Decision 5 did not change because the machine under it did — so the rule is
+kept here rather than re-derived in a flow definition.
+
+The weekly ``structure-watch`` recurring definition is DISABLED until that
+flow exists. See the comment at the head of
+``orchestrator/recurring_defs/structure-watch.yaml``.
 """
 
 from __future__ import annotations
 
-import argparse
 import json
 import logging
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -61,6 +64,26 @@ logger = logging.getLogger("okuro.roles.structure_watch")
 #: How long the registry may sit unchanged before the researcher runs anyway.
 #: Decision 5's quarterly floor.
 QUARTERLY_FLOOR_DAYS = 90
+
+#: The task-id prefix past research runs were spawned under, and the marker
+#: file written beside each. They used to live in
+#: ``orchestrator/api/roles_structure.py`` and moved here when S5 deleted that
+#: half — the markers are still on disk, so the floor can still be measured
+#: from them, and the replacement flow should keep writing the same two names
+#: rather than starting a second history nothing can read backwards.
+TASK_PREFIX = "rolestruct"
+RUN_MARKER = "structure-run.json"
+
+# THE MARKER IS FOUND BY ITS FILE NAME, NOT BY THE TASK ID (2026-10-05).
+# The flow-backed run is spawned by ``recurring.create_recurring_run`` as
+# ``task-rec-<ts>-structure-watch``; only the deleted engine used the
+# ``task-rolestruct-`` prefix. Globbing the prefix meant no marker the new
+# flow wrote could ever be read: measured on the live store that day, the
+# newest marker the floor saw was 2026-09-21 (a rolestruct dir), while two
+# task-rec-*-structure-watch runs (2026-10-01, 2026-10-05) carried none. The
+# floor would have fired on 2026-12-20 and then EVERY week after, whatever the
+# owner answered at the gate. ``structure-run.json`` is this flow's file and
+# no other writer uses the name, so any task dir carrying it is a research run.
 
 
 def _tasks_dir() -> Path:
@@ -88,16 +111,13 @@ def last_research_at(tasks_dir: Path | None = None) -> datetime | None:
     except Exception:  # noqa: BLE001 — no orchestrator config is "nothing on record"
         return None
 
-    from okuro.orchestrator.api.roles_structure import RUN_MARKER, TASK_PREFIX
-
     newest: datetime | None = None
     try:
-        candidates = sorted(Path(tasks_dir).glob(f"task-{TASK_PREFIX}-*"))
+        candidates = sorted(Path(tasks_dir).glob(f"task-*/{RUN_MARKER}"))
     except Exception:  # noqa: BLE001
         return None
 
-    for task_dir in candidates:
-        marker = task_dir / RUN_MARKER
+    for marker in candidates:
         if not marker.is_file():
             continue
         try:
@@ -110,6 +130,29 @@ def last_research_at(tasks_dir: Path | None = None) -> datetime | None:
         if newest is None or stamp > newest:
             newest = stamp
     return newest
+
+
+def record_research_run(task_dir: Path, *, run_id: str,
+                        now: datetime | None = None) -> Path:
+    """Write the run marker for a research run that is DUE, at the moment it
+    is due — the event the quarterly floor measures from.
+
+    Written by ``okuro roles structure poll`` when the gate says spawn, not by
+    a later phase of the flow. The flow's decision gate sits in phase 4 and a
+    reject (or a Skip, which resolves as reject) is ``effect: stop``: phases
+    4-6 never run. A marker written in phase 4 would therefore be missing for
+    exactly the runs the owner rejected, and the floor would re-raise a
+    rejected plan the very next week instead of a quarter later. Research ran
+    either way; the marker records that, not the owner's answer.
+    """
+    stamp = (now or datetime.now(timezone.utc)).isoformat()
+    task_dir = Path(task_dir)
+    task_dir.mkdir(parents=True, exist_ok=True)
+    marker = task_dir / RUN_MARKER
+    tmp = marker.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"run_id": run_id, "started_at": stamp}))
+    tmp.replace(marker)
+    return marker
 
 
 def make_event_gate(
@@ -156,130 +199,3 @@ def make_event_gate(
 
     return gate
 
-
-def run_watch(
-    *,
-    quarterly_floor_days: int = QUARTERLY_FLOOR_DAYS,
-    now: datetime | None = None,
-    tasks_dir: Path | None = None,
-    force: bool = False,
-    never: bool = False,
-    http=None,
-) -> dict:
-    """Poll every enabled source, then spawn the researcher only on an event.
-
-    The poll always happens. It stores the bodies a later quote is checked
-    against and files the ``source_health`` actions a dead feed shows up as —
-    both worth doing on a week when nothing changed, which is most weeks.
-    """
-    from okuro.orchestrator.api.roles_structure import run_structure_research
-
-    gate = make_event_gate(
-        quarterly_floor_days=quarterly_floor_days,
-        now=now,
-        tasks_dir=tasks_dir,
-        force=force,
-        never=never,
-    )
-    return run_structure_research(gate=gate, http=http)
-
-
-def main(argv: list[str] | None = None) -> int:
-    """CLI entry point — this is what the ``structure-watch`` def runs.
-
-    Exit codes are what the scheduler records, so they mean what a scheduler
-    needs them to mean rather than what an HTTP client would expect:
-
-      0  the watch ran and did what the gate said. It may or may not have
-         spawned an agent; both are correct outcomes and "nothing changed" is
-         the common one.
-      0  another run was already going (409). The guard doing its job is not
-         this job failing.
-      1  the watch could not run — the poll blew up, or the researcher role
-         carries no acceptance criteria and dispatching would mean handing a
-         critic a blank page.
-      1  THE GATE SAID SPAWN AND NOTHING SPAWNED. This is the case the first
-         version got wrong: it printed "spawned no" and exited 0, so the
-         scheduler wrote `outcome: useful` into the definition's history and a
-         quarter could pass with the researcher never once running while every
-         record said the watch was healthy. A silent no-op that reports success
-         is worse than a crash, because a crash gets looked at.
-    """
-    parser = argparse.ArgumentParser(
-        prog="okuro-structure-watch",
-        description="Weekly source poll; spawns the structure researcher on change.",
-    )
-    parser.add_argument(
-        "--quarterly-floor-days",
-        type=int,
-        default=QUARTERLY_FLOOR_DAYS,
-        help="Research anyway when the last run is this old (default: %(default)s)",
-    )
-    parser.add_argument(
-        "--force", action="store_true", help="Spawn regardless of the gate"
-    )
-    parser.add_argument(
-        "--no-spawn",
-        action="store_true",
-        help="Poll and file health actions, never spawn (dry run)",
-    )
-    args = parser.parse_args(argv)
-
-    logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
-    )
-
-    from fastapi import HTTPException
-
-    try:
-        result = run_watch(
-            quarterly_floor_days=args.quarterly_floor_days,
-            force=args.force,
-            never=args.no_spawn,
-        )
-    except HTTPException as exc:
-        if exc.status_code == 409:
-            print(f"structure-watch: skipped — {exc.detail}")
-            return 0
-        print(f"structure-watch: FAILED — {exc.detail}", file=sys.stderr)
-        return 1
-    except Exception as exc:  # noqa: BLE001 — the scheduler reads the exit code
-        logger.exception("structure-watch failed")
-        print(f"structure-watch: FAILED — {exc}", file=sys.stderr)
-        return 1
-
-    # The gate said yes and nothing started. `run_structure_research` reports
-    # that as status='failed' with an error, and it must not be flattened into
-    # the same exit code as a quiet week.
-    spawn_failed = (
-        not result.get("spawned")
-        and str(result.get("status")) == "failed"
-    )
-
-    verdict = (
-        f"structure-watch: polled {result['polled']}, "
-        f"changed {len(result['changed'])}, alarmed {len(result['alarmed'])}, "
-        f"actions {len(result.get('health_actions') or [])}, "
-        f"spawned {'yes ' + str(result['task_id']) if result['spawned'] else 'no'} "
-        f"— {result['gate_reason']}"
-    )
-    if spawn_failed:
-        verdict += (
-            f" | SPAWN FAILED: {result.get('error') or 'unknown'} — the gate "
-            f"said research and no agent started"
-        )
-        logger.error(
-            "structure-watch gate said spawn and the spawn failed: %s",
-            result.get("error"),
-        )
-
-    # One line, last, carrying the verdict — the scheduler records the final
-    # line of stdout as this run's summary, and pairs it with the exit code as
-    # the outcome. Both halves of that record are set here on purpose: the
-    # summary says what happened and the code says whether it was alright.
-    print(verdict)
-    return 1 if spawn_failed else 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

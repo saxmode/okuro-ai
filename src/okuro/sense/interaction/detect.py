@@ -2,7 +2,7 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: Deterministic friction/accuracy detectors over input-side turns; writes interaction_markers.
-# index: imports | DETECTOR_VERSION | class Detector | turn detectors | session detectors | DETECTORS | scan_session | scan_sessions | marker_summary
+# index: imports | DETECTOR_VERSION | RULE_MODULES | rules_fingerprint | SCAN_BATCH | class Detector | turn detectors | session detectors | okuro_engaged | DETECTORS | scan_session | _session_ctx | _scan | scan_sessions | marker_summary
 # AGENT_HEADER_END -->
 """Deterministic detectors for interaction problems.
 
@@ -47,11 +47,48 @@ import re
 from dataclasses import dataclass
 from typing import Callable, Optional
 
+from okuro.sense import closeout as _closeout
+
 log = logging.getLogger(__name__)
 
 # Bump when detector semantics change; `interaction_scanned` compares against
-# it to decide what needs a rescan.
-DETECTOR_VERSION = 3
+# it to decide what needs a rescan, and an interaction improvement's baseline
+# is only comparable within one version (migration 293). 4 (2026-11-28): the
+# no_closeout rule (okuro-briefed agents only) and the non-work kinds, incl.
+# machine_call, changed while this stayed 3. `rules_fingerprint` pins the rule
+# set to the version, so that cannot happen silently again.
+DETECTOR_VERSION = 4
+
+#: The modules whose code IS the rule set a marker rate is measured with.
+RULE_MODULES: tuple[str, ...] = (
+    "okuro.sense.interaction.detect",
+    "okuro.sense.interaction.nonwork",
+    "okuro.sense.interaction.turns",
+)
+
+
+def rules_fingerprint() -> str:
+    """sha256 of the rule modules' code, comments and docstrings left out: what a change to the rules changes."""
+    import ast
+    import hashlib
+    import importlib
+    import inspect
+
+    h = hashlib.sha256()
+    for name in RULE_MODULES:
+        tree = ast.parse(inspect.getsource(importlib.import_module(name)))
+        for node in ast.walk(tree):
+            body = getattr(node, "body", None)
+            if (isinstance(body, list) and body and isinstance(body[0], ast.Expr)
+                    and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str)):
+                body[0] = ast.Pass()
+        h.update(ast.dump(tree).encode())
+    return h.hexdigest()
+
+# Sessions per turn read in scan_sessions. The read binds one SQL variable per
+# session; after migration 286 every scanned session is stale at once, and one
+# read of the whole corpus would pass SQLite's variable limit.
+SCAN_BATCH = 400
 
 _EVIDENCE_CAP = 240
 
@@ -249,7 +286,8 @@ _CAPS_ALLOWLIST = {
 _BRIEF_REQUIREMENTS = (
     ("repo_path", re.compile(r"(/home/\S+|absolute path|repo(?:sitory)? path)", re.I)),
     ("branch", re.compile(r"\b(branch|worktree|git checkout|feat/|fix/)\b", re.I)),
-    ("closeout", re.compile(r"\b(write_memory|log_progress|session_report)\b", re.I)),
+    # the three every close-out names, from the one definition (okuro.sense.closeout)
+    ("closeout", re.compile(r"\b(" + "|".join(_closeout.REQUIRED_TOOLS) + r")\b", re.I)),
 )
 
 
@@ -311,16 +349,72 @@ def _detect_escalating_friction(turns: list[dict], ctx: dict) -> Optional[str]:
     return _ev(f"turn lengths decayed {lengths[0]} → {lengths[-1]} over {len(lengths)} turns")
 
 
-def _detect_no_closeout(turns: list[dict], ctx: dict) -> Optional[str]:
-    """Subagent session that never called any close-out tool.
+# okuro's MCP server under every name it has carried in the corpus: `okuro`, the
+# split-server era `okuro-sense` / `okuro-cortex` / `okuro-roles` /
+# `okuro-system`, and the pre-rename `tm-launcher` (both spellings). Measured
+# 2026-11-24 over every tool_name in agent_events.
+_OKURO_SERVER_RE = re.compile(r"^(?:okuro(?:[-_][a-z]+)?|tm[-_]launcher)$")
+# codex records no server at all, so its bootstrap arrives bare; tool_norm
+# resolves every spelling of these two (okuro.trace.toolnames).
+_BOOTSTRAP_TOOLS = frozenset({"bootstrap", "bootstrap_project"})
+# The orchestrator runs every subtask out of its own directory. Same structural
+# signal turns.turn_author reads, narrowed to the orchestrator.
+_ORCHESTRATOR_PATH_RE = re.compile(r"/\.okuro/orchestrator\b")
 
-    The operating rules make write_memory / log_progress / session_report
-    mandatory before finishing. A subagent that skips all three produced work
-    nothing downstream can find.
+
+def _server(raw_name: str) -> str | None:
+    """The MCP server envelope of a raw tool name, or None when it has none.
+
+    The three envelope shapes okuro.trace.toolnames recognises.
     """
-    tools = ctx.get("tool_names") or set()
-    closeout = {"write_memory", "log_progress", "session_report", "write_role_handover",
-                "artifact_write"}
+    if raw_name.startswith("mcp__"):
+        head, sep, _ = raw_name[5:].partition("__")
+        return head if sep else None
+    if raw_name.startswith("mcp_"):
+        head, sep, _ = raw_name[4:].partition("_")
+        return head if sep else None
+    if ":" in raw_name:
+        return raw_name.partition(":")[0]
+    return None
+
+
+def okuro_engaged(raw_names, norm_names) -> bool:
+    """Whether a session called okuro at all — bootstrap, or any okuro tool.
+
+    Only such a session received okuro's protocol, close-out included. A
+    Workflow voter or an Explore agent that never touched okuro was never told
+    to close out, and scoring it for not doing so measured the detector, not
+    the agent (M1: no_closeout drove 576 of 907 mined lessons).
+    """
+    if _BOOTSTRAP_TOOLS & set(norm_names):
+        return True
+    return any(
+        (srv := _server(name)) is not None and _OKURO_SERVER_RE.match(srv)
+        for name in raw_names
+    )
+
+
+def _detect_no_closeout(turns: list[dict], ctx: dict) -> Optional[str]:
+    """An okuro-briefed agent session that worked and called no close-out tool.
+
+    Applies to two populations only: a subagent that bootstrapped okuro (or
+    called any okuro tool), and an okuro orchestrator subtask, which is briefed
+    with the close-out by construction whatever its session id looks like.
+    Anything else never received the rule it would be scored against.
+
+    Compared on NORMALISED tool names (agent_events.tool_norm): Claude Code
+    stores ``mcp__okuro__artifact_write``, and a raw-name comparison against
+    the bare close-out set never matched it (7583c144: 9065 raw hits, 4219 on
+    tool_norm, same corpus).
+    """
+    expected = (
+        (ctx.get("session_kind") == "subagent" and ctx.get("okuro_engaged"))
+        or ctx.get("orchestrator_subtask")
+    )
+    if not expected:
+        return None
+    tools = ctx.get("tool_norms") or set()
+    closeout = _closeout.CAPTURE_TOOLS   # the one definition (okuro.sense.closeout)
     if tools & closeout:
         return None
     if len(tools) < 3:
@@ -375,10 +469,13 @@ DETECTORS: tuple[Detector, ...] = (
         _detect_brief_underspecified,
         authors=("orchestrator",),
     ),
+    # 'both' because an orchestrator subtask runs under a top-level session id;
+    # the detector itself admits only okuro-briefed agent sessions.
     Detector(
-        "no_closeout", "subagent", "session", 1.5,
-        "The subagent worked but called no close-out tool, so its output is "
-        "unfindable downstream.",
+        "no_closeout", "both", "session", 1.5,
+        "An okuro-briefed agent session (a subagent that bootstrapped okuro, or "
+        "an orchestrator subtask) worked but called no close-out tool, so its "
+        "output is unfindable downstream.",
         _detect_no_closeout,
         authors=("human", "orchestrator", "harness"),
     ),
@@ -391,31 +488,79 @@ def _applicable(detector: Detector, kind: str) -> bool:
 
 def scan_session(native_session_id: str, turns: list[dict] | None = None) -> list[dict]:
     """Run every applicable detector over one session. Returns marker dicts."""
-    from okuro.db import get_db
-    from okuro.sense.interaction.turns import iter_session_turns, session_kind
+    from okuro.sense.interaction.turns import iter_session_turns
 
     if turns is None:
         turns = iter_session_turns(native_session_id)
     if not turns:
         return []
+    markers, _ = _scan(native_session_id, turns)
+    return markers
+
+
+def _session_ctx(db, native_session_id: str) -> dict:
+    """Everything the session-scope detectors and the non-work rule read."""
+    from okuro.sense.interaction.turns import session_kind
+    from okuro.trace.toolnames import normalise
+
+    row = db.fetchone(
+        "SELECT MAX(ord) AS last_ord, "
+        "       SUM(CASE WHEN type = 'user' AND text IS NOT NULL AND text != '' "
+        "                THEN 1 ELSE 0 END) AS input_rows "
+        "FROM agent_events WHERE session_id = ?",
+        (native_session_id,),
+    ) or {}
+    tool_rows = db.fetchall(
+        "SELECT tool_name, COUNT(*) AS n FROM agent_events "
+        "WHERE session_id = ? AND tool_name IS NOT NULL GROUP BY tool_name",
+        (native_session_id,),
+    )
+    path_row = db.fetchone(
+        "SELECT project_path FROM agent_sessions WHERE session_id = ?",
+        (native_session_id,),
+    ) or {}
+    raw = {r["tool_name"] for r in tool_rows}
+    # Python's normalise mirrors the tool_norm generated column exactly
+    # (tests/trace/test_toolnames.py pins the parity), and works on a store
+    # whose column is absent.
+    norms = {normalise(n) for n in raw} - {None}
+    return {
+        "last_ord": row.get("last_ord"),
+        "input_rows": int(row.get("input_rows") or 0),
+        "tool_calls": sum(int(r["n"]) for r in tool_rows),
+        "tool_names": raw,
+        "tool_norms": norms,
+        "okuro_engaged": okuro_engaged(raw, norms),
+        "orchestrator_subtask": bool(
+            _ORCHESTRATOR_PATH_RE.search(path_row.get("project_path") or "")
+        ),
+        "session_kind": session_kind(native_session_id),
+    }
+
+
+def _scan(native_session_id: str, turns: list[dict]) -> tuple[list[dict], str | None]:
+    """Markers for one session, and its non-work kind.
+
+    A non-work session (okuro.sense.interaction.nonwork) yields NO markers:
+    a compaction sidechain or a title call has no task to have abandoned,
+    under-briefed or failed to close out. Its kind is returned so the scan
+    ledger can record it and the outcome rates leave it out of their
+    denominator.
+    """
+    from okuro.db import get_db
+    from okuro.sense.interaction.nonwork import classify, work_turns
 
     db = get_db()
-    kind = session_kind(native_session_id)
-
-    ctx_row = db.fetchone(
-        "SELECT MAX(ord) AS last_ord FROM agent_events WHERE session_id = ?",
-        (native_session_id,),
+    ctx = _session_ctx(db, native_session_id)
+    non_work = classify(
+        native_session_id,
+        work_turns(native_session_id, [t["text"] for t in turns]),
+        ctx["tool_calls"],
+        input_rows=ctx["input_rows"],
     )
-    tool_rows = db.fetchall(
-        "SELECT DISTINCT tool_name FROM agent_events "
-        "WHERE session_id = ? AND tool_name IS NOT NULL",
-        (native_session_id,),
-    )
-    ctx = {
-        "last_ord": (ctx_row or {}).get("last_ord"),
-        "tool_names": {r["tool_name"] for r in tool_rows},
-        "session_kind": kind,
-    }
+    if non_work:
+        return [], non_work
+    kind = ctx["session_kind"]
 
     markers: list[dict] = []
     for detector in DETECTORS:
@@ -457,17 +602,24 @@ def scan_session(native_session_id: str, turns: list[dict] | None = None) -> lis
                         "ts": last["ts"],
                     }
                 )
-    return markers
+    return markers, None
 
 
 def scan_sessions(since_days: int | None = None, limit: int | None = None,
                   rescan: bool = False) -> dict:
-    """Scan unscanned sessions and persist their markers.
+    """Scan sessions that are new or grew since their last scan; persist markers.
 
-    Idempotent via ``interaction_scanned``. Marker absence cannot distinguish
-    "clean" from "not yet looked at", so the scanned set is tracked explicitly.
+    The ledger (``interaction_scanned``) records HOW FAR each session was
+    scanned — ``scanned_through_ord``, the highest ``agent_events.ord`` present
+    when its scan started — not merely THAT it was (migration 286). Marker
+    absence cannot distinguish "clean" from "not yet looked at", so the scanned
+    set is tracked explicitly; and a session is not a closed object: the hourly
+    task scans live chats and resumed transcripts mid-flight, so a session whose
+    ``MAX(ord)`` has passed its recorded position is selected again. A scan
+    replaces the session's markers, so the rescan reads the whole session.
     """
     from okuro.db import get_db
+    from okuro.sense.interaction.extractors import session_positions
     from okuro.sense.interaction.turns import iter_turns
 
     db = get_db()
@@ -481,7 +633,10 @@ def scan_sessions(since_days: int | None = None, limit: int | None = None,
         where.append(
             "NOT EXISTS (SELECT 1 FROM interaction_scanned s "
             " WHERE s.native_session_id = a.session_id "
-            "   AND s.detector_version = ?)"
+            "   AND s.detector_version = ? "
+            "   AND s.scanned_through_ord >= ("
+            "       SELECT COALESCE(MAX(e.ord), -1) FROM agent_events e "
+            "       WHERE e.session_id = a.session_id))"
         )
         params.append(DETECTOR_VERSION)
 
@@ -498,50 +653,69 @@ def scan_sessions(since_days: int | None = None, limit: int | None = None,
     if not candidates:
         return {"sessions_scanned": 0, "markers_written": 0}
 
-    # One bulk turn read beats N per-session queries over a 943k-row table.
-    all_turns = iter_turns(session_ids=candidates)
-    by_session: dict[str, list[dict]] = {}
-    for turn in all_turns:
-        by_session.setdefault(turn["native_session_id"], []).append(turn)
-
     written = 0
     scanned = 0
-    for sid in candidates:
-        turns = by_session.get(sid, [])
-        markers = scan_session(sid, turns=turns) if turns else []
-        with db.write():
-            for m in markers:
+    for i in range(0, len(candidates), SCAN_BATCH):
+        batch = candidates[i : i + SCAN_BATCH]
+        # The position BEFORE the read: a row ingested while this batch is
+        # scanned was not read, so it must not be watermarked as seen.
+        positions = session_positions(db, batch)
+        # One bulk turn read per batch beats N per-session queries over a
+        # 943k-row table.
+        by_session: dict[str, list[dict]] = {}
+        for turn in iter_turns(session_ids=batch):
+            by_session.setdefault(turn["native_session_id"], []).append(turn)
+
+        for sid in batch:
+            turns = by_session.get(sid, [])
+            # Run even with no turns: a session whose every input row was injected
+            # context has none, and that is exactly what the non-work rule must see.
+            markers, non_work = _scan(sid, turns)
+            with db.write():
+                # A scan REPLACES the session's markers. Upserting alone kept every
+                # marker an older detector version wrote, so a rescan could add
+                # markers and never retract one — the stored no_closeout count
+                # could not fall however the rule changed.
+                db.execute(
+                    "DELETE FROM interaction_markers WHERE native_session_id = ?",
+                    (sid,),
+                )
+                for m in markers:
+                    db.execute(
+                        """
+                        INSERT INTO interaction_markers
+                            (event_uuid, native_session_id, marker, weight,
+                             evidence, turn_index, ts)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(event_uuid, marker) DO UPDATE SET
+                            weight   = excluded.weight,
+                            evidence = excluded.evidence
+                        """,
+                        (
+                            m["event_uuid"], m["native_session_id"], m["marker"],
+                            m["weight"], m["evidence"], m["turn_index"], m["ts"],
+                        ),
+                    )
+                    written += 1
                 db.execute(
                     """
-                    INSERT INTO interaction_markers
-                        (event_uuid, native_session_id, marker, weight,
-                         evidence, turn_index, ts)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(event_uuid, marker) DO UPDATE SET
-                        weight   = excluded.weight,
-                        evidence = excluded.evidence
+                    INSERT INTO interaction_scanned
+                        (native_session_id, turns_scanned, markers_found,
+                         detector_version, non_work, scanned_through_ord,
+                         scanned_at)
+                    VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+                    ON CONFLICT(native_session_id) DO UPDATE SET
+                        turns_scanned       = excluded.turns_scanned,
+                        markers_found       = excluded.markers_found,
+                        detector_version    = excluded.detector_version,
+                        non_work            = excluded.non_work,
+                        scanned_through_ord = excluded.scanned_through_ord,
+                        scanned_at          = excluded.scanned_at
                     """,
-                    (
-                        m["event_uuid"], m["native_session_id"], m["marker"],
-                        m["weight"], m["evidence"], m["turn_index"], m["ts"],
-                    ),
+                    (sid, len(turns), len(markers), DETECTOR_VERSION, non_work,
+                     positions.get(sid, -1)),
                 )
-                written += 1
-            db.execute(
-                """
-                INSERT INTO interaction_scanned
-                    (native_session_id, turns_scanned, markers_found,
-                     detector_version, scanned_at)
-                VALUES (?, ?, ?, ?, datetime('now'))
-                ON CONFLICT(native_session_id) DO UPDATE SET
-                    turns_scanned    = excluded.turns_scanned,
-                    markers_found    = excluded.markers_found,
-                    detector_version = excluded.detector_version,
-                    scanned_at       = excluded.scanned_at
-                """,
-                (sid, len(turns), len(markers), DETECTOR_VERSION),
-            )
-        scanned += 1
+            scanned += 1
 
     return {
         "sessions_scanned": scanned,

@@ -1,0 +1,220 @@
+{
+ "name": "okuro-web",
+ "label": "okuro web UI (shell + pages)",
+ "scope": "frontend",
+ "description": "okuro's own app: React + Tailwind v4 inside the shell (five topic bars, one band, one scroller). Tokens come only from the okuro design engine (/engine.css); type comes from the kit's roles through the usage layer.",
+ "builtIn": true,
+ "designEngine": {
+  "tokens": "/engine.css — never a literal colour, size, radius or font",
+  "usage": "GET /api/design-engine/usage/{kit}?rung=XL — page roles, element binding, templates, collapse rules, hierarchy lint",
+  "typeRule": "A page picks a role class (type-display/subtitle/lead/body/small/label + text-fg-muted where bound), never text-xs/sm/…, font-*, uppercase or tracking-*."
+ },
+ "templates": [
+  "collection",
+  "detail",
+  "form",
+  "workbench",
+  "report",
+  "conversation",
+  "reader"
+ ],
+ "shell": [
+  {
+   "name": "useSectionTitle",
+   "import": "@/shell/components/PageTitle",
+   "when": "Publish the band's controls (and, rarely, a title override) from a leaf. Memoise the slot.",
+   "order": "sections · search · filter · primary; ≤3 controls + 1 primary"
+  },
+  {
+   "name": "useDetailTitle",
+   "import": "@/shell/components/PageTitle",
+   "when": "A detail route: back · title · status · meta · actions. Back is required."
+  },
+  {
+   "name": "useConfigOpener",
+   "import": "@/shell/components/PageTitle",
+   "when": "Let the frame's corner button open the page's side panel on phones. Never draw your own trigger."
+  },
+  {
+   "name": "FrameOverlay",
+   "import": "@/shell/components/PageTitle",
+   "when": "Every position:fixed surface of a leaf portals here."
+  },
+  {
+   "name": "useIsPaneActive / usePaneFirstActive / usePaneInterval",
+   "import": "@/lib/pane-active",
+   "when": "Polls, key handlers, visits and attention telemetry fire only for the visible pane — Law 3 keeps inactive panes mounted."
+  }
+ ],
+ "components": [
+  {
+   "name": "Button",
+   "group": "Actions",
+   "variants": [
+    "default",
+    "secondary",
+    "outline",
+    "ghost",
+    "link",
+    "destructive"
+   ],
+   "sizes": [
+    "xs",
+    "sm",
+    "default",
+    "lg",
+    "icon",
+    "icon-xs",
+    "icon-sm",
+    "icon-lg"
+   ],
+   "import": "@/components/ui/button"
+  },
+  {
+   "name": "DropdownMenu",
+   "group": "Actions",
+   "import": "@/components/ui/dropdown-menu"
+  },
+  {
+   "name": "ContextMenu",
+   "group": "Actions",
+   "import": "@/components/ui/context-menu"
+  },
+  {
+   "name": "SectionSwitch",
+   "group": "Navigation",
+   "import": "@/shell/components/SectionSwitch"
+  },
+  {
+   "name": "Segmented",
+   "group": "Navigation",
+   "import": "@/components/ui/segmented"
+  },
+  {
+   "name": "Dock",
+   "group": "Navigation",
+   "import": "@/components/ui/dock"
+  },
+  {
+   "name": "BandFilter",
+   "group": "Navigation",
+   "import": "@/components/ui/band-filter"
+  },
+  {
+   "name": "FacetBar",
+   "group": "Navigation",
+   "import": "@/components/ui/facet-bar"
+  },
+  {
+   "name": "Tabs",
+   "group": "Navigation",
+   "import": "@/components/ui/tabs"
+  },
+  {
+   "name": "Input / Textarea",
+   "group": "Inputs",
+   "import": "@/components/ui/input"
+  },
+  {
+   "name": "Select",
+   "group": "Inputs",
+   "import": "@/components/ui/select"
+  },
+  {
+   "name": "Switch",
+   "group": "Inputs",
+   "import": "@/components/ui/switch"
+  },
+  {
+   "name": "PathPicker",
+   "group": "Inputs",
+   "import": "@/components/ui/path-picker"
+  },
+  {
+   "name": "FieldLabel / SubsectionHeading",
+   "group": "Inputs",
+   "import": "@/components/ui/form-primitives"
+  },
+  {
+   "name": "Row / StackedRow",
+   "group": "Containers",
+   "import": "@/components/ui/row"
+  },
+  {
+   "name": "Card",
+   "group": "Containers",
+   "import": "@/components/ui/card"
+  },
+  {
+   "name": "MasterDetail",
+   "group": "Containers",
+   "import": "@/components/ui/master-detail"
+  },
+  {
+   "name": "SidePanel",
+   "group": "Containers",
+   "import": "@/components/ui/side-panel"
+  },
+  {
+   "name": "Sheet",
+   "group": "Overlays",
+   "import": "@/components/ui/sheet"
+  },
+  {
+   "name": "Dialog",
+   "group": "Overlays",
+   "import": "@/components/ui/dialog"
+  },
+  {
+   "name": "DetailModal",
+   "group": "Overlays",
+   "import": "@/components/ui/detail-modal"
+  },
+  {
+   "name": "StatusBadge",
+   "group": "Display",
+   "import": "@/components/ui/status-badge"
+  },
+  {
+   "name": "Badge",
+   "group": "Display",
+   "import": "@/components/ui/badge"
+  },
+  {
+   "name": "MetricCard",
+   "group": "Display",
+   "import": "@/components/ui/metric-card"
+  },
+  {
+   "name": "Progress / Timeline",
+   "group": "Display",
+   "import": "@/components/ui/progress"
+  },
+  {
+   "name": "EmptyState",
+   "group": "Feedback",
+   "import": "@/components/ui/empty-state"
+  },
+  {
+   "name": "LoadingSkeleton",
+   "group": "Feedback",
+   "import": "@/components/ui/loading-skeleton"
+  },
+  {
+   "name": "Toast",
+   "group": "Feedback",
+   "import": "@/components/ui/toast"
+  },
+  {
+   "name": "Tooltip",
+   "group": "Feedback",
+   "import": "@/components/ui/tooltip"
+  },
+  {
+   "name": "MarkdownContent",
+   "group": "Display",
+   "import": "@/components/ui/markdown-content"
+  }
+ ],
+ "guidance": "when / never / tune for every component come from the design rulebook (component.* rules), merged at read time"
+}

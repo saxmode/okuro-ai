@@ -40,12 +40,33 @@ logger = logging.getLogger("okuro.orchestrator.suggestions")
 ROLE_ID = "workforce-reviewer"
 
 
-def _artifact_summaries(artifacts_dir: Path, limit: int = 10) -> str:
-    """Read the head of each artifact markdown file into a compact summary block."""
+def _brain_deliverables(task_id: str, limit: int) -> list[str]:
+    """The task's current user-facing deliverables from the artifact store."""
+    try:
+        from okuro.sense.artifacts import artifact_list
+        rows = artifact_list(task_id=task_id, audience="user",
+                             include_superseded=False, limit=limit)
+    except Exception as exc:
+        logger.debug("suggestions: artifact_list failed: %s", exc)
+        return []
+    return [f"- {r.get('title') or r.get('id')}: {(r.get('summary') or '')[:200]}"
+            for r in rows]
+
+
+def _artifact_summaries(artifacts_dir: Path, limit: int = 10,
+                        task_id: str = "") -> str:
+    """Summarise what the task delivered: brain deliverables, then disk files.
+
+    R11 — deliverables live in the artifact store; this used to read only
+    ``*.md`` files on disk, so a task whose work shipped through
+    artifact_write was described to the suggester as "(none)".
+    """
+    lines: list[str] = _brain_deliverables(task_id, limit) if task_id else []
     if not artifacts_dir.exists():
-        return "(none)"
-    lines: list[str] = []
+        return "\n".join(lines) or "(none)"
     for path in sorted(artifacts_dir.iterdir()):
+        if len(lines) >= limit:
+            break
         if not (path.is_file() and path.suffix == ".md"):
             continue
         if path.name.endswith(".stdout.md"):
@@ -56,8 +77,6 @@ def _artifact_summaries(artifacts_dir: Path, limit: int = 10) -> str:
             lines.append(f"- {path.name}")
             continue
         lines.append(f"- {path.name}: {head[:200]}")
-        if len(lines) >= limit:
-            break
     return "\n".join(lines) or "(none)"
 
 
@@ -174,7 +193,7 @@ def generate_continuation_suggestions(
         role_prompt=role["content"],
         task_description=task_description,
         phase_count=phase_count,
-        artifacts=_artifact_summaries(artifacts_dir),
+        artifacts=_artifact_summaries(artifacts_dir, task_id=task_id),
     )
 
     try:

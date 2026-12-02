@@ -5,9 +5,13 @@
    simply not reach it, and every `color-mix(… currentColor …)` below would
    resolve against the shell's ink instead of the page's. So the declarations
    sit on both, and the four properties that describe the PAGE's own ground stay
-   on the page alone, in the rule underneath. */
+   on the page alone, in the rule underneath.
+   THE CONFIGURATION DRAWER IS THE THIRD READER, same reason (2026-10-06): on a
+   narrow pane it portals into the frame's overlay layer, outside this subtree
+   (see `[data-dsc-drawer]` at the end of the narrow-pane block). */
 [data-page="ds-engine-codex"],
-.dsc-local-nav {
+.dsc-local-nav,
+[data-dsc-drawer] {
   --dsc-rail: 384px;
   --dsc-max: 1120px;
   --dsc-bg: var(--color-background-base);
@@ -98,27 +102,10 @@
 .dsc-proofline strong { font-variant-numeric: tabular-nums; }
 .dsc-proofline span { color: var(--dsc-muted); }
 
-.dsc-systems, .dsc-demo, .dsc-components { padding: 96px clamp(32px, 5vw, 80px) 112px; }
+.dsc-demo, .dsc-components { padding: 96px clamp(32px, 5vw, 80px) 112px; }
 .dsc-section-heading { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(260px, .75fr); gap: 48px; align-items: end; margin-bottom: 48px; }
 .dsc-section-heading h2 { max-width: 720px; margin: 10px 0 0; }
 .dsc-section-heading > p { margin: 0; color: var(--dsc-muted); }
-
-.dsc-system-table { border-top: 1px solid var(--dsc-rule-strong); }
-/* WAVE 5 — A ROW IS NO LONGER ONE BUTTON. Duplicate and Delete live in the row,
-   and a button cannot contain a button: the open control keeps the grid it
-   always had and the row becomes the box that holds it plus its actions. The
-   hairline moved from the button to the row for the same reason. */
-.dsc-system-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; border-bottom: 1px solid var(--dsc-rule); }
-.dsc-system-row > button { display: grid; width: 100%; grid-template-columns: 48px 48px minmax(0, 1fr) 120px 96px; gap: 16px; align-items: center; min-height: 88px; padding: 12px 16px; border: 0; color: inherit; background: transparent; text-align: left; cursor: pointer; transition: background 160ms ease; }
-/* `data-selected` STAYS ON THE OPEN BUTTON — test_codex_verdict reads it off
-   the element carrying `data-kit-row`, so the row asks the button rather than
-   carrying a second copy of the same fact. */
-.dsc-system-row:hover, .dsc-system-row:has(> button[data-selected]) { background: color-mix(in srgb, var(--dsc-fg) 4%, transparent); }
-.dsc-system-actions { display: flex; align-items: center; gap: 8px; padding-right: 16px; }
-/* DELETE ARMED — the second press. Colour is never the only channel: the label
-   changes from "Delete" to "Really?" at the same time. */
-.dsc-system-actions [data-action="delete-confirm"] { color: var(--color-status-error); border-color: var(--color-status-error); }
-.dsc-header-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 16px; }
 
 /* WAVE 5 — WHERE "SHOW ME" JUST SENT THE READER (todo d049a0fe).
    The page publishes `data-show-target` on the stage it scrolled to; this is
@@ -129,13 +116,6 @@
 @media (prefers-reduced-motion: no-preference) {
   [data-show-target] { transition: outline-color 200ms ease; }
 }
-.dsc-system-index { color: var(--dsc-muted); font-variant-numeric: tabular-nums; }
-.dsc-system-swatch { width: 36px; height: 36px; border: 1px solid var(--dsc-rule); border-radius: 50%; box-shadow: inset 0 0 0 4px color-mix(in srgb, var(--dsc-bg) 18%, transparent); }
-.dsc-system-name { display: flex; min-width: 0; flex-direction: column; gap: 2px; }
-.dsc-system-name strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dsc-system-name small, .dsc-system-origin { color: var(--dsc-muted); }
-.dsc-system-state { justify-self: end; display: flex; align-items: center; gap: 6px; }
-.dsc-system-state svg { width: 14px; height: 14px; color: var(--color-status-success); }
 
 /* THE TOOLBAR'S CHILDREN MUST BE ABLE TO SHRINK, and that is what
    `min-width: 0` below buys. A flex item's default `min-width: auto` refuses to
@@ -175,7 +155,7 @@
    absolutely positioned at the height of the gesture on the canvas's right
    edge, so this is the box it is positioned against. `overflow: hidden` stays:
    the panel is clamped to the pane's own height and scrolls inside itself. */
-.dsc-system-stage { position: relative; min-height: 640px; border: 1px solid var(--dsc-rule); border-radius: 0 0 12px 12px; overflow: hidden; background: var(--dsc-bg); }
+.dsc-system-stage { position: relative; border: 1px solid var(--dsc-rule); border-radius: 0 0 12px 12px; overflow: hidden; background: var(--dsc-bg); }
 .dsc-native-demo { min-height: 640px; padding: clamp(28px, 5vw, 64px); background: var(--color-background-base); color: var(--color-foreground-primary); }
 .dsc-native-demo-head { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; padding-bottom: 18px; border-bottom: 1px solid var(--color-borders-default); }
 .dsc-native-demo-head > :last-child { justify-self: end; }
@@ -194,7 +174,14 @@
 .dsc-native-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .dsc-ground-chips { display: flex; flex-wrap: wrap; gap: 2px; }
 .dsc-ground-chip { height: 30px; padding: 0 10px; border: 0; border-radius: 6px; color: var(--dsc-muted); background: transparent; cursor: pointer; }
-.dsc-ground-chip[aria-pressed="true"] { color: var(--dsc-on-accent); background: var(--dsc-accent); }
+/* A CHIP THAT IS ON, HOWEVER IT SAYS SO. `aria-pressed` is a toggle's state and
+   `aria-checked` is a radio's, and this rule knew only the first — so the signal
+   ink group, the one `role="radiogroup"` on the page, painted both of its
+   candidates identically muted and the live selection was invisible. That is the
+   mechanical half of "the ink does not read as a choice" (2026-09-23). No new
+   colour: the same token pair the pressed state has always worn. */
+.dsc-ground-chip[aria-pressed="true"],
+.dsc-ground-chip[aria-checked="true"] { color: var(--dsc-on-accent); background: var(--dsc-accent); }
 /* ── THE LIVE INHERITANCE PROOF, IN THIS PAGE'S VOCABULARY ──────────────────
    Until 2026-09-13 this block reached into `/design-engine`'s `chrome.css` and
    rendered in `.ce-*`, which is the one direction his rule forbids (memory
@@ -233,8 +220,8 @@
 /* THE HELP SLOT IS A PUBLISHED ATTRIBUTE, not a class — the same mechanism
    `[data-severity]` uses. The shared component publishes it; each page's own
    sheet answers. Scoped to this page so it can never reach another surface. */
-[data-page="ds-engine-codex"] [data-help] { display: block; margin-top: 4px; color: var(--dsc-muted); }
-[data-page="ds-engine-codex"] [data-help][data-state="error"] { color: var(--color-status-error); }
+:is([data-page="ds-engine-codex"], [data-dsc-drawer]) [data-help] { display: block; margin-top: 4px; color: var(--dsc-muted); }
+:is([data-page="ds-engine-codex"], [data-dsc-drawer]) [data-help][data-state="error"] { color: var(--color-status-error); }
 
 /* R3 (8546865f) — THESE ASK THE PANE, NOT THE WINDOW.
    ---------------------------------------------------------------------------
@@ -290,7 +277,12 @@
 .dsc-rule-register details > p { margin: 0; padding: 0 8px 16px 64px; color: var(--dsc-muted); }
 
 .dsc-component-layout { display: grid; grid-template-columns: 176px minmax(0, 1fr); gap: 48px; align-items: start; }
-.dsc-component-menu { position: sticky; top: 80px; max-height: calc(100vh - 104px); padding-right: 20px; overflow: auto; }
+/* THE MENU SIZES FROM THE LEAF BOX, with 24px of air above and below it.
+   It read `top: 80px; max-height: calc(100vh - 104px)` — the page's own 56px
+   top bar plus 24, from when the page owned the window. Under the shell the
+   sticky `top` is already below the plate, so it pinned at y=216 and ended at
+   1012 in a 900px window: 176px under the corner actions (measured 1366x900). */
+.dsc-component-menu { position: sticky; top: calc(var(--sh-leaf-top, 0px) + 24px); max-height: calc(var(--sh-leaf-height, 100dvh) - 48px); padding-right: 20px; padding-bottom: var(--sh-leaf-foot, 0px); overflow: auto; }
 .dsc-component-menu > div + div { margin-top: 24px; }
 .dsc-component-menu h3 { margin: 0 0 7px; color: var(--dsc-muted); }
 .dsc-component-menu button { display: block; width: 100%; padding: 5px 8px; border: 0; border-left: 1px solid var(--dsc-rule); color: var(--dsc-muted); background: transparent; text-align: left; cursor: pointer; }
@@ -354,20 +346,48 @@
    the root is 8px/rem, so 64. The other three fallbacks in this file were
    checked in the same pass and all agree with their tokens
    (--sh-s-48 48, --sh-s-32 32, --sh-winctl-glyph 16, --sh-s-16 16). */
-.dsc-config { position: sticky; top: 0; height: calc(100vh - var(--sh-strip-h, 64px) - var(--sh-s-48, 48px)); min-width: 0; overflow: auto; background: color-mix(in srgb, var(--dsc-bg) 98%, var(--dsc-fg)); }
+/* 2026-10-05 — THE SAME TERMS WENT STALE A SECOND TIME, and that is the class.
+   The scrollport `.content` is padded `var(--sh-plate-h)` on top and
+   `var(--sh-page-foot)` at the bottom (shell.css), not strip + s48. Measured on
+   main at 2076x1100: plate 136, foot 80, so the rail wanted 884 and was 988 —
+   its bottom sat 24px past the window and the last section ("System logic")
+   ended under the corner actions. Restating the shell's geometry here is what
+   keeps breaking; the shell already publishes the one formula for "a box as
+   tall as the leaf's visible area" (`.sh-bounded`, globals.css), so the rail
+   reads exactly those two tokens and nothing of its own.
+   2026-10-06: the shell now publishes that formula as ONE name per frame,
+   `--sh-leaf-height` (and the sticky offset as `--sh-leaf-top`). */
+.dsc-config { position: sticky; top: var(--sh-leaf-top, 0px); height: var(--sh-leaf-height, 100dvh); min-width: 0; overflow: auto; padding-bottom: var(--sh-leaf-foot, 0px); background: color-mix(in srgb, var(--dsc-bg) 98%, var(--dsc-fg)); }
 .dsc-config-head { position: sticky; z-index: 2; top: 0; display: flex; justify-content: space-between; align-items: center; min-height: 68px; padding: 12px 20px; border-bottom: 1px solid var(--dsc-rule); background: color-mix(in srgb, var(--dsc-bg) 94%, transparent); backdrop-filter: blur(16px); }
 .dsc-config-head > div { display: flex; flex-direction: column; gap: 2px; }
 .dsc-config-head > div span { color: var(--dsc-muted); }
 .dsc-config-head strong { overflow: hidden; max-width: 190px; text-overflow: ellipsis; white-space: nowrap; }
-/* THE SET-AS-ACTIVE ROW — his ruling D-C, 2026-09-12. It sits directly under
-   the rail head because the head already names the kit this is about, and a
-   control that writes the profile must stand beside the identity it writes.
-   NO TYPED COLOUR: `--dsc-muted` and `--dsc-rule` are the page's own names,
-   both resolved from engine tokens at the top of this file. */
-.dsc-config-active { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 20px; border-bottom: 1px solid var(--dsc-rule); color: var(--dsc-muted); }
-.dsc-config-active span { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.dsc-config-active strong { color: var(--dsc-fg); }
-.dsc-config-active svg { width: 14px; flex: 0 0 auto; }
+/* THE SYSTEM MANAGER — pick, make, copy, remove, save and put live, in one
+   place at the head of the rail (the owner, 2026-09-25). Every colour is a page
+   token, and those resolve from the engine at the top of this file. */
+.dsc-sm { display: flex; flex-direction: column; gap: 10px; padding: 14px 20px 16px; border-bottom: 1px solid var(--dsc-rule); }
+.dsc-sm-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--dsc-muted); }
+.dsc-sm-make, .dsc-sm-opened { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.dsc-sm-list { display: flex; flex-direction: column; border: 1px solid var(--dsc-rule); border-radius: var(--dsc-r-control); overflow: hidden; }
+.dsc-sm-list > [role="listitem"] + [role="listitem"] { border-top: 1px solid var(--dsc-rule); }
+.dsc-sm-row { display: grid; width: 100%; grid-template-columns: 20px minmax(0, 1fr) auto; gap: 10px; align-items: center; min-height: 44px; padding: 6px 10px; border: 0; color: inherit; background: transparent; text-align: left; cursor: pointer; }
+.dsc-sm-row:hover { background: var(--dsc-surface-2); }
+/* THE OPENED ROW — a bar on the leading edge plus the tint, so the state is
+   never carried by a tint alone. */
+.dsc-sm-row[data-selected] { background: var(--dsc-surface-2); box-shadow: inset 3px 0 0 var(--dsc-fg); cursor: default; }
+.dsc-sm-row:disabled:not([data-selected]) { opacity: .5; cursor: progress; }
+.dsc-sm-swatch { width: 18px; height: 18px; border: 1px solid var(--dsc-rule-strong); border-radius: 50%; }
+.dsc-sm-name { display: flex; min-width: 0; flex-direction: column; }
+.dsc-sm-name strong, .dsc-sm-name small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dsc-sm-name small { color: var(--dsc-muted); }
+.dsc-sm-badge { display: flex; align-items: center; gap: 4px; color: var(--dsc-muted); }
+.dsc-sm-badge[data-live] { color: var(--dsc-fg); }
+.dsc-sm-badge svg { width: 12px; height: 12px; color: var(--color-status-success); }
+/* DELETE ARMED — the second press. The label changes with the colour. */
+.dsc-sm-opened [data-action="delete-confirm"] { color: var(--color-status-error); border-color: var(--color-status-error); }
+.dsc-sm-commit { display: flex; flex-direction: column; gap: 8px; }
+.dsc-sm-commit p { margin: 0; color: var(--dsc-muted); }
+.dsc-sm-commit > div { display: flex; justify-content: flex-end; gap: 8px; }
 .dsc-health { display: flex; align-items: center; gap: 7px; color: var(--dsc-muted); }
 /* THE DOT WEARS THE VERDICT. `--dsc-severity` is set by the
    `[data-verdict]` rules above, from the same answer the band states. */
@@ -378,16 +398,19 @@
 .dsc-error svg { width: 16px; flex: 0 0 auto; }
 .dsc-config-body { padding: 24px 20px; }
 .dsc-config-body p { color: var(--dsc-muted); }
-.dsc-panel-actions { position: sticky; z-index: 2; top: 68px; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--dsc-rule); background: color-mix(in srgb, var(--dsc-bg) 96%, transparent); backdrop-filter: blur(16px); }
-.dsc-protected { color: var(--dsc-muted); }
 .dsc-panel-section { border-bottom: 1px solid var(--dsc-rule); }
-.dsc-panel-section > summary { display: grid; grid-template-columns: 1fr auto 16px; gap: 8px; align-items: center; min-height: 52px; padding: 10px 20px; cursor: pointer; list-style: none; }
+/* PANEL RHYTHM FROM THE ENGINE (owner 2026-10-05: "cluttered … needs more
+   spacing … bottom spacing is also not big enough"). Vertical spacing in this
+   rail reads the engine's own `--spacing-*` / `--row-*` scale; the 20px side
+   gutter is shared with the head and the system manager and is unchanged. */
+.dsc-config-content { padding-bottom: var(--spacing-xl); }
+.dsc-panel-section > summary { display: grid; grid-template-columns: 1fr auto 16px; gap: 8px; align-items: center; min-height: var(--row-spacious); padding: var(--spacing-sm) 20px; cursor: pointer; list-style: none; }
 .dsc-panel-section > summary::-webkit-details-marker { display: none; }
 .dsc-panel-section > summary small { color: var(--dsc-muted); }
 .dsc-panel-section > summary svg { width: 14px; color: var(--dsc-muted); transition: transform 160ms ease; }
 .dsc-panel-section[open] > summary svg { transform: rotate(180deg); }
-.dsc-panel-section-body { display: flex; flex-direction: column; gap: 18px; padding: 4px 20px 24px; }
-.dsc-panel-field { display: flex; min-width: 0; flex-direction: column; gap: 7px; }
+.dsc-panel-section-body { display: flex; flex-direction: column; gap: var(--spacing-lg); padding: var(--spacing-xs) 20px var(--spacing-lg-plus); }
+.dsc-panel-field { display: flex; min-width: 0; flex-direction: column; gap: var(--spacing-sm); }
 .dsc-panel-field > small, .dsc-panel-switch small { color: var(--dsc-muted); }
 .dsc-panel-field select { width: 100%; height: 34px; padding: 0 10px; border: 1px solid var(--dsc-rule-strong); border-radius: 6px; color: inherit; background: var(--dsc-bg); }
 .dsc-panel-field input { height: 34px; }
@@ -404,8 +427,8 @@
 .dsc-panel-segments { --dsc-seg-r: 7px; --dsc-seg-pad: 3px; --dsc-seg-border: 1px; display: grid; grid-template-columns: 1fr 1fr; padding: var(--dsc-seg-pad); border: var(--dsc-seg-border) solid var(--dsc-rule); border-radius: var(--dsc-seg-r); }
 .dsc-panel-segments button { height: 29px; border: 0; border-radius: max(0px, calc(var(--dsc-seg-r) - var(--dsc-seg-pad) - var(--dsc-seg-border))); color: var(--dsc-muted); background: transparent; cursor: pointer; }
 .dsc-panel-segments button[data-active] { color: var(--dsc-on-accent); background: var(--dsc-accent); }
-.dsc-panel-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-.dsc-panel-triple { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.dsc-panel-pair { display: grid; grid-template-columns: 1fr 1fr; gap: var(--spacing-md); }
+.dsc-panel-triple { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--spacing-sm); }
 /* ---------------------------------------------------------------------------
  * THE VERDICT — wave 3, matrix rows 29 and 31.
  *
@@ -429,14 +452,14 @@
    an attribute a shared component publishes wherever it is mounted, so an
    unscoped rule here would hand this page's tones to every other surface in the
    app that ever grows one. */
-[data-page="ds-engine-codex"] [data-severity="must-fix"] { --dsc-severity: var(--color-status-error); }
-[data-page="ds-engine-codex"] [data-severity="decide"] { --dsc-severity: var(--color-status-warning); }
-[data-page="ds-engine-codex"] [data-severity="note"] { --dsc-severity: var(--dsc-muted); }
-[data-page="ds-engine-codex"] [data-verdict="pass"],
-[data-page="ds-engine-codex"] [data-health-verdict="pass"] { --dsc-severity: var(--color-status-success); }
-[data-page="ds-engine-codex"] [data-health-verdict="must-fix"] { --dsc-severity: var(--color-status-error); }
-[data-page="ds-engine-codex"] [data-health-verdict="decide"] { --dsc-severity: var(--color-status-warning); }
-[data-page="ds-engine-codex"] [data-health-verdict="note"] { --dsc-severity: var(--dsc-muted); }
+:is([data-page="ds-engine-codex"], [data-dsc-drawer]) [data-severity="must-fix"] { --dsc-severity: var(--color-status-error); }
+:is([data-page="ds-engine-codex"], [data-dsc-drawer]) [data-severity="decide"] { --dsc-severity: var(--color-status-warning); }
+:is([data-page="ds-engine-codex"], [data-dsc-drawer]) [data-severity="note"] { --dsc-severity: var(--dsc-muted); }
+:is([data-page="ds-engine-codex"], [data-dsc-drawer]) [data-verdict="pass"],
+:is([data-page="ds-engine-codex"], [data-dsc-drawer]) [data-health-verdict="pass"] { --dsc-severity: var(--color-status-success); }
+:is([data-page="ds-engine-codex"], [data-dsc-drawer]) [data-health-verdict="must-fix"] { --dsc-severity: var(--color-status-error); }
+:is([data-page="ds-engine-codex"], [data-dsc-drawer]) [data-health-verdict="decide"] { --dsc-severity: var(--color-status-warning); }
+:is([data-page="ds-engine-codex"], [data-dsc-drawer]) [data-health-verdict="note"] { --dsc-severity: var(--dsc-muted); }
 
 .dsc-field-flags { display: grid; gap: 6px; margin: 7px 0 0; padding: 0; list-style: none; }
 .dsc-field-flags li { display: grid; grid-template-columns: 7px 1fr; gap: 8px; align-items: start; color: var(--dsc-muted); }
@@ -468,7 +491,7 @@
 
 /* One signal: the authored colour, and the ink override that belongs to its
    ROLE directly beneath it. */
-.dsc-signal-role { display: grid; gap: 8px; }
+.dsc-signal-role { display: grid; gap: var(--spacing-sm); }
 .dsc-signal-role [data-signal-foreground] { padding-left: 2px; }
 .dsc-signal-role [data-signal-foreground] [data-ink] { height: auto; min-height: 28px; padding: 3px 8px; gap: 6px; }
 
@@ -485,9 +508,9 @@
    content-box` behind a 4px transparent border gives both: the BOX is 24, the
    PAINT is 16, and `getComputedStyle().backgroundColor` still reports the ink
    so its contrast against the track can be measured. */
-[data-page="ds-engine-codex"] [role="slider"] { width: 24px; height: 24px; border-radius: 12px; border: 4px solid transparent; background: var(--dsc-fg); background-clip: content-box; box-shadow: 0 1px 2px rgba(0, 0, 0, .45); }
-.dsc-type-subsection { display: grid; gap: 10px; padding-top: 2px; }
-.dsc-type-subsection + .dsc-type-subsection { padding-top: 16px; border-top: 1px solid var(--dsc-rule); }
+:is([data-page="ds-engine-codex"], [data-dsc-drawer]) [role="slider"] { width: 24px; height: 24px; border-radius: 12px; border: 4px solid transparent; background: var(--dsc-fg); background-clip: content-box; box-shadow: 0 1px 2px rgba(0, 0, 0, .45); }
+.dsc-type-subsection { display: grid; gap: var(--spacing-md); padding-top: var(--spacing-xs); }
+.dsc-type-subsection + .dsc-type-subsection { padding-top: var(--spacing-lg); border-top: 1px solid var(--dsc-rule); }
 .dsc-type-subsection-head { display: grid; gap: 2px; }
 .dsc-type-subsection-head > small { color: var(--dsc-muted); }
 .dsc-font-slots { display: grid; border-top: 1px solid var(--dsc-rule); }
@@ -497,6 +520,24 @@
 .dsc-font-slot small { color: var(--dsc-muted); }
 .dsc-font-slot select { width: 100%; min-width: 0; height: 32px; padding: 0 7px; border: 1px solid var(--dsc-rule); border-radius: 6px; color: inherit; background: transparent; }
 .dsc-role-row { display: grid; grid-template-columns: 72px minmax(0, 1fr) 34px; gap: 8px; align-items: center; }
+/* THE TYPEFACE PICKER (font-picker.tsx) — inline in the rail, never floating. */
+.dsc-font-picker { display: grid; min-width: 0; }
+.dsc-font-picker-trigger { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; min-width: 0; height: 40px; padding: 0 10px; border: 1px solid var(--dsc-rule); border-radius: 6px; color: inherit; background: transparent; font: inherit; text-align: left; cursor: pointer; }
+.dsc-font-picker[data-open] .dsc-font-picker-trigger { border-color: var(--dsc-rule-strong); border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+.dsc-font-picker-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dsc-font-picker-meta { display: inline-flex; align-items: center; gap: 6px; flex: none; color: var(--dsc-muted); white-space: nowrap; }
+.dsc-font-picker-meta svg { width: 14px; height: 14px; }
+.dsc-font-picker-panel { border: 1px solid var(--dsc-rule-strong); border-top: 0; border-radius: 0 0 6px 6px; background: color-mix(in srgb, var(--dsc-fg) 3%, transparent); }
+.dsc-font-picker-search { width: 100%; height: 36px; padding: 0 10px; border: 0; border-bottom: 1px solid var(--dsc-rule); color: inherit; background: transparent; outline: none; }
+.dsc-font-picker-list { max-height: 360px; overflow-y: auto; overscroll-behavior: contain; padding: 4px 0; }
+.dsc-font-picker-head { display: flex; justify-content: space-between; padding: 10px 10px 4px; color: var(--dsc-muted); }
+.dsc-font-picker-option { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 10px 6px 8px; border-left: 2px solid transparent; cursor: pointer; }
+.dsc-font-picker-option[data-selected="true"] { background: color-mix(in srgb, var(--dsc-fg) 8%, transparent); }
+.dsc-font-picker-option[data-selected-value] { border-left-color: var(--dsc-fg); }
+.dsc-font-picker-more { display: block; padding: 9px 10px; border-top: 1px solid var(--dsc-rule); color: var(--dsc-muted); cursor: pointer; }
+.dsc-font-picker-more[data-selected="true"] { color: inherit; background: color-mix(in srgb, var(--dsc-fg) 8%, transparent); }
+.dsc-font-picker-empty { padding: 14px 10px; color: var(--dsc-muted); }
+.dsc-role-row--families { grid-template-columns: 72px minmax(0, .9fr) minmax(0, 1fr) 34px; }
 .dsc-role-row > span { text-transform: capitalize; }
 .dsc-role-row select { width: 100%; min-width: 0; height: 32px; padding: 0 7px; border: 1px solid var(--dsc-rule); border-radius: 6px; color: inherit; background: transparent; text-overflow: ellipsis; }
 .dsc-panel-note { margin: 0; padding: 10px 12px; border-left: 2px solid var(--dsc-rule-strong); color: var(--dsc-muted); background: color-mix(in srgb, var(--dsc-fg) 3%, transparent); }
@@ -507,13 +548,8 @@
 .dsc-stage-list { margin: 0; padding: 0; list-style: none; }
 .dsc-stage-list li { display: grid; grid-template-columns: 22px 1fr; gap: 8px; align-items: center; min-height: 34px; }
 .dsc-stage-list li span { display: grid; width: 20px; height: 20px; place-items: center; border: 1px solid var(--dsc-rule-strong); border-radius: 50%; color: var(--dsc-muted); }
-.dsc-duplicate { display: flex; flex-direction: column; gap: 10px; margin: 20px; padding: 16px; border: 1px solid var(--dsc-rule-strong); border-radius: 9px; background: color-mix(in srgb, var(--dsc-fg) 3%, transparent); }
-.dsc-duplicate > span { display: flex; align-items: center; gap: 8px; }
-.dsc-duplicate svg { width: 14px; }
-.dsc-duplicate p { margin: 0; color: var(--dsc-muted); }
-.dsc-config-mobile-trigger { display: none; }
 
-.dsc-state { display: grid; place-content: center; min-height: calc(100vh - 48px); padding: 48px; background: var(--color-background-base); color: var(--color-foreground-primary); text-align: center; }
+.dsc-state { display: grid; place-content: center; min-height: var(--sh-leaf-height, 100dvh); padding: 48px; background: var(--color-background-base); color: var(--color-foreground-primary); text-align: center; }
 .dsc-state span { color: var(--muted-foreground); }
 .dsc-state h1 { margin: 12px 0; }
 .dsc-state p { max-width: 520px; margin: 0 auto; color: var(--muted-foreground); }
@@ -559,29 +595,42 @@
   .dsc-release { display: none; }
   .dsc-layout { display: block; }
   .dsc-flow { border-right: 0; }
-  .dsc-config { position: fixed; z-index: 60; inset: auto 12px 12px; top: auto; height: min(82vh, 760px); border: 1px solid var(--dsc-rule-strong); border-radius: 14px; box-shadow: 0 32px 100px rgba(0,0,0,.48); transform: translateY(calc(100% + 20px)); transition: transform 220ms cubic-bezier(.2,.8,.2,1); }
-  .dsc-config[data-mobile-open] { transform: translateY(0); }
-  .dsc-config-head { position: sticky; border-radius: 14px 14px 0 0; }
-  .dsc-health button { display: grid; }
-  /* THE TRIGGER CLEARS THE SHELL'S CORNER PLATE, and it only had to once the
-     container query made it visible at all. MEASURED at window 1366 with
-     `right: 18px`: the trigger's box was 1158-1336 x 964-1006 and the shell's
-     `.genact` is 1270.4-1360 x 952.8-1024, so the trigger covered 65.6 of the
-     plate's 89.6px — and at `z-index: 55` against the plate's 5 it WON, which
-     means the shell's feedback and add-task container was 73 % unclickable on
-     this leaf. The trigger itself hit-tested fine, which is why nothing about
-     it looked wrong.
-     The offset is the shell's own corner formula (`shell.css:1342`, where the
-     feedback panel stacks past the same plate) plus one gap, so it moves with
-     the kit instead of with a number. */
-  .dsc-config-mobile-trigger { position: fixed; z-index: 55;
-    right: calc(var(--sh-s-32, 32px) + var(--sh-winctl-glyph, 16px) + var(--sh-s-32, 32px) + var(--sh-s-16, 16px));
-    bottom: 18px; display: flex; align-items: center; gap: 8px; min-height: 42px; padding: 0 14px; border: 1px solid var(--dsc-rule-strong); border-radius: 999px; color: var(--color-accent-foreground); background: var(--color-accent); box-shadow: 0 12px 36px rgba(0,0,0,.28); font: inherit; }
-  .dsc-config-mobile-trigger svg { width: 15px; }
-  .dsc-config-mobile-trigger span { display: grid; width: 18px; height: 18px; place-items: center; border-radius: 50%; background: color-mix(in srgb, currentColor 14%, transparent); }
-  .dsc-page:has(.dsc-config[data-mobile-open]) .dsc-config-mobile-trigger { opacity: 0; pointer-events: none; }
+  /* THE RAIL BECOMES A DRAWER HERE, and this query is still the one place that
+     says so — but it can no longer STYLE the drawer, because the drawer is not
+     in the pane any more (portalled, see below). It publishes the mode on the
+     page instead; the page reads `--dsc-config-mode` and renders the rail as the
+     portalled drawer, and the in-pane rail is never drawn at this width. */
+  [data-page="ds-engine-codex"] { --dsc-config-mode: drawer; }
+  .dsc-config:not([data-dsc-drawer]) { display: none; }
   .dsc-hero { min-height: 680px; }
 }
+
+/* THE CONFIGURATION DRAWER — portalled into the frame's overlay layer
+   (`FRAME_OVERLAY_MOUNT`, PageTitle.tsx), so these rules sit OUTSIDE any
+   `@container pane` block: the drawer is not in the pane and no pane query can
+   reach it. It used to be `.dsc-config` re-declared `position: fixed` in the
+   900px block above, inside the leaf scroller `.bar > .content`, which carries
+   a `transform` (shell.css, the bar slide; an identity matrix at rest, but any
+   transform but `none` makes the element the containing block of its fixed
+   descendants). So the drawer was fixed to the SCROLLED content, not the
+   window. Measured 2026-10-06 at 1366x900, scrollTop 3000: top −2864; with the
+   transform set to `none` (transition off), 136. The pane's `container-type:
+   inline-size` is NOT a trap here — its computed `contain` is `none`.
+   CLEARS THE FRAME'S BOTTOM CHROME (`--sh-overlay-bottom`) AND THE OPENER'S
+   LANE (`--sh-fab-clear`), is BOUNDED BY THE PLATE (`--sh-overlay-top`) and
+   sits over the open leaf's column, not the sidebar (`--sh-overlay-left` /
+   `--sh-overlay-right`) — the last three desktop only; the phone frame has no
+   such chrome and keeps the 12px gaps. All of them are inherited from the frame
+   root, which is exactly why the drawer portals
+   into the frame and not to `<body>`. Radix mounts it while open and holds it
+   for the exit animation, hence keyframes where there was a transition. */
+.dsc-config[data-dsc-drawer] { position: fixed; z-index: 60; top: auto; right: calc(var(--sh-overlay-right, 0px) + 12px); bottom: calc(var(--sh-overlay-bottom, 0px) + var(--sh-fab-clear, 0px)); left: calc(var(--sh-overlay-left, 0px) + 12px); height: min(82vh, 760px, calc(100dvh - var(--sh-overlay-top, 12px) - var(--sh-overlay-bottom, 0px) - var(--sh-fab-clear, 0px))); color: var(--dsc-fg); border: 1px solid var(--dsc-rule-strong); border-radius: 14px; box-shadow: 0 32px 100px rgba(0,0,0,.48); outline: none; animation: dsc-drawer-in 220ms cubic-bezier(.2,.8,.2,1); }
+.dsc-config[data-dsc-drawer][data-state="closed"] { animation: dsc-drawer-out 220ms cubic-bezier(.2,.8,.2,1) forwards; }
+.dsc-config[data-dsc-drawer] .dsc-config-head { border-radius: 14px 14px 0 0; }
+/* The close button exists only on the drawer (the rail has nothing to close). */
+.dsc-config[data-dsc-drawer] .dsc-health button { display: grid; }
+@keyframes dsc-drawer-in { from { transform: translateY(calc(100% + var(--sh-overlay-bottom, 0px) + var(--sh-fab-clear, 0px) + 20px)); } }
+@keyframes dsc-drawer-out { to { transform: translateY(calc(100% + var(--sh-overlay-bottom, 0px) + var(--sh-fab-clear, 0px) + 20px)); } }
 
 @container pane (max-width: 640px) {
   .dsc-local-nav { padding: 8px 16px; }
@@ -591,15 +640,10 @@
   .dsc-actions { align-items: stretch; flex-direction: column; }
   .dsc-proofline { grid-template-columns: 1fr 1fr; row-gap: 24px; }
   .dsc-proofline > div:nth-child(3) { padding-left: 0; border-left: 0; }
-  .dsc-systems, .dsc-demo, .dsc-components { padding: 72px 20px 80px; }
-  .dsc-system-row { grid-template-columns: 1fr; }
-  .dsc-system-row > button { grid-template-columns: 28px 38px 1fr auto; gap: 10px; }
-  .dsc-system-actions { padding: 0 16px 12px; }
-  .dsc-system-origin { display: none; }
-  .dsc-system-state { grid-column: 4; }
+  .dsc-demo, .dsc-components { padding: 72px 20px 80px; }
   .dsc-demo-toolbar { align-items: stretch; flex-direction: column; }
   .dsc-rung-picker { justify-content: space-between; }
-  .dsc-system-stage, .dsc-native-demo { min-height: 760px; }
+  .dsc-native-demo { min-height: 760px; }
   .dsc-native-demo-head { grid-template-columns: 1fr auto; }
   .dsc-native-demo-nav { display: none; }
   .dsc-native-demo-grid { grid-template-columns: 1fr; gap: 40px; }
@@ -621,5 +665,5 @@
 
 @media (prefers-reduced-motion: reduce) {
   [data-page="ds-engine-codex"] { scroll-behavior: auto; }
-  .dsc-system-row > button, .dsc-local-nav nav a { transition: none; }
+  .dsc-local-nav nav a { transition: none; }
 }

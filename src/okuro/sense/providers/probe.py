@@ -3,7 +3,7 @@
 # role: code
 # purpose: Provider tool-naming convention probe — detects how each provider's CLI surfaces okuro tools.
 # index:
-#   imports | _CACHE_DIR | _PROBE_PROMPT | def get_cli_version | def probe_provider
+#   imports | def _cache_dir | _PROBE_PROMPT | def get_cli_version | def probe_provider
 #   def load_observed | def save_observed | def detect_version_changes
 #   def maybe_probe_async | def cli_for_provider
 #   def _load_attempts | def _save_attempts | def _cooldown_for | def _within_cooldown
@@ -64,16 +64,39 @@ from pathlib import Path
 
 import yaml
 from okuro.db.engine import okuro_home
+from okuro.bridge.machine_call import mark
 
 
 log = logging.getLogger(__name__)
 
 
-_CACHE_DIR = okuro_home() / "cache"
-_VERSIONS_FILE = _CACHE_DIR / "cli_versions.json"
-_OBSERVED_FILE = _CACHE_DIR / "observed_conventions.yaml"
-_ATTEMPTS_FILE = _CACHE_DIR / "probe-attempts.json"
-_LOCK_FILE = _CACHE_DIR / "probe.lock"
+# Resolved at CALL time, under the okuro home active NOW — never frozen at import.
+#
+# These were module constants (`_CACHE_DIR = okuro_home() / "cache"` and four
+# siblings) while `_safe_probe_cwd()` asked `okuro_home()` per call. A process
+# whose home changed after import therefore read the cooldown from one home and
+# spawned its child into another. Measured 2026-10-19 (gotcha f355afbd): a
+# `live_store` test pops OKURO_HOME, the suite's import-time constants still
+# pointed at the sandbox (an empty attempt history, so no cooldown), and the
+# forked probe ran under ~/.okuro and wrote the LIVE probe-attempts.json.
+def _cache_dir() -> Path:
+    return okuro_home() / "cache"
+
+
+def _versions_file() -> Path:
+    return _cache_dir() / "cli_versions.json"
+
+
+def _observed_file() -> Path:
+    return _cache_dir() / "observed_conventions.yaml"
+
+
+def _attempts_file() -> Path:
+    return _cache_dir() / "probe-attempts.json"
+
+
+def _lock_file() -> Path:
+    return _cache_dir() / "probe.lock"
 
 
 # Cooldown defaults (seconds). Sprint-3F audit #31.
@@ -86,6 +109,12 @@ _FAILURE_BACKOFF_THRESHOLD = 3              # # of consecutive failures before d
 # Module-level guard so the OKURO_DISABLE_PROBE info-log fires once per process.
 _disable_logged = False
 
+#: The spend-guard run the forked ``--background`` probe counts against. The
+#: probe is a full agentic CLI turn — paid inference nobody is watching — so
+#: it is bounded like a daemon job (okuro.bridge.spend_guard): per run, after
+#: failures, and per day (``background_budget.per_task.<this>`` overrides).
+PROBE_SPEND_TASK = "provider-convention-probe"
+
 
 def _safe_probe_cwd() -> str:
     """Return a user-owned directory safe to run the probe CLIs from.
@@ -97,7 +126,8 @@ def _safe_probe_cwd() -> str:
     project directory containing a crafted .claude/, CLAUDE.md, or AGENTS.md,
     the probe agent would load that config and execute hooks under the
     user's UID. Pinning cwd to ~/.okuro removes the project-directory
-    hijack vector. Falls back to /tmp if ~/.okuro doesn't exist.
+    hijack vector. Falls back to the OS temp dir (tempfile.gettempdir(),
+    /tmp on POSIX) if ~/.okuro cannot be created.
     """
     home_okuro = okuro_home()
     if home_okuro.is_dir():
@@ -106,7 +136,9 @@ def _safe_probe_cwd() -> str:
         home_okuro.mkdir(parents=True, exist_ok=True)
         return str(home_okuro)
     except OSError:
-        return "/tmp"
+        import tempfile
+
+        return tempfile.gettempdir()
 
 
 _PROBE_PROMPT = (
@@ -227,16 +259,55 @@ def probe_provider(provider_id: str, *, timeout: int | None = None) -> dict:
             "error": f"binary {spec['binary']!r} not found on PATH",
         }
 
+    # agy switched off (Google's terms, okuro.system.agy_terms): the exec is
+    # an agentic agy turn, so it does not run. DEFERRED like a spend refusal —
+    # nothing broke, the probe simply waits until the route is switched on.
+    from okuro.system import agy_terms
+
+    off = agy_terms.refusal([spec["binary"], *spec["exec_args"]("")])
+    if off:
+        return {
+            "provider_id": provider_id,
+            "tool_name": None,
+            "ok": "unknown",
+            "raw_tail": "",
+            "observed_at": _now_iso(),
+            "cli_version": cli_version,
+            "error": off,
+            "deferred": True,
+        }
+
+    # The exec below is a paid agentic turn: admitted by the background spend
+    # guard before the spawn (a no-op outside a bound run, e.g. a person's
+    # foreground `okuro-probe-conventions`). A refusal is DEFERRED work —
+    # _record_probe_result re-arms the version trigger instead of counting
+    # an error.
+    from okuro.bridge import spend_guard
+
+    refusal = spend_guard.admit(spec["binary"], local=False)
+    if refusal:
+        return {
+            "provider_id": provider_id,
+            "tool_name": None,
+            "ok": "unknown",
+            "raw_tail": "",
+            "observed_at": _now_iso(),
+            "cli_version": cli_version,
+            "error": refusal,
+            "deferred": True,
+        }
+
     effective_timeout = timeout if timeout is not None else _probe_timeout()
     try:
         proc = subprocess.run(
-            [spec["binary"], *spec["exec_args"](_PROBE_PROMPT)],
+            [spec["binary"], *spec["exec_args"](mark(_PROBE_PROMPT))],
             capture_output=True,
             text=True,
             timeout=effective_timeout,
             cwd=_safe_probe_cwd(),  # audit fix #3: pin cwd to neutralise project-directory hijack
         )
     except subprocess.TimeoutExpired as exc:
+        spend_guard.settle({"success": False})
         return {
             "provider_id": provider_id,
             "tool_name": None,
@@ -250,6 +321,9 @@ def probe_provider(provider_id: str, *, timeout: int | None = None) -> dict:
     output = (proc.stdout or "") + "\n" + (proc.stderr or "")
     match = _PROBE_RESULT_RE.search(output)
     raw_tail = output[-500:].strip()
+    # No PROBE_RESULT line (no login, "usage limit reached", a crash) counts
+    # toward the run's failure bound, like a failed bridge call.
+    spend_guard.settle({"success": bool(match)})
 
     if not match:
         return {
@@ -275,32 +349,34 @@ def probe_provider(provider_id: str, *, timeout: int | None = None) -> dict:
 
 def load_observed() -> dict[str, dict]:
     """Read ``observed_conventions.yaml`` — empty dict if absent or malformed."""
-    if not _OBSERVED_FILE.is_file():
+    observed_file = _observed_file()
+    if not observed_file.is_file():
         return {}
     try:
-        data = yaml.safe_load(_OBSERVED_FILE.read_text()) or {}
+        data = yaml.safe_load(observed_file.read_text()) or {}
     except yaml.YAMLError:
         return {}
     return data if isinstance(data, dict) else {}
 
 
 def save_observed(observed: dict[str, dict]) -> None:
-    _CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    _OBSERVED_FILE.write_text(yaml.safe_dump(observed, sort_keys=True))
+    _cache_dir().mkdir(parents=True, exist_ok=True)
+    _observed_file().write_text(yaml.safe_dump(observed, sort_keys=True))
 
 
 def _load_versions() -> dict[str, str]:
-    if not _VERSIONS_FILE.is_file():
+    versions_file = _versions_file()
+    if not versions_file.is_file():
         return {}
     try:
-        return json.loads(_VERSIONS_FILE.read_text())
+        return json.loads(versions_file.read_text())
     except (json.JSONDecodeError, OSError):
         return {}
 
 
 def _save_versions(versions: dict[str, str]) -> None:
-    _CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    _VERSIONS_FILE.write_text(json.dumps(versions, indent=2, sort_keys=True))
+    _cache_dir().mkdir(parents=True, exist_ok=True)
+    _versions_file().write_text(json.dumps(versions, indent=2, sort_keys=True))
 
 
 # ── attempt history (cooldown + backoff) ──────────────────────────────
@@ -308,18 +384,19 @@ def _save_versions(versions: dict[str, str]) -> None:
 
 def _load_attempts() -> dict[str, dict]:
     """Read per-provider attempt history. Empty dict on missing/malformed."""
-    if not _ATTEMPTS_FILE.is_file():
+    attempts_file = _attempts_file()
+    if not attempts_file.is_file():
         return {}
     try:
-        data = json.loads(_ATTEMPTS_FILE.read_text())
+        data = json.loads(attempts_file.read_text())
     except (json.JSONDecodeError, OSError):
         return {}
     return data if isinstance(data, dict) else {}
 
 
 def _save_attempts(attempts: dict[str, dict]) -> None:
-    _CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    _ATTEMPTS_FILE.write_text(json.dumps(attempts, indent=2, sort_keys=True))
+    _cache_dir().mkdir(parents=True, exist_ok=True)
+    _attempts_file().write_text(json.dumps(attempts, indent=2, sort_keys=True))
 
 
 def _cooldown_for(provider_id: str, attempts: dict[str, dict] | None = None) -> int:
@@ -395,8 +472,8 @@ def _acquire_probe_lock() -> int | None:
     which keeps the kernel-held flock alive for the child's lifetime.
     """
     try:
-        _CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(_LOCK_FILE), os.O_RDWR | os.O_CREAT, 0o600)
+        _cache_dir().mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(_lock_file()), os.O_RDWR | os.O_CREAT, 0o600)
     except OSError as exc:
         log.warning("probe lock open failed: %s", exc)
         return None
@@ -541,8 +618,21 @@ def _record_probe_result(result: dict) -> None:
     session picks up the new form. Regen failures are swallowed — a probe
     must never fail loudly enough to break the bootstrap that triggered it.
     """
-    observed = load_observed()
     pid = result["provider_id"]
+    if result.get("deferred"):
+        # The spend guard refused the exec: nothing was measured and nothing
+        # failed. detect_version_changes() already saved the new CLI version
+        # before the fork, which would consume the trigger and leave this
+        # version unprobed until the NEXT bump. Drop the entry so a later
+        # bootstrap sees the provider as changed again; the parent's
+        # "spawned" stamp keeps the normal cooldown, so a refused probe is not
+        # re-forked on every bootstrap. The last good observation stays.
+        versions = _load_versions()
+        if versions.pop(pid, None) is not None:
+            _save_versions(versions)
+        return
+
+    observed = load_observed()
     observed[pid] = {k: v for k, v in result.items() if k != "raw_tail"}
     save_observed(observed)
 
@@ -561,20 +651,15 @@ def _record_probe_result(result: dict) -> None:
         if result["tool_name"] in defaults:
             return  # already covered by hardcoded list — no regen needed
         from . import get_provider
+        from ._instruction_ledger import adapter_for
         # Probe uses bootstrap()'s provider-id form ("claude-code"); the
-        # adapter registry uses the shorter binary-name form ("claude").
-        adapter_name = _PROBE_TO_ADAPTER_NAME.get(pid, pid)
+        # adapter registry uses the adapter name ("claude").
+        adapter_name = adapter_for(pid) or pid
         adapter = get_provider(adapter_name)
         if adapter is not None:
             adapter.generate_instructions()
     except Exception:
         pass
-
-
-# Map probe-side provider ids → registered adapter names.
-_PROBE_TO_ADAPTER_NAME = {
-    "claude-code": "claude",
-}
 
 
 # ── doctor surface ────────────────────────────────────────────────────
@@ -607,9 +692,10 @@ def probe_health_snapshot() -> dict:
     disabled = os.environ.get("OKURO_DISABLE_PROBE") == "1"
 
     lock_info: dict = {"exists": False, "age_seconds": None, "stuck": False}
-    if _LOCK_FILE.exists():
+    lock_file = _lock_file()
+    if lock_file.exists():
         try:
-            mtime = _LOCK_FILE.stat().st_mtime
+            mtime = lock_file.stat().st_mtime
             age = max(0, int(time.time() - mtime))
             # mtime alone is unreliable: probe children inherit the fd via
             # pass_fds and exit within ~90s, releasing the kernel flock —
@@ -619,7 +705,7 @@ def probe_health_snapshot() -> dict:
             held = False
             if fcntl is not None:
                 try:
-                    fd = os.open(str(_LOCK_FILE), os.O_RDWR)
+                    fd = os.open(str(lock_file), os.O_RDWR)
                     try:
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         fcntl.flock(fd, fcntl.LOCK_UN)
@@ -640,7 +726,7 @@ def probe_health_snapshot() -> dict:
             if lock_info["stuck"]:
                 log.warning(
                     "probe lock-file %s mtime is %ds old (>%ds) and flock held — stuck",
-                    _LOCK_FILE, age, _STUCK_LOCK_SECONDS,
+                    lock_file, age, _STUCK_LOCK_SECONDS,
                 )
         except OSError:
             pass
@@ -688,6 +774,13 @@ def _main(argv: list[str] | None = None) -> int:
         help="Quiet mode for background invocations from bootstrap.",
     )
     args = parser.parse_args(argv)
+
+    if args.background:
+        # Forked by maybe_probe_async — unattended, so bounded like a daemon
+        # job. A foreground run is a person's and is not limited.
+        from okuro.bridge.spend_guard import bind_process_run
+
+        bind_process_run(PROBE_SPEND_TASK)
 
     targets = args.provider or list(_PROVIDER_CLI.keys())
     rows: list[dict] = []

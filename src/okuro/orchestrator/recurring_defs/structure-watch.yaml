@@ -1,40 +1,97 @@
-# Decision 5 — the weekly source poll, event-gated.
+# The weekly structural role-maintenance run. Decision 5, on the real engine.
 #
-# This is a `kind: command` definition: the scheduler runs the program named
-# below and judges it by its exit code. No model is spawned to run it, because
-# nothing in it is a judgement — it is nine HTTP requests and a hash compare.
+# WHAT CHANGED, AND WHAT DID NOT.
 #
-# The RESEARCHER is spawned by the program itself, and only when a source
-# actually changed or the quarterly floor (90 days) has passed. That gate is
-# the whole point: okuro's other role job runs an LLM nightly whether or not
-# anything moved, and five months of it produced 386 knowledge rows saying
-# "no significant change".
+# Until 2026-09-30 this was `kind: command`, running
+# `python -m okuro.roles.structure_watch` — the dispatch half of a SECOND
+# orchestrator with its own state machine, review gate and dispatch claim. S5
+# deleted that engine; migration 170 dropped its three tables; the definition
+# went `status: disabled` because the program it named no longer existed.
 #
-# `{python}` is replaced with okuro's own interpreter at load time, so this
-# file installs unchanged on any machine.
+# It is scheduled again now, and what it spawns is an ordinary orchestrator
+# task planned from a DRAWN WORKFLOW. `workflow_id` is not new — the field has
+# been on `RecurringTaskDef` and read by `create_recurring_run` since drawn
+# workflows existed, and it is in `PAYLOAD_KEYS`, so a definition naming one
+# is a definition that says what to run. When it is set, `create_recurring_run`
+# writes it into task.yaml and writes NO plan.yaml, which is the one condition
+# under which the resume path compiles the graph instead of calling the LLM
+# decomposer. Deterministic planning, no model in the plan.
+#
+# `kind` stays `llm`, which is the honest label: every subtask in that plan is
+# dispatched to a subagent. The orchestrator has no deterministic subtask kind
+# — `kind: command` is a property of a whole definition, not of a subtask — so
+# a flow whose steps call okuro functions reaches them through
+# `okuro roles structure …`, which the node prompts name.
+#
+# THE SINGLETON NOW APPLIES, AND THAT IS THE POINT OF BEING `llm` AGAIN.
+# `blocking_run_for_def` returns "" for a command definition, because a
+# command runs inline in the scheduler tick and is over before any later tick
+# could ask. An engine run is not: it can park on the decision gate in phase 4
+# for days. Without the singleton the next Monday would spawn a second engine
+# on the same definition, both writing the same artifact names into the same
+# history. As an `llm` definition this one gets the standard treatment — the
+# spawned run id is recorded in `outcome_history` with outcome `running`, and
+# the next tick reads that run's own task.yaml and refuses to start a second
+# while the first is non-terminal.
+#
+# DECISION 5's EVENT GATE IS KEPT AND IS STILL CALLED. `make_event_gate` and
+# `QUARTERLY_FLOOR_DAYS` are untouched in `okuro/roles/structure_watch.py`;
+# what moved is WHO calls them. The flow's research phase runs
+# `okuro roles structure poll` as its first step, which polls every enabled
+# source and applies the gate, and a run where the gate says no writes a
+# zero-finding report and plans nothing.
+#
+# THAT IS A REAL COST AND IT IS NAMED HERE RATHER THAN HIDDEN. Under the old
+# shape the gate ran in a command and NO agent was spawned on a quiet week.
+# Under this shape one subagent is spawned weekly to run the poll, read its
+# answer and write "nothing changed". A recurring definition cannot express a
+# conditional spawn — `get_overdue_defs` knows only the cron and the status —
+# so the choice was between a weekly cheap agent and keeping a command
+# definition that the singleton does not protect. If the weekly agent turns
+# out not to earn its cost, the way back is a `kind: command` definition whose
+# program polls, applies the gate, and creates the flow-backed run itself; the
+# gate function is already shaped for exactly that caller.
+#
+# THE INSTALLED COPY IS A SEPARATE FILE AND THIS EDIT DOES NOT REACH IT.
+# `install_bundled_defs` never overwrites a definition already present under
+# `~/.okuro/orchestrator/recurring/` — deliberately, so an upgrade cannot undo
+# a local edit. A machine that installed this def before today keeps the
+# disabled command version until the deploy patches it there too. The exact
+# step is in the S5 step 3 report.
 #
 # Once installed this file is YOURS: the scheduler writes last_run_at,
 # run_count, next_run_at and outcome_history into it, and a reinstall will
 # never overwrite it.
-#
-# WHY status IS NOT `scheduled`, AND WHY YOU MUST NOT "FIX" IT.
-# `requires-schema-2` is a deliberate tripwire against an OLDER okuro. A loader
-# written before `kind` existed would read this file, see nothing it recognises
-# beyond the prose, and schedule it as an LLM task — spending an agent on a
-# description written for a program. That old loader skips any definition whose
-# status is not `scheduled`, so this is the one word it already refuses. A
-# loader that understands schema_version 2 reads it as `scheduled`. Setting it
-# to `scheduled` by hand removes the protection and changes nothing else.
 schema_version: 2
-title: Structure watch — weekly source poll
+title: Structure watch — weekly role-architecture maintenance
 description: >
-  Poll every enabled source in role_structure_sources, store the bodies,
-  file source_health actions for anything alarming, and dispatch the
-  structure researcher only when at least one source changed or the last
-  research run is older than the quarterly floor.
-kind: command
-command: "{python} -m okuro.roles.structure_watch"
+  Weekly run of the roles-structure flow: poll every enabled source under
+  Decision 5's event gate, research what changed with a verified quote per
+  finding, plan the structural change, critique it, put it to the owner at a
+  decision gate, write it under a store snapshot of the roles table, and
+  verify it against the baseline taken before the write.
+kind: llm
+workflow_id: roles-structure
 scheduler: "0 4 * * 1"
+# THE SENTINEL, NOT A LITERAL `scheduled`, AND IT IS NOT ABOUT `kind`.
+#
+# `requires-schema-2` is a status this loader promotes to `scheduled` once it
+# has confirmed the schema version, and that no older loader recognises — so
+# an older one sees "not scheduled, ignore". It shipped for command defs,
+# because the danger a `kind` introduces is not a typo, it is an OLD READER.
+#
+# The same danger is here, by a different route. A pre-`workflow_id` loader
+# reads this file, does not know the key, and finds `description` and
+# `scheduler` — everything it needs to build an ordinary LLM task and hand
+# the prose below to the decomposer. It would then spend an agent on
+# "research, plan and write a structural role change" with no drawn plan, no
+# decision gate and no store snapshot: the whole apparatus this flow exists
+# to put in front of that write, skipped, because the reader could not see
+# the one key that means "do not plan this yourself".
+#
+# That reader exists on any machine part-way through an upgrade. The
+# protection therefore has to be something the old code ALREADY refuses, and
+# the sentinel is the one such thing in its logic.
 status: requires-schema-2
-timeout_seconds: 600
+tier: quality
 role: ""

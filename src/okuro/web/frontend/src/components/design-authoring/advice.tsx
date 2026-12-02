@@ -31,7 +31,9 @@
  */
 
 import type { ReactNode } from "react";
+import { Check, Crosshair, Eye, EyeOff, type LucideIcon } from "lucide-react";
 import type { BrandColourModel, Flag } from "@/components/design-engine/types";
+import { dockRow, type DockItem } from "@/components/ui/dock";
 import {
   adviceFor,
   rankOf,
@@ -59,11 +61,18 @@ export function Note({
   onAction,
   vocabulary,
   scenes,
+  dockKey,
 }: {
   flag: Flag;
   colours: BrandColourModel | null;
   onAction?: (action: AdviceAction, flag: Flag) => void;
   vocabulary: AuthoringVocabulary;
+  /**
+   * ELEMENT MODE (owner 2026-11-27, triage Q1 A): the note is a Dock element under this key and
+   * draws NO chip and no close of its own — its answers are the Dock's line at it, built by the
+   * host from `noteDockItems`. Without a key (no host Dock) the note draws them inline as before.
+   */
+  dockKey?: string;
   /**
    * Which named places THIS host can send the canvas to. Wave 5.
    *
@@ -76,8 +85,10 @@ export function Note({
 }) {
   const advice = adviceFor(flag, colours, scenes ? { scenes } : undefined);
   const severity = severityOf(flag);
+  const docked = !!dockKey && (advice.actions.length > 0 || !!advice.dismiss);
   return (
     <span
+      {...(docked ? dockRow(dockKey!, { shape: "tile" }) : {})}
       data-note={flag.code}
       /* THE MACHINE CODE LIVES HERE AND NOWHERE A PERSON READS. It is what a
          builder copies into a PR; it is not a sentence. It is also the address
@@ -105,7 +116,7 @@ export function Note({
             the button that opens the inspector. What is not a duplicate is
             "I have read this": it performs no edit, issues no call and writes
             nothing to the brand, so it is a quiet control rather than a chip. */}
-        {(advice.actions.length > 0 || advice.dismiss) && (
+        {!docked && (advice.actions.length > 0 || advice.dismiss) && (
           <span className={vocabulary.row} style={{ marginTop: 8, gap: 8 }}>
             {advice.actions.slice(0, 1).map((action) => (
               <button
@@ -143,6 +154,36 @@ export function Note({
       </span>
     </span>
   );
+}
+
+const ACTION_ICON: Record<AdviceAction["kind"], LucideIcon> = {
+  "set-shade": Check,
+  "apply-both": Check,
+  acknowledge: EyeOff,
+  explain: Crosshair,
+  show: Eye,
+};
+
+/**
+ * A note's answers as its Dock line: the reader's own close, then the note's ONE action as the
+ * primary (rightmost) — or the close alone, as the primary, when there is no action. The same
+ * `adviceFor` the note's words come from, so the words and the line cannot disagree.
+ */
+export function noteDockItems(
+  flag: Flag,
+  colours: BrandColourModel | null,
+  onAction: (action: AdviceAction, flag: Flag) => void,
+  o: { scenes?: readonly AdviceScene[]; member?: string; after?: () => void } = {},
+): DockItem[] {
+  const advice = adviceFor(flag, colours, o.scenes ? { scenes: o.scenes } : undefined);
+  const action = advice.actions[0];
+  const run = (a: AdviceAction) => () => { o.after?.(); onAction(a, flag); };
+  return [
+    ...(advice.dismiss ? [{ id: "el:dismiss", icon: EyeOff, label: advice.dismiss.label, primary: !action,
+      member: o.member, onSelect: run(advice.dismiss) }] : []),
+    ...(action ? [{ id: `el:${action.kind}`, icon: ACTION_ICON[action.kind], label: action.label, primary: true,
+      member: o.member, onSelect: run(action) }] : []),
+  ];
 }
 
 /* -------------------------------------------------------------- the one slot */

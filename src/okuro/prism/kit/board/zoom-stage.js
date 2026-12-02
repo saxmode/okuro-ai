@@ -12,10 +12,30 @@
   var CW = 1600, CH = 900;
   var MANUAL_MIN = 0.1, MANUAL_MAX = 3;
 
+  /* The canvas's REAL layout height. `.zoom-canvas` is `min-height: --canvas-h`
+     with `height: auto`, so a composed slide taller than the canvas makes the
+     canvas taller rather than hanging outside it. offsetHeight (not getBounding-
+     ClientRect) because the element is transform-scaled and the rect is already
+     scaled — we need the unscaled layout box the scale is computed FROM. */
+  function canvasHeight(canvas) {
+    return Math.max(CH, canvas ? canvas.offsetHeight : CH);
+  }
+
+  /* Scale the canvas to fit BOTH axes of the stage.
+     P3.3: this used to divide by the constant CH (900). A slide taller than 900px
+     was therefore scaled as if it were 900px tall, and `.zoom-stage{overflow:
+     hidden}` cut the rest off — silently, at both ends. Measured on the saved
+     strict deck: 13 of 17 cells over the canvas, t4.L3 losing 3100px. Dividing by
+     the canvas's actual height means nothing is ever cut off; an over-tall slide
+     shrinks instead, which is a loud, visible symptom rather than a silent one.
+     The build gate (`cell_overflows_stage`) is what stops such a slide reaching a
+     reader at all — this is the net under it, and it also repairs every deck
+     already in the store without a rebuild. */
   function fitScale(stage) {
     var w = stage.clientWidth, h = stage.clientHeight;
     if (!w || !h) return 1;
-    return Math.min(w / CW, h / CH);
+    var canvas = stage.querySelector(":scope > .zoom-canvas");
+    return Math.min(w / CW, h / canvasHeight(canvas));
   }
 
   function apply(stage) {
@@ -71,6 +91,10 @@
   function scaleThumb(thumb) {
     var canvas = thumb.querySelector(".zoom-canvas");
     if (!canvas) return;
+    /* A thumbnail is a fixed 16:9 preview, so it stays WIDTH-driven and clips a
+       tall slide on purpose — shrinking the whole grid to the tallest cell would
+       make every other thumbnail unreadable. The focused stage above is where a
+       tall slide must be shown whole. */
     var s = thumb.clientWidth / CW;   // top-left origin, width-driven
     canvas.style.setProperty("--thumb-scale", String(s));
   }

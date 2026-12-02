@@ -20,8 +20,9 @@ import { ProgressDots } from "./progress-dots";
  * preserved; the morph is pure CSS transitions on position / size.
  *
  * Pages scroll-snap vertically; Enter / ↓ advance, Shift+Enter / ↑ go back,
- * scroll wheel works natively. IntersectionObserver syncs `current` with
- * whichever section is in view.
+ * scroll wheel works natively. A scroll listener syncs `current` with the
+ * section under the viewport's middle line (pageAt); a page's own buttons
+ * advance from that page, whatever `current` says.
  */
 
 export interface OnboardingPageDef {
@@ -111,8 +112,13 @@ export function OnboardingShell({
     [],
   );
 
-  const next = useCallback(async () => {
-    const handler = advanceHandlers.current.get(current);
+  // `from` is the page that asked. A page's own Next / Back / Skip always pass
+  // it (the context binds each page's index, below), so a button advances from
+  // the page it sits on — never from whatever `current` happens to say. Only
+  // the keyboard, which belongs to no page, goes from `current`.
+  const next = useCallback(async (from?: number) => {
+    const at = from ?? current;
+    const handler = advanceHandlers.current.get(at);
     if (handler) {
       try {
         await handler();
@@ -120,11 +126,11 @@ export function OnboardingShell({
         return; // handler already surfaced the error in-page
       }
     }
-    if (current < pages.length - 1) jumpTo(current + 1);
+    if (at < pages.length - 1) jumpTo(at + 1);
     else onFinish?.();
   }, [current, pages.length, jumpTo, onFinish]);
 
-  const prev = useCallback(() => jumpTo(current - 1), [current, jumpTo]);
+  const prev = useCallback((from?: number) => jumpTo((from ?? current) - 1), [current, jumpTo]);
 
   // Keyboard — Enter advances, Shift+Enter backs up.
   useEffect(() => {
@@ -240,30 +246,37 @@ export function OnboardingShell({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // IntersectionObserver keeps `current` in sync with manual scroll.
+  // `current` follows the scroll: the page under the viewport's middle line
+  // (pageAt). It used to be an IntersectionObserver that took a section only
+  // once MORE THAN HALF OF THE SECTION was in view — a ratio a section taller
+  // than two viewports can never reach. Measured 2026-11-27 at 1440×900:
+  // "What matters to you?" is 3,639 px, so it never became current, the rail
+  // kept pointing at Communication, and Enter / ↓ there re-ran the
+  // questionnaire's save. Todo 59fce40a ("from then on the flow can not be
+  // done with buttons anymore, just with scrolling").
   useEffect(() => {
     const scroller = scrollerRef.current;
     if (!scroller) return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        let bestIndex = -1;
-        let bestRatio = 0;
-        entries.forEach((entry) => {
-          const idx = Number((entry.target as HTMLElement).dataset.pageIndex ?? "-1");
-          if (idx < 0) return;
-          if (entry.intersectionRatio > bestRatio) {
-            bestRatio = entry.intersectionRatio;
-            bestIndex = idx;
-          }
-        });
-        if (bestIndex >= 0 && bestRatio > 0.5) setCurrent(bestIndex);
-      },
-      { root: scroller, threshold: [0.25, 0.5, 0.75, 1] },
-    );
-    sectionRefs.current.forEach((el) => {
-      if (el) observer.observe(el);
-    });
-    return () => observer.disconnect();
+    let raf = 0;
+    const update = () => {
+      const boxes = sectionRefs.current.map((el) => ({ top: el?.offsetTop ?? 0 }));
+      setCurrent(pageAt(boxes, scroller.scrollTop, scroller.clientHeight || window.innerHeight));
+    };
+    const onScroll = () => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        update();
+      });
+    };
+    update();
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", onScroll);
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      scroller.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", onScroll);
+    };
   }, [pages.length]);
 
   // Lerped pose values — recomputed every render from morphProgress.
@@ -380,7 +393,8 @@ export function OnboardingShell({
               }
             >
               <OnboardingPageContext.Provider
-                value={{ next, prev, index: i, total: pages.length, registerAdvanceHandler }}
+                // each page's next/prev start from THAT page (see next())
+                value={{ next: () => next(i), prev: () => prev(i), index: i, total: pages.length, isCurrent: i === current, registerAdvanceHandler }}
               >
                 {p.node}
               </OnboardingPageContext.Provider>
@@ -392,12 +406,35 @@ export function OnboardingShell({
   );
 }
 
+/**
+ * The page the reader is on: the last section whose top is at or above the
+ * viewport's middle line. Sections stack in order and every non-splash one is
+ * at least a viewport tall, so exactly one holds the line, whatever its height.
+ */
+export function pageAt(
+  sections: ReadonlyArray<{ top: number }>,
+  scrollTop: number,
+  viewportH: number,
+): number {
+  const line = scrollTop + viewportH / 2;
+  let at = 0;
+  sections.forEach((s, i) => {
+    if (s.top <= line) at = i;
+  });
+  return at;
+}
+
 // Shared context so page components can call next() / prev() without drilling props.
 interface PageContextValue {
   next: () => void | Promise<void>;
   prev: () => void;
   index: number;
   total: number;
+  /** This page is `current` — the one the keyboard acts on. Every page is
+   *  mounted at once, so a page with keys of its own (principles: ← →) must
+   *  listen only while this is true. Outside a shell it is true: the page is
+   *  the only one. */
+  isCurrent: boolean;
   /** Register a pre-advance handler for the page at `index`. Passing null
    *  (or the effect cleanup) unregisters it. The shell awaits this before
    *  scrolling forward; a throw cancels the advance. */
@@ -412,6 +449,7 @@ const OnboardingPageContext = createContext<PageContextValue>({
   prev: () => {},
   index: 0,
   total: 1,
+  isCurrent: true,
   registerAdvanceHandler: () => {},
 });
 

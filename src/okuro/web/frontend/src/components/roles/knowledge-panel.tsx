@@ -1,6 +1,5 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 
-import { cn } from "@/lib/utils";
 import {
   useMutation,
   useQuery,
@@ -11,6 +10,9 @@ import { roleApi } from "@/lib/api";
 import { formatAge } from "@/lib/format";
 import type { RoleKnowledgeEntry } from "@/types/api";
 import { Button } from "@/components/ui/button";
+import { Dock, dockRow, useDockToast, type DockSelection } from "@/components/ui/dock";
+import { InSurface, useListSelection } from "@/components/ui/dock-surface";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import {
@@ -110,12 +112,45 @@ export function KnowledgePanel({ roleId }: KnowledgePanelProps) {
    * recoverable — the button even disables itself once confidence is already
    * 0, which is the page saying so.
    */
-  const handleDelete = (entryId: string) => {
-    delMutation.mutate(entryId);
-  };
+  /* ELEMENT MODE (owner 2026-11-27): an entry carries no trash of its own; a click picks it and the
+     Dock comes to it with Soft-delete. Reversible AND held back: the entry greys at once (confidence 0
+     is how the page shows a soft-deleted one), the toast offers Undo, and the request goes only when
+     the toast ends — the two-click arm is gone (destructive = Undo toast, never a confirm). */
+  const dockToast = useDockToast();
+  const [held, setHeld] = useState<ReadonlySet<string>>(new Set());
+  const hold = (id: string, on: boolean) => setHeld((h) => {
+    const next = new Set(h);
+    if (on) next.add(id); else next.delete(id);
+    return next;
+  });
+  const ownRef = useRef<HTMLDivElement | null>(null);
+  const { surface, sel } = useListSelection(ownRef);
+  const { ref: coEntryActions } = useCopresenceTarget("ui:roles.knowledge-actions", "Knowledge entry functions");
+  const picked = sel.selected?.key.startsWith("knowledge:")
+    ? entries.find((e) => `knowledge:${e.id}` === sel.selected!.key)
+    : undefined;
+  const dockSelection: DockSelection | null = sel.selected && picked && (picked.confidence ?? 0) > 0 && !held.has(picked.id) ? {
+    key: sel.selected.key, element: sel.selected.element, onClear: (how) => sel.clear(how),
+    items: [{
+      id: "el:soft-delete", icon: Trash2, primary: true, busy: delMutation.isPending, member: "ui:roles.knowledge-actions",
+      label: "Soft-delete — drops its confidence to 0, the entry stays; Undo in the toast",
+      onSelect: () => {
+        const id = picked.id;
+        sel.clear("Soft-delete");
+        hold(id, true);
+        dockToast("Soft-deleted the entry — confidence 0", {
+          action: { label: "Undo", onClick: () => hold(id, false) },
+          onGone: (how) => {
+            if (how !== "ended") return;
+            delMutation.mutate(id, { onSettled: () => hold(id, false) });
+          },
+        });
+      },
+    }],
+  } : null;
 
   return (
-    <div className="flex h-full flex-col gap-3">
+    <div ref={ownRef} className="relative flex h-full flex-col gap-3">
       {/* Filters */}
       <div className="flex flex-wrap items-center gap-3 text-xs">
         <div className="flex items-center gap-2">
@@ -256,15 +291,14 @@ export function KnowledgePanel({ roleId }: KnowledgePanelProps) {
           </p>
         ) : (
           entries.map((e) => (
-            <EntryRow
-              key={e.id}
-              entry={e}
-              onDelete={() => handleDelete(e.id)}
-              deleting={delMutation.isPending}
-            />
+            <EntryRow key={e.id} entry={held.has(e.id) ? { ...e, confidence: 0 } : e} />
           ))
         )}
       </div>
+      <InSurface surface={surface}>
+          <Dock id="role-knowledge" label="Knowledge entry functions" containerRef={surface} groups={[]}
+            selection={dockSelection} rootRef={coEntryActions} />
+        </InSurface>
     </div>
   );
 }
@@ -278,22 +312,8 @@ function proofHost(url: string): string {
   }
 }
 
-/** Exported so the R5 arm can be proven by RENDERING it: the arm lives in
- *  this component, so a source ratchet alone cannot show that the first click
- *  does not delete. */
-export function EntryRow({
-  entry,
-  onDelete,
-  deleting,
-}: {
-  entry: RoleKnowledgeEntry;
-  onDelete: () => void;
-  deleting: boolean;
-}) {
-  /* Armed state lives in THIS component, so it is per row by construction —
-     one entry's arm cannot arm another's. Same shape MODELS' PullButton uses
-     for R5's reversible branch. */
-  const [armed, setArmed] = useState(false);
+/** One knowledge entry: a Dock element while it can still be soft-deleted (confidence above 0). */
+export function EntryRow({ entry }: { entry: RoleKnowledgeEntry }) {
   const confidence = entry.confidence ?? 0;
   const confidenceLabel = confidence.toFixed(2);
   const confidenceTone =
@@ -305,11 +325,13 @@ export function EntryRow({
 
   return (
     <div
-      className={`group rounded border border-border bg-surface-elevated/60 p-3 transition-colors ${
+      // a named group: it holds its proof link and a paragraph a button's name would flatten
+      {...(confidence > 0 ? dockRow(`knowledge:${entry.id}`, { shape: "group", label: `${entry.type} knowledge` }) : {})}
+      className={`rounded border border-border bg-surface-elevated/60 p-3 transition-colors ${
         confidence === 0 ? "opacity-50" : ""
       }`}
     >
-      {/* Header: type + meta + delete */}
+      {/* Header: type + meta (Soft-delete is the Dock's) */}
       <div className="mb-2 flex items-center gap-2">
         <span
           className={`shrink-0 rounded bg-surface px-1.5 py-0.5 text-3xs font-semibold case-label tracking-wider ${
@@ -326,38 +348,6 @@ export function EntryRow({
             {formatAge(entry.created_at)}
           </span>
         )}
-        <button
-          type="button"
-          onClick={() => {
-            if (!armed) {
-              setArmed(true);
-              return;
-            }
-            setArmed(false);
-            onDelete();
-          }}
-          disabled={deleting || confidence === 0}
-          aria-label={armed ? "Confirm soft-delete" : "Soft-delete entry"}
-          title={
-            armed
-              ? "Click again to drop this entry's confidence to 0"
-              : "Soft-delete — drops confidence to 0, the row survives"
-          }
-          className={cn(
-            "ml-auto transition-opacity group-hover:opacity-100 disabled:opacity-30",
-            armed
-              ? "text-error opacity-100"
-              : "text-tertiary opacity-0 hover:text-error",
-          )}
-        >
-          {/* The armed state says what the second click does, in words: an
-              icon that only changes colour is not a confirmation. */}
-          {armed ? (
-            <span className="whitespace-nowrap type-small">Soft-delete?</span>
-          ) : (
-            <Trash2 className="h-3.5 w-3.5" />
-          )}
-        </button>
       </div>
 
       {/* The knowledge — full, always visible, the star of the row */}

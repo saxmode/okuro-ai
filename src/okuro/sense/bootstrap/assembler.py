@@ -31,6 +31,7 @@ import os as _os
 from datetime import datetime, timezone
 
 from .sections import (
+    _m5_legacy_bootstrap,
     build_profile, build_behavioral, build_conventions, build_principles,
     build_principles_core, build_role_assignment, build_recipient,
     build_protocol,
@@ -45,6 +46,11 @@ from .budget import enforce_envelope
 from .contract import (
     CORE_SECTIONS,
     PROJECT_SECTIONS,
+    SUBAGENT_CONDENSED_BLOCKS,
+    SUBAGENT_CHARTER,
+    SUBAGENT_LEARNINGS,
+    SUBAGENT_OMITTED_SECTIONS,
+    SUBAGENT_SESSION_TYPE,
     envelope_for,
     warn_threshold_for,
 )
@@ -101,16 +107,92 @@ def _memory_index_limit() -> int:
     Discovery surface lives in build_memory's pointer block; the
     additional index was duplicate coverage.
     """
-    import os as _os
-    if _os.environ.get("OKURO_LEGACY_BOOTSTRAP", "").lower() in (
-        "1", "true", "yes"
-    ):
+    if _m5_legacy_bootstrap():
         return 30
     return 0
 
 
+def _caller_slice(sections_filter: list[str] | None,
+                  brief_declared: bool = False) -> tuple[str, frozenset[str]]:
+    """Which slice of the packet the CALLER gets: ``(label, omitted_sections)``.
+
+    ``"subagent"`` when the caller's session type resolves to a dispatched
+    subagent, or ``brief_declared`` (the caller passed ``bootstrap(brief=)``:
+    any provider's subagent, contract_seams) — it then skips
+    ``contract.SUBAGENT_OMITTED_SECTIONS``. Everyone else gets ``"full"`` and
+    nothing is omitted. ``brief_declared`` is an argument, never read from the
+    session state here: the core half is assembled BEFORE the brief binds
+    ``state["subagent"]``, and the state at that moment still belongs to the
+    previous agent of this process.
+
+    Session type comes from the RESOLVER, never os.environ directly: on the
+    live HTTP transport the daemon's environment belongs to no subagent, and
+    the identity bound to the bearer's ``sessions_inline`` row is the only
+    channel that says "subagent" (see ``work_identity``).
+
+    Two ways out, both deliberate:
+      * an EXPLICIT ``sections`` filter is a diagnostic request — honour
+        exactly what was asked, never second-guess it;
+      * ``OKURO_LEGACY_BOOTSTRAP`` restores the pre-M5 packet everywhere, so
+        it restores the full packet here too (and is the rollback lever).
+    """
+    if sections_filter and sections_filter != ["all"]:
+        return "full", frozenset()
+    if _m5_legacy_bootstrap():
+        return "full", frozenset()
+
+    def _session_type():
+        from okuro.sense.work_identity import resolve_session_type
+        return resolve_session_type()
+
+    if brief_declared:
+        return "subagent", SUBAGENT_OMITTED_SECTIONS
+    st = _safe("assembler.session_type", _session_type, default=None)
+    if (st or "").strip().lower() == SUBAGENT_SESSION_TYPE:
+        return "subagent", SUBAGENT_OMITTED_SECTIONS
+    return "full", frozenset()
+
+
+def _slice_note(label: str, omitted: list[str],
+                condensed: list[str] | None = None) -> str:
+    """One header line saying the packet is sliced, so an absent section reads
+    as a decision rather than a failure — and a block shown as pointers reads
+    as a decision rather than a truncation."""
+    if label != "subagent" or not (omitted or condensed):
+        return ""
+    note = "\nSlice: subagent"
+    if omitted:
+        note += " — user-facing sections omitted: " + ", ".join(omitted)
+    if condensed:
+        note += (" — condensed, each block names its fetch call: "
+                 + ", ".join(condensed))
+    return note
+
+
+def _condensed_blocks(slice_label: str, rendered: dict) -> list[str]:
+    """Which SUBAGENT_CONDENSED_BLOCKS actually rendered as pointers.
+
+    Read off the rendered text, not assumed from the slice: a project with no
+    memories (or a builder that fell back to the DB path) condensed nothing,
+    and telemetry must not claim a cut that did not happen.
+    """
+    if slice_label != "subagent":
+        return []
+    from okuro.sense.projects import CHARTER_POINTER_MARK, LEARNINGS_POINTER_HEADING
+    out = []
+    project = rendered.get("project", "")
+    if ("project.learnings" in SUBAGENT_CONDENSED_BLOCKS
+            and LEARNINGS_POINTER_HEADING in project):
+        out.append("project.learnings")
+    if ("project.charter" in SUBAGENT_CONDENSED_BLOCKS
+            and CHARTER_POINTER_MARK in project):
+        out.append("project.charter")
+    return out
+
+
 def _builders(task_hint: str | None, project_slug: str | None,
-              provider: str) -> dict:
+              provider: str, slice_label: str = "full",
+              work_tree: str | None = None) -> dict:
     """Every section builder, keyed by section name.
 
     The keys of this dict MUST partition exactly into
@@ -130,7 +212,7 @@ def _builders(task_hint: str | None, project_slug: str | None,
         "principles": lambda: build_principles(),
         "protocol": lambda: build_protocol(),
         "tools": lambda: build_tools(provider=provider),
-        "tool_protocol": lambda: build_tool_protocol(project_slug),
+        "tool_protocol": lambda: build_tool_protocol(project_slug, work_tree=work_tree),
         "hardware": lambda: build_hardware(),
         # build_memory MUST run before build_memory_index — the index
         # reads sections._RENDERED_BODY_IDS to skip pointers whose bodies
@@ -142,12 +224,19 @@ def _builders(task_hint: str | None, project_slug: str | None,
             exclude_ids=_get_rendered_body_ids(),
         ),
         "tunnels": lambda: build_tunnels(project_slug),
-        "project": lambda: build_project(project_slug),
+        "project": lambda: build_project(
+            project_slug,
+            learnings=SUBAGENT_LEARNINGS if slice_label == "subagent" else "full",
+            charter=SUBAGENT_CHARTER if slice_label == "subagent" else "full",
+        ),
         "intake": lambda: build_intake(task_hint, project_slug),
         "todos": lambda: build_todos(project_slug),
         "reminders": lambda: build_reminders(),
         # Renders nothing when the queue is empty — see the builder.
         "distill_candidates": lambda: build_distill_candidates(),
+        # Lesson 676 — closeouts okuro wrote for sessions that ended without
+        # one; the agent confirms or corrects. Silent when there are none.
+        "provisional_closeouts": lambda: _provisional_closeouts(project_slug),
         "thoughts": lambda: build_thoughts(task_hint, project_slug),
         "roles": lambda: build_roles(),
         "codebase": lambda: build_codebase(),
@@ -165,7 +254,14 @@ def _builders(task_hint: str | None, project_slug: str | None,
 
 
 
-def _run_builders(names, task_hint, project_slug, provider) -> dict:
+def _provisional_closeouts(project_slug):
+    from okuro.sense.closeout_reconciler import build_section
+
+    return build_section(project_slug)
+
+
+def _run_builders(names, task_hint, project_slug, provider,
+                  slice_label: str = "full", work_tree: str | None = None) -> dict:
     """Run the named builders, in `names` order, tolerating individual failures.
 
     Each builder is wrapped so one failure doesn't drop the remaining sections;
@@ -173,7 +269,7 @@ def _run_builders(names, task_hint, project_slug, provider) -> dict:
     Order is preserved because ``build_memory`` MUST run before
     ``build_memory_index`` (the index reads a cache the first one populates).
     """
-    all_builders = _builders(task_hint, project_slug, provider)
+    all_builders = _builders(task_hint, project_slug, provider, slice_label, work_tree)
     out: dict[str, str] = {}
     for name in names:
         builder = all_builders.get(name)
@@ -204,45 +300,19 @@ def _mint_session(provider: str, task_hint: str | None,
     state of the session that just bootstrapped.
     """
     def _write_session():
-        from okuro.telemetry.logger import write_bootstrap_marker
-        sid = write_bootstrap_marker(provider=provider, task_hint=task_hint or "")
+        # Marker + sessions row + work identity: one minting path, shared with
+        # the follow-on session closeout.start_follow_on mints after a report.
+        from okuro.sense.telemetry import mint_session
 
-        from okuro.sense.telemetry import create_session
-        from okuro.sense.work_identity import resolve_work_identity
-
-        # P4.1 — stamp the session with the work it was dispatched to do.
-        #
-        # Resolved at the TRANSPORT boundary, never from this process's
-        # environment. Under HTTP MCP this code runs inside the one shared
-        # daemon, whose environment carries no subagent's task id — reading it
-        # here is what filed every dispatched session as "unknown work" and
-        # left the lease and reap queries with nothing to match.
-        #
-        # pid/host come from the same identity for the same reason: the reap
-        # signals the pid on this row, and os.getpid() here is the daemon.
-        #
-        # An interactive human session resolves no identity and keeps NULL,
-        # which is correct: it was not dispatched to anything.
-        _wi = resolve_work_identity()
-
-        create_session(
-            session_id=sid,
-            provider=provider,
-            task_hint=task_hint or "",
-            project=project_slug,
-            task_id=(_wi.task_id or None) if _wi else None,
-            subtask_id=_wi.subtask_id if _wi else None,
-            dispatch_epoch=_wi.dispatch_epoch if _wi else None,
-            pid=_wi.agent_pid if _wi else None,
-            host=_wi.agent_host if _wi else None,
-        )
+        sid = mint_session(provider=provider, task_hint=task_hint or "", project=project_slug)
         # Bind it into session_state NOW so surfacings during the builder loop
-        # below carry it. (mark_bootstrapped, called by the MCP caller after
-        # assemble() returns, sets the same field — this just gets it in place
-        # before the surfacings, not after.)
+        # below carry it — through bind_minted_session, which rotates the dict
+        # first. A raw write here pre-empted the rotation mark_bootstrapped
+        # runs after assemble() returns (it compares against this very field),
+        # so a re-bootstrap inherited the ended session's flags.
         try:
-            from okuro.sense.session_state import get_session_state
-            get_session_state()["session_id"] = sid
+            from okuro.sense.session_state import bind_minted_session
+            bind_minted_session(sid)
         except Exception:
             pass
         return sid
@@ -330,7 +400,12 @@ def _off_budget_alerts() -> list[str]:
         )
         drift = detect_code_drift()
         if drift is not None:
-            return format_drift_warning(drift)
+            # A relay session's stale process is the SERVICE, whose remedy is
+            # not the session's (code_version.stale_service_cause).
+            from okuro.sense.session_state import relay_base_session
+
+            return format_drift_warning(
+                drift, relay=relay_base_session.get() is not None)
         return None
 
     # Security alerts — impossible to miss, but below the "quote verbatim"
@@ -421,7 +496,10 @@ def _degraded_block() -> str | None:
 def assemble(budget: int | None = None,
              sections_filter: list[str] | None = None,
              task_hint: str = None, include_digest: bool = False,
-             provider: str = "unknown") -> tuple[str, str | None, str | None]:
+             provider: str = "unknown",
+             reuse_session_id: str | None = None,
+             brief_declared: bool = False,
+             work_tree: str | None = None) -> tuple[str, str | None, str | None]:
     """Assemble the CORE bootstrap half.
 
     THIS NO LONGER RETURNS THE WHOLE PACKET. It returns the session-invariant
@@ -447,6 +525,14 @@ def assemble(budget: int | None = None,
         include_digest: Accepted for signature compatibility; the thoughts
             section it applied to lives in the project half.
         provider: Agent provider name (for telemetry and the banner)
+        reuse_session_id: Context Relay resume. The caller's still-open okuro
+            session id; when given, NO new session is minted and this id is
+            returned, so ``mark_bootstrapped`` sees the same id and does not
+            rotate the session (same agent run after a compaction).
+        brief_declared: the caller passed ``bootstrap(brief=)``, so it is a
+            subagent of some provider and gets the subagent slice.
+        work_tree: the brief's REPO path; a git worktree there gets its cortex
+            scope (overlay slug, or "no overlay") in the tool protocol.
     Returns:
         (markdown_packet, project_slug, session_id) — slug and session_id
         are None if resolution/creation failed. The session_id is the one
@@ -464,14 +550,18 @@ def assemble(budget: int | None = None,
     # it must still report WHICH project the second call should fetch.
     project_slug = resolve_project(task_hint) if task_hint else None
 
+    slice_label, slice_omit = _caller_slice(sections_filter, brief_declared)
     order = [s for s in CORE_SECTIONS
-             if not sections_filter
-             or sections_filter == ["all"]
-             or s in sections_filter]
+             if (not sections_filter
+                 or sections_filter == ["all"]
+                 or s in sections_filter)
+             and s not in slice_omit]
+    omitted = [s for s in CORE_SECTIONS if s in slice_omit]
 
-    session_id = _mint_session(provider, task_hint, project_slug)
+    session_id = reuse_session_id or _mint_session(provider, task_hint, project_slug)
 
-    rendered = _run_builders(order, task_hint, project_slug, provider)
+    rendered = _run_builders(order, task_hint, project_slug, provider,
+                             work_tree=work_tree)
 
     header = (
         "# Agent Context — Okuro · CORE\n"
@@ -483,6 +573,7 @@ def assemble(budget: int | None = None,
             lambda: _project_role_line(project_slug, task_hint),
             default=f"\nProject: {project_slug}",
         )
+    header += _slice_note(slice_label, omitted)
 
     prelude = []
     banner = _safe("assembler.banner", lambda: _build_banner(provider))
@@ -494,7 +585,8 @@ def assemble(budget: int | None = None,
         prelude.append(degraded)
 
     packet = _render_half(header, prelude, rendered, order, provider, half="core")
-    _emit_size_telemetry(packet, rendered, provider, half="core")
+    _emit_size_telemetry(packet, rendered, provider, half="core",
+                         slice_label=slice_label, omitted=omitted)
     return packet, project_slug, session_id
 
 
@@ -502,8 +594,13 @@ def assemble_project(project_slug: str | None,
                      task_hint: str | None = None,
                      provider: str = "unknown",
                      include_digest: bool = False,
-                     sections_filter: list[str] | None = None) -> tuple[str, str | None]:
+                     sections_filter: list[str] | None = None,
+                     brief_declared: bool = False) -> tuple[str, str | None]:
     """Assemble the PROJECT half for an already-resolved slug.
+
+    ``brief_declared``: this session's bootstrap took a brief (the MCP handler
+    reads ``state["subagent"]``, which ``bootstrap(brief=)`` bound), so it gets
+    the subagent slice like an okuro-dispatched one.
 
     Deliberately does NOT mint a session or write a telemetry marker: this is
     the second half of ONE bootstrap, not a second bootstrap. A second marker
@@ -519,12 +616,17 @@ def assemble_project(project_slug: str | None,
     """
     clear_failed_sections()
 
+    slice_label, slice_omit = _caller_slice(sections_filter, brief_declared)
     order = [s for s in PROJECT_SECTIONS
-             if not sections_filter
-             or sections_filter == ["all"]
-             or s in sections_filter]
+             if (not sections_filter
+                 or sections_filter == ["all"]
+                 or s in sections_filter)
+             and s not in slice_omit]
+    omitted = [s for s in PROJECT_SECTIONS if s in slice_omit]
 
-    rendered = _run_builders(order, task_hint, project_slug, provider)
+    rendered = _run_builders(order, task_hint, project_slug, provider,
+                             slice_label=slice_label)
+    condensed = _condensed_blocks(slice_label, rendered)
 
     header = (
         "# Agent Context — Okuro · PROJECT\n"
@@ -541,6 +643,7 @@ def assemble_project(project_slug: str | None,
             "\nProject: none — the task hint resolved to no registered project. "
             "This half carries only what does not depend on one."
         )
+    header += _slice_note(slice_label, omitted, condensed)
 
     prelude = []
     degraded = _degraded_block()
@@ -548,7 +651,9 @@ def assemble_project(project_slug: str | None,
         prelude.append(degraded)
 
     packet = _render_half(header, prelude, rendered, order, provider, half="project")
-    _emit_size_telemetry(packet, rendered, provider, half="project")
+    _emit_size_telemetry(packet, rendered, provider, half="project",
+                         slice_label=slice_label,
+                         omitted=omitted + [f"{b}_bodies" for b in condensed])
     return packet, project_slug
 
 
@@ -594,7 +699,8 @@ def _project_role_line(project_slug: str, task_hint: str | None) -> str:
 
 
 def _emit_size_telemetry(packet: str, sections: dict, provider: str,
-                         half: str) -> None:
+                         half: str, slice_label: str = "full",
+                         omitted: list[str] | None = None) -> None:
     """M5 telemetry — emit bootstrap_sizes to the originating task's event log.
 
     Fires only when the caller is a dispatched subagent (work identity resolves
@@ -602,6 +708,10 @@ def _emit_size_telemetry(packet: str, sections: dict, provider: str,
     the live MCP transport is HTTP to ONE shared daemon whose environment
     belongs to no subagent, so an env read here is False on every real call.
     Best-effort — telemetry failure must never block packet emission.
+
+    ``slice`` / ``omitted_sections`` label a sliced packet, so the drop in
+    ``total_bytes`` from the subagent slice reads as a deliberate baseline
+    shift and not as a builder that silently started returning nothing.
     """
     from okuro.sense.work_identity import resolve_work_identity as _rwi
 
@@ -612,9 +722,7 @@ def _emit_size_telemetry(packet: str, sections: dict, provider: str,
         return
     try:
         from okuro.sense.task_events import append_event
-        _legacy = _os.environ.get("OKURO_LEGACY_BOOTSTRAP", "").lower() in (
-            "1", "true", "yes"
-        )
+        _legacy = _m5_legacy_bootstrap()
         append_event(
             task_id=_task_id,
             subtask_id=_subtask_id,
@@ -632,6 +740,8 @@ def _emit_size_telemetry(packet: str, sections: dict, provider: str,
                 "tunnels_bytes": len(sections.get("tunnels", "").encode("utf-8")),
                 "legacy_mode": _legacy,
                 "provider": provider,
+                "slice": slice_label,
+                "omitted_sections": list(omitted or []),
             },
             created_by="bootstrap.assembler",
         )

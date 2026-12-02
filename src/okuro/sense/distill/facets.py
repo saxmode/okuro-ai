@@ -2,7 +2,7 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: Read one session out of agent_events the way the distiller must read it — messages, not rows.
-# index: imports | EXTRACTION_VERSION | caps | SessionRead | assistant_messages | read_session | render_transcript
+# index: imports | EXTRACTION_VERSION | caps | SessionRead | message_blocks | excerpt_turn | read_session | render_transcript
 # AGENT_HEADER_END -->
 """One session, regrouped from event ROWS into what actually happened.
 
@@ -39,8 +39,8 @@ maximum ``tokens_in`` the session reached.
 thinking, text, tool_use arguments, tool_result bodies
 (``trace/claude_code.py:61-87``). Feeding that to a facet extractor feeds it
 the model's private reasoning and the full text of every file the agent read.
-:func:`render_transcript` goes to ``content_json`` and keeps only blocks whose
-``type`` is ``"text"``.
+:func:`render_transcript` goes to ``content_json`` and keeps only blocks of a
+text kind (:func:`message_blocks`, every provider's envelope).
 
 The truncation this module defines is the tier-1 contract, so it is written
 down rather than left to whoever calls it: **user turns and assistant text
@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
@@ -131,6 +132,13 @@ class SessionRead:
     # from it is a weaker claim; distill_facets.bodies_available records that.
     bodies_available: bool = False
 
+    # okuro.sense.interaction.nonwork kind, or None for a work session. Set by
+    # read_session from the same pass, so tier-0 needs no second read.
+    non_work: str | None = None
+    # Injected blocks the capture cut off (strip_injected's `truncated`). A
+    # capture defect, recorded as one — never read as the user's words.
+    capture_defects: list[str] = field(default_factory=list)
+
     @property
     def total_chars(self) -> int:
         return sum(len(t) for _, t in self.turns)
@@ -148,26 +156,112 @@ def _loads(blob: Any) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def _text_blocks(content: Any) -> list[str]:
-    """The ``type == "text"`` blocks of one message payload, in order.
+# Item kinds that carry visible message text, across every ingester. codex uses
+# input_text/output_text (trace/codex.py::_flatten_content_items), claude_code
+# uses text, gemini emits items with no type key at all.
+#
+# summary_text is deliberately ABSENT. That is codex's chain of thought, parked
+# under payload.summary — the same private reasoning `thinking` is on claude.
+TEXT_ITEM_KINDS = frozenset({"text", "input_text", "output_text"})
 
-    A string payload is itself the text (user messages are often plain
-    strings). A list payload is Anthropic's content-block array, and only the
-    ``text`` members belong in a transcript — ``thinking`` is the model's
-    private reasoning and ``tool_use`` / ``tool_result`` are the machine layer
-    this truncation exists to exclude.
+
+def message_blocks(payload: Any) -> list[str]:
+    """The visible text blocks of one ``content_json`` envelope, in order.
+
+    Shape-driven, not provider-driven: the reader meets every envelope in the
+    corpus. Until 2026-11-24 this module read only the claude shape, and the
+    facet extractor saw ZERO assistant turns for every codex and gemini session
+    (measured: a codex session with 16 assistant messages rendered 0) — which
+    is why their facets said "the assistant did not respond".
+
+    * ``{"content": …}``               — claude_code, gemini
+    * ``{"payload": {"content": …}}``  — codex stores the WHOLE raw envelope
+      (``trace/codex.py`` dumps ``raw``), so the message sits one level down
+    * items as bare strings, dicts whose ``type`` is a text kind, or dicts with
+      NO ``type`` but a ``text`` string — the gemini case
+
+    ``thinking``, ``tool_use``, ``tool_result`` and ``summary_text`` items are
+    excluded by kind: private reasoning and the machine layer this truncation
+    exists to keep out.
     """
+    if isinstance(payload, str):
+        return [payload] if payload.strip() else []
+    if not isinstance(payload, dict):
+        return []
+    content = payload.get("content")
+    if content is None:
+        inner = payload.get("payload")
+        if isinstance(inner, dict):
+            content = inner.get("content")
     if isinstance(content, str):
         return [content] if content.strip() else []
     if not isinstance(content, list):
         return []
     out = []
     for item in content:
-        if isinstance(item, dict) and item.get("type") == "text":
-            body = item.get("text") or ""
-            if body.strip():
-                out.append(body)
+        if isinstance(item, str):
+            body = item
+        elif isinstance(item, dict):
+            kind = item.get("type")
+            if kind is not None and kind not in TEXT_ITEM_KINDS:
+                continue
+            body = item.get("text")
+            if not isinstance(body, str):
+                continue
+        else:
+            continue
+        if body.strip():
+            out.append(body)
     return out
+
+
+# A long input turn keeps its head, its tail and — when it has one — the section
+# that names the task. A head-only cap is what made tier-1 summarise okuro's own
+# decomposition prompts as "no task was asked": 174 sessions, median first turn
+# 34 132 chars, the task under "## Task to Decompose" at ~24k (measured
+# 2026-11-24). Head + tail alone does not reach it; the anchor does.
+_TASK_ANCHOR_RE = re.compile(
+    r"^#{1,4}[ \t]+(?:the |your )?(?:task|request|goal|objective|question|assignment)\b[^\n]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_EXCERPT_HEAD_SHARE = 0.45
+_EXCERPT_ANCHOR_SHARE = 0.30
+
+
+def excerpt_turn(text: str, cap: int = TURN_CHAR_CAP) -> str:
+    """``text`` within ``cap`` chars, keeping head, task anchor and tail.
+
+    Deterministic. Without a task heading past the head the split is the
+    transcript's own head/tail share; with one, a slice of that section sits
+    between them. Each cut is marked, so the model reads an excerpt as one.
+    """
+    if len(text) <= cap:
+        return text
+    head_n = int(cap * _EXCERPT_HEAD_SHARE)
+    anchor = None
+    for m in _TASK_ANCHOR_RE.finditer(text):
+        if m.start() >= head_n:
+            anchor = m
+            break
+    if anchor is None:
+        head_n = int(cap * _HEAD_SHARE)
+        tail_n = cap - head_n
+        elided = len(text) - head_n - tail_n
+        return f"{text[:head_n]}\n[… {elided} chars elided …]\n{text[-tail_n:]}"
+    anchor_n = int(cap * _EXCERPT_ANCHOR_SHARE)
+    tail_n = cap - head_n - anchor_n
+    a_start = anchor.start()
+    a_end = min(a_start + anchor_n, len(text) - tail_n)
+    if a_end <= a_start:
+        # The anchor sits inside the tail window: the tail already carries it.
+        tail_n = cap - head_n
+        elided = len(text) - head_n - tail_n
+        return f"{text[:head_n]}\n[… {elided} chars elided …]\n{text[-tail_n:]}"
+    return (
+        f"{text[:head_n]}\n[… {a_start - head_n} chars elided …]\n"
+        f"{text[a_start:a_end]}\n[… {len(text) - tail_n - a_end} chars elided …]\n"
+        f"{text[-tail_n:]}"
+    )
 
 
 def read_session(db, session_id: str, rows: Iterable[dict] | None = None) -> SessionRead:
@@ -183,6 +277,13 @@ def read_session(db, session_id: str, rows: Iterable[dict] | None = None) -> Ses
             f"SELECT {cols} FROM agent_events WHERE session_id = ? ORDER BY ord",
             (session_id,),
         )
+    # Past the hot tier the DB keeps only a skeleton and the archive keeps the
+    # bodies (lifecycle, option A). The backlog runs oldest-first, so without
+    # this every old session would be read as a skeleton.
+    rows = [dict(r) for r in rows]
+    from .archive import hydrate_rows
+
+    hydrate_rows(session_id, rows)
 
     read = SessionRead(session_id=session_id)
 
@@ -191,6 +292,9 @@ def read_session(db, session_id: str, rows: Iterable[dict] | None = None) -> Ses
     tokens_by_message: dict[str, int] = {}
     seen_messages: set[str] = set()
     tools: list[str] = []
+    # Full stripped user bodies, for the non-work classifier only.
+    user_bodies: list[str] = []
+    input_rows = 0
     error_run = 0
     # The codex shape: running totals on `progress` rows. Collected separately
     # because summing them is meaningless and only their maximum is a quantity.
@@ -242,23 +346,29 @@ def read_session(db, session_id: str, rows: Iterable[dict] | None = None) -> Ses
             tin = row["tokens_in"]
             if tin:
                 cumulative_in = max(cumulative_in, int(tin))
-            for block in _text_blocks(payload.get("content")):
+            for block in message_blocks(payload):
                 read.turns.append(("assistant", block[:TURN_CHAR_CAP]))
 
         elif etype == "user":
             read.user_turns += 1
-            # Strip the harness furniture — system-reminders, IDE notices,
-            # resume caveats. Reusing interaction.turns keeps ONE definition
-            # of "what the sender actually wrote" for the whole store.
-            from okuro.sense.interaction.turns import clean_turn_text
+            # Strip injected context — harness furniture, provider preamble
+            # (codex AGENTS.md + <environment_context>), okuro's own view
+            # blocks. Reusing interaction.turns keeps ONE definition of "what
+            # the sender actually wrote" for the whole store.
+            from okuro.sense.interaction.turns import strip_injected
 
-            body = clean_turn_text(row["text"])
-            if not body:
-                # A user row whose text is empty may still carry structured
-                # content (or have been compacted). Fall back to the blocks.
-                body = "\n".join(_text_blocks(payload.get("content")))
+            # The structured blocks are read only when the row has NO flat
+            # text. A row whose text stripped to nothing was all injection;
+            # re-reading its blocks would put the injection straight back.
+            raw = row["text"] or "\n".join(message_blocks(payload))
+            if raw:
+                input_rows += 1
+            stripped = strip_injected(raw)
+            read.capture_defects.extend(stripped.truncated)
+            body = stripped.text
             if body.strip():
-                read.turns.append(("user", body[:TURN_CHAR_CAP]))
+                user_bodies.append(body)
+                read.turns.append(("user", excerpt_turn(body)))
 
         # THE CODEX SHAPE. codex puts usage on `progress` rows and the figures
         # are RUNNING TOTALS, duplicated across rows — measured live
@@ -316,6 +426,13 @@ def read_session(db, session_id: str, rows: Iterable[dict] | None = None) -> Ses
         read.tokens_in_total = cumulative_in or None
 
     read.distinct_tools = tools
+
+    from okuro.sense.interaction.nonwork import classify, prompt_not_captured, work_turns
+
+    work = work_turns(session_id, user_bodies)
+    read.non_work = classify(session_id, work, read.tool_calls, input_rows=input_rows)
+    if prompt_not_captured(work, read.tool_calls, input_rows=input_rows):
+        read.capture_defects.append("prompt_not_captured")
     return read
 
 

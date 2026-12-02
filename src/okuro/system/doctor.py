@@ -6,13 +6,16 @@
 #   imports
 #   class CheckResult
 #   def _check_python
+#   def _foreign_site_dirs | def _check_python_packages
+#   def _check_native_libraries   (logic: okuro.system.native_deps)
 #   def _check_database
 #   def _check_keyring
 #   def _check_git_safety
 #   def _check_gpu
 #   def _check_disk_smart
-#   def _check_embeddings
+#   def _embed_service_down | def _embed_fallback | def _check_embeddings
 #   def _check_cortex
+#   def _check_vector_dims
 #   def _check_providers
 #   def _check_design
 #   def _check_roles
@@ -24,6 +27,9 @@
 #   def _check_subagent_artifact_health
 #   def _check_os_keychain_reachable
 #   def _check_probe_health
+#   def _check_measurements
+#   def _check_deploy
+#   def _check_test_runs
 #   CHECKS
 #   def run_all
 #   def to_dict
@@ -79,6 +85,87 @@ def _check_python() -> CheckResult:
     if v >= (3, 11):
         return CheckResult("Python", "ok", ver, category="env")
     return CheckResult("Python", "fail", f"{ver} (need >=3.11)", "Install Python 3.11+", "env")
+
+
+def _foreign_site_dirs(prefix, site_dirs, cfg_text: str) -> list[str]:
+    """Package folders of ANOTHER Python that okuro's environment reads: a
+    ``.pth`` line in its own site-packages naming a ``site-packages`` or
+    ``dist-packages`` folder outside the environment, or
+    ``include-system-site-packages = true`` in its ``pyvenv.cfg``."""
+    from pathlib import Path
+
+    prefix = Path(prefix).resolve()
+    found: list[str] = []
+    for line in cfg_text.splitlines():
+        key, _, value = line.partition("=")
+        if key.strip() == "include-system-site-packages" and value.strip().lower() == "true":
+            found.append(f"{prefix / 'pyvenv.cfg'}: include-system-site-packages = true")
+    for sp in site_dirs:
+        for pth in sorted(Path(sp).glob("*.pth")):
+            try:
+                lines = pth.read_text(errors="ignore").splitlines()
+            except OSError:
+                continue
+            for raw in lines:
+                line = raw.strip()
+                if not line or line.startswith(("#", "import ", "import\t")):
+                    continue
+                target = (Path(sp) / line).resolve()
+                if (target.name in ("site-packages", "dist-packages")
+                        and not target.is_relative_to(prefix)):
+                    found.append(f"{pth}: {line}")
+    return found
+
+
+def _check_python_packages() -> CheckResult:
+    """okuro's environment carries its own packages (2026-10-27). A folder of
+    another Python on its path satisfies okuro's requirements, so pip never
+    installs them here — until an OS upgrade rebuilds that folder for another
+    Python version and okuro breaks (Pillow on Ubuntu 26.04: built for 3.14,
+    okuro on 3.12; the review aid and 86 tests failed)."""
+    import site
+    from pathlib import Path
+
+    if Path(sys.prefix).resolve() == Path(sys.base_prefix).resolve():
+        return CheckResult("Python packages", "ok",
+                           "not a virtual environment — nothing to compare", category="env")
+    cfg = Path(sys.prefix) / "pyvenv.cfg"
+    try:
+        cfg_text = cfg.read_text(errors="ignore")
+    except OSError:
+        cfg_text = ""
+    found = _foreign_site_dirs(sys.prefix, site.getsitepackages(), cfg_text)
+    if not found:
+        return CheckResult("Python packages", "ok",
+                           "okuro reads only its own environment's packages", category="env")
+    return CheckResult(
+        "Python packages", "fail",
+        "okuro's environment also reads another Python's packages — " + "; ".join(found),
+        f"Remove those lines (or set include-system-site-packages = false), then run "
+        f"'{sys.executable} -m pip check' and install what it lists into okuro's environment",
+        "env")
+
+
+def _check_native_libraries() -> CheckResult:
+    """Each native dependency imports AND loads its compiled part on this host
+    (class "dependencies drift from the host"). pip checks the wheel against
+    Python and the platform tag only; ctranslate2 asked for cuBLAS 12 on a
+    cuBLAS 13 host at its first encode (todo 0880a4d1)."""
+    from okuro.system.native_deps import probe_all
+
+    results = probe_all()
+    bad = [(d, p) for d, p in results if p.status == "fail"]
+    absent = [d.dist for d, p in results if p.status == "absent"]
+    loaded = [f"{d.dist} ({p.detail})" for d, p in results if p.status == "ok"]
+    if bad:
+        return CheckResult(
+            "Native libraries", "fail",
+            "; ".join(f"{d.dist}: {p.detail} — {d.feature} does not work" for d, p in bad),
+            " | ".join(f"{d.dist}: {d.fix}" for d, _ in bad), "env")
+    message = "all load: " + ", ".join(loaded)
+    if absent:
+        message += f" (not installed, optional: {', '.join(absent)})"
+    return CheckResult("Native libraries", "ok", message, category="env")
 
 
 def _check_database() -> CheckResult:
@@ -255,12 +342,65 @@ def _check_disk_smart() -> CheckResult:
         return CheckResult("Disk SMART", "warn", f"detection failed: {e}", None, "hardware")
 
 
+def _embed_service_down() -> Optional[tuple[str, str]]:
+    """``(state, where to read why)`` when okuro-embed is installed on this
+    machine but not running — crash-looping, failed past its start limit, or
+    stopped. None when it runs, is not installed, or nobody can tell."""
+    try:
+        from okuro.system.service_manager import get_service_manager
+
+        mgr = get_service_manager()
+        if not mgr.is_installed("okuro-embed"):
+            return None
+        st = mgr.status("okuro-embed")
+        if st.get("active"):
+            return None
+        return (str(st.get("state") or "inactive"), mgr.log_hint("okuro-embed"))
+    except Exception:  # noqa: BLE001 — no service manager: nothing to rate here
+        return None
+
+
+def _embed_fallback() -> str:
+    """okuro-embed's own word that it serves another tier than configured
+    (embed.server._runnable_spec), or "" — from its /health."""
+    try:
+        import json
+        import urllib.request
+
+        from okuro.system.port_registry import embed_url
+
+        with urllib.request.urlopen(f"{embed_url()}/health", timeout=2) as resp:
+            return str(json.loads(resp.read()).get("fallback") or "")
+    except Exception:  # noqa: BLE001 — unreachable / older service: no claim
+        return ""
+
+
 def _check_embeddings() -> CheckResult:
+    # A service that is installed but down is a FAILURE, whatever the in-process
+    # fallback manages (F4, 3.3.0: okuro-embed crash-looped on a GPU host and
+    # this row said only △). Callers then embed in-process at ~600 MB each, or
+    # not at all when the tier model is not vendored.
+    down = _embed_service_down()
+    if down is not None:
+        state, log_hint = down
+        return CheckResult(
+            "Embeddings",
+            "fail",
+            f"okuro-embed is installed but not running ({state})",
+            f"Read why: {log_hint} — then `okuro service start okuro-embed`.",
+            "ai",
+        )
     try:
         from okuro.embed import embed_one
 
         vec = embed_one("test")
         dim = len(vec) if vec else 0
+        fallback = _embed_fallback()
+        if fallback:
+            # The service serves another dimension than the config every other
+            # process sizes its vector tables by: their writes fail.
+            return CheckResult("Embeddings", "fail", f"working ({dim}d) — {fallback}",
+                               "Settings › Embedding model", "ai")
         return CheckResult("Embeddings", "ok", f"working ({dim}d)", None, "ai")
     except Exception as e:
         # The hint must match the install path users actually have. okuro is
@@ -295,6 +435,64 @@ def _check_cortex() -> CheckResult:
         )
     except Exception as e:
         return CheckResult("Cortex Index", "warn", str(e), "Run: okuro init (indexes codebase)", "ai")
+
+
+def _check_vector_dims() -> CheckResult:
+    """Is every vector table sized at the active tier's dimension?
+
+    A vec0 column's dimension is fixed at CREATE. A table left at another
+    tier's dimension fails every insert and every search ("Dimension mismatch
+    … Expected 1024 dimensions but received 768") while its counts look
+    healthy: the probe L2 install (3.3.0 fix round 5) showed ✓ Cortex Index
+    on exactly that. Read-only — compares each vec0 table's declared dim,
+    listed from the schema, with embed-config.yaml's tier. The realign is
+    ``python -m okuro.embed.repair``.
+    """
+    name = "Vector dims"
+    try:
+        from okuro.embed import config as embed_cfg
+
+        cfg = embed_cfg.load()
+        if cfg is None:
+            return CheckResult(name, "ok", "no embedding tier chosen yet", None, "ai")
+
+        from okuro.db import get_db
+        from okuro.embed.repair import CORTEX_TABLE, SPECS, _current_dim, vec_tables
+
+        db = get_db()
+        dims = {t: _current_dim(db, t) for t in vec_tables(db)}
+        if not dims:
+            return CheckResult(name, "ok", "no vector tables yet", None, "ai")
+        wrong = {t: d for t, d in dims.items() if d != cfg.dim}
+        if wrong:
+            listing = ", ".join(f"{t} {d}d" for t, d in sorted(wrong.items()))
+            return CheckResult(
+                name,
+                "fail",
+                f"{len(wrong)}/{len(dims)} not at tier {cfg.tier}'s {cfg.dim}d — "
+                f"inserts and searches on them fail: {listing}",
+                f"Run: {sys.executable} -m okuro.embed.repair (with okuro-embed "
+                "running — re-embeds from source; vec_cortex re-indexes on the "
+                "next cortex refresh)",
+                "ai",
+            )
+        owned = {s.vec_table for s in SPECS} | {CORTEX_TABLE}
+        unowned = sorted(t for t in dims if t not in owned)
+        if unowned:
+            return CheckResult(
+                name,
+                "warn",
+                f"{len(dims)}/{len(dims)} at {cfg.dim}d, but no realign step owns "
+                f"{', '.join(unowned)} — it keeps its dim through a tier change",
+                "Give it an owner in okuro.embed.repair",
+                "ai",
+            )
+        return CheckResult(
+            name, "ok", f"{len(dims)}/{len(dims)} at {cfg.dim}d (tier {cfg.tier})",
+            None, "ai",
+        )
+    except Exception as e:  # noqa: BLE001
+        return CheckResult(name, "warn", str(e), None, "ai")
 
 
 def _check_providers() -> CheckResult:
@@ -1051,6 +1249,29 @@ def _check_subagent_artifact_health() -> CheckResult:
         return CheckResult("Subagent artifacts", "warn", str(e), None, "runtime")
 
 
+#: The account the keychain probe writes under service ``okuro-doctor-probe``.
+_PROBE_USER = "exists"
+
+
+def _remove_doctor_probe(store, service: str) -> Optional[str]:
+    """Delete the probe entry; None when it is gone, else why it is not.
+
+    A delete that raises is checked with one read: an entry that is already
+    gone is clean. A delete that returns is trusted, so a clean run makes
+    exactly the calls it always made (set, get, delete).
+    """
+    try:
+        store.delete_password(service, _PROBE_USER)
+        return None
+    except Exception as exc:  # noqa: BLE001 — the read below decides
+        error = f"delete failed: {exc}"
+    try:
+        still = store.get_password(service, _PROBE_USER)
+    except Exception as exc:  # noqa: BLE001
+        return f"{error}; could not read it back: {exc}"
+    return error if still is not None else None
+
+
 def _check_os_keychain_reachable() -> CheckResult:
     """Is the OS keychain actually reachable?
 
@@ -1080,21 +1301,48 @@ def _check_os_keychain_reachable() -> CheckResult:
         service = "okuro-doctor-probe"
         os_keychain_works = False
         os_error: Optional[str] = None
+        # The same route every okuro process takes (macOS: /usr/bin/security),
+        # so the probe tests that route and asks for no consent of its own.
+        from okuro.keyring.storage import _os_store, os_keyring_locked
+        if os_keyring_locked():
+            # The probe's set_password would wait on an unlock prompt.
+            return CheckResult(
+                "OS keychain", "warn",
+                "locked — services cannot read the master password until it "
+                "is unlocked", "Unlock the desktop keyring", "storage",
+            )
+        store = _os_store()
+        wrote = False
+        left_behind: Optional[str] = None
         try:
-            keyring.set_password(service, "exists", "1")
-            value = keyring.get_password(service, "exists")
             try:
-                keyring.delete_password(service, "exists")
-            except Exception:
-                pass
-            os_keychain_works = (value == "1")
-            if not os_keychain_works and value is not None:
-                os_error = "round-trip mismatch"
+                store.set_password(service, _PROBE_USER, "1")
+                wrote = True
+                value = store.get_password(service, _PROBE_USER)
+                os_keychain_works = (value == "1")
+                if not os_keychain_works and value is not None:
+                    os_error = "round-trip mismatch"
+            finally:
+                # Owner 2026-11-28 (batch 2 item 14, B): the probe writes, then
+                # deletes straight away — whatever happened in between. The
+                # delete used to sit after the read, so a read that raised
+                # skipped it, and a failed delete was swallowed as "ok".
+                if wrote:
+                    left_behind = _remove_doctor_probe(store, service)
         except Exception as e:
             os_error = str(e)
 
+        if left_behind:
+            return CheckResult(
+                "OS keychain", "warn",
+                f"probe entry {service}/{_PROBE_USER} is still in the OS "
+                f"keychain ({left_behind})",
+                f"Delete the '{service}' entry in the OS keychain", "storage",
+            )
+
         if os_keychain_works:
-            backend = type(keyring.get_keyring()).__name__
+            backend = (getattr(store, "BACKEND_NAME", None)
+                       or type(store.get_keyring()).__name__)
             return CheckResult(
                 "OS keychain", "ok", f"reachable ({backend})", None, "storage"
             )
@@ -1208,10 +1456,101 @@ def _check_probe_health() -> CheckResult:
         return CheckResult("Probe health", "warn", str(e), None, "ai")
 
 
+def _check_measurements() -> CheckResult:
+    """Pre-registered measurements that are overdue, never run, or blocked.
+
+    THE CLASS (audit e95ab8eb, 2026-09-21): an instrument is built and its
+    measurement is never run. Five were found that way — a pre-registered
+    blind check, a before/after whose reminder went six days overdue, a proof
+    marked pending for weeks. Each stayed invisible because nothing asked.
+    This probe asks on every doctor run: a runnable measurement with no fresh
+    evidence artifact is a warning, a blocked one names what it waits for,
+    and a pre-registration edited after it was pinned is a failure — every
+    stored result was measured against a method that no longer reads as
+    registered. A measurement whose pre-registration is not in this store
+    and that never ran is ``absent`` — not part of this install — and is ok.
+    """
+    try:
+        from okuro.measure.registry import all_measurements
+        from okuro.measure.runner import status_of
+
+        states: dict[str, list[str]] = {}
+        for m in all_measurements():
+            states.setdefault(status_of(m)["state"], []).append(m.id)
+    except Exception as e:  # noqa: BLE001 — the probe must return a row, never raise
+        return CheckResult("Measurements", "warn", f"status unreadable: {e}", None, "runtime")
+
+    order = ("prereg-changed", "never-run", "overdue", "blocked", "fresh", "absent")
+    message = " · ".join(f"{len(states[k])} {k}" + (f" ({', '.join(states[k])})" if k not in ("fresh", "absent") else "")
+                         for k in order if states.get(k))
+    fix = "okuro measure status  →  okuro measure run <id>"
+    if states.get("prereg-changed"):
+        return CheckResult("Measurements", "fail", message, fix, "runtime")
+    if any(states.get(k) for k in ("never-run", "overdue", "blocked")):
+        return CheckResult("Measurements", "warn", message, fix, "runtime")
+    return CheckResult("Measurements", "ok", message or "none registered", None, "runtime")
+
+
+def _check_deploy() -> CheckResult:
+    """Is the live UI at the frontend sources, and did the last deploy finish?
+
+    The auto-deploy logged "done" after a failed frontend build 98 times
+    (memory 87c7bc65), so the answer comes from the files — the hook's own
+    staleness rule plus the recorded outcome in OKURO_HOME/state/deploy.json —
+    never from a log line."""
+    try:
+        from okuro.system.deploy_state import ui_status
+
+        st = ui_status()
+    except Exception as e:  # noqa: BLE001 — the probe must return a row, never raise
+        return CheckResult("Deploy", "warn", f"status unreadable: {e}", None, "runtime")
+    last = st.get("last_deploy") or {}
+    ui = (st.get("live_ui") or "unpinned")[:9]
+    tail = (f" · last deploy {last.get('sha')} {last.get('status', '?').upper()}"
+            f" {last.get('finished_at', '')}".rstrip()) if last else " · no deploy recorded yet"
+    if last.get("status") == "partial":
+        msg = f"live UI {ui}{tail}: {'; '.join(last.get('failures') or [])}"
+        if last.get("first_error"):
+            msg += f" — first error: {last['first_error']}"
+        return CheckResult("Deploy", "warn", msg,
+                           "npm --prefix src/okuro/web/frontend run build → fix → commit "
+                           "(the next deploy puts it live)", "runtime")
+    if not st.get("ui_current"):
+        return CheckResult("Deploy", "warn",
+                           f"live UI {ui} is older than the frontend sources "
+                           f"({st.get('newer_source')}){tail}",
+                           "commit to main (auto-deploy rebuilds) or run scripts/update.sh",
+                           "runtime")
+    return CheckResult("Deploy", "ok", f"live UI {ui} matches the frontend sources{tail}",
+                       None, "runtime")
+
+
+def _check_test_runs() -> CheckResult:
+    """Which okuro test runs hold or wait for the host-wide slots
+    (okuro.system.suite_governor). Never fails: a busy slot is information."""
+    try:
+        from okuro.system import suite_governor as G
+
+        st = G.snapshot()
+    except Exception as e:  # noqa: BLE001 — the probe must return a row, never raise
+        return CheckResult("Test runs", "warn", f"governor state unreadable: {e}", None, "runtime")
+    parts = []
+    for slot in G.SLOTS:
+        cur, queued = st["slots"][slot], len(st["queue"][slot])
+        if cur:
+            parts.append(f"{slot}: {G.describe(G.Holder(**cur))}"
+                         + (f" (+{queued} queued)" if queued else ""))
+    if not parts:
+        return CheckResult("Test runs", "ok", "no heavy or browser test run active", None, "runtime")
+    return CheckResult("Test runs", "ok", " | ".join(parts), "okuro tests status", "runtime")
+
+
 # Ordered so related checks cluster: env → storage → hardware → ai → ui → runtime.
 # The CLI prints in list order; the web endpoint preserves the order too.
 CHECKS: list[Callable[[], CheckResult]] = [
     _check_python,
+    _check_python_packages,
+    _check_native_libraries,
     _check_database,
     _check_migrations,
     _check_keyring,
@@ -1222,6 +1561,7 @@ CHECKS: list[Callable[[], CheckResult]] = [
     _check_disk_smart,
     _check_embeddings,
     _check_cortex,
+    _check_vector_dims,
     _check_providers,
     _check_instructions_deployed,
     _check_canon_deploy_consent,
@@ -1232,6 +1572,9 @@ CHECKS: list[Callable[[], CheckResult]] = [
     _check_services,
     _check_port_ownership,
     _check_subagent_artifact_health,
+    _check_measurements,
+    _check_deploy,
+    _check_test_runs,
 ]
 
 

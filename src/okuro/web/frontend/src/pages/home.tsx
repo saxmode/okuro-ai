@@ -2,13 +2,14 @@ import { Link } from "react-router";
 import { useEffect, useState } from "react";
 import { useTasks, useSystemStatus } from "@/hooks/use-tasks";
 import { useDashboardBrain } from "@/hooks/use-dashboard";
-import { usePulseData, type LiveAgent } from "@/hooks/use-activity-stream";
+import type { LiveAgent } from "@/hooks/use-activity-stream";
+import { useShellPulse } from "@/shell/components/PulseData";
 import { formatAge, shortId, displayAgent } from "@/lib/format";
 import type { TaskSummary } from "@/types/api";
-import { SectionLabel } from "@/components/ui/section-label";
 import { EmptyState } from "@/components/ui/empty-state";
 import { WelcomePanel } from "@/components/dashboard/welcome-panel";
-import { NeedsYouStrip } from "@/components/inbox/NeedsYouStrip";
+import { NeedsYouStrip, useDecisions } from "@/components/inbox/NeedsYouStrip";
+import { RowGroups } from "@/components/ui/row-groups";
 import { parseApiDate } from "@/lib/format";
 
 const LAST_VISIT_KEY = "okuro-last-visit";
@@ -59,7 +60,7 @@ export function HomePage() {
   const { data: status } = useSystemStatus();
   const { data: tasksData } = useTasks({ limit: 20 });
   const { data: brain } = useDashboardBrain();
-  const { activeRoles, liveAgents, activity, connected } = usePulseData();
+  const { activeRoles, liveAgents, activity, connected } = useShellPulse();
   const [previousVisit] = useState(() => loadLastVisit());
 
   // Persist this visit after first paint so `previousVisit` reflects the
@@ -107,92 +108,68 @@ export function HomePage() {
   const agentsRunning = liveAgents.length;
   const callsPerMin = activity?.calls ?? 0;
 
+  const { decisions, gates, isLoading: decisionsLoading } = useDecisions();
+
+  /* PAGE PLAN — Now on the Inbox's parts (owner, 2026-11-21, option A).
+   *   lead      what needs a decision, then who is working   type-body
+   *   coverage  activity counts + system status              type-small
+   *   groups    Needs a decision (top 5, gates first, + more in Inbox) ·
+   *             Working now · Resume — RowGroups, two-line rows, one column,
+   *             decisions first. Before/after: okuro-now-2026-11-21. */
+  const liveRows = [
+    ...liveAgents.map((a) => ({ key: a.id, agent: a, role: undefined as string | undefined })),
+    ...activeRoles
+      .filter((r) => !liveAgents.some((a) => a.provider === r))
+      .map((role) => ({ key: `role:${role}`, agent: undefined, role })),
+  ];
+  const lastTask = recentTasks[0];
+
   return (
-    <div className="page-shell space-y-10">
+    <div className="page-shell space-y-8">
       <WelcomePanel />
       <NarrativeHeader
+        decisions={decisionsLoading ? null : decisions.length}
+        gates={gates}
         agentsRunning={agentsRunning}
         callsPerMin={callsPerMin}
         activeTasks={activeTasks.length}
         staleThoughts={staleThoughts.length}
         connected={connected}
+        status={status ? `${status.tasks_count} tasks · ${status.tools_count} tools · up ${formatUptime(status.uptime_seconds)}` : null}
       />
 
-      {/* R3 / S3 — THE TWO ZONES ARE PANE-AWARE, and they used to be neither.
-          `lg:grid-cols-5` is a WINDOW query, and under the engine's 8px root
-          `lg:` is 512px, so it was true in every state the shell can produce —
-          the grid was always five columns whether the pane was 728px or
-          1514px. Measured consequence at 1366 with the panel open: the strip
-          got `col-span-3` of a 728px pane = 426px, its compact row's title
-          cell 125.5px, and the first title rendered as one letter.
+      {/* `min-w-0`: a live agent's hint is an arbitrary sentence; a track sized
+          by min-content once pushed the pane to 1072px inside 728 (S3). */}
+      <section className="min-w-0">
+        <NeedsYouStrip asks="decide" />
+      </section>
 
-          `@4xl:` is the PANE query the shell provides (`.pane` is a query
-          container named `pane`), and `--container-4xl` is 112rem = 896px under
-          the 8px root — the same rung the inbox row uses for its salience bar,
-          deliberately, so the two leaves flip together. Below it the zones
-          stack and each gets the full pane; above it they sit side by side as
-          before. This does NOT close the open Tailwind-breakpoint todo: that
-          one re-anchors `--breakpoint-*` for the WINDOW and stays open. */}
-      <div className="grid gap-6 @4xl:grid-cols-5">
-        {/* Live agents zone (2/5 once the pane is wide enough) */}
-        {/* `min-w-0` ON BOTH GRID ITEMS, and it is load-bearing rather than
-            defensive. A grid track is `minmax(auto, 1fr)`, so its MINIMUM is
-            the item's min-content width — and the live-agent row carries an
-            agent's `current_task_hint`, which is an arbitrary sentence. With
-            the zones stacked at 1366 that pushed the track to 1072px inside a
-            728px pane: `.pane` scrollWidth 1072 vs clientWidth 728, a
-            horizontal overflow, which the container contract forbids outright.
-            Measured, then fixed, then re-measured at 728 == 728. The `truncate`
-            already on the hint cannot help — a truncating span is still
-            `min-width:auto` to its own parent, so the clamp has to be on the
-            item the TRACK sizes. */}
-        <section className="min-w-0 @4xl:col-span-2 space-y-3">
-          <SectionLabel>Live agents</SectionLabel>
-          {agentsRunning === 0 ? (
-            <EmptyState
-              title="No agents running"
-              description="The pulse is idle. Kick off a task or wait for a recurring trigger."
-            />
-          ) : (
-            <div className="space-y-2">
-              {liveAgents.map((a) => (
-                <LiveAgentRow key={a.id} agent={a} />
-              ))}
-              {activeRoles
-                .filter((r) => !liveAgents.some((a) => a.provider === r))
-                .map((role) => (
-                  <LiveAgentRow key={`role:${role}`} roleOnly={role} />
-                ))}
-            </div>
-          )}
+      <section className="min-w-0">
+        {liveRows.length === 0 ? (
+          <EmptyState title="No agents running" description="Nothing is running. Start a task, or wait for a scheduled one." />
+        ) : (
+          <RowGroups
+            groups={[{ key: "working", label: "Working now", meta: liveRows.length === 1 ? "1 agent" : `${liveRows.length} agents`, items: liveRows }]}
+            renderItem={(r) => <LiveAgentRow key={r.key} agent={r.agent} roleOnly={r.role} />}
+          />
+        )}
+      </section>
+
+      {(previousVisit || lastTask) && (
+        <section className="min-w-0">
+          <RowGroups
+            groups={[
+              {
+                key: "resume",
+                label: "Resume",
+                meta: lastTask ? "last task" : undefined,
+                items: lastTask ? [lastTask] : [],
+                footer: <SinceLastVisit sinceCounts={sinceCounts} />,
+              },
+            ]}
+            renderItem={(t) => <ResumeRow key={t.id} task={t} />}
+          />
         </section>
-
-        {/* Needs-you zone (3/5) — top gated inbox items, surfaced inline.
-            Replaces the legacy What-needs-you / Signals / Digest zones
-            (Phase 4). The standalone /inbox page remains the full view. */}
-        <div className="min-w-0 @4xl:col-span-3">
-          <NeedsYouStrip />
-        </div>
-      </div>
-
-      {/* Resume anchor */}
-      <ResumeAnchor
-        previousVisit={previousVisit}
-        sinceCounts={sinceCounts}
-        recentTasks={recentTasks}
-      />
-
-      {/* System status band — low-ink, for answering "is anything broken?" */}
-      {status && (
-        <div className="flex items-center gap-4 text-3xs text-tertiary">
-          <span>
-            {status.tasks_count} tasks
-          </span>
-          <span className="text-fg-subtle">·</span>
-          <span>{status.tools_count} tools</span>
-          <span className="text-fg-subtle">·</span>
-          <span>up {formatUptime(status.uptime_seconds)}</span>
-        </div>
       )}
     </div>
   );
@@ -213,149 +190,119 @@ export function HomePage() {
  * content, not chrome.
  */
 function NarrativeHeader({
+  decisions,
+  gates,
   agentsRunning,
   callsPerMin,
   activeTasks,
   staleThoughts,
   connected,
+  status,
 }: {
+  /** null while the inbox has not answered */
+  decisions: number | null;
+  gates: number;
   agentsRunning: number;
   callsPerMin: number;
   activeTasks: number;
   staleThoughts: number;
   connected: boolean;
+  status: string | null;
 }) {
-  if (!connected) {
-    return <p className="type-small text-fg-muted">Connecting to orchestrator…</p>;
+  // THE LEAD ANSWERS "WHAT NEEDS ME?" FIRST (owner, 2026-11-21, option A),
+  // then who is working; the activity counts and the system status are the
+  // coverage line under it. While the socket is down the coverage line says
+  // so — it is still the page's only statement of whether anything runs.
+  const lead: string[] = [];
+  if (decisions != null) {
+    lead.push(
+      decisions === 0
+        ? "Nothing needs a decision from you."
+        : `${decisions === 1 ? "1 item needs" : `${decisions} items need`} a decision from you${
+            gates > 0 ? ` — ${gates === 1 ? "1 gate blocks" : `${gates} gates block`} a run` : ""
+          }.`,
+    );
+  }
+  if (connected) {
+    lead.push(
+      agentsRunning === 0 ? "No agent is working." : agentsRunning === 1 ? "1 agent is working." : `${agentsRunning} agents are working.`,
+    );
   }
 
-  const fragments: string[] = [];
-  fragments.push(
-    agentsRunning === 0
-      ? "no agents running"
-      : agentsRunning === 1
-        ? "1 agent running"
-        : `${agentsRunning} agents running`,
-  );
-  if (callsPerMin > 0) fragments.push(`${callsPerMin} tool calls in the last minute`);
-  if (activeTasks > 0)
-    fragments.push(activeTasks === 1 ? "1 active task" : `${activeTasks} active tasks`);
+  const facts: string[] = [];
+  if (!connected) facts.push("Connecting to okuro…");
+  if (connected && callsPerMin > 0)
+    facts.push(callsPerMin === 1 ? "1 agent step in the last minute" : `${callsPerMin} agent steps in the last minute`);
+  if (activeTasks > 0) facts.push(activeTasks === 1 ? "1 active task" : `${activeTasks} active tasks`);
   if (staleThoughts > 0)
-    fragments.push(
-      staleThoughts === 1 ? "1 stale thought" : `${staleThoughts} stale thoughts`,
-    );
-
-  return <p className="type-small text-fg-muted">{fragments.join(" · ")}</p>;
-}
-
-function LiveAgentRow({
-  agent,
-  roleOnly,
-}: {
-  agent?: LiveAgent;
-  roleOnly?: string;
-}) {
-  const label = agent ? displayAgent(agent.provider) : (roleOnly ?? "agent");
-  const hint = agent?.current_task_hint;
-  const pid = agent?.pid;
-  const project = agent?.current_project;
+    facts.push(staleThoughts === 1 ? "1 idea not looked at for a while" : `${staleThoughts} ideas not looked at for a while`);
+  if (status) facts.push(status);
 
   return (
-    <div className="flex items-center gap-3 rounded-md border border-border-subtle bg-surface-elevated px-3 py-2">
-      <span
-        aria-hidden="true"
-        className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent motion-safe:animate-pulse"
-      />
-      <div className="flex min-w-0 flex-1 flex-col">
-        <div className="flex items-center gap-2 text-sm font-medium text-fg">
-          <span className="truncate">{label}</span>
-          {pid ? (
-            <span className="shrink-0 text-3xs tabular-nums text-tertiary">
-              pid {pid}
-            </span>
-          ) : null}
-        </div>
-        {hint ? (
-          <span className="truncate text-2xs text-fg-muted" title={hint}>
-            {hint}
-          </span>
-        ) : (
-          <span className="text-2xs italic text-tertiary">idle</span>
-        )}
-        {project ? (
-          <span className="truncate text-3xs text-tertiary">{project}</span>
-        ) : null}
+    <div className="flex flex-col gap-1">
+      {lead.length > 0 && (
+        <p className="type-body text-fg-muted max-w-[var(--prose-max)]" data-testid="now-lead">
+          {lead.join(" ")}
+        </p>
+      )}
+      {facts.length > 0 && <p className="type-small text-fg-muted">{facts.join(" · ")}</p>}
+    </div>
+  );
+}
+
+/** A working agent as a collection row: who and what on line 1 (lead role),
+ *  the project on line 2 (small role). The process id stays a hover detail. */
+function LiveAgentRow({ agent, roleOnly }: { agent?: LiveAgent; roleOnly?: string }) {
+  const label = agent ? displayAgent(agent.provider) : (roleOnly ?? "agent");
+  const hint = agent?.current_task_hint;
+  const project = agent?.current_project;
+  return (
+    <div className="flex items-center gap-3 border-b border-border-subtle px-2 py-3">
+      <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent motion-safe:animate-pulse" />
+      <div className="flex min-w-0 flex-1 flex-col gap-1">
+        <span
+          className="type-lead line-clamp-2 text-fg"
+          title={agent?.pid ? `process ${agent.pid}` : undefined}
+        >
+          {label}
+          {hint ? ` — ${hint}` : ""}
+        </span>
+        <span className="type-small text-fg-muted">{[project, hint ? null : "idle"].filter(Boolean).join(" · ") || "—"}</span>
       </div>
     </div>
   );
 }
 
-function ResumeAnchor({
-  previousVisit,
-  sinceCounts,
-  recentTasks,
-}: {
-  previousVisit: LastVisit | null;
-  sinceCounts: { memory: number; progress: number; sessions: number } | null;
-  recentTasks: TaskSummary[];
-}) {
-  const deltaFragments: string[] = [];
-  if (sinceCounts) {
-    if (sinceCounts.memory > 0)
-      deltaFragments.push(
-        sinceCounts.memory === 1 ? "1 new memory" : `${sinceCounts.memory} new memories`,
-      );
-    if (sinceCounts.progress > 0)
-      deltaFragments.push(
-        sinceCounts.progress === 1
-          ? "1 new progress entry"
-          : `${sinceCounts.progress} new progress entries`,
-      );
-    if (sinceCounts.sessions > 0)
-      deltaFragments.push(
-        sinceCounts.sessions === 1
-          ? "1 new session"
-          : `${sinceCounts.sessions} new sessions`,
-      );
-  }
-
-  const lastTask = recentTasks[0];
-
-  if (!previousVisit && !lastTask) return null;
-
+/** The last task as a collection row: what it was (lead), its id and age (small). */
+function ResumeRow({ task }: { task: TaskSummary }) {
   return (
-    <section className="rounded-md border border-border-subtle bg-surface-subtle px-4 py-3">
-      <SectionLabel size="sm" className="mb-2">
-        Resume
-      </SectionLabel>
-      <div className="space-y-1 text-xs text-fg-muted">
-        {lastTask && (
-          <div>
-            Last task:{" "}
-            {/* `/work/tasks/{id}`, not `/work/{id}` (S8). The short form
-                resolves only through the two-segment WORK special case in
-                `routes.ts:462` — the one rule that file's own comment calls a
-                judgement call, and the most fragile of the seven legacy links
-                this leaf carried. A template literal is invisible to a source
-                scan, so the gate for THIS one is a rendered-href assertion in
-                home.test.tsx. */}
-            <Link to={`/work/tasks/${lastTask.id}`} className="text-accent hover:underline">
-              {shortId(lastTask.id)}
-            </Link>{" "}
-            — {lastTask.description.slice(0, 80)}{" "}
-            <span className="text-tertiary">
-              ({formatAge(lastTask.created_at)})
-            </span>
-          </div>
-        )}
-        {deltaFragments.length > 0 && (
-          <div className="text-tertiary">
-            Since last visit: {deltaFragments.join(" · ")}
-          </div>
-        )}
-      </div>
-    </section>
+    <div className="flex flex-col gap-1 border-b border-border-subtle px-2 py-3">
+      <span className="type-lead line-clamp-2 text-fg">{task.description}</span>
+      <span className="type-small text-fg-muted">
+        {/* `/work/tasks/{id}`, not `/work/{id}` (S8) — home.test.tsx asserts
+            the rendered href. */}
+        <Link to={`/work/tasks/${task.id}`} className="text-accent hover:underline">
+          {shortId(task.id)}
+        </Link>{" "}
+        · {formatAge(task.created_at)}
+      </span>
+    </div>
   );
+}
+
+function SinceLastVisit({
+  sinceCounts,
+}: {
+  sinceCounts: { memory: number; progress: number; sessions: number } | null;
+}) {
+  if (!sinceCounts) return null;
+  const parts: string[] = [];
+  if (sinceCounts.memory > 0) parts.push(sinceCounts.memory === 1 ? "1 new memory" : `${sinceCounts.memory} new memories`);
+  if (sinceCounts.progress > 0)
+    parts.push(sinceCounts.progress === 1 ? "1 new progress entry" : `${sinceCounts.progress} new progress entries`);
+  if (sinceCounts.sessions > 0) parts.push(sinceCounts.sessions === 1 ? "1 new session" : `${sinceCounts.sessions} new sessions`);
+  if (parts.length === 0) return null;
+  return <p className="type-small py-2 text-fg-muted">Since your last visit: {parts.join(" · ")}</p>;
 }
 
 function formatUptime(seconds: number): string {

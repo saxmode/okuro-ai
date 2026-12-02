@@ -1,19 +1,31 @@
 /* ═══════════════════════════════════════════════════════════════════════
    okuro·prism deck v2 — VIEWER CHROME (not kit components). Styles the
-   runtime's own navigation surfaces (top bar, breadcrumb, mode buttons, A/B
-   control, grid overlay), built ENTIRELY from the kit's resolved tokens
-   (var(--*) defined on :host by theme.css) so chrome tracks the brand. This
-   never restyles a kit slide component — those own their CSS in the board kit.
-   Injected into the deck shadow root AFTER the kit stylesheet.
+   runtime's own surfaces (top bar, breadcrumb, mode buttons, kit switch, A/B
+   control, grid overlay, mini-map, accuracy chips, peek and provenance frames).
+
+   TWO VOCABULARIES, ON PURPOSE — ruling R4 (2026-09-14): deck CONTENT renders
+   in the recipient's kit; the viewer CHROME around it is okuro's own design
+   system, like every other surface. So:
+     chrome  reads ENGINE names (--color-*, --font-family-base, --radius-*),
+             inherited through the shadow boundary from the app's /engine.css
+             (the export page links the same sheet). None of them is one the
+             kit declares on :host, so the deck's paint cannot reach them —
+             which is also why chrome never reads --accent, --border or
+             --font-mono: those are engine names too, and the kit shadows them.
+     content reads the KIT's board names (the L1 visual, the L3 doc wrapper,
+             and every slide through the kit's own sheets).
+   It used to be one vocabulary, "so chrome tracks the brand" — which put the
+   viewer's buttons in the recipient's colours. Injected into the deck shadow
+   root AFTER the kit stylesheet.
    ═══════════════════════════════════════════════════════════════════════ */
 
 .deck-root {
   height: 100%;
   display: flex;
   flex-direction: column;
-  background: var(--bg-base);
-  color: var(--fg-body);
-  font-family: var(--font-body);
+  background: var(--color-background-base);
+  color: var(--color-fg-secondary);
+  font-family: var(--font-family-base);
   overflow: hidden;
 }
 
@@ -22,40 +34,40 @@
   align-items: center;
   gap: 14px;
   padding: 10px 18px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-elev);
-  font-family: var(--font-mono);
+  border-bottom: 1px solid var(--color-borders-default);
+  background: var(--color-background-elevated);
+  font-family: var(--font-family-base);
   font-size: 12px;
-  color: var(--fg-secondary);
+  color: var(--color-fg-secondary);
   flex: 0 0 auto;
 }
-.deck-title { color: var(--fg-primary); font-weight: 600; letter-spacing: 0.3px; }
-.deck-breadcrumb { display: flex; align-items: center; gap: 8px; color: var(--fg-secondary); }
+.deck-title { color: var(--color-fg-primary); font-weight: 600; letter-spacing: 0.3px; }
+.deck-breadcrumb { display: flex; align-items: center; gap: 8px; color: var(--color-fg-secondary); }
 .deck-crumb { cursor: pointer; }
-.deck-crumb:hover { color: var(--accent); }
-.deck-crumb-sep { color: var(--fg-muted); }
-.deck-crumb.current { color: var(--accent); }
+.deck-crumb:hover { color: var(--color-accent); }
+.deck-crumb-sep { color: var(--color-fg-subtle); }
+.deck-crumb.current { color: var(--color-accent); }
 .deck-spacer { flex: 1 1 auto; }
 
 .deck-btns { display: flex; gap: 6px; align-items: center; }
 .deck-btn {
   background: transparent;
-  border: 1px solid var(--border);
-  color: var(--fg-secondary);
-  font-family: var(--font-mono);
+  border: 1px solid var(--color-borders-default);
+  color: var(--color-fg-secondary);
+  font-family: var(--font-family-base);
   font-size: 12px;
   cursor: pointer;
   padding: 3px 9px;
-  border-radius: var(--radius-chip, 6px);
+  border-radius: var(--radius-sm);
   line-height: 1.5;
 }
-.deck-btn:hover { color: var(--accent); border-color: var(--border-strong); }
-.deck-btn.active { color: var(--accent); background: var(--accent-soft); border-color: var(--accent); }
+.deck-btn:hover { color: var(--color-accent); border-color: var(--color-borders-hover); }
+.deck-btn.active { color: var(--color-accent); background: var(--color-accent-subtle); border-color: var(--color-accent); }
 .deck-btn kbd {
-  font-family: var(--font-mono);
+  font-family: var(--font-family-base);
   font-size: 10px;
-  color: var(--fg-muted);
-  border: 1px solid var(--border);
+  color: var(--color-fg-subtle);
+  border: 1px solid var(--color-borders-default);
   border-radius: 3px;
   padding: 0 3px;
   margin-left: 5px;
@@ -63,63 +75,92 @@
 
 .deck-body { flex: 1 1 auto; min-height: 0; position: relative; display: flex; }
 .deck-stage-wrap { flex: 1 1 auto; min-height: 0; min-width: 0; position: relative; }
-.deck-docwrap { flex: 1 1 auto; min-height: 0; overflow: auto; }
+/* CONTENT: the L3 doc view is the deck's own text, so it re-establishes the
+   kit's paint under the chrome's ground. */
+.deck-docwrap { flex: 1 1 auto; min-height: 0; overflow: auto;
+  background: var(--bg-base); color: var(--fg-body); font-family: var(--font-body); }
 .deck-index-wrap { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 32px 40px 64px; }
-.deck-index-title { font-family: var(--font-mono); font-size: 13px; color: var(--fg-tertiary); text-transform: uppercase; letter-spacing: 1.5px; margin: 0 0 20px; }
+.deck-index-title { font-family: var(--font-family-base); font-size: 13px; color: var(--color-fg-tertiary); text-transform: uppercase; letter-spacing: 1.5px; margin: 0 0 20px; }
 
 /* A/B swap control — edit mode, top-left of the focused stage */
 .deck-ab {
   position: absolute;
   top: 14px; left: 14px; z-index: 60;
   display: flex; gap: 4px; align-items: center;
-  background: var(--bg-overlay);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-card, 8px);
+  background: var(--color-background-overlay);
+  border: 1px solid var(--color-borders-default);
+  border-radius: var(--radius-md);
   padding: 4px 6px;
-  font-family: var(--font-mono); font-size: 12px; color: var(--fg-secondary);
+  font-family: var(--font-family-base); font-size: 12px; color: var(--color-fg-secondary);
 }
-.deck-ab-label { color: var(--fg-tertiary); padding: 0 4px; }
+.deck-ab-label { color: var(--color-fg-tertiary); padding: 0 4px; }
 .deck-ab button {
-  background: transparent; border: 1px solid transparent; color: var(--fg-secondary);
-  font-family: var(--font-mono); font-size: 12px; cursor: pointer;
-  padding: 2px 8px; border-radius: var(--radius-chip, 6px); line-height: 1.4;
+  background: transparent; border: 1px solid transparent; color: var(--color-fg-secondary);
+  font-family: var(--font-family-base); font-size: 12px; cursor: pointer;
+  padding: 2px 8px; border-radius: var(--radius-sm); line-height: 1.4;
 }
-.deck-ab button:hover { color: var(--accent); border-color: var(--border); }
-.deck-ab button.active { color: var(--accent-ink, #000); background: var(--accent); }
+.deck-ab button:hover { color: var(--color-accent); border-color: var(--color-borders-default); }
+.deck-ab button.active { color: var(--color-accent-foreground); background: var(--color-accent); }
+
+/* Chrome text that borrows a KIT utility class or a kit component's label
+   (.muted, the matrix's row/column labels) sits on the chrome's ground, so it
+   takes the chrome's ink — a light kit's grey on okuro's dark ground is
+   unreadable. Thumbnails inside the matrix keep the kit's own. */
+.deck-grid-head .muted,
+.deck-peek-body > .muted,
+.deck-matrix .matrix-rowlabel,
+.deck-matrix .matrix-collabel {
+  color: var(--color-fg-tertiary);
+  font-family: var(--font-family-base);
+}
+
+/* The kit's presenter zoom control (board/zoom-stage.css) sits inside the stage
+   but is a VIEWER control, not slide content (R4): in the deck it takes okuro's
+   paint. Same specificity, later sheet — the kit's own rule still styles the
+   standalone gallery. Measured before this: a light kit's accent (#ffcc00) on
+   its own white made the active "fit" button nearly invisible. */
+.zoom-controls {
+  background: var(--color-background-overlay); border-color: var(--color-borders-default);
+  border-radius: var(--radius-md); font-family: var(--font-family-base); color: var(--color-fg-secondary);
+}
+.zoom-controls button { color: var(--color-fg-secondary); font-family: var(--font-family-base); border-radius: var(--radius-sm); }
+.zoom-controls button:hover { color: var(--color-accent); border-color: var(--color-borders-default); }
+.zoom-controls button.active { color: var(--color-accent); background: var(--color-accent-subtle); }
+.zoom-controls .zoom-readout { color: var(--color-fg-tertiary); }
 
 /* presenter grid overview overlay */
 .deck-grid-overlay {
   position: absolute; inset: 0; z-index: 50;
-  background: var(--bg-base);
+  background: var(--color-background-base);
   overflow: auto;
   padding: 28px 36px 56px;
 }
 .deck-grid-head { display: flex; align-items: center; gap: 14px; margin-bottom: 22px; }
-.deck-grid-head h2 { margin: 0; font-size: var(--fs-h3, 20px); color: var(--fg-primary); }
+.deck-grid-head h2 { margin: 0; font-size: var(--font-size-lg); color: var(--color-fg-primary); }
 
 .deck-empty {
   flex: 1; display: flex; align-items: center; justify-content: center;
-  color: var(--fg-muted); font-family: var(--font-mono); font-size: 14px;
+  color: var(--color-fg-subtle); font-family: var(--font-family-base); font-size: 14px;
 }
 
 /* ── always-visible position counter (1-indexed topic X/N · L k/4) ── */
 .deck-counter {
-  font-family: var(--font-mono); font-size: 12px; color: var(--fg-primary);
-  background: var(--accent-soft); border: 1px solid var(--border);
-  border-radius: var(--radius-chip, 6px); padding: 2px 9px; white-space: nowrap;
+  font-family: var(--font-family-base); font-size: 12px; color: var(--color-fg-primary);
+  background: var(--color-accent-subtle); border: 1px solid var(--color-borders-default);
+  border-radius: var(--radius-sm); padding: 2px 9px; white-space: nowrap;
 }
 
 /* ── deck controls: brand select + danger ── */
 .deck-brandsel {
   display: inline-flex; align-items: center; gap: 5px;
-  font-family: var(--font-mono); font-size: 11px; color: var(--fg-tertiary);
+  font-family: var(--font-family-base); font-size: 11px; color: var(--color-fg-tertiary);
 }
 .deck-brandsel select {
-  background: transparent; color: var(--fg-secondary);
-  border: 1px solid var(--border); border-radius: var(--radius-chip, 6px);
-  font-family: var(--font-mono); font-size: 12px; padding: 2px 4px; cursor: pointer;
+  background: transparent; color: var(--color-fg-secondary);
+  border: 1px solid var(--color-borders-default); border-radius: var(--radius-sm);
+  font-family: var(--font-family-base); font-size: 12px; padding: 2px 4px; cursor: pointer;
 }
-.deck-btn-danger:hover { color: var(--warn, #e5484d); border-color: var(--warn, #e5484d); }
+.deck-btn-danger:hover { color: var(--color-status-error); border-color: var(--color-status-error); }
 
 /* ── axis-true transitions (translateY = topic ↑/↓ · translateX = depth →/←) ── */
 .deck-transition { height: 100%; width: 100%; }
@@ -140,25 +181,25 @@
 /* ── persistent orientation mini-map (topics ↓ · depth →) ── */
 .deck-minimap {
   position: absolute; left: 14px; bottom: 14px; z-index: 40;
-  background: var(--bg-overlay, rgba(0,0,0,0.55)); border: 1px solid var(--border);
-  border-radius: var(--radius-card, 8px); padding: 8px 10px;
+  background: var(--color-background-overlay); border: 1px solid var(--color-borders-default);
+  border-radius: var(--radius-md); padding: 8px 10px;
   backdrop-filter: blur(4px);
 }
 .deck-minimap .mm-grid { display: grid; gap: 4px; align-items: center; }
 .mm-corner { width: 14px; height: 10px; }
 .mm-collabel, .mm-rowlabel {
-  font-family: var(--font-mono); font-size: 8px; color: var(--fg-muted);
+  font-family: var(--font-family-base); font-size: 8px; color: var(--color-fg-subtle);
   text-align: center; line-height: 1;
 }
 .mm-rowlabel { text-align: right; padding-right: 2px; }
 .mm-dot {
   width: 12px; height: 12px; padding: 0; cursor: pointer;
-  border: 1px solid var(--border-strong, var(--border)); border-radius: 3px;
-  background: var(--bg-elev); transition: transform 120ms, background 120ms;
+  border: 1px solid var(--color-borders-hover); border-radius: 3px;
+  background: var(--color-background-elevated); transition: transform 120ms, background 120ms;
 }
-.mm-dot:hover:not(:disabled) { background: var(--accent-soft); }
+.mm-dot:hover:not(:disabled) { background: var(--color-accent-subtle); }
 .mm-dot.empty { opacity: 0.2; cursor: default; border-style: dashed; }
-.mm-dot.active { background: var(--accent); border-color: var(--accent); transform: scale(1.18); }
+.mm-dot.active { background: var(--color-accent); border-color: var(--color-accent); transform: scale(1.18); }
 
 /* ── hero key legend (teaches the model on entry) ── */
 .deck-hero-legend {
@@ -167,19 +208,19 @@
   pointer-events: none;
 }
 .deck-hero-legend .hl-keys {
-  font-family: var(--font-mono); font-size: 13px; color: var(--fg-secondary);
-  background: var(--bg-overlay, rgba(0,0,0,0.5)); border: 1px solid var(--border);
+  font-family: var(--font-family-base); font-size: 13px; color: var(--color-fg-secondary);
+  background: var(--color-background-overlay); border: 1px solid var(--color-borders-default);
   border-radius: 999px; padding: 6px 16px; letter-spacing: 0.4px;
 }
 .deck-hero-legend .hl-keys kbd {
-  font-family: var(--font-mono); font-size: 11px; color: var(--accent);
-  border: 1px solid var(--border); border-radius: 3px; padding: 0 3px;
+  font-family: var(--font-family-base); font-size: 11px; color: var(--color-accent);
+  border: 1px solid var(--color-borders-default); border-radius: 3px; padding: 0 3px;
 }
 .deck-hero-legend .hl-begin {
   pointer-events: auto; cursor: pointer;
-  background: var(--accent); color: var(--accent-ink, #000);
+  background: var(--color-accent); color: var(--color-accent-foreground);
   border: none; border-radius: 999px; padding: 8px 20px;
-  font-family: var(--font-mono); font-size: 13px; font-weight: 600;
+  font-family: var(--font-family-base); font-size: 13px; font-weight: 600;
 }
 
 /* ── accuracy strip (deficit / synth / fallback / count / gap) ── */
@@ -189,17 +230,51 @@
 }
 .deck-minimap ~ .deck-accuracy, .deck-accuracy { bottom: 14px; }
 .acc-chip {
-  font-family: var(--font-mono); font-size: 11px; line-height: 1.5;
-  border: 1px solid var(--border); border-radius: var(--radius-chip, 6px);
-  padding: 2px 8px; background: var(--bg-elev); color: var(--fg-secondary);
+  font-family: var(--font-family-base); font-size: 11px; line-height: 1.5;
+  border: 1px solid var(--color-borders-default); border-radius: var(--radius-sm);
+  padding: 2px 8px; background: var(--color-background-elevated); color: var(--color-fg-secondary);
 }
 button.acc-chip { cursor: pointer; }
-.acc-deficit { color: var(--gold, #d9a441); border-color: var(--gold, #d9a441); background: transparent; }
-.acc-deficit:hover { background: var(--accent-soft); }
-.acc-synth { color: var(--warn, #e5484d); border-color: var(--warn, #e5484d); }
-.acc-fallback { color: var(--fg-tertiary); }
-.acc-count { color: var(--warn, #e5484d); }
-.acc-gap { color: var(--gold, #d9a441); }
+.acc-deficit { color: var(--color-status-warning); border-color: var(--color-status-warning); background: transparent; }
+.acc-deficit:hover { background: var(--color-accent-subtle); }
+.acc-synth { color: var(--color-status-error); border-color: var(--color-status-error); }
+.acc-fallback { color: var(--color-fg-tertiary); }
+.acc-count { color: var(--color-status-error); }
+.acc-gap { color: var(--color-status-warning); }
+
+/* ── drift report (P1.4): top-bar chip + per-statement panel ── */
+.drift-chip { font-size: 11px; }
+.drift-chip .drift-of { color: var(--color-fg-subtle); }
+.drift-chip.drift-ok { color: var(--color-status-success); border-color: var(--color-status-success); }
+.drift-chip.drift-bad { color: var(--color-status-error); border-color: var(--color-status-error); }
+.deck-help-card.drift-card { max-width: 820px; width: min(820px, 92%); max-height: 84%; overflow: auto; }
+.drift-head { display: flex; align-items: center; gap: 12px; }
+.drift-head h3 { flex: 1; }
+.drift-counts { margin: 0 0 8px; font-size: 13px; color: var(--color-fg-primary); }
+.drift-filter { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--color-fg-tertiary); margin-bottom: 10px; }
+.drift-list { margin: 0; padding: 0; list-style: none; display: grid; gap: 10px; }
+.drift-row { border: 1px solid var(--color-borders-default); border-radius: var(--radius-sm); padding: 8px 10px; }
+.drift-row.drift-unsupported { border-color: var(--color-status-error); }
+.drift-row.drift-unverified { border-color: var(--color-status-warning); }
+.drift-where {
+  display: flex; align-items: center; gap: 8px; background: transparent; border: 0; padding: 0;
+  color: var(--color-fg-tertiary); font-family: var(--font-family-base); font-size: 11px; cursor: pointer;
+}
+.drift-where:hover { color: var(--color-accent); }
+.drift-verdict { text-transform: uppercase; letter-spacing: 0.6px; font-size: 10px; }
+.drift-v-supported { color: var(--color-status-success); }
+.drift-v-unsupported { color: var(--color-status-error); }
+.drift-v-unverified { color: var(--color-status-warning); }
+.drift-repaired { color: var(--color-status-info); }
+.drift-text { margin-top: 4px; font-size: 13px; color: var(--color-fg-primary); white-space: pre-line; }
+.drift-span {
+  margin: 6px 0 0; padding: 2px 0 2px 8px; border-left: 2px solid var(--color-borders-hover);
+  font-size: 12px; color: var(--color-fg-tertiary);
+}
+.drift-added { margin: 6px 0 0; padding-left: 16px; font-size: 12px; color: var(--color-status-error); }
+.drift-note { margin-top: 4px; font-size: 12px; color: var(--color-fg-tertiary); }
+.drift-before { margin-top: 6px; font-size: 12px; color: var(--color-fg-tertiary); }
+.drift-before summary { cursor: pointer; }
 
 /* When both the minimap and the accuracy strip are present, dock the accuracy
    strip to the RIGHT of the minimap so neither is occluded. */
@@ -208,19 +283,19 @@ button.acc-chip { cursor: pointer; }
 /* ── drill-down peek ── */
 .deck-peek {
   position: absolute; right: 18px; bottom: 18px; z-index: 55; width: 340px;
-  max-width: 42%; background: var(--bg-elev); border: 1px solid var(--border-strong, var(--border));
-  border-radius: var(--radius-card, 10px); overflow: hidden; box-shadow: 0 8px 30px rgba(0,0,0,0.35);
+  max-width: 42%; background: var(--color-background-elevated); border: 1px solid var(--color-borders-hover);
+  border-radius: var(--radius-md); overflow: hidden; box-shadow: 0 8px 30px rgba(0,0,0,0.35);
 }
 .deck-peek-head {
   display: flex; align-items: center; gap: 8px; padding: 6px 10px;
-  border-bottom: 1px solid var(--border); font-family: var(--font-mono); font-size: 12px;
+  border-bottom: 1px solid var(--color-borders-default); font-family: var(--font-family-base); font-size: 12px;
 }
-.deck-peek-title { color: var(--fg-tertiary); flex: 1; }
+.deck-peek-title { color: var(--color-fg-tertiary); flex: 1; }
 .deck-peek-open, .deck-peek-close {
-  background: transparent; border: 1px solid var(--border); color: var(--fg-secondary);
-  cursor: pointer; border-radius: var(--radius-chip, 6px); padding: 1px 8px; font-family: var(--font-mono); font-size: 11px;
+  background: transparent; border: 1px solid var(--color-borders-default); color: var(--color-fg-secondary);
+  cursor: pointer; border-radius: var(--radius-sm); padding: 1px 8px; font-family: var(--font-family-base); font-size: 11px;
 }
-.deck-peek-open:hover, .deck-peek-close:hover { color: var(--accent); border-color: var(--accent); }
+.deck-peek-open:hover, .deck-peek-close:hover { color: var(--color-accent); border-color: var(--color-accent); }
 .deck-peek-body { height: 200px; position: relative; }
 .deck-peek-body .zoom-stage { height: 100%; }
 
@@ -230,15 +305,15 @@ button.acc-chip { cursor: pointer; }
   background: rgba(0,0,0,0.55);
 }
 .deck-help-card {
-  background: var(--bg-elev); border: 1px solid var(--border-strong, var(--border));
-  border-radius: var(--radius-card, 12px); padding: 22px 28px; max-width: 460px;
-  color: var(--fg-body); font-family: var(--font-body);
+  background: var(--color-background-elevated); border: 1px solid var(--color-borders-hover);
+  border-radius: var(--radius-md); padding: 22px 28px; max-width: 460px;
+  color: var(--color-fg-secondary); font-family: var(--font-family-base);
 }
-.deck-help-card h3 { margin: 0 0 12px; color: var(--fg-primary); font-size: 16px; }
-.deck-help-card ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; font-size: 13px; color: var(--fg-secondary); }
+.deck-help-card h3 { margin: 0 0 12px; color: var(--color-fg-primary); font-size: 16px; }
+.deck-help-card ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; font-size: 13px; color: var(--color-fg-secondary); }
 .deck-help-card kbd {
-  font-family: var(--font-mono); font-size: 11px; color: var(--accent);
-  border: 1px solid var(--border); border-radius: 3px; padding: 0 4px; margin-right: 2px;
+  font-family: var(--font-family-base); font-size: 11px; color: var(--color-accent);
+  border: 1px solid var(--color-borders-default); border-radius: 3px; padding: 0 4px; margin-right: 2px;
 }
 
 /* ═══ PRISM v4 W5 Phase D — lens tabs · L1 visual · provenance · brand logo ═══ */
@@ -246,21 +321,21 @@ button.acc-chip { cursor: pointer; }
 /* multi-perspective lens tabs (one deck, three-persona framing) */
 .deck-lenstabs {
   display: flex; align-items: center; gap: 6px; flex: 0 0 auto;
-  padding: 7px 18px; border-bottom: 1px solid var(--border); background: var(--bg-elev);
+  padding: 7px 18px; border-bottom: 1px solid var(--color-borders-default); background: var(--color-background-elevated);
 }
 .deck-lenstab {
   display: inline-flex; align-items: center; gap: 6px;
-  background: transparent; border: 1px solid var(--border); color: var(--fg-secondary);
-  font-family: var(--font-mono); font-size: 12px; cursor: pointer;
+  background: transparent; border: 1px solid var(--color-borders-default); color: var(--color-fg-secondary);
+  font-family: var(--font-family-base); font-size: 12px; cursor: pointer;
   padding: 3px 11px; border-radius: 999px; line-height: 1.5;
 }
-.deck-lenstab:hover { color: var(--accent); border-color: var(--border-strong, var(--border)); }
-.deck-lenstab.active { color: var(--accent-ink, #000); background: var(--accent); border-color: var(--accent); }
-.deck-lenstab .lt-mark { width: 8px; height: 8px; border-radius: 2px; background: var(--fg-tertiary); }
-.deck-lenstab .lt-mark.a { background: var(--accent); }
-.deck-lenstab .lt-mark.b { background: var(--gold, #d9a441); }
-.deck-lenstab .lt-mark.c { background: var(--info, #5b8def); }
-.deck-lenstab.active .lt-mark { background: var(--accent-ink, #000); }
+.deck-lenstab:hover { color: var(--color-accent); border-color: var(--color-borders-hover); }
+.deck-lenstab.active { color: var(--color-accent-foreground); background: var(--color-accent); border-color: var(--color-accent); }
+.deck-lenstab .lt-mark { width: 8px; height: 8px; border-radius: 2px; background: var(--color-fg-tertiary); }
+.deck-lenstab .lt-mark.a { background: var(--color-accent); }
+.deck-lenstab .lt-mark.b { background: var(--color-status-warning); }
+.deck-lenstab .lt-mark.c { background: var(--color-status-info); }
+.deck-lenstab.active .lt-mark { background: var(--color-accent-foreground); }
 
 /* L1 REAL visual — a data chart / count-stat / illustration on the hook */
 .deck-visual {
@@ -295,31 +370,31 @@ button.acc-chip { cursor: pointer; }
 /* provenance affordance — source spans on ref-carrying cells */
 .deck-prov { position: absolute; top: 14px; right: 18px; z-index: 58; }
 .deck-prov-btn {
-  background: var(--bg-overlay, rgba(0,0,0,0.5)); border: 1px solid var(--border);
-  color: var(--fg-secondary); font-family: var(--font-mono); font-size: 11px;
+  background: var(--color-background-overlay); border: 1px solid var(--color-borders-default);
+  color: var(--color-fg-secondary); font-family: var(--font-family-base); font-size: 11px;
   cursor: pointer; padding: 3px 10px; border-radius: 999px; letter-spacing: 0.3px;
 }
-.deck-prov-btn:hover, .deck-prov-btn[aria-expanded="true"] { color: var(--accent); border-color: var(--accent); }
+.deck-prov-btn:hover, .deck-prov-btn[aria-expanded="true"] { color: var(--color-accent); border-color: var(--color-accent); }
 .deck-prov-pop {
   position: absolute; top: 30px; right: 0; width: 380px; max-width: 78vw;
-  background: var(--bg-elev); border: 1px solid var(--border-strong, var(--border));
-  border-radius: var(--radius-card, 10px); box-shadow: 0 8px 30px rgba(0,0,0,0.4);
+  background: var(--color-background-elevated); border: 1px solid var(--color-borders-hover);
+  border-radius: var(--radius-md); box-shadow: 0 8px 30px rgba(0,0,0,0.4);
   padding: 10px 12px;
 }
 .deck-prov-head {
   display: flex; align-items: center; justify-content: space-between;
-  font-family: var(--font-mono); font-size: 11px; color: var(--fg-tertiary);
+  font-family: var(--font-family-base); font-size: 11px; color: var(--color-fg-tertiary);
   text-transform: uppercase; letter-spacing: 1px; margin-bottom: 8px;
 }
-.deck-prov-x { background: transparent; border: none; color: var(--fg-tertiary); cursor: pointer; font-size: 12px; }
+.deck-prov-x { background: transparent; border: none; color: var(--color-fg-tertiary); cursor: pointer; font-size: 12px; }
 .deck-prov-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; max-height: 260px; overflow: auto; }
 .deck-prov-quote {
-  margin: 0; font-size: 13px; line-height: 1.5; color: var(--fg-body);
-  border-left: 2px solid var(--accent); padding-left: 10px;
+  margin: 0; font-size: 13px; line-height: 1.5; color: var(--color-fg-secondary);
+  border-left: 2px solid var(--color-accent); padding-left: 10px;
 }
 .deck-prov-src {
-  display: inline-block; margin-top: 4px; font-family: var(--font-mono); font-size: 11px;
-  color: var(--accent); text-decoration: none;
+  display: inline-block; margin-top: 4px; font-family: var(--font-family-base); font-size: 11px;
+  color: var(--color-accent); text-decoration: none;
 }
 .deck-prov-src:hover { text-decoration: underline; }
 
@@ -335,12 +410,12 @@ button.acc-chip { cursor: pointer; }
 .deck-hint {
   position: absolute; left: 50%; bottom: 22px; transform: translateX(-50%); z-index: 65;
   display: flex; align-items: center; gap: 10px;
-  background: var(--bg-overlay, rgba(0,0,0,0.72)); color: var(--fg-primary);
-  border: 1px solid var(--border); border-radius: 999px; padding: 7px 16px;
-  font-family: var(--font-mono); font-size: 12px; letter-spacing: 0.3px;
+  background: var(--color-background-overlay); color: var(--color-fg-primary);
+  border: 1px solid var(--color-borders-default); border-radius: 999px; padding: 7px 16px;
+  font-family: var(--font-family-base); font-size: 12px; letter-spacing: 0.3px;
   animation: deckHintIn 160ms ease-out;
 }
-.deck-hint.sticky { border-color: var(--accent); }
-.deck-hint .hint-dismiss { background: transparent; border: none; color: var(--fg-tertiary); cursor: pointer; font-size: 12px; }
+.deck-hint.sticky { border-color: var(--color-accent); }
+.deck-hint .hint-dismiss { background: transparent; border: none; color: var(--color-fg-tertiary); cursor: pointer; font-size: 12px; }
 @keyframes deckHintIn { from { opacity: 0; transform: translate(-50%, 6px); } to { opacity: 1; transform: translate(-50%, 0); } }
 @media (prefers-reduced-motion: reduce) { .deck-hint { animation: none; } }

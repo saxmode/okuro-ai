@@ -77,6 +77,27 @@ interface SimplexInstance {
   alpha: number; speedMul: number
 }
 
+type Pt = { x: number; y: number }
+
+/** One blurred glow layer of one simplex instance, already blurred, off-screen.
+ *  `x/y/w/h` is where it lands on the target, in CSS px. */
+interface GlowSprite {
+  canvas: HTMLCanvasElement
+  x: number; y: number; w: number; h: number
+}
+
+/** The glow sprites of ONE target canvas (the panel, or the fullscreen mirror —
+ *  each keeps its own, so drawing both in a frame never thrashes one cache). */
+interface GlowCache {
+  /** Box size, pixel ratio and colours: when any changes, every sprite is stale. */
+  key: string
+  /** The outline and activity level each instance's sprites were blurred at;
+   *  null = never drawn. */
+  drawn: Array<{ pts: Pt[]; a: number } | null>
+  /** [instance][layer] — the three blurred layers, outermost first. */
+  sprites: GlowSprite[][]
+}
+
 interface ActivityEntry {
   ts: string
   tool?: string
@@ -293,6 +314,23 @@ const FILE_TOOLS = [
 // PulseEngine class
 // ═════════════════════════════════════════════════════════
 
+/**
+ * THE LEVEL THE ORB EASES TOWARD, each frame. An override (or the debug hook)
+ * replaces the live data; a floor composes with it — the higher of the two;
+ * with neither, the live data alone (what every engine did before floors).
+ * `fast` = settle in ~0.5 s instead of ~8 s: a forced level and a floor that
+ * is on top answer at once, while live data keeps its slow, calm EMA.
+ */
+export function activityTarget(
+  forced: number | null | undefined,
+  floor: number | null,
+  data: number,
+): { level: number; fast: boolean } {
+  if (forced != null) return { level: forced, fast: true }
+  if (floor != null && floor >= data) return { level: floor, fast: true }
+  return { level: data, fast: false }
+}
+
 export class PulseEngine {
   // Canvas state
   private canvas: HTMLCanvasElement
@@ -313,6 +351,8 @@ export class PulseEngine {
   // Forced activity level (0..1), overriding real agent activity while set —
   // see setActivityOverride. null = follow the live data again.
   private actOverride: number | null = null
+  // The least activity level drawn (0..1) — see setActivityFloor. null = none.
+  private actFloor: number | null = null
   // While true the activity EMA settles in ~0.5s instead of ~8s. Set on every
   // override frame and held after release until actSmooth has caught up with
   // real activity, so BOTH entering and leaving an override are visible.
@@ -398,6 +438,44 @@ export class PulseEngine {
   private static readonly R_FLOOR = 0.24
   private static readonly R_SPAN = 0.14
 
+  /**
+   * THE GLOW IS BLURRED WHEN THE SHAPE HAS MOVED, NOT EVERY FRAME.
+   *
+   * Each instance carries three blurred layers. Blurring them live meant 15 canvas
+   * blur filters per frame at 60 fps — measured 2026-11-04 (headless, /system/about):
+   * the loop cost 64 points of a CPU core, 50 of them the blur alone; on the
+   * desktop window it showed up as 10–30 % of the GPU while okuro sat idle.
+   *
+   * The outline drifts slowly (noise speed 0.1/s, breathing ~8 s a cycle), and a
+   * glow 12–40 px wide cannot show a 2 px lag. So each layer is blurred ONCE into
+   * an off-screen sprite and drawn as a plain image every frame; an instance is
+   * re-blurred only when any point of its outline has moved more than
+   * `GLOW_DRIFT` px (authored at `REF_BOX`) since its sprites were made, or the
+   * activity level by more than `GLOW_LEVEL_STEP`. The crisp layer on top stays
+   * live, so motion is still smooth at 60 fps.
+   *
+   * THE FADE IS BLURRED IN, NOT APPLIED AFTER. Chromium applies a draw's
+   * globalAlpha BEFORE its filter, so the old live glow blurred an already-faint
+   * shape and its 8-bit tail rounded to black. A sprite blurred at full strength
+   * and faded when drawn keeps that tail: ~1 level brighter per layer, a grey
+   * haze over the whole box after 15 layers (measured: a pixel diff of 44 % of
+   * the box against the live draw). Baked in, it matches the live draw exactly —
+   * and the activity level, which drives those alphas, becomes a re-blur reason.
+   */
+  private static readonly GLOW_DRIFT = 2
+  private static readonly GLOW_LEVEL_STEP = 0.02
+
+  /**
+   * Sprites are blurred at REDUCED resolution: a blur has no sharp detail to
+   * lose, so the sprite holds at most `GLOW_SIGMA` sprite-px of blur radius and
+   * is scaled back up when drawn. The 40 px layer is ~7x smaller per axis, ~50x
+   * fewer pixels to blur.
+   */
+  private static readonly GLOW_SIGMA = 6
+
+  /** Glow sprites per target canvas — see `GlowCache`. */
+  private glowCaches = new WeakMap<CanvasRenderingContext2D, GlowCache>()
+
   // Visualization modes — SIMPLEX is the only shipped visual.
   private visModes = ['SIMPLEX'] as const
   private visMode = 0
@@ -423,6 +501,23 @@ export class PulseEngine {
   // Animation frame
   private animFrameId: number | null = null
   private running = false
+
+  /**
+   * THE CLOCK CAN BEND — tempo and pause, for a host that gives the blob moods
+   * (the chat's okuro, shell/components/OkuroBlob.tsx). Additive: until a host
+   * calls `setTempo` or `pause`, `clockBent` stays false and the loop keeps the
+   * original wall clock `(now - t0)`, so every other user draws exactly what it
+   * drew before. Once bent, the clock integrates `dt * tempo` per frame, which
+   * is what lets a resume continue from the frozen frame instead of jumping by
+   * the time it was paused.
+   */
+  private clockBent = false
+  private tempo = 1
+  private tempoTarget = 1
+  private tLast = 0
+  private paused = false
+  /** Per frame, the share of the gap to the target tempo that closes (~0.8 s at 60 fps). */
+  private static readonly TEMPO_EASE = 0.06
 
   // Fullscreen
   private fsCanvas: HTMLCanvasElement | null = null
@@ -468,10 +563,66 @@ export class PulseEngine {
     _markTokensDirty()
     refreshTokens()
     this.running = true
+    this.paused = false
     this.t0 = Date.now()
+    this.tLast = this.t0
+    this.t = 0
     this.cortexState = this.cortexInit()
 
     this.loop()
+  }
+
+  /**
+   * Freeze on the frame last drawn: the loop stops asking for frames (zero cost)
+   * and every piece of state is kept, so `resume` carries on from this exact
+   * pose. A no-op unless the loop is running.
+   */
+  pause(): void {
+    if (!this.running) return
+    this.clockBent = true
+    this.stop()
+    this.paused = true
+  }
+
+  /** Restart a paused loop where it froze — the paused time never happened. */
+  resume(): void {
+    if (!this.paused) return
+    this.paused = false
+    this.running = true
+    this.tLast = Date.now()
+    this.loop()
+  }
+
+  get isPaused(): boolean {
+    return this.paused
+  }
+
+  /**
+   * How fast the shape moves: 1 = as authored, 2 = twice as quick, 0 = the
+   * outline holds still (frames are still drawn until `pause`). Eased over
+   * ~0.8 s, so a change reads as slowing down or quickening, never a jump.
+   * Clamped to 0..4.
+   */
+  setTempo(mul: number): void {
+    this.clockBent = true
+    this.tempoTarget = Math.max(0, Math.min(4, mul))
+  }
+
+  /**
+   * One frame at activity `level` (0..1) and noise time `t`, without a loop —
+   * the still pose of reduced motion. The level is applied at once (no ease),
+   * so the pose is the level's own. Ignored while the loop runs: the live
+   * frame owns the canvas then. Size the canvas first (`sizeImmediate`).
+   */
+  drawStill(level: number, t = 0): void {
+    if (this.running) return
+    refreshTokens()
+    if (!this.cortexState) this.cortexState = this.cortexInit()
+    this.actSmooth = Math.max(0, Math.min(1, level))
+    this.t = t
+    this.ctx.save()
+    this.drawCurrentMode(this.ctx, this.t)
+    this.ctx.restore()
   }
 
   stop(): void {
@@ -546,6 +697,7 @@ export class PulseEngine {
 
   destroy(): void {
     this.stop()
+    this.paused = false
     if (this.statusTypingTimer !== null) { clearInterval(this.statusTypingTimer); this.statusTypingTimer = null }
     if (this.statusHoldTimer !== null) { clearTimeout(this.statusHoldTimer); this.statusHoldTimer = null }
     if (this.resizeTimer !== null) { clearTimeout(this.resizeTimer); this.resizeTimer = null }
@@ -555,6 +707,7 @@ export class PulseEngine {
     this.fsCtx = null
     this.fsActive = false
     this.cortexState = null
+    this.glowCaches = new WeakMap()
   }
 
   // ── Data update methods ─────────────────────────────────
@@ -571,6 +724,18 @@ export class PulseEngine {
    */
   setActivityOverride(level: number | null): void {
     this.actOverride = level === null ? null : Math.max(0, Math.min(1, level))
+  }
+
+  /**
+   * A level the orb never draws BELOW, with the live data still ruling above
+   * it — COMPOSE, where `setActivityOverride` replaces. The chat's okuro
+   * (shell/components/OkuroBlob.tsx) sets its mood's rung here, so okuro's
+   * whole activity (every agent, the size the sidebar shows) still reaches
+   * the blob while it lives in the chat. Additive: null by default, and an
+   * override still wins over it, so no other user draws anything different.
+   */
+  setActivityFloor(level: number | null): void {
+    this.actFloor = level === null ? null : Math.max(0, Math.min(1, level))
   }
 
   updateActiveRoles(roles: string[], active: boolean): void {
@@ -1158,6 +1323,7 @@ export class PulseEngine {
     ctx.globalCompositeOperation = tokens.outlinesOnly
       ? 'source-over'
       : (tokens.surfaceIsDark ? 'lighter' : 'multiply')
+    const glow = this.glowFor(ctx)
 
     for (let ii = 0; ii < this.simplexInstances.length; ii++) {
       const inst = this.simplexInstances[ii]!
@@ -1211,6 +1377,9 @@ export class PulseEngine {
       // Glow layers. The blurs are authored AT `REF_BOX`: a 40px blur is a sixth
       // of the open box and a WHOLE 40px collapsed box, which is why the small
       // blob smeared instead of shrinking.
+      // The blurs are DEVICE px: a canvas filter ignores the transform (measured:
+      // blur(10px) spreads the same 57 px at 1x, 2x and 4x), so on a 2x screen
+      // these glows are half as wide in CSS px. The sprites keep that look.
       const layers = [
         { blur: this.scale(40), alpha: (0.06 + a * 0.04) * inst.alpha, scale: 1.3 },
         { blur: this.scale(25), alpha: (0.1 + a * 0.06) * inst.alpha, scale: 1.15 },
@@ -1218,47 +1387,120 @@ export class PulseEngine {
         { blur: 0, alpha: (0.7 + a * 0.3) * inst.alpha, scale: 1.0 },
       ]
 
-      for (let li = 0; li < layers.length; li++) {
-        const L = layers[li]!
-        ctx.save()
-        ctx.filter = L.blur > 0 ? 'blur(' + L.blur + 'px)' : 'none'
-        ctx.globalAlpha = L.alpha
-
-        const scaled: Array<{ x: number; y: number }> = []
-        for (let j = 0; j < pts.length; j++) {
-          scaled.push({
-            x: icx + (pts[j]!.x - icx) * L.scale,
-            y: icy + (pts[j]!.y - icy) * L.scale,
-          })
-        }
-
-        // Catmull-Rom spline
-        ctx.beginPath()
-        for (let j = 0; j < scaled.length; j++) {
-          const p0 = scaled[(j - 1 + N) % N]!
-          const p1 = scaled[j]!
-          const p2 = scaled[(j + 1) % N]!
-          const p3 = scaled[(j + 2) % N]!
-          const cp1x = p1.x + (p2.x - p0.x) / 4
-          const cp1y = p1.y + (p2.y - p0.y) / 4
-          const cp2x = p2.x - (p3.x - p1.x) / 4
-          const cp2y = p2.y - (p3.y - p1.y) / 4
-          if (j === 0) ctx.moveTo(p1.x, p1.y)
-          ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, p2.x, p2.y)
-        }
-        ctx.closePath()
-
-        const grad = ctx.createRadialGradient(icx, icy, 0, icx, icy, R * 1.8)
-        grad.addColorStop(0, tokens.accent)
-        grad.addColorStop(0.6, tokens.accentHover)
-        grad.addColorStop(1, tokens.surface)
-        ctx.fillStyle = grad
-        ctx.fill()
-        ctx.restore()
+      // Blurred layers: re-blur only when the outline drifted or the activity
+      // level moved (see GLOW_DRIFT); otherwise draw the sprites as they are.
+      const drawn = glow.drawn[ii]
+      if (!drawn
+        || PulseEngine.drift(drawn.pts, pts) > this.scale(PulseEngine.GLOW_DRIFT)
+        || Math.abs(drawn.a - a) > PulseEngine.GLOW_LEVEL_STEP) {
+        const old = glow.sprites[ii] ?? []
+        glow.sprites[ii] = [0, 1, 2].map((li) => this.blurSprite(
+          old[li], pts, icx, icy, R, layers[li]!.scale, layers[li]!.blur, layers[li]!.alpha))
+        glow.drawn[ii] = { pts, a }
       }
+      const sprites = glow.sprites[ii]!
+      ctx.globalAlpha = 1                     // the fade is already in the sprite
+      for (let li = 0; li < sprites.length; li++) {
+        const S = sprites[li]!
+        if (S.w > 0) ctx.drawImage(S.canvas, S.x, S.y, S.w, S.h)
+      }
+
+      // Crisp layer: live, every frame — this is where the motion is seen.
+      ctx.globalAlpha = layers[3]!.alpha
+      PulseEngine.traceBlob(ctx, pts, icx, icy, 1)
+      ctx.fillStyle = PulseEngine.blobGradient(ctx, icx, icy, R)
+      ctx.fill()
     }
 
     ctx.restore()
+  }
+
+  /** The glow cache of `ctx`, emptied when size, pixel ratio or colours change. */
+  private glowFor(ctx: CanvasRenderingContext2D): GlowCache {
+    const key = [this.w, this.h, this.dpr, tokens.accent, tokens.accentHover, tokens.surface].join('|')
+    let glow = this.glowCaches.get(ctx)
+    if (!glow || glow.key !== key) {
+      glow = { key, drawn: this.simplexInstances.map(() => null), sprites: glow?.sprites ?? [] }
+      this.glowCaches.set(ctx, glow)
+    }
+    return glow
+  }
+
+  /** Largest distance (per axis) any outline point moved between two shapes. */
+  private static drift(a: Pt[], b: Pt[]): number {
+    let d = 0
+    for (let j = 0; j < a.length; j++) {
+      d = Math.max(d, Math.abs(a[j]!.x - b[j]!.x), Math.abs(a[j]!.y - b[j]!.y))
+    }
+    return d
+  }
+
+  /** The closed Catmull-Rom outline through `pts`, scaled `k` about (cx, cy). */
+  private static traceBlob(ctx: CanvasRenderingContext2D, pts: Pt[], cx: number, cy: number, k: number): void {
+    const n = pts.length
+    const at = (j: number): Pt => {
+      const p = pts[((j % n) + n) % n]!
+      return { x: cx + (p.x - cx) * k, y: cy + (p.y - cy) * k }
+    }
+    ctx.beginPath()
+    for (let j = 0; j < n; j++) {
+      const p0 = at(j - 1), p1 = at(j), p2 = at(j + 1), p3 = at(j + 2)
+      if (j === 0) ctx.moveTo(p1.x, p1.y)
+      ctx.bezierCurveTo(
+        p1.x + (p2.x - p0.x) / 4, p1.y + (p2.y - p0.y) / 4,
+        p2.x - (p3.x - p1.x) / 4, p2.y - (p3.y - p1.y) / 4,
+        p2.x, p2.y,
+      )
+    }
+    ctx.closePath()
+  }
+
+  private static blobGradient(ctx: CanvasRenderingContext2D, cx: number, cy: number, R: number): CanvasGradient {
+    const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, R * 1.8)
+    grad.addColorStop(0, tokens.accent)
+    grad.addColorStop(0.6, tokens.accentHover)
+    grad.addColorStop(1, tokens.surface)
+    return grad
+  }
+
+  /**
+   * One glow layer, blurred into its own small canvas: the outline scaled by
+   * `k`, filled with the blob gradient at `alpha`, blurred by `blur` DEVICE px —
+   * the same pixels the live filter drew, at a resolution the blur cannot tell
+   * apart. Reuses `prev`'s canvas when there is one.
+   *
+   * One known difference: under the wheel zoom a sprite scales with the drawing,
+   * where the live blur kept its device-px width. Zoom is a rare gesture; the
+   * zoomed glow is, if anything, the more consistent of the two.
+   */
+  private blurSprite(
+    prev: GlowSprite | undefined, pts: Pt[], cx: number, cy: number, R: number,
+    k: number, blur: number, alpha: number,
+  ): GlowSprite {
+    const canvas = prev?.canvas ?? document.createElement('canvas')
+    const sigma = blur / this.dpr                                   // CSS px
+    let reach = 0
+    for (const p of pts) reach = Math.max(reach, Math.hypot(p.x - cx, p.y - cy))
+    // 1.1: a Catmull-Rom curve bulges a little past its points. 3 sigma: the
+    // blur's own tail, where it has faded below a quarter percent.
+    const half = reach * k * 1.1 + 3 * sigma
+    const res = Math.min(this.dpr, sigma > 0 ? PulseEngine.GLOW_SIGMA / sigma : this.dpr)
+    const px = Math.ceil(2 * half * res)
+    if (!(px > 0)) return { canvas, x: 0, y: 0, w: 0, h: 0 }
+    if (canvas.width !== px || canvas.height !== px) { canvas.width = px; canvas.height = px }
+    const sctx = canvas.getContext('2d')
+    if (!sctx) return { canvas, x: 0, y: 0, w: 0, h: 0 }
+    sctx.setTransform(1, 0, 0, 1, 0, 0)
+    sctx.clearRect(0, 0, px, px)
+    sctx.setTransform(res, 0, 0, res, (half - cx) * res, (half - cy) * res)
+    sctx.filter = sigma > 0 ? 'blur(' + sigma * res + 'px)' : 'none'     // sprite px
+    sctx.globalAlpha = alpha                 // before the blur, as the live draw did
+    PulseEngine.traceBlob(sctx, pts, cx, cy, k)
+    sctx.fillStyle = PulseEngine.blobGradient(sctx, cx, cy, R)
+    sctx.fill()
+    sctx.filter = 'none'
+    sctx.globalAlpha = 1
+    return { canvas, x: cx - half, y: cy - half, w: px / res, h: px / res }
   }
 
   // ── Draw current mode (cortex bg + foreground layer) ────
@@ -1278,7 +1520,16 @@ export class PulseEngine {
     if (!this.running) return
 
     maybeRefreshTokens()
-    this.t = (Date.now() - this.t0) * 0.001
+    const now = Date.now()
+    if (this.clockBent) {
+      // Bent clock (see `clockBent`): integrate, at an eased tempo.
+      this.tempo += (this.tempoTarget - this.tempo) * PulseEngine.TEMPO_EASE
+      if (Math.abs(this.tempoTarget - this.tempo) < 1e-3) this.tempo = this.tempoTarget
+      this.t += (now - this.tLast) * 0.001 * this.tempo
+    } else {
+      this.t = (now - this.t0) * 0.001
+    }
+    this.tLast = now
 
     // Global activity EMA — ~8s settle (0.002 at 60fps).
     // Intensity blends live-agent count + total tool-call rate upstream
@@ -1291,8 +1542,8 @@ export class PulseEngine {
     // orb drops back to listening instead of coasting for 8s on a stale level.
     const _dbg = (typeof window !== 'undefined' && (window as any).__pulseDebugActivity) as number | undefined
     const forced = this.actOverride ?? _dbg
-    const actRaw = forced != null ? forced : this.activity.intensity
-    if (forced != null) this.actSettleFast = true
+    const { level: actRaw, fast } = activityTarget(forced, this.actFloor, this.activity.intensity)
+    if (fast) this.actSettleFast = true
     else if (this.actSettleFast && Math.abs(actRaw - this.actSmooth) < 0.02) this.actSettleFast = false
     this.actSmooth += (actRaw - this.actSmooth) * (this.actSettleFast ? 0.03 : 0.002)
 

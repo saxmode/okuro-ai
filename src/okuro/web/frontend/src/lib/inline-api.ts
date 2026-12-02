@@ -64,13 +64,54 @@ export async function sendInput(
   token: string,
   message: string,
   opts?: PostOpts,
+  /** Extra body fields — the chat side panel sends its `view` packet here. */
+  extra?: Record<string, unknown>,
 ): Promise<void> {
   await post(
     `/api/sessions/${encodeURIComponent(sessionId)}/input`,
     token,
-    { message },
+    { ...(extra ?? {}), message },
     opts,
   );
+}
+
+/** Store the page's view packet on the session (chat side panel, D5 push).
+ *  Never reaches the agent by itself — read at the next turn or via ui_context(). */
+export async function postView(
+  sessionId: string,
+  token: string,
+  packet: Record<string, unknown>,
+  opts?: PostOpts,
+): Promise<{ seq: number; changed: boolean; pending: boolean }> {
+  const out = await post(`/api/sessions/${encodeURIComponent(sessionId)}/view`, token, packet, opts);
+  return out as unknown as { seq: number; changed: boolean; pending: boolean };
+}
+
+export interface ReattachResult {
+  ok: boolean;
+  provider: string;
+  model: string;
+  /** false = a spawn-per-turn provider already connects fresh every turn */
+  respawned: boolean;
+  history: "carried" | "not_carried";
+  detail?: string;
+}
+
+/** `/mcp reconnect okuro` and `/model` — a fresh agent process and okuro MCP
+ *  connection on the same conversation (`StreamRegistry.reattach`). */
+export async function reattachSession(
+  sessionId: string,
+  token: string,
+  model?: string,
+  opts?: PostOpts,
+): Promise<ReattachResult> {
+  const out = await post(
+    `/api/sessions/${encodeURIComponent(sessionId)}/reattach`,
+    token,
+    model ? { model } : {},
+    opts,
+  );
+  return out as unknown as ReattachResult;
 }
 
 export async function approveCall(
@@ -114,6 +155,10 @@ interface SessionStatus {
   status?: string;
   todo_id?: string;
   todo_title?: string;
+  /** An agent for this session lives in this okuro (false after a restart). */
+  live?: boolean;
+  /** That agent is mid-turn (registry.status). */
+  turn_open?: boolean;
   [key: string]: unknown;
 }
 

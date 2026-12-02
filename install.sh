@@ -29,18 +29,30 @@ set -euo pipefail
 case "${1:-}" in
     --help|-h)
         cat <<'EOF'
-Usage: ./install.sh [--reinstall] [--help]
+Usage: ./install.sh [--reinstall] [--accept-terms] [--help]
+       ./install.sh [--accept-terms] <okuro command>   e.g. init --non-interactive
 
 Installs okuro into ./.venv and launches the wizard. Re-runnable.
 When an existing install is detected, routes to scripts/update.sh
 (pull → build-what-changed → restart → verify). Pass --reinstall
-to force the full installer path.
+to force the full installer path. An okuro command after the flags
+runs with okuro once it is installed — on an existing install, at once.
+
+Before anything is installed, okuro's terms of use are shown and you
+type "I accept". Without a terminal the install refuses unless the
+terms are accepted with --accept-terms (or OKURO_ACCEPT_TERMS=1).
+The text: src/okuro/legal/terms.txt
 
 Diagnostic logs land in ~/.okuro/install/install-<timestamp>/.
 
+Scripted installs: OKURO_DESKTOP=1|0 decides the desktop interface,
+OKURO_NO_LAUNCH=1 ends after the checks instead of starting the wizard
+(run `okuro` or `okuro init` later).
+
 Flags:
-    --reinstall  Skip auto-route to update.sh; run the full installer.
-    --help, -h   Show this help and exit 0.
+    --reinstall     Skip auto-route to update.sh; run the full installer.
+    --accept-terms  Accept the terms of use without being asked.
+    --help, -h      Show this help and exit 0.
 
 For full upgrade/check flags see TODO(audit P2) in install.sh.
 EOF
@@ -67,13 +79,19 @@ cd "$REPO_DIR"
 # (deps re-resolve, services re-installed) and rarely what a returning user
 # wants. --reinstall forces the installer path; useful after a wipe.
 SKIP_AUTO_ROUTE=0
+# --accept-terms is consumed here, never forwarded: the okuro CLI the last
+# step execs into has no such option. The env spelling reaches update.sh,
+# `okuro init` and the first-run gate on its own.
+case "${OKURO_ACCEPT_TERMS:-}" in 1|true|yes) ACCEPT_TERMS=1 ;; *) ACCEPT_TERMS=0 ;; esac
 _FORWARD_ARGS=()
 for _arg in "$@"; do
     case "$_arg" in
         --reinstall|--force-install) SKIP_AUTO_ROUTE=1 ;;
+        --accept-terms) ACCEPT_TERMS=1 ;;
         *) _FORWARD_ARGS+=("$_arg") ;;
     esac
 done
+[ "$ACCEPT_TERMS" = "1" ] && export OKURO_ACCEPT_TERMS=1
 set -- "${_FORWARD_ARGS[@]+"${_FORWARD_ARGS[@]}"}"
 unset _FORWARD_ARGS _arg
 
@@ -83,6 +101,30 @@ if [ "$SKIP_AUTO_ROUTE" = "0" ] && [ -x "$REPO_DIR/scripts/update.sh" ]; then
         || [ -f "$HOME/.config/systemd/user/okuro-orchestrator.service" ] \
         || [ -f "$HOME/Library/LaunchAgents/com.okuro.orchestrator.plist" ] \
         || command -v okuro >/dev/null 2>&1; then
+        # An okuro COMMAND — `./install.sh init --non-interactive`, the
+        # documented headless follow-up — is for the installed okuro, not for
+        # update.sh, which takes flags only: it refused with "unknown arg:
+        # init", rc 2 (probe L1, 2026-11-30). On a fresh box the same words
+        # reach okuro through the last step's `exec okuro "$@"`, so both
+        # paths now end in the same place. Flags (--dry-run, --force …) still
+        # go to update.sh. The okuro is found the way update.sh finds it.
+        case "${1:-}" in
+            ''|-*) ;;
+            *)
+                _okuro=""
+                for _cand in "$REPO_DIR/.venv/bin/okuro" "$REPO_DIR/venv/bin/okuro" \
+                             "$(command -v okuro 2>/dev/null || true)"; do
+                    if [ -n "$_cand" ] && [ -x "$_cand" ]; then _okuro="$_cand"; break; fi
+                done
+                if [ -z "$_okuro" ]; then
+                    printf "[install] '%s' is an okuro command, but no okuro was found (.venv/, venv/, PATH).\n" "$1" >&2
+                    printf '[install] install it first: ./install.sh --reinstall\n' >&2
+                    exit 1
+                fi
+                printf '[install] existing install detected — running: okuro %s\n' "$*"
+                exec "$_okuro" "$@"
+                ;;
+        esac
         printf '[install] existing install detected — routing to scripts/update.sh\n'
         printf '[install] (pass --reinstall to force a fresh install)\n'
         exec "$REPO_DIR/scripts/update.sh" "$@"
@@ -93,9 +135,46 @@ fi
 # dev convention). Older installs created ./venv — the auto-route above still
 # detects those, and update.sh resolves both, so existing setups keep working.
 VENV="$REPO_DIR/.venv"
+
+# ─── terms of use: accepted before ANYTHING is installed ───────────────────
+# Owner decision 2026-10-12: okuro is used at the user's own risk, and the
+# terms saying so are accepted explicitly at install. So this runs before the
+# log directory, the venv and every phase — a refusal leaves the machine
+# exactly as it was. It runs while stdin is still the real terminal (the
+# phases below close it); without a terminal it refuses unless the terms were
+# accepted with --accept-terms / OKURO_ACCEPT_TERMS=1.
+#
+# An install whose okuro already holds an acceptance of this version (a
+# --reinstall over a working venv) is not asked twice. The answer is recorded
+# by the installed CLI right after [4/11], which owns the record's format.
+TERMS_FILE="$REPO_DIR/src/okuro/legal/terms.txt"
+TERMS_GATE="$REPO_DIR/scripts/terms-gate.sh"
+if [ ! -f "$TERMS_GATE" ]; then
+    printf '[install] this copy of okuro is incomplete: %s is missing — refusing to install.\n' "$TERMS_GATE" >&2
+    exit 1
+fi
+TERMS_VERSION="$(bash "$TERMS_GATE" version "$TERMS_FILE" || true)"
+TERMS_TO_RECORD=""
+if [ -z "$TERMS_VERSION" ]; then
+    printf '[install] cannot read the terms of use at %s — refusing to install.\n' "$TERMS_FILE" >&2
+    exit 1
+fi
+if [ -x "$VENV/bin/okuro" ] && "$VENV/bin/okuro" terms check --version "$TERMS_VERSION" >/dev/null 2>&1; then
+    :
+else
+    _terms_rc=0
+    bash "$TERMS_GATE" ask "$TERMS_FILE" "$ACCEPT_TERMS" || _terms_rc=$?
+    if [ "$_terms_rc" != "0" ]; then
+        printf '[install] okuro was not installed: the terms of use were not accepted. Nothing was changed.\n' >&2
+        exit 1
+    fi
+    TERMS_TO_RECORD="$TERMS_VERSION"
+    [ "$ACCEPT_TERMS" = "1" ] && TERMS_METHOD="flag" || TERMS_METHOD="interactive"
+    unset _terms_rc
+fi
 PY_MIN_MAJOR=3
 PY_MIN_MINOR=11
-NODE_MIN_MAJOR=18
+NODE_MIN_MAJOR=20
 UNAME="$(uname -s 2>/dev/null || echo unknown)"
 
 # ─── branding ──────────────────────────────────────────────────────────────
@@ -265,7 +344,7 @@ _on_error() {
     # Use fd 4 (the original stderr saved before tee) so the warning is
     # visible to the user even after _flush_logs reassigned stderr.
     if [ -r "$INSTALL_JSONL" ]; then
-        if ! tail -n 1 "$INSTALL_JSONL" 2>/dev/null | grep -q '"event":"install_finished"'; then
+        if ! tail -n 1 "$INSTALL_JSONL" 2>/dev/null | grep '"event":"install_finished"' >/dev/null; then
             printf 'WARNING: install.jsonl truncated; please paste both install.log AND install.jsonl when reporting.\n' >&4 2>/dev/null \
                 || printf 'WARNING: install.jsonl truncated; please paste both install.log AND install.jsonl when reporting.\n' >&2
         fi
@@ -549,7 +628,7 @@ fi
 # always has an npm fallback. We surface presence for transparency only.
 if [ "$UNAME" = "Darwin" ]; then
     if command -v brew >/dev/null 2>&1; then
-        BREW_VER="$(brew --version | head -1)"
+        BREW_VER="$(brew --version 2>/dev/null)"; BREW_VER="${BREW_VER%%$'\n'*}"
         step "Homebrew: $BREW_VER"
         record_event "fact" "homebrew_version" "ok" 0 "$BREW_VER"
         record_event "fact" "homebrew_prefix" "ok" 0 "$(brew --prefix 2>/dev/null || echo unknown)"
@@ -581,26 +660,24 @@ fi
 VPY="$VENV/bin/python"
 "$VPY" -m pip install --quiet --upgrade pip >/dev/null
 
+# The one definition of okuro's environment — which extras, how they install,
+# the record an update re-installs from. install.sh and scripts/update.sh both
+# go through it, so an update brings back exactly the set this install chose.
+CONVERGE="$REPO_DIR/scripts/venv-converge.sh"
+
+# A reused venv can still carry a .pth an older okuro wrote into it (3.1.x on
+# Linux); removed before any pip run, so pip fills the venv itself. A new venv
+# has none and this prints nothing.
+bash "$CONVERGE" drop-shims "$VPY"
+
 # ─── embed extras installer — ONE copy, used by the fresh and refresh paths ──
-# Two steps when a torch index is in play. `pip install -e .[embed-cpu]
-# --index-url <torch-cpu>` replaces PyPI entirely, so pip cannot fetch okuro's
-# own build backend (hatchling) and dies with "Failed to build 'file:///…'
-# when installing build dependencies" — measured on a CPU-only Linux host
-# 2026-09-12, where this branch is the DEFAULT. `--extra-index-url` is not the
-# answer either: PyPI's Linux torch wheel is the ~2 GB CUDA build and can win
-# the resolution. So: torch from the CPU index on its own first (no build
-# step involved), then the extras from PyPI, where torch is already satisfied
-# and only sentence-transformers is fetched. Returns 0 when
-# sentence_transformers imports afterwards.
-install_embed_extras() {   # <extras> <index-flag-or-empty> <logfile>
-    local extras="$1" index_flag="$2" logf="$3"
+# The pip runs (torch from its own index first, then the extras from PyPI)
+# live in scripts/venv-converge.sh `install`, with the reason they are two.
+# Returns 0 when sentence_transformers imports afterwards.
+install_embed_extras() {   # <extras> <logfile>
+    local extras="$1" logf="$2"
     : > "$logf"
-    if [ -n "$index_flag" ]; then
-        # shellcheck disable=SC2086
-        PYTHONUNBUFFERED=1 "$VPY" -m pip install "torch>=2.1" $index_flag 2>&1 | tee -a "$logf" \
-            | grep --line-buffered -E "^(Collecting|Successfully|ERROR|WARNING)" || true
-    fi
-    PYTHONUNBUFFERED=1 "$VPY" -m pip install -e "${REPO_DIR}[${extras}]" 2>&1 | tee -a "$logf" \
+    bash "$CONVERGE" install "$VPY" "$REPO_DIR" "$extras" 2>&1 | tee -a "$logf" \
         | grep --line-buffered -E "^(Collecting|Successfully|ERROR|WARNING)" || true
     "$VPY" -c "import sentence_transformers" >/dev/null 2>&1
 }
@@ -667,39 +744,22 @@ if ! "$VPY" -c "import okuro" 2>/dev/null; then
     # users to "complete the semantic search step in okuro init", but that
     # step never existed — install report 2026-04-28. Now the installer
     # picks the right extras for this hardware and pulls them automatically.
-    EMBED_EXTRAS=""
-    EMBED_INDEX_FLAG=""
-    ARCH="$(uname -m 2>/dev/null || echo unknown)"
-    if [ "$UNAME" = "Darwin" ] && [ "$ARCH" = "arm64" ]; then
-        EMBED_EXTRAS="embed-apple"   # MPS built into PyTorch on macOS arm64
-    elif [ "$UNAME" = "Darwin" ]; then
-        EMBED_EXTRAS="embed-cpu"
-        EMBED_INDEX_FLAG="--index-url https://download.pytorch.org/whl/cpu"
-    else
-        # Linux default: CPU wheels (smaller; ~250 MB instead of ~2 GB CUDA).
-        # Users with NVIDIA can swap to embed-cuda manually after install.
-        EMBED_EXTRAS="embed-cpu"
-        EMBED_INDEX_FLAG="--index-url https://download.pytorch.org/whl/cpu"
-    fi
+    # The extra for this hardware (embed-apple on macOS arm64, else the CPU
+    # wheels) comes from scripts/venv-converge.sh — the same answer an update
+    # uses when it re-installs this environment.
+    EMBED_EXTRAS="$(bash "$CONVERGE" embed-extra)"
+    EMBED_INDEX_FLAG="$(bash "$CONVERGE" torch-index "$EMBED_EXTRAS")"
     step "installing embed extras (${EMBED_EXTRAS}) — sentence-transformers + torch for semantic search"
     EMBED_LOG="$INSTALL_RUN_DIR/pip-embed.log"
     # --line-buffered: this step downloads torch (~250 MB) and runs for
     # minutes. Without it grep block-buffers at 4KB and the terminal shows
     # nothing until the whole install is done — indistinguishable from a hang.
     # Portable: both GNU and BSD/macOS grep accept the flag.
-    # TWO STEPS when a torch index is in play. `pip install -e .[embed-cpu]
-    # --index-url <torch-cpu>` replaces PyPI entirely, so pip cannot fetch
-    # okuro's own build backend (hatchling) and dies with "Failed to build
-    # 'file:///…' when installing build dependencies" — measured on a
-    # CPU-only Linux host 2026-09-12, where this branch is the DEFAULT.
-    # `--extra-index-url` is not the answer either: PyPI's Linux torch wheel
-    # is the ~2 GB CUDA build and can win the resolution. So: torch from the
-    # CPU index on its own first (it needs no build step), then the extras
-    # from PyPI, where torch is already satisfied and only
-    # sentence-transformers is fetched.
-    if install_embed_extras "$EMBED_EXTRAS" "$EMBED_INDEX_FLAG" "$EMBED_LOG"; then
+    if install_embed_extras "$EMBED_EXTRAS" "$EMBED_LOG"; then
         record_event "fact" "embed_extras" "ok" 0 "${EMBED_EXTRAS} installed"
         step "embed extras ready (${EMBED_EXTRAS})"
+        # Recorded in the environment: every update re-installs this set.
+        bash "$CONVERGE" record "$VPY" "$EMBED_EXTRAS"
     else
         record_event "fact" "embed_extras" "fail" 0 "${EMBED_EXTRAS} install failed"
         warn_msg "embed extras install FAILED — okuro is usable but semantic search / cortex will be degraded (see ${EMBED_LOG})"
@@ -715,7 +775,10 @@ if ! "$VPY" -c "import okuro" 2>/dev/null; then
     # upgrades to GPU large-v3 at runtime when a non-display GPU is present.
     step "installing voice extra (faster-whisper) — local dictation STT"
     VOICE_LOG="$INSTALL_RUN_DIR/pip-voice.log"
-    if PYTHONUNBUFFERED=1 "$VPY" -m pip install -e "${REPO_DIR}[voice]" 2>&1 | tee "$VOICE_LOG" | grep --line-buffered -E "^(Collecting|Successfully|ERROR|WARNING)" || true; then
+    # voice, + voice-cuda (cuBLAS for GPU Whisper) on an NVIDIA host — the same
+    # answer an update gets (scripts/venv-converge.sh voice-extras).
+    VOICE_EXTRAS="$(bash "$CONVERGE" voice-extras)"
+    if PYTHONUNBUFFERED=1 "$VPY" -m pip install -e "${REPO_DIR}[${VOICE_EXTRAS}]" 2>&1 | tee "$VOICE_LOG" | grep --line-buffered -E "^(Collecting|Successfully|ERROR|WARNING)" || true; then
         if grep -q "^Successfully installed" "$VOICE_LOG" 2>/dev/null || \
            "$VPY" -c "import faster_whisper" >/dev/null 2>&1; then
             record_event "fact" "voice_extra" "ok" 0 "faster-whisper installed"
@@ -723,43 +786,56 @@ if ! "$VPY" -c "import okuro" 2>/dev/null; then
         else
             record_event "fact" "voice_extra" "warn" 0 "voice install: outcome unclear (see pip-voice.log)"
             warn_msg "voice extra install finished but faster_whisper still not importable; dictation will be unavailable"
-            warn_msg "manual retry: ${C_DIM}${VPY} -m pip install -e '${REPO_DIR}[voice]'${C_RESET}"
+            warn_msg "manual retry: ${C_DIM}${VPY} -m pip install -e '${REPO_DIR}[${VOICE_EXTRAS}]'${C_RESET}"
         fi
     else
         record_event "fact" "voice_extra" "fail" 0 "voice extra install failed"
         warn_msg "voice extra install FAILED — okuro is usable but note dictation will be unavailable"
-        warn_msg "manual retry: ${C_DIM}${VPY} -m pip install -e '${REPO_DIR}[voice]'${C_RESET}"
+        warn_msg "manual retry: ${C_DIM}${VPY} -m pip install -e '${REPO_DIR}[${VOICE_EXTRAS}]'${C_RESET}"
     fi
+    # voice is in every install's set — update.sh has always re-installed it.
+    bash "$CONVERGE" record "$VPY" "$VOICE_EXTRAS"
 
     phase_done "$base_done_msg"
 else
     step "refreshing (cheap — already installed)"
-    # Refresh is fast and usually silent — keep --quiet here, but route through
-    # tee so a slow refresh (e.g. metadata fetch from PyPI on a flaky network)
-    # surfaces SOMETHING instead of dead silence.
-    if ! PYTHONUNBUFFERED=1 "$VPY" -m pip install --quiet -e "$REPO_DIR" 2>&1 | tee "$INSTALL_LOG"; then
-        record_event "fact" "pip_install" "fail" 0 "pip refresh failed"
-        fail_msg "pip refresh failed — see ${INSTALL_LOG}"
+    # NOT a base-only `pip install -e .`: that re-resolves okuro without the
+    # extras this environment carries, which is how an update broke the embed
+    # extra (scripts/venv-converge.sh). converge installs the whole recorded set
+    # in one run and ends in `pip check`. Output goes through tee so a slow
+    # refresh (a flaky PyPI) surfaces SOMETHING instead of dead silence.
+    if ! bash "$CONVERGE" converge "$VPY" "$REPO_DIR" 2>&1 | tee "$INSTALL_LOG"; then
+        record_event "fact" "pip_install" "fail" 0 "pip refresh failed or left a broken set"
+        fail_msg "pip refresh failed or left a broken dependency set — see ${INSTALL_LOG}"
         exit 1
     fi
     # On refresh runs, only retry embed extras if sentence_transformers is missing.
     # This handles the case where a previous install failed to install extras.
     if ! "$VPY" -c "import sentence_transformers" >/dev/null 2>&1; then
-        ARCH="$(uname -m 2>/dev/null || echo unknown)"
-        if [ "$UNAME" = "Darwin" ] && [ "$ARCH" = "arm64" ]; then
-            EMBED_EXTRAS="embed-apple"; EMBED_INDEX_FLAG=""
-        elif [ "$UNAME" = "Darwin" ]; then
-            EMBED_EXTRAS="embed-cpu"; EMBED_INDEX_FLAG="--index-url https://download.pytorch.org/whl/cpu"
-        else
-            EMBED_EXTRAS="embed-cpu"; EMBED_INDEX_FLAG="--index-url https://download.pytorch.org/whl/cpu"
-        fi
+        EMBED_EXTRAS="$(bash "$CONVERGE" embed-extra)"
         step "embed extras missing — installing ${EMBED_EXTRAS}"
         EMBED_LOG="$INSTALL_RUN_DIR/pip-embed.log"
-        if ! install_embed_extras "$EMBED_EXTRAS" "$EMBED_INDEX_FLAG" "$EMBED_LOG"; then
+        if install_embed_extras "$EMBED_EXTRAS" "$EMBED_LOG"; then
+            bash "$CONVERGE" record "$VPY" "$EMBED_EXTRAS"
+        else
             warn_msg "embed extras install failed on refresh — cortex / semantic search degraded (see ${EMBED_LOG})"
         fi
     fi
     phase_done "okuro refreshed"
+fi
+
+# ─── record the terms acceptance (asked before [1/11]) ──────────────────────
+# Recorded by the CLI just installed, so the record has one writer and one
+# format (okuro.legal.terms). --version refuses a mismatch with what was shown.
+# A failure here is not fatal: the first start asks again, nothing is lost.
+if [ -n "$TERMS_TO_RECORD" ]; then
+    if "$VENV/bin/okuro" terms accept --yes --version "$TERMS_TO_RECORD" \
+            --via install.sh --method "$TERMS_METHOD" >/dev/null 2>&1; then
+        record_event "fact" "terms_accepted" "ok" 0 "version $TERMS_TO_RECORD ($TERMS_METHOD)"
+    else
+        record_event "fact" "terms_accepted" "warn" 0 "record failed — first start asks again"
+        warn_msg "could not record the terms acceptance — okuro will ask again at first start"
+    fi
 fi
 
 # ─── [5/11] build the UI ───────────────────────────────────────────────────
@@ -777,6 +853,18 @@ else
     record_event "fact" "frontend_build" "fail" 0 "frontend build failed"
     fail_msg "frontend build failed — see output above (needs Node ${NODE_MIN_MAJOR}+ and pnpm)"
     exit 1
+fi
+
+# The services never run this checkout: they run an immutable copy of this
+# commit (okuro.system.serving), so a later edit or pull here can never put
+# them on half-new code. Written now, before any service is installed, so the
+# first install already has the layout every update keeps. Non-fatal: without
+# it the services run the checkout until the first update writes one.
+if _tree="$("$VENV/bin/okuro" service serving prepare --rev HEAD 2>/dev/null)" \
+        && "$VENV/bin/okuro" service serving switch "$_tree" >/dev/null 2>&1; then
+    record_event "fact" "serving_tree" "ok" 0 "$(basename "$_tree")"
+else
+    record_event "fact" "serving_tree" "fail" 0 "services will run the checkout until the next update"
 fi
 
 # ─── [6/11] webview bindings ───────────────────────────────────────────────
@@ -831,90 +919,31 @@ fi
 
 if [ "$DESKTOP_UI" = "yes" ]; then
     step "installing the desktop interface (PySide6 / QtWebEngine)"
-    if PYTHONUNBUFFERED=1 "$VPY" -m pip install -e "${REPO_DIR}[desktop]" >/dev/null 2>&1; then
+    if PYTHONUNBUFFERED=1 "$VPY" -m pip install -e "${REPO_DIR}[desktop]" >/dev/null 2>&1 \
+        && "$VPY" -c "import qtpy, PySide6.QtWebEngineWidgets" >/dev/null 2>&1; then
+        # A clean pip run is not the claim — QtWebEngine importing is.
         step "PySide6 installed — the window renders with Chromium"
         record_event "fact" "desktop_ui" "ok" 0 "PySide6/QtWebEngine"
         WEBVIEW_OK=1
+        bash "$CONVERGE" record "$VPY" desktop   # every update re-installs it
     else
         record_event "fact" "desktop_ui" "warn" 0 "PySide6 install failed"
-        warn_msg "PySide6 install failed — falling back to the system webview below"
+        warn_msg "PySide6 install failed — okuro will open in your browser instead of an app window"
+        printf "      ${C_DIM}retry later: %s/bin/pip install -e '%s[desktop]'${C_RESET}\n" "$VENV" "$REPO_DIR"
     fi
 else
     record_event "fact" "desktop_ui" "skip" 0 "headless by choice or no display"
 fi
-if [ "$UNAME" = "Linux" ] && [ "$WEBVIEW_OK" = "0" ]; then
-    # FALLBACK PATH ONLY. With the desktop extra installed the renderer is
-    # QtWebEngine and none of this applies — probing for WebKitGTK there would
-    # print an apt hint for a library okuro no longer renders with.
-    # pywebview on Linux shells out to system WebKitGTK via Python GObject
-    # bindings. These ship as apt/dnf/pacman packages and can't be pip-installed
-    # cleanly. A .pth shim lets the venv resolve against the system build
-    # without recreating it with --system-site-packages.
-    #
-    # WebKit2 ships in two ABI generations: 4.1 on Ubuntu 24.04+ / Fedora 39+
-    # / Arch current, and 4.0 on Ubuntu 22.04 LTS (still the most-deployed LTS
-    # in 2026). Probe 4.1 first, fall back to 4.0 — same Python API, different
-    # underlying libsoup. Without the dual-probe, 22.04 users silently fall
-    # through to browser-fallback even if they followed the apt-install hint.
-    SITE="$("$VPY" -c 'import site, sys; print(next(p for p in site.getsitepackages() if p.startswith(sys.prefix)))' 2>/dev/null || echo '')"
-    if [ -n "$SITE" ] && [ -d /usr/lib/python3/dist-packages ]; then
-        echo '/usr/lib/python3/dist-packages' > "$SITE/okuro-system-gi.pth"
-    fi
-    WEBKIT_VER=""
-    if "$VPY" -c "import gi; gi.require_version('WebKit2', '4.1'); from gi.repository import WebKit2" 2>/dev/null; then
-        WEBKIT_VER="4.1"
-    elif "$VPY" -c "import gi; gi.require_version('WebKit2', '4.0'); from gi.repository import WebKit2" 2>/dev/null; then
-        WEBKIT_VER="4.0"
-    fi
-    if [ -n "$WEBKIT_VER" ]; then
-        step "WebKitGTK ${WEBKIT_VER} bindings present"
-        record_event "fact" "webkit_gtk" "ok" 0 "version $WEBKIT_VER"
-        WEBVIEW_OK=1
-    else
-        record_event "fact" "webkit_gtk" "warn" 0 "missing — using browser fallback"
-        step "system WebKitGTK bindings missing — falling back to default browser"
-        warn_msg "for a real app window install these and re-run:"
-        if command -v apt >/dev/null 2>&1; then
-            # Detect which WebKit2 generation is available in apt and tell the
-            # user the right package name for THEIR distro.
-            if apt-cache show gir1.2-webkit2-4.1 >/dev/null 2>&1; then
-                printf "      ${C_DIM}sudo apt install python3-gi python3-cairo gir1.2-webkit2-4.1 libwebkit2gtk-4.1-0${C_RESET}\n"
-            elif apt-cache show gir1.2-webkit2-4.0 >/dev/null 2>&1; then
-                printf "      ${C_DIM}sudo apt install python3-gi python3-cairo gir1.2-webkit2-4.0 libwebkit2gtk-4.0-37${C_RESET}\n"
-            else
-                printf "      ${C_DIM}sudo apt install python3-gi python3-cairo gir1.2-webkit2-4.1 libwebkit2gtk-4.1-0${C_RESET}\n"
-                printf "      ${C_DIM}(if 4.1 is unavailable on your distro, try the -4.0 variants)${C_RESET}\n"
-            fi
-        elif command -v dnf >/dev/null 2>&1; then
-            printf "      ${C_DIM}sudo dnf install python3-gobject python3-cairo webkit2gtk4.1${C_RESET}\n"
-        elif command -v pacman >/dev/null 2>&1; then
-            printf "      ${C_DIM}sudo pacman -S python-gobject python-cairo webkit2gtk-4.1${C_RESET}\n"
-        else
-            printf "      ${C_DIM}see https://pywebview.flowrl.com/guide/installation.html${C_RESET}\n"
-        fi
-    fi
-fi
-
-if [ "$UNAME" = "Darwin" ] && [ "$WEBVIEW_OK" = "0" ]; then
-# FALLBACK PATH ONLY — see the Linux branch above.
-    # pyobjc WebKit/Cocoa drives the native WKWebView window. pywebview
-    # declares them as extras, not hard deps, so a clean pip install from
-    # PyPI can land without them. Surface the gap here instead of at first
-    # click.
-    if "$VPY" -c "import WebKit; import Cocoa" >/dev/null 2>&1; then
-        step "pyobjc WebKit/Cocoa bindings present"
-        record_event "fact" "pyobjc" "ok" 0 "WebKit + Cocoa imported"
-        WEBVIEW_OK=1
-    else
-        step "pyobjc bindings missing — falling back to default browser"
-        record_event "fact" "pyobjc" "warn" 0 "missing — using browser fallback"
-        warn_msg "reinstall to pick up Darwin-gated deps: ${C_DIM}${VENV}/bin/pip install -e .${C_RESET}"
-    fi
-fi
-
+# THERE IS NO SECOND WINDOW ENGINE TO PROBE FOR. On Linux and macOS the app
+# window is Qt/QtWebEngine or nothing — without PySide6 okuro opens in the
+# user's normal browser, never a WebKitGTK or WKWebView window (owner ruling
+# 2026-10-13; the policy lives in web_launcher._pin_webview_backend). So the
+# WebKitGTK probe, its apt/dnf/pacman hints, the system-gi .pth shim and the
+# pyobjc WebKit check that used to follow here are gone.
 if [ "$WEBVIEW_OK" = "1" ]; then
     phase_done "native window ready"
 else
+    step "no app window — okuro opens in your browser"
     phase_done "browser fallback"
 fi
 
@@ -923,6 +952,20 @@ fi
 phase "Desktop launcher" "add okuro to your app grid / Dock so you don't need a terminal to open it"
 
 ICON_PNG="$REPO_DIR/src/okuro/web/frontend/public/icons/icon-512.png"
+
+# macOS: which bundle is okuro's is never decided by its name (report
+# 9da9754e, finding I) — a Safari web app the user called "Okuro" lives at
+# exactly ~/Applications/Okuro.app. claim_okuro_bundle (okuro.system.
+# interpreter) returns okuro's own bundle (CFBundleIdentifier ai.okuro.app),
+# or creates one where nothing is — "Okuro (okuro).app" when "Okuro.app" is
+# another app's — and never writes into a bundle that is not okuro's. Empty =
+# every name okuro may use holds another app.
+APP_DIR=""
+APP_CLAIM_RC=0
+if [ "$UNAME" = "Darwin" ] && [ -f "$ICON_PNG" ]; then
+    APP_DIR="$("$VPY" -c 'from okuro.system.interpreter import claim_okuro_bundle as c; print(c() or "")')" \
+        || APP_CLAIM_RC=$?
+fi
 
 if [ "$UNAME" = "Linux" ]; then
     APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
@@ -958,12 +1001,8 @@ EOF
         step "icon missing — skipping launcher registration"
         phase_done "skipped"
     fi
-elif [ "$UNAME" = "Darwin" ] && [ -f "$ICON_PNG" ]; then
-    APP_DIR="$HOME/Applications/Okuro.app"
-    MACOS_DIR="$APP_DIR/Contents/MacOS"
-    RES_DIR="$APP_DIR/Contents/Resources"
-
-    # Skeleton only — Info.plist, okuro.icns, launcher binary, pyvenv.cfg,
+elif [ "$UNAME" = "Darwin" ] && [ -n "$APP_DIR" ]; then
+    # Skeleton only (claim_okuro_bundle, above) — Info.plist, okuro.icns, launcher binary, pyvenv.cfg,
     # lib symlink, renamed Python copies and the LaunchServices refresh
     # are fully owned by ``okuro.system.interpreter.ensure_okuro_interpreter``.
     # That single helper means: every service install self-heals the
@@ -974,7 +1013,6 @@ elif [ "$UNAME" = "Darwin" ] && [ -f "$ICON_PNG" ]; then
     # cleanly without growing into a mini build system. See
     # ``okuro.system.interpreter`` for the rationale and the framework-
     # forwarding background.
-    mkdir -p "$MACOS_DIR" "$RES_DIR"
     "$VPY" -c "from okuro.system.interpreter import ensure_okuro_interpreter; ensure_okuro_interpreter('okuro-cli')" \
         || warn_msg "could not materialize okuro-cli inside Okuro.app — first .app click may fall back to system python"
     touch "$APP_DIR"
@@ -996,6 +1034,16 @@ elif [ "$UNAME" = "Darwin" ] && [ -f "$ICON_PNG" ]; then
     step "drag to /Applications if you want it system-wide"
     record_event "fact" "app_bundle" "ok" 0 "$APP_DIR"
     phase_done "bundle registered"
+elif [ "$UNAME" = "Darwin" ] && [ -f "$ICON_PNG" ] && [ "$APP_CLAIM_RC" = "0" ]; then
+    # Every name okuro may use holds another app: leave them alone, run the
+    # services from the venv (no Dock icon), and say so.
+    step "~/Applications/Okuro.app is another app — okuro leaves it untouched and runs without an app bundle"
+    record_event "fact" "app_bundle" "warn" 0 "every okuro bundle name holds another app; not touched"
+    phase_done "skipped"
+elif [ "$UNAME" = "Darwin" ] && [ -f "$ICON_PNG" ]; then
+    warn_msg "could not work out okuro's app bundle (exit $APP_CLAIM_RC) — no bundle written; okuro runs from the venv"
+    record_event "fact" "app_bundle" "warn" 0 "claim_okuro_bundle failed (rc $APP_CLAIM_RC)"
+    phase_done "skipped"
 else
     step "skipping launcher on this platform"
     record_event "fact" "app_bundle" "warn" 0 "skipped (icon not present or unsupported OS)"
@@ -1127,21 +1175,30 @@ else
     record_check "okuro_import" "fail" "import okuro raised an error"
 fi
 
-# 4. macOS-specific reality checks.
+# 4. The app window: Qt/QtWebEngine, or okuro opens in the browser. Checked
+#    independently of WEBVIEW_OK so the verification record stands on its own.
+if "$VPY" -c "import qtpy, PySide6.QtWebEngineWidgets" 2>/dev/null; then
+    record_check "app_window" "ok" "Qt/QtWebEngine importable"
+else
+    record_check "app_window" "warn" "PySide6 not installed — okuro opens in the browser"
+fi
+
+# 5. macOS-specific reality checks.
 if [ "$UNAME" = "Darwin" ]; then
-    DARWIN_APP_DIR="$HOME/Applications/Okuro.app"
-    if [ -d "$DARWIN_APP_DIR" ]; then
+    # okuro's own bundle, by its bundle id — never "whatever sits at the name".
+    DARWIN_APP_DIR="$("$VPY" -c 'from okuro.system.interpreter import okuro_bundle, bundle_owner as o; p = okuro_bundle(); print(p if p and o(p) == "okuro" else "")' 2>/dev/null || true)"
+    if [ -n "$DARWIN_APP_DIR" ] && [ -d "$DARWIN_APP_DIR" ]; then
         record_check "app_bundle" "ok" "$DARWIN_APP_DIR"
         # Verify quarantine actually got stripped — the strip is the difference
         # between "first click works" and "cannot be opened because Apple
         # cannot verify it".
-        if xattr "$DARWIN_APP_DIR" 2>/dev/null | grep -q quarantine; then
+        if xattr "$DARWIN_APP_DIR" 2>/dev/null | grep quarantine >/dev/null; then
             record_check "app_quarantine" "fail" "com.apple.quarantine still present on $DARWIN_APP_DIR"
         else
             record_check "app_quarantine" "ok" "no quarantine attr on $DARWIN_APP_DIR"
         fi
     else
-        record_check "app_bundle" "fail" "missing: $DARWIN_APP_DIR"
+        record_check "app_bundle" "fail" "missing: no okuro app bundle (CFBundleIdentifier ai.okuro.app) in ~/Applications"
     fi
 
     # Logs directory should exist after the FIRST run of `okuro` (which
@@ -1168,28 +1225,15 @@ if [ "$UNAME" = "Darwin" ]; then
         record_check "launchd_plists" "warn" "0 plists yet — installed by the wizard"
     fi
 
-    # Verify pyobjc actually imports — pip install can land without these
-    # if the wheel cache is stale. WEBVIEW_OK already captured this for the
-    # phase log; double-check here so the verification record is independent.
-    if "$VPY" -c "import WebKit; import Cocoa" 2>/dev/null; then
-        record_check "pyobjc_bindings" "ok" "WebKit + Cocoa importable"
-    else
-        record_check "pyobjc_bindings" "warn" "missing — webview will fall back to default browser"
-    fi
 fi
 
-# 5. Linux-specific reality checks.
+# 6. Linux-specific reality checks.
 if [ "$UNAME" = "Linux" ]; then
     LINUX_DESKTOP="${XDG_DATA_HOME:-$HOME/.local/share}/applications/okuro.desktop"
     if [ -f "$LINUX_DESKTOP" ]; then
         record_check "desktop_file" "ok" "$LINUX_DESKTOP"
     else
         record_check "desktop_file" "warn" "not created (icon source missing or skipped)"
-    fi
-    if [ -n "${WEBKIT_VER:-}" ]; then
-        record_check "webkit_gtk" "ok" "$WEBKIT_VER"
-    else
-        record_check "webkit_gtk" "warn" "missing — webview will fall back to default browser"
     fi
 
     # Service backend reality check (audit Sprint 3E #28). When systemctl
@@ -1207,12 +1251,22 @@ if [ "$UNAME" = "Linux" ]; then
     fi
 fi
 
-# 6. PATH check — re-evaluate at verification time so the user knows if a
+# 7. PATH check — re-evaluate at verification time so the user knows if a
 # reload of their shell is needed before `okuro` works in a fresh terminal.
 case ":$PATH:" in
     *":$CLI_LINK_DIR:"*) record_check "path_active" "ok" "$CLI_LINK_DIR on PATH" ;;
     *)                    record_check "path_active" "warn" "$CLI_LINK_DIR not on PATH (open a new shell after editing rc)" ;;
 esac
+
+# 8. The installed dependency set is whole. Each extra above was its own pip
+#    run, and pip resolves only what one run asks for — so `pip check` is the
+#    only proof the set fits together (an update converges to the same rule,
+#    scripts/venv-converge.sh).
+if PIP_CHECK_OUT="$("$VPY" -m pip check 2>&1)"; then
+    record_check "pip_check" "ok" "$PIP_CHECK_OUT"
+else
+    record_check "pip_check" "fail" "$(printf '%s' "$PIP_CHECK_OUT" | head -n 3 | tr '\n' ' ')"
+fi
 
 phase_done "checks: ${CHECK_PASS} ok / ${CHECK_FAIL} failed"
 
@@ -1249,5 +1303,12 @@ if [ "$SKIP_AUTO_ROUTE" = "1" ] && [ -f "$OKURO_DATA_HOME/okuro.db" ] && [ -x "$
     printf '[install] existing data at %s — converging via scripts/update.sh (migrate → services → doctor)\n' "$OKURO_DATA_HOME"
     export OKURO_UPDATE_REINSTALL=1
     exec "$REPO_DIR/scripts/update.sh" --no-pull
+fi
+# Scripted / unattended installs (the platform gate, provisioning) start the
+# wizard themselves, in the session they choose. Without this the last step
+# starts it here: over SSH that serves forever with nobody to finish it.
+if [ "${OKURO_NO_LAUNCH:-0}" = "1" ]; then
+    printf '[install] OKURO_NO_LAUNCH=1 — not starting the wizard. Next: okuro init\n'
+    exit 0
 fi
 exec "$VENV/bin/okuro" "$@"

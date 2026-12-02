@@ -22,16 +22,34 @@ def bridge():
               help="Read the prompt from a file (for large prompts, e.g. full bootstrap packets).")
 @click.option("--capability", default="quality", help="Routing capability (quality, fast-draft, deep-research, analysis).")
 @click.option("--provider", default=None, help="Force a specific provider.")
-def bridge_invoke(prompt, prompt_file, capability, provider):
+@click.option("--system-prompt", "system_prompt", default=None, help="System prompt for the model.")
+@click.option("--temperature", type=float, default=None,
+              help="Sampling temperature (only some routes honour it; a drop is reported).")
+@click.option("--require", "require", multiple=True,
+              help="A parameter the call must not run without (repeatable), e.g. temperature.")
+def bridge_invoke(prompt, prompt_file, capability, provider, system_prompt=None,
+                  temperature=None, require=()):
     """Send a prompt to an LLM via routing. Provide PROMPT or --prompt-file."""
     from okuro.bridge import invoke
 
+    # Route parameters only when given: the report below says what the route
+    # did with them (okuro.bridge.params).
+    extra = {k: v for k, v in (("system_prompt", system_prompt),
+                                ("temperature", temperature)) if v is not None}
+    if require:
+        extra["require"] = tuple(require)
     result = invoke(prompt=prompt, prompt_file=prompt_file,
-                    capability=capability, provider=provider)
+                    capability=capability, provider=provider, **extra)
     if not result.get("success"):
         console.print(f"[red]{result.get('error') or 'invocation failed'}[/red]")
         raise SystemExit(1)
     click.echo(result.get("output", ""))
+    rep = result.get("params") or {}
+    if rep.get("dropped"):
+        route = f"{result.get('provider')}/{result.get('model')}"
+        for name in rep["dropped"]:
+            click.echo(f"note: {route} did not honour {name}: "
+                       f"{(rep.get('why') or {}).get(name, '')}", err=True)
 
 
 @bridge.command("providers")

@@ -150,15 +150,28 @@ def account(ladder: LadderDoc, report: LadderReport) -> AccuracyReport:
             g = ladder.grounding.get(cid)
             is_synth = bool(g and g.synthesized)
             is_fallback = bool(g and g.fallback)
-            in_l4 = cid in covered
+            # In L4 when everything the unit COVERS is. For a mined unit that is
+            # its own claim (claim_ids == (dominant,)); for a unit rendering an
+            # authored block (the workflow) it is the gathered facts it cites.
+            in_l4 = all(c in covered for c in (u.claim_ids or (cid,)))
             claim = ladder.claims.get(cid)
             claimed = _claimed_count(claim.text) if claim else None
 
             affordance = ""
             silent_deficit = False
-            if u.rendered_items < u.total_items:
+            rows_short = u.rendered_items < u.total_items
+            # A table level showing fewer of the source table's columns (P1.8).
+            cols_short = 0 < u.rendered_columns < u.total_columns
+            if rows_short or cols_short:
                 if in_l4:
-                    affordance = f"{u.rendered_items} of {u.total_items} — all {u.total_items} in L4"
+                    if not cols_short:
+                        affordance = (f"{u.rendered_items} of {u.total_items} — "
+                                      f"all {u.total_items} in L4")
+                    else:
+                        parts = [f"{u.rendered_columns} of {u.total_columns} columns"]
+                        if rows_short:
+                            parts.insert(0, f"{u.rendered_items} of {u.total_items} rows")
+                        affordance = " · ".join(parts) + " — the full table in L4"
                 else:
                     # a deficit we CANNOT honestly label -> the silent-truncation class.
                     silent_deficit = True

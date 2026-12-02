@@ -60,3 +60,77 @@
 .milkdown-host .milkdown .ProseMirror {
   padding: 2rem 2rem 2rem 4rem;
 }
+
+/* ---- VERTICAL RHYTHM (owner 2026-11-13: "apply the rhythm tokens to the
+   notes editor too") ----
+   The same ladder as the document engine (flow-designer/artifact-reader.css):
+   every vertical gap is a ratio the DESIGN ENGINE publishes (--rhythm-*,
+   design_engine/adapter.py RHYTHM) times the body's own line, measured as
+   1lh. Crepe's own sheet spaced in fixed px (8 px between paragraphs, 0-4 px
+   from a heading to its text, 28-34 px above a heading — measured) and set
+   its body at its own 16/24 px; the body now takes the kit's type, because
+   the ladder's unit is the kit's body line. Heading SIZES stay Crepe's. */
+@property --note-line {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 0px;
+}
+.milkdown-host .milkdown .ProseMirror {
+  font-family: var(--type-body-family);
+  font-size: calc(var(--type-body-size) * var(--md-scale, 1));
+  line-height: var(--type-body-line);
+  --note-line: 1lh;
+  --note-item: calc(var(--note-line) * var(--rhythm-item));
+  --note-near: calc(var(--note-line) * var(--rhythm-near));
+  --note-paragraph: calc(var(--note-line) * var(--rhythm-paragraph));
+  --note-block: calc(var(--note-line) * var(--rhythm-block));
+  --note-subsection: calc(var(--note-line) * var(--rhythm-subsection));
+  --note-section: calc(var(--note-line) * var(--rhythm-section));
+}
+.milkdown-host .milkdown .ProseMirror p {
+  font-size: inherit;
+  line-height: inherit;
+  padding: 0;
+  margin: 0 0 var(--note-paragraph);
+}
+.milkdown-host .milkdown .ProseMirror :is(ul, ol) {
+  margin: 0 0 var(--note-paragraph);
+}
+/* a list item holds a paragraph: the item -> item gap is the list's own */
+.milkdown-host .milkdown .ProseMirror li p {
+  margin: 0;
+}
+.milkdown-host .milkdown .ProseMirror .milkdown-list-item-block + .milkdown-list-item-block {
+  margin-top: var(--note-item);
+}
+/* the bullet / number sits on the text's first line, whatever the kit's line */
+.milkdown-host .milkdown .milkdown-list-item-block li .label-wrapper,
+.milkdown-host .milkdown .milkdown-list-item-block li .label-wrapper .label {
+  height: var(--note-line);
+  padding: 0;
+  line-height: inherit;
+}
+/* PROXIMITY: a heading sits close to what it opens and far from what it
+   closes; a section pauses longer than a subsection */
+.milkdown-host .milkdown .ProseMirror :is(h1, h2, h3, h4, h5, h6) {
+  padding: 0;
+  margin: var(--note-subsection) 0 var(--note-near);
+}
+.milkdown-host .milkdown .ProseMirror :is(h1, h2) {
+  margin-top: var(--note-section);
+}
+.milkdown-host .milkdown .ProseMirror :is(h1, h2, h3, h4, h5, h6) + * {
+  margin-top: 0;
+}
+/* blocks set apart from the text around them */
+.milkdown-host .milkdown .ProseMirror :is(blockquote, pre),
+.milkdown-host .milkdown .milkdown-code-block,
+.milkdown-host .milkdown .milkdown-table-block {
+  margin: var(--note-block) 0;
+}
+.milkdown-host .milkdown .ProseMirror hr {
+  margin: var(--note-section) 0;
+}
+.milkdown-host .milkdown .ProseMirror > :first-child {
+  margin-top: 0;
+}

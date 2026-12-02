@@ -6,7 +6,9 @@
 # index:
 #   imports
 #   def _has_fenced_code
-#   def _produced_files_for
+#   def validate_replan_request (V10)
+#   def validate_platform_requests (V13 — no task changes okuro's code)
+#   def handover_prompt_rules (V4 path rule rendered for subagent prompts)
 #   def _validate_role_handover
 # AGENT_HEADER_END -->
 """Structural validation for `write_role_handover` payloads.
@@ -57,53 +59,197 @@ def _has_fenced_code(text) -> bool:
     return _FENCED_CODE_RE in text
 
 
-def _produced_files_for(subtask_id: str) -> list[str]:
-    """V3 — read orchestrator state for files the producer wrote.
+# V10 — re-plan primitive. A step may end its brief with a ``replan_request``:
+# a SIGNAL for its phase's review (okuro.orchestrator.replan). The engine acts
+# on its shape, so the shape is checked here, where every other brief field is.
+_REPLAN_KINDS = ("findings", "blocked")
+_REPLAN_REASON_MAX = 300
+_REPLAN_FINDING_MAX = 200
+_REPLAN_FINDINGS_MAX = 5
+_REPLAN_INSTRUCTION_MAX = 1500
 
-    Returns the file paths under ``artifacts/`` that the producing subtask
-    materialised. Walks ``state._index_task_artifacts`` watermark + a
-    direct dir scan of ``tasks/{any}/artifacts/{subtask_id}*``. Best-effort
-    — a missing tasks dir means we cannot enforce V3 and the validator
-    soft-passes (rejecting on no signal would block agents in fresh
-    sandboxes / unit tests).
-    """
-    try:
-        from okuro.orchestrator.config import Config
-        cfg = Config.load() if hasattr(Config, "load") else Config()
-        tasks_dir = getattr(cfg, "tasks_dir", None)
-    except Exception as exc:
-        _guard_failed("orchestrator_config", exc)
-        return []
 
-    if tasks_dir is None:
-        return []
+def validate_replan_request(raw) -> str | None:
+    """V10 — the shape of ``brief.replan_request``. ``None`` when valid, else
+    the reason (without the REJECTED prefix). Shared with the engine, which
+    re-checks a request it reads back from a handover or a job's file."""
+    if not isinstance(raw, dict):
+        return "must be an object"
+    if raw.get("kind") not in _REPLAN_KINDS:
+        return f"kind must be one of {list(_REPLAN_KINDS)}"
+    for key, cap in (("reason", _REPLAN_REASON_MAX),
+                     ("instruction", _REPLAN_INSTRUCTION_MAX)):
+        val = raw.get(key)
+        if not isinstance(val, str) or not val.strip():
+            return f"{key} is required (a plain sentence)"
+        if len(val) > cap:
+            return f"{key} exceeds {cap} chars"
+        if _has_fenced_code(val):
+            return f"fenced code block in {key}"
+    findings = raw.get("findings", [])
+    if not isinstance(findings, list) or len(findings) > _REPLAN_FINDINGS_MAX:
+        return f"findings must be a list of at most {_REPLAN_FINDINGS_MAX} strings"
+    for i, f in enumerate(findings):
+        if not isinstance(f, str) or len(f) > _REPLAN_FINDING_MAX:
+            return f"findings[{i}] must be a string of at most {_REPLAN_FINDING_MAX} chars"
+        if _has_fenced_code(f):
+            return f"fenced code block in findings[{i}]"
+    options = raw.get("options")
+    if options is not None:
+        if not isinstance(options, list) or not 2 <= len(options) <= 4:
+            return "options must be a list of 2-4 objects"
+        for i, o in enumerate(options):
+            if not isinstance(o, dict) or not str(o.get("id") or "").strip() \
+                    or not str(o.get("label") or "").strip():
+                return f"options[{i}] needs an id and a label"
+            for k, v in o.items():
+                if isinstance(v, str) and (len(v) > _REPLAN_INSTRUCTION_MAX
+                                           or _has_fenced_code(v)):
+                    return f"options[{i}].{k} is too long or carries fenced code"
+    if "needs_owner" in raw and not isinstance(raw["needs_owner"], bool):
+        return "needs_owner must be true or false"
+    requires = raw.get("requires")
+    if requires is not None:
+        if not isinstance(requires, list) or len(requires) > 10:
+            return "requires must be a list of at most 10 objects"
+        for i, r in enumerate(requires):
+            if not isinstance(r, dict) or not str(r.get("kind") or "").strip():
+                return f"requires[{i}] needs a kind"
+    return None
 
-    from pathlib import Path
 
-    base = Path(tasks_dir)
-    if not base.exists():
-        return []
+_OWNER_QUESTIONS_MAX = 5
+_OWNER_OPTIONS_MAX = 6
 
-    produced: list[str] = []
-    prefix = subtask_id + "-"
-    bare = subtask_id + "."
-    for task_dir in base.iterdir():
-        artifacts = task_dir / "artifacts"
-        if not artifacts.is_dir():
+
+def validate_owner_questions(value) -> str:
+    """V12 — the shape of ``brief.owner_questions``; "" when valid or absent.
+    ``[{question, options: [{id, label}] (0 or 2-6), recommendation: <an
+    option id> (required when there are options), why}]``."""
+    if value is None:
+        return ""
+    if not isinstance(value, list):
+        return " must be an array of objects."
+    if len(value) > _OWNER_QUESTIONS_MAX:
+        return f" has {len(value)} questions; max {_OWNER_QUESTIONS_MAX} — ask what matters most."
+    for i, q in enumerate(value):
+        if not isinstance(q, dict):
+            return f"[{i}] must be an object."
+        text = q.get("question")
+        if not isinstance(text, str) or not text.strip():
+            return f"[{i}].question is required."
+        for key in ("question", "why"):
+            v = q.get(key) or ""
+            if not isinstance(v, str):
+                return f"[{i}].{key} must be a string."
+            if _has_fenced_code(v):
+                return f"[{i}].{key} carries a fenced code block. Never inline source."
+            if len(v) > _HANDOVER_QUESTION_MAX:
+                return f"[{i}].{key} exceeds {_HANDOVER_QUESTION_MAX} chars."
+        options = q.get("options") or []
+        if not isinstance(options, list):
+            return f"[{i}].options must be an array."
+        if len(options) == 1 or len(options) > _OWNER_OPTIONS_MAX:
+            return (f"[{i}].options needs 2-{_OWNER_OPTIONS_MAX} options, or none "
+                    "for a free answer.")
+        ids = []
+        for j, o in enumerate(options):
+            if not isinstance(o, dict) or not str(o.get("label") or "").strip():
+                return f"[{i}].options[{j}] must be an object with a label."
+            if len(str(o.get("label"))) > _HANDOVER_QUESTION_MAX:
+                return f"[{i}].options[{j}].label exceeds {_HANDOVER_QUESTION_MAX} chars."
+            ids.append(str(o.get("id") or "ABCDEF"[j]))
+        if len(set(ids)) != len(ids):
+            return f"[{i}].options ids must be distinct."
+        rec = str(q.get("recommendation") or "")
+        if options and rec not in ids:
+            return f"[{i}].recommendation must name one option id ({', '.join(ids)})."
+    return ""
+
+
+_PLATFORM_REQUESTS_MAX = 3
+
+
+def validate_platform_requests(brief: dict) -> str:
+    """V13 — owner rule 2026-10-12 (memory 90460cf4): a task never changes
+    okuro's own code, so a gap in okuro is ``brief.platform_requests``
+    (``[{summary, needed_for?, workaround?}]``, at most 3) and no owner
+    question or option may propose changing okuro's code — the option the
+    owner picked before commit 38b265ca3 read "Add the 10 backend classes to
+    WIDGETS in okuro". "" when valid."""
+    value = brief.get("platform_requests")
+    if value is not None:
+        if not isinstance(value, list):
+            return "brief.platform_requests must be an array of objects."
+        if len(value) > _PLATFORM_REQUESTS_MAX:
+            return (f"brief.platform_requests has {len(value)} entries; max "
+                    f"{_PLATFORM_REQUESTS_MAX} — name what blocks this step.")
+        for i, r in enumerate(value):
+            if not isinstance(r, dict) or not str(r.get("summary") or "").strip():
+                return f"brief.platform_requests[{i}] needs a summary (what okuro lacks)."
+            for key in ("summary", "needed_for", "workaround"):
+                v = r.get(key) or ""
+                if not isinstance(v, str):
+                    return f"brief.platform_requests[{i}].{key} must be a string."
+                if _has_fenced_code(v):
+                    return f"brief.platform_requests[{i}].{key} carries a fenced code block."
+                if len(v) > _HANDOVER_QUESTION_MAX:
+                    return (f"brief.platform_requests[{i}].{key} exceeds "
+                            f"{_HANDOVER_QUESTION_MAX} chars.")
+    from okuro.orchestrator.product_guard import proposes_product_change
+
+    texts: list[tuple[str, str]] = []
+    for i, q in enumerate(brief.get("owner_questions") or []):
+        if not isinstance(q, dict):
             continue
-        for entry in artifacts.iterdir():
-            name = entry.name
-            if name.endswith(".stdout.md") or name.endswith(".stderr.md"):
-                continue
-            if name.startswith(prefix) or name.startswith(bare):
-                produced.append(str(entry))
-        # Also scan a per-subtask subdir if the agent created one.
-        sub = artifacts / subtask_id
-        if sub.is_dir():
-            for entry in sub.rglob("*"):
-                if entry.is_file():
-                    produced.append(str(entry))
-    return produced
+        texts.append((f"brief.owner_questions[{i}].question", str(q.get("question") or "")))
+        for j, o in enumerate(q.get("options") or []):
+            if isinstance(o, dict):
+                texts.append((f"brief.owner_questions[{i}].options[{j}]",
+                              str(o.get("label") or "")))
+    for i, line in enumerate(brief.get("open_questions") or []):
+        if isinstance(line, str):
+            texts.append((f"brief.open_questions[{i}]", line))
+    for where, text in texts:
+        if proposes_product_change(text):
+            return (f"{where} proposes changing okuro's own code ({text[:80]!r}). "
+                    "A task never changes okuro and never offers that to the owner: "
+                    "name the gap in brief.platform_requests [{summary, needed_for, "
+                    "workaround}], keep the other options, outcome \"partial\".")
+    return ""
+
+
+def handover_prompt_rules(task_dir=None) -> list[str]:
+    """The V4 path rule as the subagent reads it (limits: the scaffold renders
+    the ``_HANDOVER_*_MAX`` constants directly).
+
+    THE PROMPT USED TO SAY ``path: "<abs or registered-root-relative>"`` — any
+    absolute path — while V4 below refuses every path outside a registered
+    cortex root. Agents cited their own evidence logs in the task dir and were
+    refused: 6 of 31 gate rejections across seven spawns (artifact 238d50b1).
+    The dispatcher renders these lines from the constants V1-V8 enforce.
+
+    ``task_dir`` is checked against the live root registry, so the prompt
+    names the task dir as unresolvable only when it actually is.
+    """
+    lines = [
+        "- `cortex_refs[].path` MUST resolve under a registered cortex root, "
+        "else REJECTED (pre-check with `cortex_read_header(path)`).",
+    ]
+    if task_dir is not None:
+        try:
+            from okuro.cortex.roots import resolve_under_roots
+
+            task_dir_resolves = resolve_under_roots(str(task_dir)) is not None
+        except Exception as exc:  # noqa: BLE001 — a prompt line, never a gate
+            _guard_failed("handover_prompt_rules_resolve", exc)
+            task_dir_resolves = True  # unknown: say nothing rather than wrong
+        if not task_dir_resolves:
+            lines.append(
+                "- Your task dir (the Working directory) is NOT under one: "
+                "its files go in `brief.produced_files`, never `cortex_refs`."
+            )
+    return lines
 
 
 def _validate_role_handover(arguments: dict) -> str | None:
@@ -203,6 +349,18 @@ def _validate_role_handover(arguments: dict) -> str | None:
                 f"{_HANDOVER_QUESTION_MAX} chars. Split or compress."
             )
 
+    # V12 — owner decision A (2026-10-12): structured questions for the
+    # OWNER (optional). Each becomes an owner-only question on the task.
+    err = validate_owner_questions(brief.get("owner_questions"))
+    if err:
+        return f"REJECTED: brief.owner_questions{err}"
+
+    # V13 — owner rule 2026-10-12: a gap in okuro is a platform request, and
+    # no question offers changing okuro's code.
+    err = validate_platform_requests(brief)
+    if err:
+        return f"REJECTED: {err}"
+
     # V8 — failed → ≥1 open_question (recovery path)
     if outcome == "failed" and not open_questions:
         return (
@@ -210,10 +368,15 @@ def _validate_role_handover(arguments: dict) -> str | None:
             "open_question describing the recovery path."
         )
 
+    # V10 — re-plan signal shape (only when present).
+    if "replan_request" in brief:
+        err = validate_replan_request(brief["replan_request"])
+        if err:
+            return f"REJECTED: brief.replan_request {err}."
+
     # V9 (wave-3 G7) — produced_files structural validation. The brief is
-    # the canonical source for files this subtask materially changed; V3's
-    # artifacts/ scan only sees orchestrator-bookkeeping output, never the
-    # project repo where real code lands.
+    # the canonical source for files this subtask materially changed, in
+    # the project repo or the task dir alike.
     produced_files = brief.get("produced_files") or []
     if not isinstance(produced_files, list):
         return "REJECTED: brief.produced_files must be an array of strings."
@@ -393,38 +556,10 @@ def _validate_role_handover(arguments: dict) -> str | None:
         else:
             seen_paths.add(path)
 
-    # V3 — every produced file must have at least one cortex_ref. Best-effort
-    # state-read; soft-passes if orchestrator state isn't accessible.
-    produced = _produced_files_for(subtask_id)
-    if produced and not refs:
-        return (
-            f"REJECTED: subtask {subtask_id} produced files under artifacts/ "
-            "but cortex_refs is empty. Add at least one ref (path + "
-            "start_line + end_line + purpose) for each file the next "
-            "subagent must read."
-        )
-    if produced and refs:
-        # Lenient match — produced file path must be a prefix of, or contained
-        # in, at least one ref's resolved path. This avoids FN/FP from path
-        # canonicalisation differences (relative vs absolute, symlinks).
-        unmatched = []
-        for produced_path in produced:
-            matched = any(
-                ref_path == produced_path
-                or produced_path.endswith(ref_path)
-                or ref_path.endswith(produced_path)
-                for ref_path in seen_paths
-            )
-            if not matched:
-                unmatched.append(produced_path)
-        # Don't hard-fail on partial coverage — that's the producer's call to
-        # bundle related files. Hard-fail only when zero refs cover anything.
-        if seen_paths and len(unmatched) == len(produced):
-            return (
-                f"REJECTED: subtask {subtask_id} produced files under "
-                "artifacts/ but none of cortex_refs[*].path covers them. "
-                "At least one ref must point at the produced work."
-            )
+    # V3 ("every artifacts/ file needs a cortex_ref") was removed 2026-10-09.
+    # V4 refuses task-dir refs, so V3 made a compliant handover impossible;
+    # it only ever soft-passed via a Config.load that never existed.
+    # Task-dir files go in brief.produced_files, checked by V9 + V11.
 
     # KG edges structural sanity (no validator number — extension of V6).
     kg_edges = arguments.get("kg_edges") or []

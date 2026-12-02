@@ -2,7 +2,7 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: okuro.sense.inbox — unified inbox overlay (Phase 1: scorer + reducer + read API).
-# index: imports | def inbox_list
+# index: imports | def in_app_link | def inbox_list
 # AGENT_HEADER_END -->
 """okuro.sense.inbox — unified Inbox overlay (Phase 1).
 
@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+from urllib.parse import urlsplit
 
 from okuro.db import get_db
 
@@ -28,7 +30,37 @@ from .reducer import reduce_once, surface_pass
 
 log = logging.getLogger("okuro.sense.inbox")
 
-__all__ = ["reduce_once", "surface_pass", "inbox_list", "inbox_dispose"]
+__all__ = ["reduce_once", "surface_pass", "inbox_list", "inbox_dispose", "annotate",
+           "in_app_link"]
+
+#: ONE same-origin address: a single leading "/" (never "//" or "/\", which a
+#: browser reads as another host), then RFC 3986 path / query / fragment
+#: characters only — no space, tab or newline (a browser strips those, so
+#: "/\t/evil" would be "//evil"), no backslash, nothing outside ASCII.
+_IN_APP_PATH = re.compile(r"/(?![/\\])[A-Za-z0-9\-._~!$&'()*+,;=:@/?%#]*\Z")
+_IN_APP_MAX = 512
+
+
+def in_app_link(detail) -> dict | None:
+    """The "Open" link of a todo whose WHOLE detail is one in-app address.
+
+    The people todos store where they are done as their detail — the weekly
+    new-names digest "/deliver/people?capture=new-names", a survey todo
+    "/deliver/people/<id>?capture=survey" (todo 07f2ca0a, owner decision
+    f7a48503) — and any producer that writes a path gets the same one-tap
+    Open. Same origin only, so a detail can never send the owner off okuro:
+    an absolute or protocol-relative URL, a scheme, prose around a path or a
+    second line gets no link.
+    """
+    if not isinstance(detail, str):
+        return None
+    path = detail.strip()
+    if not path or len(path) > _IN_APP_MAX or not _IN_APP_PATH.match(path):
+        return None
+    parts = urlsplit(path)
+    if parts.scheme or parts.netloc:
+        return None
+    return {"href": path, "label": "Open"}
 
 _ACTIVE_STATES = ("new", "surfaced")
 # "all" excludes terminal/disposed states — these are not "active inbox".
@@ -100,16 +132,41 @@ def inbox_list(
     params.append(limit)
 
     rows = db.fetchall(sql, tuple(params))
-    # Annotate each row with whether its source carries expandable content,
-    # so the UI can show the expand affordance only when there's a body to
-    # read, plus the tag block when its producer wrote one. Both come from the
-    # one detail lookup already being made — no extra queries.
-    # Bounded by the limit (≤cap), so the per-row lookup is cheap.
+    return annotate(rows)
+
+
+def annotate(rows: list[dict]) -> list[dict]:
+    """Give inbox rows what the row component reads beyond the table.
+
+    Whether the source carries expandable content (so the UI shows the expand
+    affordance only when there is a body), the tag block when its producer
+    wrote one, a human-queue row's ``link``, a todo's ``claimed_session_id``
+    and, when its detail is one in-app address, its ``link`` (:func:`in_app_link`).
+    One detail lookup per row — callers bound the row count. Shared by
+    :func:`inbox_list` and the board (okuro.sense.board), so a row reads the
+    same on both surfaces.
+    """
+    from okuro.sense import human_queue
+
     for r in rows:
+        # Human-queue rows always explain themselves, and their body needs a
+        # scan of every orchestrator task — so it is built on expand, never
+        # per listed row. `link` is where the row's verb goes (Answer / Open).
+        if r["ref_table"] in human_queue.QUEUE_TABLES:
+            r["has_detail"] = True
+            r["tags"] = None
+            r["link"] = human_queue.link_for(r["ref_table"], r["ref_id"], r.get("project"))
+            continue
         detail = inbox_detail(r["ref_table"], r["ref_id"])
         body = detail.get("body")
         r["has_detail"] = bool(body and body.strip())
         r["tags"] = detail.get("tags")
+        # A todo's live session, so the row's Solve reopens it instead of
+        # starting a second one (todos_solve allows one resolution per todo).
+        if r["ref_table"] == "todos":
+            r["claimed_session_id"] = detail.get("claimed_session_id")
+            # Its verb is a place when its detail is one: Open, not Act.
+            r["link"] = in_app_link(body)
     return rows
 
 
@@ -154,11 +211,27 @@ _PRODUCER_OPEN_STATES: dict[str, tuple[str, ...]] = {
 }
 
 
+def _owner_notice_disposed(db, ref_id: str, action: str) -> str | None:
+    from okuro.notify.owner import dismiss_ref
+
+    return dismiss_ref(db, ref_id, action)
+
+
+# Producers whose ref_id is not their row id: they apply a disposition
+# themselves. An owner notice's ref is "<key>@<episode>" (one row per problem,
+# a new inbox row per opening) — dismissing an old row never closes a newer
+# opening (okuro.notify.owner.dismiss_ref).
+_PRODUCER_HOOKS = {
+    "owner_notices": _owner_notice_disposed,
+}
+
+
 def log_impression(
     rows: list[dict],
     *,
     state: str | None = None,
     kind: str | None = None,
+    surface: str | None = None,
 ) -> None:
     """Record that the inbox was READ, and what it contained.
 
@@ -170,17 +243,20 @@ def log_impression(
     One row per FETCH, not per item: a list read is a single act of attention,
     and per-item rows would outnumber dispositions ~1000:1 for no extra insight.
 
-    An API-level proxy, honestly bounded: it proves the list was requested and
-    what came back, not that eyes crossed the screen. Silent on failure —
-    telemetry must never break a page load.
+    An API-level proxy, honestly bounded: it proves the list was ON SCREEN in
+    the active pane and what it held, not that eyes crossed it. Since
+    2026-11-20 it is called only by POST /api/inbox/impression, which the
+    showing pane fires once per activation (``surface`` names the pane) —
+    never as a side effect of a read. Silent on failure — telemetry must never
+    break a page load.
     """
     try:
         db = get_db()
         ids = [r.get("id") for r in rows if r.get("id")]
         db.execute(
-            "INSERT INTO inbox_impressions (state, kind, n_items, item_ids) "
-            "VALUES (?, ?, ?, ?)",
-            (state, kind, len(ids), json.dumps(ids)),
+            "INSERT INTO inbox_impressions (state, kind, n_items, item_ids, surface) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (state, kind, len(ids), json.dumps(ids), surface),
         )
     except Exception:  # noqa: BLE001
         log.debug("inbox impression log failed", exc_info=True)
@@ -247,6 +323,10 @@ def _apply_producer_transition(db, ref_table: str, ref_id: str, action: str) -> 
     intentionally absent — it has no status column (accepted is a nullable
     int), and its accept/reject path lives in sense/reminders/suggestions.py.
     """
+    hook = _PRODUCER_HOOKS.get(ref_table)
+    if hook is not None:
+        return hook(db, ref_id, action)
+
     new_status = _PRODUCER_TRANSITION.get((ref_table, action))
     if new_status is None:
         return None
@@ -303,6 +383,18 @@ def engagement_report(days: int = 7) -> dict:
         (since,),
     )["c"]
 
+    # WHERE the views happened. Rows from before 2026-11-20 carry no surface:
+    # they were logged by every GET (strip, count query, gates, agent walks),
+    # so they are reported apart rather than blended into the real ones.
+    by_surface = {
+        (r["s"] or "unscoped-before-2026-11-20"): r["c"]
+        for r in db.fetchall(
+            "SELECT surface s, count(*) c FROM inbox_impressions "
+            "WHERE viewed_at > datetime('now', ?) GROUP BY surface",
+            (since,),
+        )
+    }
+
     n = len(disp)
     acted = sum(1 for d in disp if d["action"] == "act")
     dismissed = sum(1 for d in disp if d["action"] == "dismiss")
@@ -320,6 +412,7 @@ def engagement_report(days: int = 7) -> dict:
         "window_days": days,
         "views": views,
         "views_per_day": round(views / days, 2) if days else 0,
+        "views_by_surface": by_surface,
         "dispositions": n,
         "dispositions_per_day": round(n / days, 2) if days else 0,
         "acted": acted,
@@ -484,10 +577,11 @@ def inbox_detail(ref_table: str, ref_id: str) -> dict:
         return db.fetchone(sql, (ref_id,))
 
     if ref_table == "todos":
-        r = one("SELECT detail, context FROM todos WHERE id=?")
+        r = one("SELECT detail, context, claimed_session_id FROM todos WHERE id=?")
         if not r:
             return {"body": None}
-        return {"body": r["detail"], "tags": _tag_block(r["context"])}
+        return {"body": r["detail"], "tags": _tag_block(r["context"]),
+                "claimed_session_id": r["claimed_session_id"]}
 
     if ref_table == "thoughts":
         r = one("SELECT content FROM thoughts WHERE id=?")
@@ -507,6 +601,17 @@ def inbox_detail(ref_table: str, ref_id: str) -> dict:
         if r["suggested_action"]:
             body += f"\n\n**Suggested action:** {r['suggested_action']}"
         return {"body": body or None, "tags": _tag_block(r["evidence"])}
+
+    from okuro.sense import human_queue
+
+    if ref_table in human_queue.QUEUE_TABLES:
+        item = human_queue.find(ref_table, ref_id)
+        if item is None:
+            # Answered, stopped or updated since the last inbox pass — the
+            # row is superseded on the next one. Say so rather than go blank.
+            return {"body": "This no longer waits on you — it was answered, stopped or "
+                            "updated after okuro last refreshed the inbox."}
+        return {"body": human_queue.detail_markdown(item)}
 
     if ref_table == "reminder_suggestions":
         r = one("SELECT proposed_what, proposed_when, reason FROM reminder_suggestions WHERE id=?")

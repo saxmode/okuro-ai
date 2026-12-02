@@ -136,6 +136,7 @@ def resonance_render(payload: dict) -> dict:
     """PREPARE + RENDER. Body: {goal, source_artifact_ids?, audience?, media?,
     brand_id?, project?}. Builds a PCO from the brain and renders it for the
     audience into the medium. Returns {pco digest, render result}."""
+    from okuro.prism.config import PrismStrictError
     from okuro.resonance import render_from_brain
 
     goal = (payload.get("goal") or "").strip()
@@ -150,6 +151,10 @@ def resonance_render(payload: dict) -> dict:
             audience=payload.get("audience"), media=media,
             brand_id=payload.get("brand_id") or "okuro",
             project=payload.get("project"))
+    except PrismStrictError as exc:
+        # The prism medium is sealed under prism.strict (P1.6): an answer
+        # naming the workflow path, not a server fault.
+        raise HTTPException(409, str(exc))
     except Exception as exc:  # noqa: BLE001
         logger.exception("render failed")
         raise HTTPException(500, str(exc))

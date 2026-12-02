@@ -2,7 +2,7 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: Store maintenance primitives whose failure mode is silence — freelist reclamation, so far.
-# index: imports | freelist_count | incremental_vacuum
+# index: imports | CHUNK_PAGES | freelist_count | vacuum_freelist | incremental_vacuum
 # AGENT_HEADER_END -->
 """Maintenance operations on the SQLite store.
 
@@ -18,6 +18,16 @@ reclamation logic with two different return contracts — see
 
 from __future__ import annotations
 
+import logging
+import time
+
+log = logging.getLogger(__name__)
+
+#: Pages per incremental_vacuum chunk (100 MiB at 4096 B). Measured 2026-10-05
+#: on a copy of the 10.2 GiB store: 1.9 s mean, 2.9 s max per chunk, so one
+#: chunk holds the writer lock for ~3 s at most.
+CHUNK_PAGES = 25_600
+
 
 def freelist_count(db) -> int:
     """Pages currently on the freelist, or 0 if the store cannot say."""
@@ -25,6 +35,38 @@ def freelist_count(db) -> int:
     if not row:
         return 0
     return int(next(iter(row.values())))
+
+
+def vacuum_freelist(db, pages: int | None = None, chunk: int = CHUNK_PAGES) -> dict:
+    """Return freed pages to the OS in chunks of at most ``chunk`` pages.
+
+    Each chunk is its own ``db.write()`` transaction, so the writer lock is
+    held ~3 s at a time and every chunk is charged to the duty budget
+    (okuro.db.write_budget): once the burst is spent the helper sleeps between
+    chunks and other writers get the lock. One un-chunked call holds it for
+    the whole freelist (measured ~1.9 s per 100 MiB).
+
+    Returns ``{"pages_freed", "chunks", "chunk_s" (list), "lock_s" (sum)}``.
+    """
+    before = freelist_count(db)
+    budget = before if pages is None else min(before, max(0, int(pages)))
+    left, timings = budget, []
+    while left > 0:
+        n = min(chunk, left)
+        sql = f"PRAGMA incremental_vacuum({int(n)})"
+        t0 = time.monotonic()
+        with db.write():
+            # Chained .fetchall(): the drain IS the reclamation (see below).
+            db.conn.execute(sql).fetchall()
+        timings.append(round(time.monotonic() - t0, 2))
+        log.info("incremental_vacuum: chunk %d, %d pages in %.2f s",
+                 len(timings), n, timings[-1])
+        left -= n
+        if freelist_count(db) == 0:
+            break
+    freed = max(0, before - freelist_count(db))
+    return {"pages_freed": freed, "chunks": len(timings), "chunk_s": timings,
+            "lock_s": round(sum(timings), 2)}
 
 
 def incremental_vacuum(db, pages: int | None = None) -> int:
@@ -58,18 +100,13 @@ def incremental_vacuum(db, pages: int | None = None) -> int:
     "-9,753 MB reclaimed" once.
 
     Args:
-        db: an okuro store (anything with ``.conn`` and ``.fetchone``).
+        db: an okuro store (anything with ``.conn``, ``.fetchone``, ``.write()``).
         pages: cap the work at N pages. ``None`` drains the whole freelist.
+
+    Chunked: this is :func:`vacuum_freelist` (≤ CHUNK_PAGES per write
+    transaction, duty-budget paced), returning only the page count.
 
     Returns:
         Pages freed — ``freelist_count`` before minus after, never negative.
     """
-    before = freelist_count(db)
-    sql = "PRAGMA incremental_vacuum"
-    if pages is not None:
-        sql += f"({int(pages)})"
-    # Chained .fetchall() rather than split across two statements: that is the
-    # shape tests/db/test_pragma_cursor_consumption.py can resolve statically,
-    # and a detector that cannot read the call site does not protect it.
-    db.conn.execute(sql).fetchall()
-    return max(0, before - freelist_count(db))
+    return vacuum_freelist(db, pages)["pages_freed"]

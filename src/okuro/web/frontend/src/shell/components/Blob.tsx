@@ -85,6 +85,7 @@ import { useEffect, useRef, useState } from "react";
 import { PulseEngine } from "@/lib/pulse-engine";
 import { useShellPulse } from "./PulseData";
 import { ActivityMeter } from "./ActivityMeter";
+import { useOkuroAway } from "../chat/copresence";
 
 const REDUCED = "(prefers-reduced-motion: reduce)";
 
@@ -103,6 +104,9 @@ export function Blob() {
   // Read once for the first paint, then track it. `matchMedia` is guarded
   // because this module is imported by the vitest environment too, where a
   // missing matchMedia would throw during render rather than in an effect.
+  // CO-PRESENCE SPIKE: while okuro lives in the chat panel, this blob steps
+  // aside and its engine is destroyed — one okuro, never two drawing.
+  const away = useOkuroAway();
   const [animate, setAnimate] = useState(
     () => typeof window !== "undefined" && typeof window.matchMedia === "function"
       ? !window.matchMedia(REDUCED).matches
@@ -177,7 +181,7 @@ export function Blob() {
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!animate || !canvas) return;
+    if (!animate || !canvas || away) return;
 
     /* `cssSized` — A-3 #6, AND IT IS WHAT MAKES THE CSS FIX POSSIBLE AT ALL.
        The engine's own sizing writes `canvas.style.width/height` in pixels, and
@@ -258,7 +262,7 @@ export function Blob() {
       engineRef.current = null;
       engine.destroy();
     };
-  }, [animate]);
+  }, [animate, away]);
 
   /* THREE PUSHES, THREE EFFECTS, EACH ON ITS OWN DEPENDENCY — the same split
      `pulse-canvas.tsx` uses, and for the same reason: the three arrive at
@@ -284,10 +288,11 @@ export function Blob() {
       <div
         className="sb-blob"
         ref={hostRef}
+        data-away={away ? "" : undefined}
         /* THE BOX CARRIES THE ZOOM, so the engine redraws at the new size and
            the geometry stays sharp. `--sh-blob-dur` swaps the clock: the wheel
            is direct manipulation and must answer at once, while the panel's own
-           collapse of this same `width` stays on the shell's 650ms. */
+           collapse of this same `height` stays on the shell's 650ms. */
         style={
           zoom === 1
             ? undefined
@@ -305,7 +310,7 @@ export function Blob() {
           setFull((v) => !v);
         }}
       >
-        {animate && <canvas ref={canvasRef} className="sb-orb" aria-hidden="true" />}
+        {animate && !away && <canvas ref={canvasRef} className="sb-orb" aria-hidden="true" />}
       </div>
       {full && (
         /* THE MIRROR IS A SIBLING, NOT A CHILD. The panel clips its own box and

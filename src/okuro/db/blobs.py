@@ -104,6 +104,7 @@ import copy
 import hashlib
 import json
 import os
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -176,7 +177,7 @@ def _load_blobs_config() -> dict:
     return section if isinstance(section, dict) else {}
 
 
-def blob_path_for(sha256: str) -> Path:
+def blob_path_for(sha256: str, root: Path | None = None) -> Path:
     """Deterministic path for a hash: ``<root>/<first-2>/<full-hash>``.
 
     Sharded on the first two hex characters for the same reason the archive
@@ -186,7 +187,7 @@ def blob_path_for(sha256: str) -> Path:
     """
     if not _is_sha256(sha256):
         raise BlobError(f"not a sha256 hex digest: {sha256!r}")
-    return blob_root() / sha256[:2] / sha256
+    return (root or blob_root()) / sha256[:2] / sha256
 
 
 def _is_sha256(value: Any) -> bool:
@@ -197,7 +198,7 @@ def _is_sha256(value: Any) -> bool:
     )
 
 
-def put_bytes(payload: bytes) -> tuple[str, Path, bool]:
+def put_bytes(payload: bytes, root: Path | None = None) -> tuple[str, Path, bool]:
     """Store ``payload`` under its own hash. Returns ``(sha256, path, existed)``.
 
     Idempotent by construction: the same bytes produce the same path, so a
@@ -210,12 +211,14 @@ def put_bytes(payload: bytes) -> tuple[str, Path, bool]:
     be the one failure mode a content-addressed store cannot detect by name.
     """
     digest = hashlib.sha256(payload).hexdigest()
-    path = blob_path_for(digest)
+    path = blob_path_for(digest, root)
     if path.exists():
         return digest, path, True
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
+    # Per-writer temp name: two processes storing the same bytes at once must
+    # not share one .tmp, or the loser's os.replace moves a half-written file.
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         with open(tmp, "wb") as fh:
             fh.write(payload)
@@ -233,7 +236,7 @@ def put_bytes(payload: bytes) -> tuple[str, Path, bool]:
     return digest, path, False
 
 
-def get_bytes(sha256: str) -> bytes | None:
+def get_bytes(sha256: str, root: Path | None = None) -> bytes | None:
     """Read a blob back, or ``None`` when it is not in the store.
 
     ``None`` rather than an exception: the caller that matters here is a trace
@@ -241,7 +244,7 @@ def get_bytes(sha256: str) -> bytes | None:
     image must not make the session unreadable.
     """
     try:
-        path = blob_path_for(sha256)
+        path = blob_path_for(sha256, root)
     except BlobError:
         return None
     try:

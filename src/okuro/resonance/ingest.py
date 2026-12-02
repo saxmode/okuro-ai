@@ -8,6 +8,7 @@
 #   def _extract_json_span
 #   def _extract_claims
 #   def ingest_document
+#   def add_claims
 # AGENT_HEADER_END -->
 """Resonance intake: documents → brain, with a provenance spine.
 
@@ -117,10 +118,12 @@ def ingest_document(
     if not text:
         raise ValueError("empty document")
 
-    from okuro.sense.artifacts import artifact_write
+    from okuro.sense.artifacts import artifact_write_strict
 
     header = f"SOURCE: {source_ref}\n\n" if source_ref else ""
-    aid = artifact_write(
+    # Raises ArtifactRefused (a ValueError) instead of returning "REJECTED: …"
+    # as an id — callers keep this id, so a refusal must not look like one.
+    aid = artifact_write_strict(
         kind="evidence",
         title=title,
         summary=(text[:200] + ("…" if len(text) > 200 else "")),
@@ -132,15 +135,39 @@ def ingest_document(
 
     claims: list[dict[str, Any]] = []
     if extract_claims:
-        from okuro.sense.kg import kg_add
-        claims = _extract_claims(text, provider)
-        for c in claims:
-            try:
-                kg_add(subject=c["subject"], predicate=c["predicate"],
-                       object=c["object"], project=project,
-                       source_artifact_id=aid, confidence=c["confidence"])
-            except Exception as exc:  # noqa: BLE001
-                log.info("kg_add failed for claim: %s", exc)
+        claims = add_claims(text, artifact_id=aid, project=project, provider=provider)["claims"]
 
     return {"artifact_id": aid, "source_ref": source_ref,
             "claims_added": len(claims), "claims": claims}
+
+
+def add_claims(
+    text: str,
+    *,
+    artifact_id: str,
+    project: Optional[str] = None,
+    provider: Optional[str] = None,
+) -> dict[str, Any]:
+    """Run the claim extractor over ``text`` and land the triples in the KG
+    with ``artifact_id`` as their provenance. The step ``ingest_document``
+    runs when ``extract_claims`` is set, callable on its own so a document
+    ingested WITHOUT claims can get them later (okuro.files.store.extract_claims).
+
+    ``kg_add`` is idempotent on (subject, predicate, object), so running this
+    twice over the same text adds nothing the second time.
+
+    Returns ``{claims_added, claims}``.
+    """
+    from okuro.sense.kg import kg_add
+
+    claims = _extract_claims(text, provider)
+    added = 0
+    for c in claims:
+        try:
+            kg_add(subject=c["subject"], predicate=c["predicate"],
+                   object=c["object"], project=project,
+                   source_artifact_id=artifact_id, confidence=c["confidence"])
+            added += 1
+        except Exception as exc:  # noqa: BLE001
+            log.info("kg_add failed for claim: %s", exc)
+    return {"claims_added": added, "claims": claims}

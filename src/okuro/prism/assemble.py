@@ -151,7 +151,13 @@ def build_deck(
     claim SET is trimmed to what serves them and each top-level topic gains a
     faithfulness-gated L1 HOOK (rendered on the L1 cover). No person / no profile
     (kind=None) → projection is a no-op and the deck is exactly today's; any
-    projection failure falls back to the full claim set (a build never regresses)."""
+    projection failure falls back to the full claim set (a build never regresses).
+
+    SEALED under ``prism.strict`` at the function, not only at its doors — see
+    :func:`okuro.prism.config.seal_engine_a_build`."""
+    from okuro.prism.config import seal_engine_a_build
+
+    seal_engine_a_build("okuro.prism.assemble.build_deck")
     from okuro.prism.distiller import distill
     from okuro.prism.strategist import strategize, select_claims
     from okuro.prism.architect import structure

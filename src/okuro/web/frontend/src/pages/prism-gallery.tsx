@@ -80,7 +80,8 @@ const GROUPS: Group[] = [
     note: "the reader can move it; nodes & edges",
     entries: [
       { name: "simulator", when: "reader stress-tests the case", wide: true, block: { type: "simulator", inputs: [{ key: "seats", label: "Seats", min: 10, max: 200, value: 60 }, { key: "price", label: "Price", min: 20, max: 200, value: 80, unit: "CHF" }], outputs: [{ label: "ARR", expr: "seats*price*12", unit: "CHF", decimals: 0 }] } },
-      { name: "graph", when: "an analytical relationship map", wide: true, block: { type: "graph", nodes: [{ id: "a", label: "Runtime", spine: true }, { id: "b", label: "Memory" }, { id: "c", label: "Telemetry" }], edges: [{ from: "a", to: "b" }, { from: "a", to: "c" }] } },
+      // grouped, so the block's whole Dock shows: Filter by group + Reset, and Clusters among the altitudes
+      { name: "graph", when: "an analytical relationship map", wide: true, block: { type: "graph", nodes: [{ id: "a", label: "Runtime", spine: true, group: "core" }, { id: "b", label: "Memory", group: "core" }, { id: "c", label: "Telemetry", group: "edge" }, { id: "d", label: "Ledger", group: "edge" }, { id: "e", label: "Inbox" }], edges: [{ from: "a", to: "b" }, { from: "a", to: "c" }, { from: "c", to: "d" }, { from: "b", to: "e" }] } },
       { name: "diagram", when: "a linear mermaid flow", wide: true, block: { type: "diagram", kind: "mermaid", spec: "graph LR; A[Gather]-->B[Classify]-->C[Rewrite]-->D[Build]" } },
     ],
   },

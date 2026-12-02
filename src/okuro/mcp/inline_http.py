@@ -7,6 +7,7 @@
 #   def verify_session_bearer
 #   class InlineMcpBearerMiddleware
 #   class InlineMcpSessionContextMiddleware
+#   class _ManagerApp
 #   def build_inline_mcp_app
 #   def inline_mcp_lifespan
 #   def mount_inline_mcp
@@ -77,12 +78,13 @@ def _utc_iso() -> str:
 
 
 def verify_session_bearer(
-    token: str, *, allow_terminal: bool = False
+    token: str, *, allow_terminal: bool = False, allow_view_token: bool = False
 ) -> Optional[dict[str, Any]]:
     """Return the matching ``sessions_inline`` row dict or None.
 
     A row is valid when:
-      * ``mcp_token_hash`` matches ``hash_token(token)``,
+      * ``mcp_token_hash`` matches ``hash_token(token)`` — or, when
+        ``allow_view_token`` is set, ``view_token_hash`` does,
       * ``status`` is ``running`` (default) — set ``allow_terminal``
         to also accept ``paused`` / ``done`` / ``cancelled`` / ``error``
         for read-only reconnection paths (web SSE replay needs this so
@@ -93,6 +95,14 @@ def verify_session_bearer(
     because executing a tool call on a terminal session is a bug; the
     web SSE surface uses ``allow_terminal`` so the browser can still
     read the close-out transcript after the agent finishes.
+
+    TWO PRINCIPALS, TWO TOKENS (migration 167). ``mcp_token_hash`` is the
+    SPAWNED AGENT's credential; ``view_token_hash`` is the BROWSER's. Only
+    the first is accepted here by default, so a token handed to a browser
+    tab cannot call a tool — and, the half that was actually broken, issuing
+    one to a browser no longer overwrites the agent's and 401s its next tool
+    call. ``allow_view_token`` is therefore set by the SSE/control surface
+    and NEVER by the ``/mcp/v1`` mount.
     """
     if not token:
         return None
@@ -105,15 +115,31 @@ def verify_session_bearer(
         return None
 
     digest = hash_token(token)
+    # The agent's token is matched first and on its own; the browser's is an
+    # OR only where the caller opted in. Written as two branches rather than
+    # one `mcp_token_hash = ? OR view_token_hash = ?` so the default query is
+    # exactly what it always was and the widened one is visibly a choice.
+    # ``view_token_hash`` holds the newest few BROWSER tokens, space-separated
+    # (``chat_sessions.VIEW_TOKENS_KEPT``): a second view of one conversation
+    # (the chat page beside the side panel, a second window) mints its own
+    # token without revoking the first. A single hash — every row written
+    # before 2026-10-14 — is a list of one. LIKE, not instr(), so the query
+    # stays portable; a hex digest carries no wildcard.
+    where = (
+        "mcp_token_hash = ? OR (' ' || COALESCE(view_token_hash, '') || ' ') LIKE ?"
+        if allow_view_token
+        else "mcp_token_hash = ?"
+    )
+    params = (digest, f"% {digest} %") if allow_view_token else (digest,)
     try:
         row = db.fetchone(
-            """
+            f"""
             SELECT id, status, mcp_token_expires_at
               FROM sessions_inline
-             WHERE mcp_token_hash = ?
+             WHERE {where}
              LIMIT 1
             """,
-            (digest,),
+            params,
         )
     except Exception:  # noqa: BLE001
         logger.exception("inline_http: token lookup failed")
@@ -202,6 +228,26 @@ class InlineMcpSessionContextMiddleware(BaseHTTPMiddleware):
 # ---------------------------------------------------------------------------
 
 
+class _ManagerApp:
+    """The StreamableHTTP session manager as a plain ASGI app. A class, so
+    Starlette's Route runs it as ASGI (a function endpoint is wrapped as
+    request/response and must return a Response of its own)."""
+
+    def __init__(self, manager: Any) -> None:
+        self._manager = manager
+
+    async def __call__(self, scope, receive, send) -> None:
+        # The deploy drain (todo 72f9dc4c): the daemon's /mcp and /mcp/relay
+        # had one, /mcp/v1 — every orchestrator subagent's endpoint — had
+        # none, so a deploy restart cut a long call in flight. Same gate, this
+        # process's own state: while okuro-orchestrator drains, a new call is
+        # answered 503 + Retry-After before any handler runs; a call already
+        # in a handler is counted and runs to the end.
+        from okuro.mcp import drain
+
+        await drain.gated(scope, receive, send, self._manager.handle_request, mount="v1")
+
+
 def build_inline_mcp_app() -> Starlette:
     """Build the Starlette sub-app to mount at ``/mcp/v1``.
 
@@ -231,11 +277,6 @@ def build_inline_mcp_app() -> Starlette:
     async def health(_request: Request) -> Response:
         return JSONResponse({"ok": True, "service": "inline_mcp", "version": "v1"})
 
-    async def mcp_handler(request: Request) -> Response:
-        await manager.handle_request(
-            request.scope, request.receive, request._send  # type: ignore[attr-defined]
-        )
-        return Response(status_code=200)
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
@@ -244,7 +285,13 @@ def build_inline_mcp_app() -> Starlette:
 
     routes = [
         Route("/health", endpoint=health, methods=["GET"]),
-        Route("/", endpoint=mcp_handler, methods=["GET", "POST", "DELETE"]),
+        # An ASGI app, not a request/response endpoint: the session manager
+        # writes the whole response itself. The endpoint this replaces then
+        # returned a second, empty Response(200) — a second
+        # http.response.start, which the BaseHTTPMiddleware above raised on
+        # ("AssertionError: Unexpected message") whenever the first response
+        # was a stream the client had left.
+        Route("/", endpoint=_ManagerApp(manager), methods=["GET", "POST", "DELETE"]),
     ]
     middleware = [
         Middleware(InlineMcpBearerMiddleware),

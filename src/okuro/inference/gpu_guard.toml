@@ -1,0 +1,158 @@
+# okuro·slotline invariant guard — tolerances and frozen regexes (WP P1).
+# Plan v3 §4 + v2 §5 + the v3.1 delta. The spec version and the sha256 of the
+# file the guard loaded are stamped on every record and frozen in the soak run
+# record: a soak grades against ONE version. Change a predicate → bump it.
+# An owner copy at ~/.okuro/guard.toml replaces this file as a whole (no merge).
+
+[spec]
+# p1-v3.1   plan v3.1 delta (G7 KPIs, isolation stores, G6 over HTTP, walk-back replay)
+# p1-v3.1.1 review RP1: G0a subtracts the physical desktop only (RP1-08); log
+#           lines graded against G0(b) without its OOM clause (RP1-07) and
+#           counted per incident (RP1-06); B-EXPIRE from expired lease rows
+#           (RP1-04); G6-crashloop (RP1-22); G5-overbooked KPI (RP1-20)
+# p1-v3.1.2 review RP1 rev 2: G6 age = the last completed truth pass
+#           (gpu-truth.json), limit max(30 s, 3 × gpu.observe.interval_s); an
+#           unusable status answer is G6-stall after 2 samples; a restarting
+#           owner holds G6-down; ≥ 2 restarts within the startup bound = G6-crashloop
+#           (RP1-05/22); an isolation-seam failure makes the
+#           Make owner unknown (G7-owner-unknown KPI) and the `stores` source
+#           unreadable (RP1-24)
+# p1-v3.1.3 re-check RP1-25…33: G7/G4/ui-alone read the OWNER's full runtime
+#           registry (/v1/gpu/status runtimes: config + data + revisions) and
+#           `queues` counts against it; queues read per runtime in parallel,
+#           a slow one holds only its own conditions (RP1-25/26); G6's truth
+#           pass = the freshest of the body's user_programs.pass_at (limit
+#           30 + 3 × interval) and gpu-truth.json (3 × interval) (RP1-05); a
+#           hold refreshes its condition (RP1-28); kill lines never merge
+#           (RP1-29); G2 keyed by the primary holder (RP1-30); G0a per-card
+#           idle offset (RP1-31); the instrument is the declared closure,
+#           imported at start and frozen (RP1-27)
+# p1-v3.1.4 re-check RP1-32…36: a ComfyUI that drops out of the registry is
+#           still read, and held while unreadable, until its port refuses or
+#           is given to a listed runtime; config's ComfyUIs are a floor for
+#           the queue reads (RP1-34); an hour is invalid when an UP runtime's
+#           queue answered in < 80 % of its samples (RP1-35); a replay
+#           B-EXPIRE needs the re-acquirer's holder pid = the old one's, else
+#           it is an inferred KPI (RP1-36); the loaded extension packages
+#           (their isolations' FACTORY packages) are in the instrument (RP1-32)
+# p1-v3.1.5 E2 identity_known (RP1-37): a process whose identity is unknown
+#           (a container docker has not named, identify failed) and that
+#           nothing else proves okuro's counts as foreign in G0 (named in the
+#           G0 detail) and is judged G3-unknown, which holds G3
+# p1-v3.1.6 step 2a: gpu_events ``held_unused`` → K-HELD-UNUSED (a KPI, never
+#           a breach); a ``refused`` row that names caller_deadline_s is the
+#           caller's own deadline (already outside B-REFUSE)
+# p1-v3.1.7 step 2a review LB-1: a SERIAL group (ComfyUI) between its jobs that
+#           uses more than it books is evictable cache → K-CACHE (KPI), not
+#           G2; G0a subtracts it from the card's unbooked bytes
+# p1-v3.1.8 slotline R9: gpu_events ``fence_would_hit`` → K-FENCE (a KPI, never
+#           a breach): a runtime above the host-RAM fence enforce would set
+version = "p1-v3.1.8"
+
+[sample]
+interval_s = 10          # one sample every 10 s (v2 §5.1)
+queue_timeout_s = 2.0    # upstream ComfyUI GET /queue (G7)
+deadline_s = 8.0         # every source of a sample answers by then, or is unreadable (RP1-10)
+
+[validity]
+# a wall-clock hour counts for the soak only when ALL hold (RP1-01: missing
+# coverage makes a run INVALID, never quietly clean)
+min_sample_fraction = 0.90   # samples ≥ 90 % of 3600 / interval_s
+max_gap_s = 30               # no gap between samples above the Tracker's gap
+min_source_fraction = 0.95   # each required source read in ≥ 95 % of the hour's samples
+min_runtime_queue_fraction = 0.80  # each ComfyUI that is UP answered /queue in ≥ 80 % of its
+                             # samples (refused = read: a stopped runtime has no prompts) (RP1-35)
+util_min_pct = 10            # v3 §4.2(d): both GPUs util ≥ 10 % ...
+util_hour_fraction = 0.70    # ... in ≥ 70 % of the samples
+demand_min = 3               # ≥ 3 demand sources ...
+demand_hour_fraction = 0.50  # ... in ≥ 50 % of the samples
+min_valid_hours = 20         # a 24 h run needs ≥ 20 valid hours (+ one spec, one instrument)
+
+[g0]
+unbooked_gib = 0.5       # (a) NVML used - booked - foreign - desktop - idle offset
+persist_s = 60           # (a) breach after 60 s
+full_margin_gib = 0.25   # (b) used > usable - 0.25
+full_samples = 2         # (b) breach after 2 samples
+oom_window_s = 10        # (b) OOM/suspect within +-10 s on that card (NB-12)
+# per-card bytes the driver holds that no process row shows, subtracted in
+# G0a (RP1-31). Empty until the 24 h baseline: set it from
+# `okuro gpu guard report` → g0_idle_unbooked_p99, then bump [spec] version.
+[g0.idle_offset_gib]
+
+[g1]
+persist_s = 60           # shorter = a correction KPI
+eps_gib = 0.05           # the broker's own "not overbooked" tolerance (broker._OVERBOOK_EPS_GB)
+od19_live = false        # until OD19: over the old cap, under the measured cap = tag cap-policy
+od19_margin_gib = 0.5    # OD19(a): measured reserve = desktop + 0.5
+
+[g2]
+tol_gib = 0.5
+persist_s = 60
+
+[g3]
+min_gib = 0.5
+persist_s = 60
+# an okuro*.service the owner books only after gpu.standing.adopt_after_s
+# (gpu_booking.StandingLeases): its grace is adopt_after_s + this slack
+standing_slack_s = 30
+
+[g4]
+tol_min_gib = 1.0        # resident > booked + max(1 GiB, 10 %)
+tol_fraction = 0.10
+persist_s = 60
+
+[g6]
+# G6-stall: GET http://127.0.0.1:<gpu.api_port>/v1/gpu/status (critic A W0-6)
+http_timeout_s = 2.0     # no answer in 2 s = G6-stall (stall evidence, not a pass)
+# G6: the age of the LAST COMPLETED truth pass (~/.okuro/gpu-truth.json "at") —
+# the status endpoint recomputes past 30 s, so its age cannot breach (RP1-05).
+# Limit = max(this, 3 × gpu.observe.interval_s)
+max_age_s = 30
+down_persist_s = 120     # refused / not running this long = G6-down (shorter: correction KPI)
+crashloop_restarts = 2   # this many okuro-gpu restarts (NRestarts) with no snapshot = G6-crashloop
+# after an owner restart: G6/G6-stall excluded until its first new snapshot
+# (then the 30 s age rule applies, CB-22), never longer than this
+startup_bound_s = 120
+
+[g7]
+grace_s = 20
+# Registry lag (RP1-34a), a stated bound, not a setting: a runtime hot-added
+# to the owner is first read ≤ ~40 s later (the status body is served up to
+# 30 s old and the queue reader uses the previous sample's registry). A prompt
+# still queued or running then is caught late; a shorter owner-less prompt
+# inside that window can be missed. Config's ComfyUIs have no lag.
+# G7-unidentified (door-tagged, no work id, no UI cookie, no proven caller) is
+# a KPI until C1 + C3 are live (critic B W0-4); flip with the spec version
+unidentified_is_breach = false
+
+[g8]
+hold_samples = 2         # an open hold on an ended lease, seen twice (no race with a 2-statement end)
+evicting_s = 120
+loading_s = 900
+past_ttl_s = 60
+# holds of leases created before this epoch are G8-legacy (reported, not a
+# breach); 0 = the guard database's own creation time
+legacy_before = 0
+
+[events]
+refuse_prefix = "timed out:"
+
+[logs]
+incident_gap_s = 120     # log lines of one (check, unit, pid, card) are ONE record until quiet this long
+# B-OOM (v2 §5.2, frozen) — matched against the short-form line "ident[pid]: message"
+b_oom = [
+  'torch\.OutOfMemoryError: CUDA out of memory',
+  'CUDA out of memory',
+  'Allocation on device \d+ would exceed allowed memory',
+  'cudaErrorMemoryAllocation',
+  'CUBLAS_STATUS_ALLOC_FAILED',
+  'CUDNN_STATUS_ALLOC_FAILED',
+  'systemd-oomd\[\d+\]: Killed',
+  'Out of memory: Killed process',
+  'oom-kill:',
+]
+# suspects: a breach only with G0(b) on that card within +-10 s, else a KPI
+suspects = [
+  'CUDNN_STATUS_INTERNAL_ERROR',
+  'CUDA error: an illegal memory access',
+]

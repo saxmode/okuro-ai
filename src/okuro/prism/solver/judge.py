@@ -93,6 +93,28 @@ class Verdict:
         return self.winner in ("A", "B", "tie")
 
 
+#: The system prompt of every vision call here. A verdict is a MEASUREMENT, so
+#: the call is isolated (bridge.invoke_isolated): none of the owner's harness —
+#: CLAUDE.md, output style, hooks, MCP — reaches the judge. The images travel as
+#: ``images=``: the bridge grants the file-read tool, scoped to exactly those
+#: files from an empty working directory (claude ``vision.scoped_read``). The
+#: rubric-specific role stays at the top of each prompt (build_* are unchanged).
+_JUDGE_CONTRACT = (
+    "You are a visual judge of rendered slides. Open every image the request "
+    "lists before answering, judge only what you see in the pixels against the "
+    "rubric in the request, and reply with ONLY the JSON object it asks for."
+)
+
+
+def _vision_call(prompt: str, images: list, capability: str, timeout: int) -> dict:
+    """One isolated vision call over ``images``. Raises only on import errors;
+    a refused or failed route comes back as ``success: False``."""
+    from okuro.bridge.isolated import invoke_isolated
+
+    return invoke_isolated(prompt, system_prompt=_JUDGE_CONTRACT, capability=capability,
+                           timeout=timeout, images=[str(p) for p in images if p])
+
+
 def build_prompt(a_png: Path, b_png: Path, level: str, family: str, context: str = "") -> str:
     dims = "\n".join(f"  - {k}: {v}" for k, v in RUBRIC.items())
     return (
@@ -139,14 +161,10 @@ def judge_ab(
 ) -> Verdict:
     """Judge two rendered slides. Returns a Verdict; method=needs-human-eye when
     no vision-capable provider answers (never a fabricated decision)."""
-    prompt = build_prompt(Path(a_png).resolve(), Path(b_png).resolve(), level, family, context)
+    a, b = Path(a_png).resolve(), Path(b_png).resolve()
+    prompt = build_prompt(a, b, level, family, context)
     try:
-        from okuro.bridge.invoke import invoke
-    except Exception as exc:  # bridge unavailable
-        return Verdict("needs-human-eye", "needs-human-eye",
-                       rationale=f"bridge import failed: {exc}")
-    try:
-        res = invoke(prompt=prompt, capability=capability, timeout=timeout)
+        res = _vision_call(prompt, [a, b], capability, timeout)
     except Exception as exc:
         return Verdict("needs-human-eye", "needs-human-eye", rationale=f"invoke failed: {exc}")
     if not res or not res.get("success"):
@@ -211,16 +229,11 @@ def judge_layout_only(
     to ignore all text/content. When ``shallower_png`` is given, the R32 distinct-
     composition dimension is scored against it. needs-human-eye when no vision
     provider answers (never fabricated)."""
-    prompt = build_layout_prompt(
-        Path(solver_png).resolve(), Path(reference_png).resolve(), level, family,
-        Path(shallower_png).resolve() if shallower_png else None,
-    )
+    images = [Path(solver_png).resolve(), Path(reference_png).resolve(),
+              Path(shallower_png).resolve() if shallower_png else None]
+    prompt = build_layout_prompt(*images[:2], level, family, images[2])
     try:
-        from okuro.bridge.invoke import invoke
-    except Exception as exc:
-        return Verdict("needs-human-eye", "needs-human-eye", rationale=f"bridge import failed: {exc}")
-    try:
-        res = invoke(prompt=prompt, capability=capability, timeout=timeout)
+        res = _vision_call(prompt, images, capability, timeout)
     except Exception as exc:
         return Verdict("needs-human-eye", "needs-human-eye", rationale=f"invoke failed: {exc}")
     if not res or not res.get("success"):
@@ -316,14 +329,11 @@ def build_l3_prompt(a_png: Path, b_png: Path, family: str,
     )
 
 
-def _invoke_json(prompt: str, capability: str, timeout: int) -> tuple[dict | None, str]:
+def _invoke_json(prompt: str, capability: str, timeout: int,
+                 images: list) -> tuple[dict | None, str]:
     """Shared bridge call -> (parsed_json_or_None, raw_output). Never fabricates."""
     try:
-        from okuro.bridge.invoke import invoke
-    except Exception as exc:
-        return None, f"bridge import failed: {exc}"
-    try:
-        res = invoke(prompt=prompt, capability=capability, timeout=timeout)
+        res = _vision_call(prompt, images, capability, timeout)
     except Exception as exc:
         return None, f"invoke failed: {exc}"
     if not res or not res.get("success"):
@@ -358,8 +368,8 @@ def _judge_level_once(
 ) -> Verdict:
     lvl = level.upper()
     if lvl == "L1":
-        data, raw = _invoke_json(build_l1_prompt(Path(solver_png).resolve(), family),
-                                 capability, timeout)
+        a = Path(solver_png).resolve()
+        data, raw = _invoke_json(build_l1_prompt(a, family), capability, timeout, [a])
         scores = (data or {}).get("scores") or (data or {}).get("scores_a")
         if not data or not scores:
             return Verdict("needs-human-eye", "needs-human-eye",
@@ -373,10 +383,10 @@ def _judge_level_once(
         return Verdict("needs-human-eye", "needs-human-eye",
                        rationale=f"{lvl} needs a reference for level-matched judging")
     if lvl == "L3":
-        data, raw = _invoke_json(
-            build_l3_prompt(Path(solver_png).resolve(), Path(reference_png).resolve(), family,
-                            Path(shallower_png).resolve() if shallower_png else None),
-            capability, timeout)
+        images = [Path(solver_png).resolve(), Path(reference_png).resolve(),
+                  Path(shallower_png).resolve() if shallower_png else None]
+        data, raw = _invoke_json(build_l3_prompt(*images[:2], family, images[2]),
+                                 capability, timeout, images)
         if not data or data.get("winner") not in ("A", "B", "tie"):
             return Verdict("needs-human-eye", "needs-human-eye",
                            rationale="unparseable L3 verdict", raw=raw)
@@ -480,14 +490,13 @@ def judge_whole_deck(
     """Score the deck as a whole against a hand-authored reference. Falsifiable:
     ``verdict.passed`` iff every dim >= threshold and the mean >= threshold.
     needs-human-eye when no vision provider answers (never fabricated)."""
-    prompt = build_whole_deck_prompt(
-        Path(hero_png).resolve(), Path(index_png).resolve(),
-        [Path(p).resolve() for p in topic_pngs],
-        Path(reference_png).resolve() if reference_png else None,
-    )
+    hero, index = Path(hero_png).resolve(), Path(index_png).resolve()
+    topics = [Path(p).resolve() for p in topic_pngs]
+    ref = Path(reference_png).resolve() if reference_png else None
+    prompt = build_whole_deck_prompt(hero, index, topics, ref)
     data = raw = None
     for _ in range(max(1, retries + 1)):
-        data, raw = _invoke_json(prompt, capability, timeout)
+        data, raw = _invoke_json(prompt, capability, timeout, [hero, index, *topics, ref])
         if data and (data.get("scores") or {}):
             break
     scores = (data or {}).get("scores") or {}
@@ -506,11 +515,11 @@ def probe_vision(sample_png: Path) -> bool:
     """Best-effort check whether the configured bridge can actually SEE an image
     (reads the PNG and reports a visible detail). Cheap 1-shot; False = degrade."""
     try:
-        from okuro.bridge.invoke import invoke
-        res = invoke(
-            prompt=(f"Read the image at {Path(sample_png).resolve()} and reply with ONLY "
-                    f'JSON {{"saw_image": true|false, "kind": "<one word>"}}.'),
-            capability="quality", timeout=180,   # CLI cold-start can exceed 90s
+        sample = Path(sample_png).resolve()
+        res = _vision_call(
+            (f"Read the image at {sample} and reply with ONLY "
+             f'JSON {{"saw_image": true|false, "kind": "<one word>"}}.'),
+            [sample], "quality", 180,   # CLI cold-start can exceed 90s
         )
         data = _extract_json(res.get("output", "") or "") if res.get("success") else None
         return bool(data and data.get("saw_image") is True)

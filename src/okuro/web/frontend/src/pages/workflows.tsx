@@ -86,7 +86,7 @@ export function WorkflowsPage({ id: pathId, view }: Partial<LeafViewProps> = {})
   }
 
   return (
-    <div className="relative h-full w-full overflow-hidden">
+    <div data-fills-frame="" className="relative h-full w-full overflow-hidden">
       <ReactFlowProvider>
         <WorkflowDesigner workflowId={id} syncId={syncId} />
       </ReactFlowProvider>

@@ -2,14 +2,27 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: okuro CLI — main entry point and command registration.
-# index: imports | def _should_reexec_under_renamed_python | def _maybe_reexec_under_renamed_python | class AliasGroup | def cli | def _register_commands
+# index: imports | def _invoked_as_cli | def _should_reexec_under_renamed_python | def _maybe_reexec_under_renamed_python | def _maybe_rerun_in_utf8_mode | class AliasGroup | def cli | def _register_commands
 # AGENT_HEADER_END -->
 """okuro CLI — main entry point and command registration."""
 
 import os
 import platform
+import re
 import sys
 from pathlib import Path
+
+#: Names the pip console script runs under: ``<venv>/bin/okuro`` on POSIX,
+#: ``<venv>\Scripts\okuro.exe`` on Windows (``okuro-script.py`` for the
+#: older setuptools launchers).
+_CONSOLE_SCRIPT_NAMES = frozenset({"okuro", "okuro.exe", "okuro-script.py"})
+
+
+def _invoked_as_cli(argv0: str, *, module_name: str) -> bool:
+    """True on a real CLI entry: ``python -m okuro.cli.main`` (``module_name``
+    is ``__main__``) or the console script, by its basename on either
+    separator. False for an import (``python -c``, pytest, the daemon)."""
+    return module_name == "__main__" or re.split(r"[\\/]", argv0 or "")[-1] in _CONSOLE_SCRIPT_NAMES
 
 
 def _should_reexec_under_renamed_python() -> bool:
@@ -39,12 +52,9 @@ def _should_reexec_under_renamed_python() -> bool:
         return False
     if os.environ.get("OKURO_NO_REEXEC") or "PYTEST_CURRENT_TEST" in os.environ:
         return False
-    # Only re-exec on real CLI entry. ``__name__ == "__main__"`` covers
-    # ``python -m okuro.cli.main``; sys.argv[0] basename ``okuro`` covers the
-    # pip console-script at ``<venv>/bin/okuro`` and any symlink to it.
-    invoked_as_main = __name__ == "__main__"
-    invoked_as_console_script = bool(sys.argv) and Path(sys.argv[0]).name == "okuro"
-    return invoked_as_main or invoked_as_console_script
+    # Only re-exec on real CLI entry: ``python -m okuro.cli.main`` or the pip
+    # console-script at ``<venv>/bin/okuro`` and any symlink to it.
+    return _invoked_as_cli(sys.argv[0] if sys.argv else "", module_name=__name__)
 
 
 def _maybe_reexec_under_renamed_python() -> None:
@@ -72,6 +82,20 @@ def _maybe_reexec_under_renamed_python() -> None:
 
 
 _maybe_reexec_under_renamed_python()
+
+
+def _maybe_rerun_in_utf8_mode() -> None:
+    """On Windows, re-run the CLI with ``-X utf8`` when it started without
+    UTF-8 mode, so every bare ``open()`` in okuro reads and writes UTF-8
+    instead of cp1252 (okuro.system.utf8_mode, todo 2fe889bf)."""
+    from okuro.system import utf8_mode
+
+    entry = _invoked_as_cli(sys.argv[0] if sys.argv else "", module_name=__name__)
+    if utf8_mode.needs_rerun(entry=entry):
+        utf8_mode.rerun("okuro.cli.main", sys.argv[1:])
+
+
+_maybe_rerun_in_utf8_mode()
 
 
 # setproctitle must run BEFORE click dispatch so every sub-command's ps /
@@ -121,7 +145,12 @@ def cli(ctx):
     # No subcommand → route to wizard (fresh install) or dashboard (returning user)
     from .cmd_dashboard import dashboard as dashboard_cmd
     from .cmd_init import init as init_cmd
+    from .cmd_terms import require_terms
     from .db_helpers import get_db
+
+    # Nothing launches before the current terms of use are accepted. This is
+    # also the desktop launcher's command, so it asks only on a terminal.
+    require_terms("first-run")
 
     first_run = _is_first_run(get_db)
     if first_run:
@@ -166,14 +195,28 @@ def _is_first_run(get_db_fn) -> bool:
 
 def _register_commands():
     from .cmd_system import system
+    from .cmd_tasks import tasks
     from .cmd_gpu import gpu
+    from .cmd_jobs import jobs
+    from .cmd_comfy import comfy
+    from .cmd_cell import cell
+    from .cmd_infra import infra
     from .cmd_stats import stats
     from .cmd_keys import keys
+    from .cmd_secret import secret
     from .cmd_roles import roles
     from .cmd_search import search
     from .cmd_design import design
     from .cmd_models import models
+    from .cmd_recipes import recipes
+    from .cmd_produce import produce
+    from .cmd_sources import sources
+    try:  # dev-only: the release export leaves the bench out (release/manifest.py)
+        from .cmd_bench import bench
+    except ImportError:
+        bench = None
     from .cmd_bridge import bridge
+    from .cmd_code import code
     from .cmd_cortex import cortex
     from .cmd_codegraph import codegraph
     from .cmd_init import init
@@ -188,6 +231,7 @@ def _register_commands():
     from .cmd_trace import trace
     from .cmd_distill import distill
     from .cmd_retro import retro
+    from .cmd_measure import measure
     from .cmd_memory import memory
     from .cmd_rules import rules
     from .cmd_uninstall import uninstall
@@ -200,16 +244,34 @@ def _register_commands():
     from .cmd_canon import canon
     from .cmd_release import release
     from .cmd_features import features
+    from .cmd_tokens import tokens
+    from .cmd_notify import notify
+    from .cmd_stale import stale
+    from .cmd_terms import terms
+    from .cmd_people import people
+    from .cmd_tests import tests
 
     cli.add_command(system)
+    cli.add_command(tasks)
     cli.add_command(gpu)
+    cli.add_command(jobs)
+    cli.add_command(comfy)
+    cli.add_command(cell)
+    cli.add_command(infra)
     cli.add_command(stats)
     cli.add_command(keys)
+    cli.add_command(secret)
     cli.add_command(roles)
     cli.add_command(search)
     cli.add_command(design)
     cli.add_command(models)
+    cli.add_command(recipes)
+    cli.add_command(produce)
+    cli.add_command(sources)
+    if bench is not None:
+        cli.add_command(bench)
     cli.add_command(bridge)
+    cli.add_command(code)
     cli.add_command(cortex)
     cli.add_command(codegraph)
     cli.add_command(init)
@@ -224,6 +286,7 @@ def _register_commands():
     cli.add_command(dashboard)
     cli.add_command(trace)
     cli.add_command(retro)
+    cli.add_command(measure)
     cli.add_command(distill)
     cli.add_command(memory)
     cli.add_command(rules)
@@ -239,6 +302,17 @@ def _register_commands():
     # a feature could withhold would be unable to answer the question it exists
     # for. Never declare "features" in FEATURES.commands.
     cli.add_command(features)
+    cli.add_command(notify)
+    cli.add_command(stale)
+    cli.add_command(tokens)
+    cli.add_command(terms)
+    cli.add_command(people)
+    cli.add_command(tests)
+
+    # `okuro secret scrub` (okuro.keyring.scrub) joins the `secret` group
+    # registered above, or stands it up when that group is not there.
+    from .cmd_secret_scrub import attach_scrub
+    attach_scrub(cli)
 
     # A command whose feature is OFF is dropped from the group, so it does not
     # appear in `okuro --help` and is not invocable.

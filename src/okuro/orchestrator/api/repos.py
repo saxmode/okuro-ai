@@ -6,11 +6,14 @@
 # index:
 #   models
 #   def _list_repos
+#   def _list_workspaces / _create_workspace / _reorder_workspaces
+#   def _rename_workspace / _delete_workspace
 #   def _get_repo
 #   def _add_repo
 #   def _update_repo
 #   def _discover_repos
 #   def _update_credential
+#   def _sync_all_status
 #   def _sync_repo
 #   def _remove_repo
 # AGENT_HEADER_END -->
@@ -26,10 +29,14 @@ to the managed_repos row, so no progress is lost if the request connection drops
 from __future__ import annotations
 
 import logging
+import threading
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 from pydantic import BaseModel
+
+from okuro.notify.errors import plain_error
 
 logger = logging.getLogger("okuro.orchestrator.api.repos")
 
@@ -37,6 +44,19 @@ router = APIRouter(prefix="/api/repos", tags=["repos"])
 
 # In-flight states — sync-all skips these so it never double-queues a repo.
 _BUSY = frozenset({"pending", "cloning", "indexing"})
+
+# The one bulk batch this process runs. Sync all and Re-tier all used to start
+# two overlapping batches over the same repos (the _BUSY check only sees rows
+# a batch has already reached), which doubled every pull + ingest and raced
+# the keyring (2026-10-05). In memory on purpose: a restart ends the batch, so
+# nothing persisted can be left claiming a batch that no longer runs.
+_batch_lock = threading.Lock()
+_batch: dict = {"running": False}
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
 
 # Distinguishes "field omitted" from "field explicitly set to null" on PATCH.
 _UNSET: object = object()
@@ -48,7 +68,7 @@ _UNSET: object = object()
 class RepoAddRequest(BaseModel):
     url: str
     workspace: str = "default"
-    tier: str = "air"
+    tier: str = "graph"  # retrieval depth: graph | semantic (legacy air/advanced/pro read)
     name: Optional[str] = None
     token_key: Optional[str] = None
     username: Optional[str] = None
@@ -59,6 +79,7 @@ class RepoOut(BaseModel):
     id: str
     url: str
     workspace: str
+    display_workspace: Optional[str] = None
     name: str
     path: str
     tier: str
@@ -91,6 +112,7 @@ class RepoUpdateRequest(BaseModel):
     token_key: Optional[str] = _UNSET
     username: Optional[str] = _UNSET
     pr_username: Optional[str] = _UNSET
+    display_workspace: Optional[str] = _UNSET
     verify: bool = True
     force: bool = False
 
@@ -113,6 +135,14 @@ class CredentialUpdateRequest(BaseModel):
     new_pr_username: Optional[str] = None
     verify: bool = True
     force: bool = False
+
+
+class WorkspaceName(BaseModel):
+    name: str
+
+
+class WorkspaceOrder(BaseModel):
+    names: list[str]
 
 
 class RepoAccepted(BaseModel):
@@ -141,6 +171,53 @@ def _list_repos(workspace: Optional[str] = Query(None)) -> list[RepoOut]:
     from okuro.repos import list_repos
 
     return [RepoOut(**r) for r in list_repos(workspace)]
+
+
+# ── Workspaces (display groups; repos.workspaces) ────────────────────
+# Declared before GET /{repo_id}: FastAPI matches in order, and that route
+# would otherwise read "workspaces" as a repo id.
+
+
+def _ws_call(fn, *args):
+    try:
+        return fn(*args)
+    except ValueError as exc:
+        raise plain_error(400, "Couldn't change the workspaces", exc, with_reason=True) from exc
+
+
+@router.get("/workspaces", response_model=list[dict])
+def _list_workspaces() -> list[dict]:
+    from okuro.repos.workspaces import list_workspaces
+
+    return list_workspaces()
+
+
+@router.post("/workspaces", response_model=dict, status_code=201)
+def _create_workspace(payload: WorkspaceName) -> dict:
+    from okuro.repos.workspaces import create_workspace
+
+    return _ws_call(create_workspace, payload.name)
+
+
+@router.put("/workspaces", response_model=list[dict])
+def _reorder_workspaces(payload: WorkspaceOrder) -> list[dict]:
+    from okuro.repos.workspaces import reorder_workspaces
+
+    return _ws_call(reorder_workspaces, payload.names)
+
+
+@router.patch("/workspaces/{name}", response_model=dict)
+def _rename_workspace(name: str, payload: WorkspaceName) -> dict:
+    from okuro.repos.workspaces import rename_workspace
+
+    return _ws_call(rename_workspace, name, payload.name)
+
+
+@router.delete("/workspaces/{name}", response_model=dict)
+def _delete_workspace(name: str) -> dict:
+    from okuro.repos.workspaces import delete_workspace
+
+    return _ws_call(delete_workspace, name)
 
 
 @router.get("/{repo_id}", response_model=RepoOut)
@@ -182,14 +259,22 @@ def _bg_sync(repo_id: str, token_key: Optional[str], full: bool = False) -> None
 def _bg_sync_all(repo_ids: list[str], full: bool = False) -> None:
     """Sync repos one at a time. Sequential on purpose — parallel pulls + ingest
     would hammer the shared embed service and thrash the CPU; per-repo status is
-    persisted so the UI's poll shows progress marching through the list."""
+    persisted so the UI's poll shows progress marching through the list, and the
+    batch record (GET /sync-all/status) carries the totals and every failure."""
     from okuro.repos import sync_repo
 
-    for rid in repo_ids:
-        try:
-            sync_repo(rid, full=full)
-        except Exception as exc:  # noqa: BLE001 — status persisted per row
-            logger.warning("repo sync-all: %s failed: %s", rid, exc)
+    try:
+        for rid in repo_ids:
+            _batch["current"] = rid
+            try:
+                sync_repo(rid, full=full)
+                _batch["ok"] += 1
+            except Exception as exc:  # noqa: BLE001 — status persisted per row
+                logger.warning("repo sync-all: %s failed: %s", rid, exc)
+                _batch["failed"].append({"id": rid, "error": str(exc)[:500]})
+            _batch["done"] += 1
+    finally:
+        _batch.update(running=False, current=None, finished_at=_now())
 
 
 @router.post("", response_model=RepoAccepted, status_code=202)
@@ -197,9 +282,12 @@ def _add_repo(payload: RepoAddRequest, background: BackgroundTasks) -> RepoAccep
     from okuro.repos.paths import repo_id, slugify
     from okuro.repos.lifecycle import _name_from_url
     from okuro.repos import get_repo
+    from okuro.cortex.tier_policy import DEPTHS, normalize_depth
 
-    if payload.tier not in ("air", "advanced", "pro"):
-        raise HTTPException(status_code=400, detail="tier must be air|advanced|pro")
+    try:
+        payload.tier = normalize_depth(payload.tier)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"tier must be {'|'.join(DEPTHS)}")
 
     name = payload.name or _name_from_url(payload.url)
     slug = repo_id(slugify(payload.workspace), name)
@@ -275,6 +363,12 @@ def _update_credential(payload: CredentialUpdateRequest) -> dict:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+@router.get("/sync-all/status", response_model=dict)
+def _sync_all_status() -> dict:
+    """The current (or last) bulk batch: kind, progress and every failure."""
+    return dict(_batch, failed=list(_batch.get("failed", [])))
+
+
 @router.post("/sync-all", status_code=202)
 def _sync_all(background: BackgroundTasks,
               workspace: Optional[str] = Query(None),
@@ -283,14 +377,27 @@ def _sync_all(background: BackgroundTasks,
 
     Skips repos already mid-flight (pending/cloning/indexing). Runs the batch in
     a single background task that syncs sequentially; returns immediately with
-    the ids accepted. The UI polls GET /api/repos for per-repo status.
+    the ids accepted. One batch at a time: a second Sync all / Re-tier all while
+    one runs is refused with 409 naming the running batch, instead of starting
+    a second batch over the same repos. Progress: GET /api/repos/sync-all/status.
     ``full=true`` forces a full re-index of each repo (re-tier the code graph).
     """
     from okuro.repos import list_repos
 
-    ids = [r["id"] for r in list_repos(workspace) if r["status"] not in _BUSY]
-    if ids:
-        background.add_task(_bg_sync_all, ids, full)
+    with _batch_lock:
+        if _batch.get("running"):
+            kind = "Re-tier all" if _batch.get("full") else "Sync all"
+            raise HTTPException(
+                status_code=409,
+                detail=(f"{kind} is already running ({_batch['done']}/{_batch['total']} done)"
+                        " — wait for it to finish"),
+            )
+        ids = [r["id"] for r in list_repos(workspace) if r["status"] not in _BUSY]
+        if ids:
+            _batch.clear()
+            _batch.update(running=True, full=full, total=len(ids), done=0, ok=0,
+                          failed=[], current=None, started_at=_now(), finished_at=None)
+            background.add_task(_bg_sync_all, ids, full)
     return {"accepted": len(ids), "ids": ids,
             "message": ("full re-index started" if full else "sync-all started")}
 
@@ -383,7 +490,7 @@ def _repo_file(repo_id: str, path: str = Query(..., description="repo-relative f
 @router.get("/{repo_id}/search")
 def _repo_search(repo_id: str, q: str = Query(..., min_length=1),
                  n: int = Query(12, ge=1, le=50)) -> dict:
-    """Semantic + keyword search scoped to this repo (air tier → BM25-only)."""
+    """Semantic + keyword search scoped to this repo (graph depth → BM25-only)."""
     from okuro.repos import get_repo
 
     rec = get_repo(repo_id)
@@ -408,6 +515,7 @@ def _repo_search(repo_id: str, q: str = Query(..., min_length=1),
             {
                 "path": rel(r.file_path),
                 "score": float(r.relevance),
+                "score_scale": r.score_scale,
                 "snippet": r.snippet,
                 "purpose": r.purpose or None,
             }

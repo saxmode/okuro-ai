@@ -15,6 +15,10 @@
 #   def _write_manifest
 #   def _register_project
 #   def _index_cortex
+#   def estimate_captions_for
+#   def _caption_estimate_shas
+#   def estimate_attachments_for
+#   def _attachment_estimate
 # AGENT_HEADER_END -->
 """Turn any enumerable document source into a cortex-searchable project.
 
@@ -27,6 +31,29 @@ Flow (add_corpus):
   4. register the directory as a project so it becomes a cortex root
   5. cortex index → searchable via cortex_search(project=<id>)
   6. status: pending → fetching → indexing → ready | error
+
+Images (okuro.vision, caption-then-embed): every sync binds ONE
+:class:`okuro.vision.CaptionRun` — ``caption_images`` (None = auto: this
+computer's vision engine only; True = explicit opt-in, also the cloud route
+when there is no local engine; False = off), a cap
+on new vision calls (config ``conventions.vision.caption_cap``, default 200),
+and the estimate taken BEFORE any caption call. A materializing adapter
+captions inside ``fetch`` (an unchanged page still costs zero requests); a
+folder corpus gets its captions written into okuro's state dir
+(:mod:`okuro.corpus.captions`). An item whose captions were deferred by the
+cap or failed is re-fetched on the next sync until it is done. The run's
+summary lands in ``last_change.captions``. :func:`estimate_captions` is the
+dry run: counts and provider, no caption call, nothing written.
+
+Attachments (okuro.files, :mod:`okuro.corpus.attachments`): every sync binds
+ONE :class:`AttachmentRun` next to the caption run. A materializing adapter's
+``attachments(ref)`` is asked only for items this sync FETCHED (an unchanged
+page lists nothing); their files are ingested through the files pipeline,
+linked in ``corpus_attachments`` and the page text points at them
+(``[spec.pdf](okuro-file:<id>)``). A non-materializing adapter's
+``enumerate_attachments()`` covers its whole tree. The estimate is taken
+before any ingest; the summary lands in ``last_change.attachments``.
+:func:`estimate_attachments_for` is the dry run.
 
 Why no new search tool: step 4 is the whole trick. Once the directory is a
 project, every cortex_* tool already works on it — cortex_search,
@@ -121,21 +148,39 @@ def _rel_path_for(ref, taken: set[str]) -> str:
     return candidate
 
 
+def _owes_captions(adapter, old: dict | None) -> bool:
+    """An unchanged item still owes captions (deferred by the cap, or failed)
+    and this sync can caption — so it is re-fetched instead of skipped."""
+    run = getattr(adapter, "captioner", None)
+    if run is None or not old or not (old.get("captioning") or {}).get("pending"):
+        return False
+    return run.can_call
+
+
 def _materialize(adapter, root: Path, refs: list, prev: dict[str, dict],
-                 force: bool = False) -> tuple[dict[str, dict], dict]:
+                 force: bool = False, attachments=None) -> tuple[dict[str, dict], dict]:
     """Write changed items to disk; return (new manifest, change summary).
 
     Only items whose version token differs from the manifest are fetched. An
     item whose file has vanished is re-fetched regardless of token — the token
     tracks the SOURCE, and a missing file means our copy is the stale one.
+
+    ``attachments`` (an :class:`okuro.corpus.attachments.AttachmentRun`): each
+    FETCHED item's attachments are ingested and its text linked to the files;
+    an unchanged item that still owes attachments is re-fetched while the run
+    has budget. None = attachments untouched.
     """
+    from okuro.jobs import progress
+
     root.mkdir(parents=True, exist_ok=True)
     manifest: dict[str, dict] = {}
     taken: set[str] = set()
     added = updated = unchanged = failed = 0
     errors: list[str] = []
 
-    for ref in refs:
+    progress.claim("items", len(refs))   # a corpus_sync job counts them; inline: no-op
+    for done, ref in enumerate(refs):
+        progress.at("items", done)
         rel = _rel_path_for(ref, taken)
         dest = root / rel
         old = prev.get(ref.key)
@@ -144,6 +189,10 @@ def _materialize(adapter, root: Path, refs: list, prev: dict[str, dict],
             and old is not None
             and old.get("version") == ref.version
             and (root / old.get("rel_path", "")).exists()
+            and not _owes_captions(adapter, old)
+            and not (attachments is not None and attachments.owes(old.get("attachments")))
+            # a link of this item healed (follow_failed): its page still says "failed"
+            and not (attachments is not None and ref.key in attachments.rerender)
         )
         if fresh:
             old_rel = old["rel_path"]
@@ -158,6 +207,17 @@ def _materialize(adapter, root: Path, refs: list, prev: dict[str, dict],
                     dest.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
                     src.unlink(missing_ok=True)
             manifest[ref.key] = {"version": ref.version, "rel_path": rel}
+            if old.get("captioning"):
+                manifest[ref.key]["captioning"] = old["captioning"]
+                run = getattr(adapter, "captioner", None)
+                if run is not None and old["captioning"].get("pending"):
+                    # Owed but not re-fetched (this sync cannot caption): report it.
+                    run.owe(sum(1 for i in old["captioning"].get("images") or []
+                                if i.get("state") in ("deferred", "failed")))
+            if old.get("attachments"):
+                manifest[ref.key]["attachments"] = old["attachments"]
+                if attachments is not None:
+                    attachments.carry(old["attachments"])
             unchanged += 1
             continue
 
@@ -173,14 +233,21 @@ def _materialize(adapter, root: Path, refs: list, prev: dict[str, dict],
                 manifest[ref.key] = old
             continue
 
+        body, att_state = _item_attachments(adapter, ref, item.body, attachments, errors)
+
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(f"{frontmatter(item)}\n\n# {ref.title}\n\n{item.body}\n", encoding="utf-8")
+        dest.write_text(f"{frontmatter(item)}\n\n# {ref.title}\n\n{body}\n", encoding="utf-8")
         manifest[ref.key] = {"version": ref.version, "rel_path": rel}
+        if isinstance(item.metadata.get("captioning"), dict):
+            manifest[ref.key]["captioning"] = item.metadata["captioning"]
+        if att_state is not None:
+            manifest[ref.key]["attachments"] = att_state
         if old:
             updated += 1
         else:
             added += 1
 
+    progress.at("items", len(refs))
     # Items that disappeared from the source lose their file, so a deleted wiki
     # page stops being retrievable instead of lingering as a confident answer.
     removed = 0
@@ -216,6 +283,31 @@ def _materialize(adapter, root: Path, refs: list, prev: dict[str, dict],
     if errors:
         change["errors"] = errors[:10]
     return manifest, change
+
+
+def _item_attachments(adapter, ref, body: str, run, errors: list[str]) -> tuple[str, dict | None]:
+    """Ingest one fetched item's attachments and link its text to the files.
+
+    Returns ``(body, state)``; state is None when the item carries none (or
+    attachments are off) so the manifest stays as small as before. A failed
+    LISTING is owed as a retry and sweeps nothing: an attachment that could
+    not be listed is not an attachment that was deleted.
+    """
+    hook = getattr(adapter, "attachments", None)
+    if run is None or not run.enabled or hook is None:
+        return body, None
+    from okuro.corpus.attachments import link_attachments
+
+    try:
+        atts = list(hook(ref))
+    except Exception as exc:  # noqa: BLE001 — a listing error never fails the page
+        log.warning("attachment listing failed for %s (%s): %s", ref.title, ref.key, exc)
+        errors.append(f"{ref.title}: attachment listing failed: {str(exc)[:100]}")
+        return body, {"owed": {"cap": 0, "media": 0, "retry": 1}, "pending": True}
+    infos, state = run.process(atts, item_key=ref.key, item_title=ref.title, item_url=ref.url)
+    if not infos and not state["pending"]:
+        return body, None
+    return link_attachments(body, infos), state
 
 
 def _reclaim_paths(paths: list[str]) -> None:
@@ -362,6 +454,9 @@ def add_corpus(
     token_key: str | None = None,
     username: str | None = None,
     url: str | None = None,
+    caption_images: bool | None = None,
+    ingest_attachments: bool | None = None,
+    ingest_media: bool = False,
 ) -> dict:
     """Register a document source as a cortex-searchable corpus.
 
@@ -379,6 +474,15 @@ def add_corpus(
                      the base config are DERIVED from it — this is the one-field
                      path the UI uses. Anything in ``config`` still wins, so a
                      caller can paste a link and override include_archived.
+        caption_images: None (default) = caption on this computer's vision
+                     engine only; True = explicit opt-in that also allows the
+                     cloud route (images leave the machine); False = none.
+                     The run's summary lands in ``last_change.captions``.
+        ingest_attachments: None/True (default) = an item's attachments go
+                     through the files pipeline (documents, slides, text);
+                     False = none. Summary in ``last_change.attachments``.
+        ingest_media: also transcribe audio/video attachments (slow; default
+                     False = deferred).
 
     Returns the managed_corpora row as a dict. Raises on failure, persisting
     status='error' with the message first.
@@ -429,7 +533,8 @@ def add_corpus(
     db.conn.commit()
 
     try:
-        result = _run_sync(db, slug, adapter, dest, force=False)
+        result = _run_sync(db, slug, adapter, dest, force=False, caption_images=caption_images,
+                           ingest_attachments=ingest_attachments, ingest_media=ingest_media)
     except Exception as exc:
         _set_status(db, slug, "error", str(exc)[:2000])
         raise
@@ -440,12 +545,29 @@ def add_corpus(
     return get_corpus(slug)
 
 
-def sync_corpus(corpus_id_or_slug: str, full: bool = False) -> dict:
+def sync_corpus(corpus_id_or_slug: str, full: bool = False,
+                caption_images: bool | None = None,
+                estimate_captions: bool = False,
+                ingest_attachments: bool | None = None,
+                ingest_media: bool = False,
+                estimate_attachments: bool = False) -> dict:
     """Re-enumerate the source and refresh only what changed.
 
     ``full=True`` re-fetches every item and forces a cortex re-index — needed
     after a chunking/embedding config change, which the per-item version token
     cannot see (it tracks the source, not our processing of it).
+
+    ``caption_images`` captions the source's images (okuro.vision) within the
+    per-sync cap: None = local engine only, True = also the cloud route,
+    False = none. The summary lands in ``last_change.captions``.
+    ``estimate_captions=True`` is the DRY RUN: the corpus row plus
+    ``caption_estimate`` and ``dry_run: true`` — nothing fetched or written,
+    no caption call, status untouched.
+
+    ``ingest_attachments`` / ``ingest_media`` as in :func:`add_corpus`; the
+    summary lands in ``last_change.attachments``. ``estimate_attachments=True``
+    is the attachments DRY RUN (``attachment_estimate``): listings only, no
+    download, no ingest. Both estimate flags may be combined in one call.
     """
     from okuro.db import get_db
 
@@ -454,6 +576,16 @@ def sync_corpus(corpus_id_or_slug: str, full: bool = False) -> dict:
     if not row:
         raise ValueError(f"unknown managed corpus '{corpus_id_or_slug}'")
     rec = _row_to_dict(row)
+
+    if estimate_captions or estimate_attachments:
+        out = {**rec, "dry_run": True}
+        if estimate_captions:
+            out["caption_estimate"] = estimate_captions_for(
+                rec["id"], full=full, caption_images=caption_images)
+        if estimate_attachments:
+            out["attachment_estimate"] = estimate_attachments_for(
+                rec["id"], full=full, ingest_media=ingest_media)
+        return out
 
     config = _config_with_credentials(rec["config"], rec["token_key"], rec["username"])
     adapter = build_adapter(rec["source_type"], config)
@@ -464,7 +596,9 @@ def sync_corpus(corpus_id_or_slug: str, full: bool = False) -> dict:
         raise RuntimeError(f"source folder missing: {dest}")
 
     try:
-        result = _run_sync(db, rec["id"], adapter, dest, force=full)
+        result = _run_sync(db, rec["id"], adapter, dest, force=full,
+                           caption_images=caption_images,
+                           ingest_attachments=ingest_attachments, ingest_media=ingest_media)
     except Exception as exc:
         _set_status(db, rec["id"], "error", str(exc)[:2000])
         raise
@@ -475,15 +609,56 @@ def sync_corpus(corpus_id_or_slug: str, full: bool = False) -> dict:
     return get_corpus(rec["id"])
 
 
-def _run_sync(db, slug: str, adapter, dest: Path, force: bool) -> dict:
+def _run_sync(db, slug: str, adapter, dest: Path, force: bool,
+              caption_images: bool | None = None,
+              ingest_attachments: bool | None = None,
+              ingest_media: bool = False) -> dict:
     """Shared add/sync body: enumerate → materialize → register → index."""
+    from okuro.corpus.attachments import AttachmentRun, mark_removed_items
+    from okuro.vision import CaptionRun
+
+    from okuro.jobs import progress
+
     _set_status(db, slug, "fetching")
     refs = list(adapter.enumerate())
+    progress.claim("items", len(refs))   # a corpus_sync job counts them; inline: no-op
     state = _state_dir(slug)
     prev = _read_manifest(state)
 
+    # ONE caption budget for this sync, its estimate taken before any call.
+    run = CaptionRun(enabled=caption_images is not False, explicit=caption_images is True,
+                     project=slug)
+    try:
+        shas = _caption_estimate_shas(adapter, dest, refs, prev, state, force)
+    except Exception as exc:  # noqa: BLE001 — an estimate never fails a sync
+        log.warning("caption estimate for %s skipped: %s", slug, exc)
+        shas = []
+    if shas:
+        run.set_estimate(shas)
+    if hasattr(adapter, "captioner"):
+        adapter.captioner = run
+
+    # ONE attachment budget, its estimate taken before any download or ingest.
+    att_run = AttachmentRun(slug, project=slug, source=adapter.source_type,
+                            enabled=ingest_attachments is not False,
+                            ingest_media=ingest_media, captioner=run)
+    if att_run.enabled:
+        try:
+            att_run.estimate = _attachment_estimate(adapter, dest, refs, prev, force, att_run)
+        except Exception as exc:  # noqa: BLE001 — an estimate never fails a sync
+            log.warning("attachment estimate for %s skipped: %s", slug, exc)
+        # Failed files whose reader changed are read again FIRST, so the items
+        # below render the links that healed (an unchanged item is otherwise
+        # never revisited).
+        try:
+            att_run.follow_failed()
+        except Exception as exc:  # noqa: BLE001 — attachments never fail the corpus
+            log.warning("failed-file re-read for %s skipped: %s", slug, exc)
+            att_run.errors.append(f"failed-file re-read skipped: {str(exc)[:200]}")
+
     if adapter.materializes:
-        manifest, change = _materialize(adapter, dest, refs, prev, force=force)
+        manifest, change = _materialize(adapter, dest, refs, prev, force=force,
+                                        attachments=att_run)
     else:
         # Nothing is copied. The delta is still computed so the caller learns
         # what moved, but cortex's own content hashing is the real gate for
@@ -498,9 +673,32 @@ def _run_sync(db, slug: str, adapter, dest: Path, force: bool) -> dict:
             "removed": len([k for k in prev if k not in manifest]),
             "failed": 0,
         }
+        progress.at("items", len(refs))
 
     _write_manifest(state, manifest, adapter.describe())
     item_count = len(manifest)
+
+    caption_files = None
+    if not adapter.materializes and hasattr(adapter, "enumerate_images"):
+        from okuro.corpus.captions import caption_folder
+
+        caption_files = caption_folder(adapter, state, run, force=force)
+        _reclaim_paths(caption_files.pop("dropped"))
+
+    if att_run.enabled:
+        if adapter.materializes:
+            # Items gone from the source: their attachments are marked removed
+            # (files kept). Compared against the LISTING, not the manifest — an
+            # item whose fetch failed is still in the source.
+            live = {r.key for r in refs}
+            att_run.counts["removed"] += mark_removed_items(
+                slug, [k for k in prev if k not in live])
+        elif hasattr(adapter, "enumerate_attachments"):
+            try:
+                att_run.process_tree(adapter.enumerate_attachments(), root_title=dest.name)
+            except Exception as exc:  # noqa: BLE001 — attachments never fail the corpus
+                log.warning("folder attachments for %s failed: %s", slug, exc)
+                att_run.errors.append(f"attachment walk failed: {str(exc)[:200]}")
 
     _set_status(db, slug, "indexing")
     _register_project(db, slug, slug.split("__", 1)[-1], dest, _describe_ref(adapter))
@@ -508,6 +706,20 @@ def _run_sync(db, slug: str, adapter, dest: Path, force: bool) -> dict:
         dest, slug, force=force, extensions=getattr(adapter, "index_extensions", None)
     )
     change["cortex"] = index_result
+    if caption_files is not None:
+        from okuro.corpus.captions import captions_root
+
+        root = captions_root(state)
+        if root.exists():
+            caption_files["cortex"] = _index_cortex(root, slug, force=force, extensions={".md"})
+    if run.images or run.estimate or caption_files:
+        change["captions"] = run.summary()
+        if caption_files is not None:
+            change["captions"]["caption_files"] = caption_files
+    change["attachments"] = att_run.summary()
+    if getattr(adapter, "attachments_delta", None):
+        # token = attachment-only changes are seen; anything else = they need full=true
+        change["attachments"]["attachments_delta"] = adapter.attachments_delta
 
     db.execute(
         "UPDATE managed_corpora SET status = 'ready', item_count = ?, "
@@ -556,7 +768,15 @@ def remove_corpus(corpus_id_or_slug: str, delete_files: bool = False) -> dict:
     # deregistered — regardless of delete_files, which governs CONTENT only. A
     # surviving manifest would make a later re-add believe 363 pages are already
     # materialized and skip fetching every one of them.
-    shutil.rmtree(_state_dir(rec["id"]), ignore_errors=True)
+    state = _state_dir(rec["id"])
+    if not rec["materialized"]:
+        # A folder corpus's caption docs live in okuro's state dir, not in the
+        # user's folder: they go with the state, and so must their index rows
+        # (the user-file rows stay — see below).
+        from okuro.corpus.captions import caption_paths
+
+        _reclaim_paths(caption_paths(state))
+    shutil.rmtree(state, ignore_errors=True)
 
     # Deactivating the project stops FUTURE indexing; it does not retract what
     # is already indexed. Without this, a removed corpus keeps answering
@@ -566,6 +786,12 @@ def remove_corpus(corpus_id_or_slug: str, delete_files: bool = False) -> dict:
     reclaimed = {}
     if rec["materialized"]:
         reclaimed = _reclaim_project(rec["project_id"] or rec["id"])
+
+    # Attachment links → removed. The FILES stay (never delete files); a re-add
+    # under the same id finds the links and does not ingest them again.
+    from okuro.corpus.attachments import remove_corpus_links
+
+    rec["attachments_unlinked"] = remove_corpus_links(rec["id"])
 
     if rec["project_id"]:
         db.execute(
@@ -602,6 +828,157 @@ def _reclaim_project(project: str) -> dict:
     except Exception as exc:  # noqa: BLE001 — index hygiene is never fatal
         log.warning("corpus reclaim for project %s skipped: %s", project, exc)
         return {"error": str(exc)[:200]}
+
+
+def _caption_estimate_shas(adapter, dest: Path, refs: list, prev: dict, state: Path,
+                           force: bool) -> list:
+    """One entry per image this sync would caption: its sha256 when known
+    (the manifest, or a read-only hash of a local file), None when not yet
+    downloaded — so the estimate is an upper bound, never an under-count.
+
+    Materializing adapter: the image attachments of every item this sync will
+    FETCH (changed, missing, or owing captions); an attachment whose id and
+    version the manifest already holds maps to its known sha256.
+    """
+    if not adapter.materializes:
+        if not hasattr(adapter, "enumerate_images"):
+            return []
+        from okuro.corpus.captions import estimate_folder
+
+        return estimate_folder(adapter, state, force=force)
+    if not hasattr(adapter, "image_attachments"):
+        return []
+    known = {}
+    for v in prev.values():
+        for img in (v.get("captioning") or {}).get("images") or []:
+            if img.get("sha256"):
+                known[(img.get("attachment_id"), img.get("version"))] = img["sha256"]
+    out: list = []
+    for ref in refs:
+        old = prev.get(ref.key)
+        fresh = (not force and old is not None and old.get("version") == ref.version
+                 and (dest / old.get("rel_path", "")).exists()
+                 and not (old.get("captioning") or {}).get("pending"))
+        if fresh:
+            continue
+        for att in adapter.image_attachments(ref.key):
+            out.append(known.get((att["id"], att["version"])))
+    return out
+
+
+def estimate_captions_for(corpus_id_or_slug: str, full: bool = False,
+                          caption_images: bool | None = None) -> dict:
+    """Dry run of a sync's captioning: how many images, how many cached, how
+    many would call a vision model, and who runs them (``where`` local = GPU
+    time, cloud = money). Lists the source (and, for Confluence, the
+    attachments of pages that changed); fetches no body, calls no model,
+    writes nothing."""
+    from okuro.db import get_db
+    from okuro.vision import estimate
+
+    db = get_db()
+    row = db.fetchone("SELECT * FROM managed_corpora WHERE id = ?", (corpus_id_or_slug,))
+    if not row:
+        raise ValueError(f"unknown managed corpus '{corpus_id_or_slug}'")
+    rec = _row_to_dict(row)
+    config = _config_with_credentials(rec["config"], rec["token_key"], rec["username"])
+    adapter = build_adapter(rec["source_type"], config)
+    try:
+        refs = list(adapter.enumerate())
+        state = _state_dir(rec["id"])
+        shas = _caption_estimate_shas(adapter, Path(rec["path"]), refs, _read_manifest(state),
+                                      state, full)
+    finally:
+        _close(adapter)
+    return estimate(shas, explicit=caption_images is True)
+
+
+def _attachment_estimate(adapter, dest: Path, refs: list, prev: dict, force: bool,
+                         att_run) -> dict:
+    """What this sync would do with attachments — listings only, nothing
+    downloaded or ingested (:func:`okuro.corpus.attachments.estimate`).
+
+    Materializing adapter: the attachments of every item this sync will FETCH
+    (changed, missing, owing captions or attachments). The listing is the
+    adapter's cached one, so the fetch that follows reuses it — one listing per
+    fetched page, zero for an unchanged one. Folder: the whole tree; a file
+    whose token moved is hashed (read-only) to tell a no-op from a new file.
+    """
+    from okuro.corpus.attachments import _links, estimate
+    from okuro.db import get_db
+    from okuro.files.store import stale_failed
+
+    db = get_db()
+    links = _links(db, att_run.corpus_id)
+    retries: dict[str, int] = {}
+    # the namespace a sync writes its files into is the corpus slug (_run_sync:
+    # project=slug) — not rec["project_id"], which estimate_attachments_for passes
+    for r in stale_failed(att_run.corpus_id, media=att_run.ingest_media):
+        retries[r["kind"]] = retries.get(r["kind"], 0) + 1
+    if not adapter.materializes:
+        if not hasattr(adapter, "enumerate_attachments"):
+            return estimate([], ingest_media=att_run.ingest_media, cap=att_run.cap,
+                        retries=retries)
+        import hashlib
+
+        def known(att) -> bool:
+            try:
+                sha = hashlib.sha256(att.download()).hexdigest()
+            except Exception:  # noqa: BLE001 — unknown, counted as new
+                return False
+            return db.fetchone("SELECT 1 AS x FROM files WHERE sha256 = ? AND project = ?",
+                               (sha, att_run.project)) is not None
+
+        atts = adapter.enumerate_attachments()
+        return estimate(((a, links.get(a.key)) for a in atts),
+                        ingest_media=att_run.ingest_media, cap=att_run.cap, known_sha=known,
+                        retries=retries)
+    hook = getattr(adapter, "attachments", None)
+    if hook is None:
+        return estimate([], ingest_media=att_run.ingest_media, cap=att_run.cap,
+                        retries=retries)
+    pairs = []
+    for ref in refs:
+        old = prev.get(ref.key)
+        fresh = (not force and old is not None and old.get("version") == ref.version
+                 and (dest / old.get("rel_path", "")).exists()
+                 and not _owes_captions(adapter, old)
+                 and not att_run.owes(old.get("attachments")))
+        if fresh:
+            continue
+        pairs.extend((a, links.get(a.key)) for a in hook(ref))
+    return estimate(pairs, ingest_media=att_run.ingest_media, cap=att_run.cap,
+                        retries=retries)
+
+
+def estimate_attachments_for(corpus_id_or_slug: str, full: bool = False,
+                             ingest_media: bool = False) -> dict:
+    """Dry run of a sync's attachment ingest: counts by kind, bytes, new /
+    cached / version bumps / unchanged / deferred, over the per-sync cap.
+    Lists the source (for Confluence: the attachments of pages that changed);
+    downloads nothing, ingests nothing, writes nothing."""
+    from okuro.corpus.attachments import AttachmentRun
+    from okuro.db import get_db
+
+    db = get_db()
+    row = db.fetchone("SELECT * FROM managed_corpora WHERE id = ?", (corpus_id_or_slug,))
+    if not row:
+        raise ValueError(f"unknown managed corpus '{corpus_id_or_slug}'")
+    rec = _row_to_dict(row)
+    config = _config_with_credentials(rec["config"], rec["token_key"], rec["username"])
+    adapter = build_adapter(rec["source_type"], config)
+    att_run = AttachmentRun(rec["id"], project=rec["project_id"] or rec["id"],
+                            source=rec["source_type"], ingest_media=ingest_media)
+    try:
+        refs = list(adapter.enumerate()) if adapter.materializes else []
+        state = _state_dir(rec["id"])
+        est = _attachment_estimate(adapter, Path(rec["path"]), refs, _read_manifest(state),
+                                   full, att_run)
+        if getattr(adapter, "attachments_delta", None):
+            est["attachments_delta"] = adapter.attachments_delta
+        return est
+    finally:
+        _close(adapter)
 
 
 def list_corpora(workspace: str | None = None) -> list[dict]:

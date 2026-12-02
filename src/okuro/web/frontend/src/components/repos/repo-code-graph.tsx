@@ -1,9 +1,8 @@
-import { useMemo, useState, useEffect, useRef } from "react";
+import { useMemo, useState, useEffect, useRef, useCallback, type RefObject } from "react";
 import {
   ReactFlow,
+  ReactFlowProvider,
   Background,
-  Controls,
-  Panel,
   Handle,
   Position,
   useNodesState,
@@ -12,8 +11,12 @@ import {
   type NodeProps,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
+import { useCanvasZoom, useFirstFitInsideChrome } from "@/components/graph/canvas";
+import { Dock, dockZoomItem } from "@/components/ui/dock";
 import { useGraphColorMode } from "@/lib/graph-theme";
 import { Maximize2, Minimize2 } from "lucide-react";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
+import { FrameOverlay } from "@/shell/components/PageTitle";
 import {
   forceSimulation,
   forceManyBody,
@@ -30,6 +33,12 @@ import {
  * Nodes = files, edges = structural links (calls/imports projected to file
  * level). Colored by architectural layer, sized by degree. This is the code
  * intelligence surface — distinct from the memory-centric /knowledge graph.
+ *
+ * THE DOCK (component.dock, owner K2B): the graph's one instrument, home
+ * bottom-centre — its view group: Zoom (− · per cent · + · Fit in the line)
+ * and Full screen. No zoom controls and no button in the canvas corner. The
+ * first fit (and the one after a full-screen switch) frames the graph inside the
+ * part the Dock and the shell leave free.
  */
 
 export interface CodeGraphNode {
@@ -207,6 +216,19 @@ export function RepoCodeGraph({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [isFull]);
+  /* Fullscreen renders the graph in the frame's overlay layer, so the toggle is
+     a NEW button on each side of the switch: the one in view takes focus — a
+     frame later, once the new Dock has measured its surface and shows. */
+  const toggleRef = useRef<HTMLElement | null>(null);
+  const wasFull = useRef(false);
+  const surfaceRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const focus = isFull || wasFull.current;
+    wasFull.current = isFull;
+    if (!focus) return undefined;
+    const raf = requestAnimationFrame(() => toggleRef.current?.focus({ preventScroll: true }));
+    return () => cancelAnimationFrame(raf);
+  }, [isFull]);
 
   // Highlight edges touching the selected node.
   const neighborIds = useMemo(() => {
@@ -247,8 +269,8 @@ export function RepoCodeGraph({
     );
   }
 
-  return (
-    <div className={isFull ? "fixed inset-0 z-50 bg-surface" : "h-full w-full"}>
+  const graph = (
+    <ReactFlowProvider>
       <ReactFlow
         colorMode={graphColorMode}
         nodes={rfNodes}
@@ -256,31 +278,60 @@ export function RepoCodeGraph({
         nodeTypes={nodeTypes}
         onNodesChange={onNodesChange}
         nodesDraggable
-        fitView
+        // no fitView here: the first fit is the Dock's useFirstFitInsideChrome, inside the chrome
         minZoom={0.05}
         proOptions={{ hideAttribution: true }}
         onNodeClick={(_e, node) => onSelect?.(node.id)}
         onPaneClick={() => onSelect?.(null)}
       >
         <Background gap={20} />
-        <Controls showInteractive={false} />
-        <Panel position="top-right">
-          <button
-            type="button"
-            onClick={() => setIsFull((v) => !v)}
-            title={isFull ? "Exit fullscreen (Esc)" : "Fullscreen"}
-            aria-label={isFull ? "Exit fullscreen" : "Fullscreen"}
-            className="rounded-sm border p-1.5"
-            style={{
-              background: "var(--color-surface)",
-              borderColor: "var(--color-border-subtle)",
-              color: "var(--color-fg-muted)",
-            }}
-          >
-            {isFull ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
-          </button>
-        </Panel>
       </ReactFlow>
-    </div>
+      <CodeGraphDock surfaceRef={surfaceRef} isFull={isFull} toggleRef={toggleRef} onFull={() => setIsFull((v) => !v)} />
+    </ReactFlowProvider>
+  );
+
+  /* FULLSCREEN LEAVES THE LEAF — `fixed inset-0` inside the leaf scroller is
+     fixed to the scrolled page (measured y=-356 at 1366 with the repo page
+     scrolled to the bottom), so the fullscreen graph renders in the frame's
+     overlay layer. Switching remounts React Flow (and its Dock), which re-fits
+     the view; node state lives here, above it, and survives. */
+  return isFull ? (
+    <FrameOverlay takeFocus={false}>
+      <div ref={surfaceRef} className="fixed inset-0 z-50 bg-surface">{graph}</div>
+    </FrameOverlay>
+  ) : (
+    <div ref={surfaceRef} className="relative h-full w-full">{graph}</div>
+  );
+}
+
+/** The graph's Dock: inside the provider (the zoom is this canvas's), beside React Flow's
+ *  element in the graph's box, so its home slot is the inset every Fit keeps clear. */
+function CodeGraphDock({ surfaceRef, isFull, toggleRef, onFull }: {
+  surfaceRef: RefObject<HTMLDivElement | null>;
+  isFull: boolean;
+  /** the Full screen button, for the focus that follows the switch */
+  toggleRef: RefObject<HTMLElement | null>;
+  onFull(): void;
+}) {
+  const zoom = useCanvasZoom();
+  useFirstFitInsideChrome();
+  const { ref: coDock } = useCopresenceTarget("ui:repos.graph-dock", "Code graph tools");
+  const { ref: coZoom } = useCopresenceTarget("ui:repos.graph-zoom", "Zoom");
+  const { ref: coFull } = useCopresenceTarget("ui:repos.graph-full", "Full screen");
+  const fullRef = useCallback((el: HTMLElement | null) => {
+    toggleRef.current = el;
+    const off = coFull(el);
+    return () => {
+      if (toggleRef.current === el) toggleRef.current = null;
+      if (typeof off === "function") off();
+    };
+  }, [coFull, toggleRef]);
+  return (
+    <Dock id="repo-graph" label="Code graph tools" containerRef={surfaceRef} rootRef={coDock} canvasOverlay
+      groups={[{ id: "view", items: [
+        dockZoomItem({ ...zoom, memberRef: coZoom }),
+        { id: "fullscreen", icon: isFull ? Minimize2 : Maximize2, memberRef: fullRef,
+          label: isFull ? "Leave full screen (Esc)" : "Full screen", onSelect: onFull },
+      ] }]} />
   );
 }

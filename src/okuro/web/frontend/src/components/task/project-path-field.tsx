@@ -13,7 +13,8 @@
  *   - When unset: show a discreet "Set project path" prompt + ranked
  *     candidate pills (build-marker > frequency) fetched from
  *     /api/tasks/{id}/project-path/suggestions
- *   - Edit mode: text input + save / cancel; empty save clears the field
+ *   - Edit mode: PathPicker (type, or Browse the host) + save / cancel;
+ *     empty save clears the field
  *
  * Validation lives server-side (PUT /api/tasks/{id}/project-path rejects
  * non-existent dirs); this component just surfaces the error toast.
@@ -23,6 +24,7 @@ import { useEffect, useRef, useState } from "react";
 import { Folder, Pencil, X, Check, Sparkles, GitBranch } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
+import { PathPicker } from "@/components/ui/path-picker";
 import { toast } from "@/components/ui/toast";
 import { taskApi } from "@/lib/api";
 
@@ -101,16 +103,20 @@ export function ProjectPathField({ taskId, value }: ProjectPathFieldProps) {
     return (
       <div className="flex w-full items-center gap-1 text-2xs">
         <Folder className="h-3 w-3 shrink-0 text-tertiary" />
-        <input
+        <PathPicker
           ref={inputRef}
+          mode="directory"
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={setDraft}
           onKeyDown={(e) => {
             if (e.key === "Enter") void save();
             else if (e.key === "Escape") cancel();
           }}
           placeholder="/absolute/path/to/project"
-          className="min-w-0 flex-1 rounded border border-border bg-surface-elevated/40 px-1.5 py-1 font-mono text-2xs text-fg outline-none focus:border-accent"
+          aria-label="Project path"
+          size="xs"
+          className="flex-1"
+          inputClassName="h-6 rounded border-border bg-surface-elevated/40 px-1.5 py-1 text-2xs text-fg shadow-none focus:border-accent md:text-2xs"
         />
         <Button
           variant="ghost"

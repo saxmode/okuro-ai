@@ -17,6 +17,7 @@ import re
 import time as _time
 import uuid
 from datetime import datetime, timezone
+from okuro.clock import to_sql_bound
 from okuro.sense.retrieval import candidate_pool, scoped_vec_search, vec_write
 
 # Query-side instruction for the asymmetric embedding path. Qwen3-Embedding is
@@ -184,8 +185,14 @@ def _render_row(r: dict, tag: str | None = None) -> str:
     Same 8-char prefix as bootstrap: `read_memory(memory_id=...)` accepts the
     prefix, and the lookup path reports ambiguity rather than guessing.
     """
+    from okuro.sense.provenance import label
+
     scope = f"[{r['project']}]" if r.get("project") else "[system]"
     handle = f"→{str(r['id'])[:8]}"
+    # Whose word it is, on every line (migration 288) — `unverified` when the
+    # row predates the column, never blank. One rule on every memory surface:
+    # the label sits right after the →handle.
+    handle += f" · {label(r.get('authority'), r.get('owner_quote'), r.get('quote_status'))}"
     meta = f"{scope} ({tag}) {handle}" if tag else f"{scope} {handle}"
     return f"- **{r['topic']}** {meta}: {r['content']}"
 
@@ -538,6 +545,7 @@ def _title_from(content: str) -> str:
 def _rescue_oversized_write(
     content: str, *, reason: str, project: str | None, topic: str,
     source_agent: str | None, confidence: float,
+    authority: str | None = None, owner_quote: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Store a body the pointer guardrail refused, so it is never lost.
 
@@ -569,6 +577,9 @@ def _rescue_oversized_write(
             created_by=source_agent,
             confidence=confidence,
             audience="agent",
+            # The rescued body keeps whose word it is (okuro.sense.provenance).
+            authority=authority,
+            owner_quote=owner_quote,
         )
     except Exception as exc:  # noqa: BLE001 — never let a rescue failure lose the body
         return None, f"{type(exc).__name__}: {exc}"
@@ -598,6 +609,15 @@ def _rescue_oversized_write(
 # confident", not "certain" — leaving headroom for reinforcement and human
 # confirmation to lift a claim above anything self-asserted.
 _AGENT_CONFIDENCE_CAP = 0.8
+
+#: Topics whose rows can carry a decision — someone's ruling or rule. Over MCP
+#: they must say whose word they carry (okuro.sense.provenance); unsaid, a
+#: Python writer's row is an agent_proposal. Other topics infer `evidence`.
+DECISION_TOPICS = frozenset({"decision", "convention"})
+
+#: The provenance columns every reader selects, so `_render_row` and the
+#: bootstrap pointers can print the label (migration 288).
+_PROV_COLS = "authority, owner_quote, quote_status"
 
 
 def _derive_source_agent() -> str:
@@ -721,8 +741,15 @@ def _clamp_and_cap(confidence: float, ratified: bool = False
 def write_memory(topic: str, content: str, project: str = None,
                  confidence: float = 0.7, supersedes: str = None,
                  source_agent: str = None, role: str = None,
-                 ratified: bool = False, session_id: str = None) -> str:
+                 ratified: bool = False, session_id: str = None,
+                 authority: str = None, owner_quote: str = None) -> str:
     """Write a memory with embedding and dedup.
+
+    ``authority`` / ``owner_quote`` — whose word the memory carries
+    (okuro.sense.provenance, migration 288). owner_decision needs the owner's
+    verbatim words. A caller that omits it gets agent_proposal for
+    decision/convention topics and evidence for the rest — never
+    owner_decision. Over MCP it is required for decision and convention.
 
     Args:
         topic: One of 'convention', 'gotcha', 'decision', 'learning', 'architecture'
@@ -748,6 +775,14 @@ def write_memory(topic: str, content: str, project: str = None,
     argument still wins — a subagent that knows it is something more specific
     than the session provider should say so.
     """
+    from okuro.sense import provenance as _prov
+
+    authority, owner_quote = _prov.normalize(authority, owner_quote)
+    refused = _prov.refusal(authority, owner_quote)
+    if refused:
+        return refused
+    if authority is None:
+        authority = _prov.infer(decision_shaped=topic in DECISION_TOPICS)
     if source_agent is None or source_agent == "unknown":
         source_agent = _derive_source_agent()
     if session_id is None:
@@ -782,6 +817,7 @@ def write_memory(topic: str, content: str, project: str = None,
         artifact_id, rescue_error = _rescue_oversized_write(
             content, reason=reason, project=project, topic=topic,
             source_agent=source_agent, confidence=confidence,
+            authority=authority, owner_quote=owner_quote,
         )
         head = (
             f"REJECTED: Memory looks like a {reason}.{hint}\n\n"
@@ -849,11 +885,24 @@ def write_memory(topic: str, content: str, project: str = None,
         if existing_id:
             # Near duplicate — reinforce existing
             row = db.fetchone(
-                "SELECT confidence FROM agent_memory WHERE id = ?",
+                "SELECT confidence, authority FROM agent_memory WHERE id = ?",
                 (existing_id,),
             )
             if row:
                 old_conf = row["confidence"]
+                # The owner's words are never the part a dedup discards. A
+                # quoted owner decision that restates an agent's claim is the
+                # owner ADOPTING it: the existing row takes his authority.
+                upgraded = (authority == "owner_decision"
+                            and row["authority"] != "owner_decision")
+                if upgraded:
+                    db.execute(
+                        "UPDATE agent_memory SET authority = 'owner_decision', "
+                        "owner_quote = ?, quote_status = 'unchecked', "
+                        "quote_session_id = ? WHERE id = ?",
+                        (owner_quote, session_id, existing_id),
+                    )
+                    db.conn.commit()
                 # Copy-discount: the +0.1 is corroboration only if this session
                 # has not already asserted or reinforced this memory. bootstrap
                 # injects memories unrequested, so read-then-restate is the
@@ -938,7 +987,9 @@ def write_memory(topic: str, content: str, project: str = None,
                     f"instead ({label}: {score:.2f}, confidence: "
                     f"{old_conf:.2f} -> {new_conf:.2f}).\n"
                     f"Existing id: {existing_id}\n"
-                    f"Your text was NOT stored. If this was a correction or a "
+                    + (f"The existing memory now carries the owner's decision "
+                       f"and your quote (was {row['authority']}).\n" if upgraded else "")
+                    + f"Your text was NOT stored. If this was a correction or a "
                     f"refinement rather than a restatement, re-write it with "
                     f"supersedes=\"{existing_id}\" — that path never dedupes."
                 )
@@ -997,6 +1048,14 @@ def write_memory(topic: str, content: str, project: str = None,
                     f"{len(resolved)}: {ids}. Nothing was written; pass a "
                     f"longer prefix or the full id."
                 )
+            # Only the owner's words retire what the owner endorsed.
+            _old_auth = db.fetchone(
+                "SELECT authority FROM agent_memory WHERE id = ?", (supersedes,))
+            _refused = _prov.retire_refusal(
+                _old_auth["authority"] if _old_auth else None, authority,
+                what=f"memory {supersedes[:8]}")
+            if _refused:
+                return _refused
             _old = db.fetchone(
                 "SELECT confidence FROM agent_memory WHERE id = ?",
                 (supersedes,),
@@ -1014,11 +1073,15 @@ def write_memory(topic: str, content: str, project: str = None,
             """INSERT INTO agent_memory (id, topic, content, project, confidence,
                                          source_agent, supersedes, role,
                                          session_id, code_version,
-                                         asserted_confidence)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                         asserted_confidence,
+                                         authority, owner_quote,
+                                         quote_status, quote_session_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (memory_id, topic, content, project, confidence, source_agent,
              supersedes, role, session_id, _derive_code_version(),
-             asserted_confidence),
+             asserted_confidence, authority, owner_quote,
+             _prov.initial_quote_status(owner_quote),
+             session_id if owner_quote else None),
         )
         record_confidence_event(db, memory_id, None, asserted_confidence,
                                 "assert")
@@ -1274,7 +1337,7 @@ def _read_memory_rows(query: str = None, topic: str = None, project: str = None,
                 placeholders = ", ".join("?" * len(ids))
                 sql = (
                     "SELECT id, topic, content, project, confidence, "
-                    "source_agent, created_at FROM agent_memory "
+                    "source_agent, created_at, " + _PROV_COLS + " FROM agent_memory "
                     f"WHERE id IN ({placeholders}) AND confidence >= ?"
                     + _EXCLUDE_SUPERSEDED
                 )
@@ -1324,7 +1387,7 @@ def _read_memory_rows(query: str = None, topic: str = None, project: str = None,
     if not rows:
         sql = (
             "SELECT id, topic, content, project, confidence, source_agent, "
-            "created_at FROM agent_memory WHERE confidence >= ?"
+            "created_at, " + _PROV_COLS + " FROM agent_memory WHERE confidence >= ?"
             + _EXCLUDE_SUPERSEDED
         )
         params2: list = [min_confidence]
@@ -1398,7 +1461,7 @@ def read_memory(query: str = None, topic: str = None, project: str = None,
         mid = memory_id.strip()
         rows = db.fetchall(
             "SELECT id, topic, content, project, confidence, source_agent, "
-            "created_at FROM agent_memory WHERE id = ? OR id LIKE ? || '%'",
+            "created_at, " + _PROV_COLS + " FROM agent_memory WHERE id = ? OR id LIKE ? || '%'",
             (mid, mid),
         )
         if not rows:
@@ -1465,7 +1528,7 @@ def read_memory(query: str = None, topic: str = None, project: str = None,
                 rank = {i: p for p, i in enumerate(ids)}
                 placeholders = ", ".join("?" * len(ids))
 
-                sql = f"""SELECT id, topic, content, project, confidence, source_agent, created_at
+                sql = f"""SELECT id, topic, content, project, confidence, source_agent, created_at, {_PROV_COLS}
                           FROM agent_memory
                           WHERE id IN ({placeholders}) AND confidence >= ?""" + _EXCLUDE_SUPERSEDED
                 params = list(ids) + [min_confidence]
@@ -1546,7 +1609,7 @@ def read_memory(query: str = None, topic: str = None, project: str = None,
         )
 
     # Direct query (no embedding search)
-    sql = """SELECT id, topic, content, project, confidence, source_agent, created_at
+    sql = f"""SELECT id, topic, content, project, confidence, source_agent, created_at, {_PROV_COLS}
              FROM agent_memory WHERE confidence >= ?""" + _EXCLUDE_SUPERSEDED
     params: list = [min_confidence]
 
@@ -1616,11 +1679,11 @@ def memory_stats(group_by: str = "week", since: str = None, until: str = None,
     )
     params: list = []
     if since:
-        sql += " AND created_at >= ?"
-        params.append(since)
+        sql += " AND datetime(created_at) >= ?"
+        params.append(to_sql_bound(since, name="since"))
     if until:
-        sql += " AND created_at < ?"
-        params.append(until)
+        sql += " AND datetime(created_at) < ?"
+        params.append(to_sql_bound(until, name="until"))
     if project:
         sql += " AND project = ?"
         params.append(project)
@@ -1673,11 +1736,11 @@ def memory_census(since: str = None, until: str = None,
     )
     params: list = []
     if since:
-        sql += " AND created_at >= ?"
-        params.append(since)
+        sql += " AND datetime(created_at) >= ?"
+        params.append(to_sql_bound(since, name="since"))
     if until:
-        sql += " AND created_at < ?"
-        params.append(until)
+        sql += " AND datetime(created_at) < ?"
+        params.append(to_sql_bound(until, name="until"))
     sql += " GROUP BY bucket ORDER BY total DESC"
 
     rows = [dict(r) for r in get_db().fetchall(sql, tuple(params))]

@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useIsMutating, useMutationState } from "@tanstack/react-query";
-import ReconnectingWebSocket from "reconnecting-websocket";
-import { getToken } from "@/lib/api";
+import { subscribeActivity } from "@/lib/activity-socket";
 
 // -- Module-level signal for frontend-initiated mutations that aren't wired
 // through React Query's mutation pool (the bulk of okuro's taskApi calls are
@@ -154,37 +153,23 @@ export function useOrchestratorState(
 
   // --- WebSocket listener on /ws/activity, filtered to orchestrator_state.
   useEffect(() => {
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const urlProvider = async () => {
-      const token = await getToken();
-      return `${proto}//${location.host}/ws/activity?token=${encodeURIComponent(token)}`;
-    };
-    const ws = new ReconnectingWebSocket(urlProvider, [], {
-      connectionTimeout: 3000,
-      maxReconnectionDelay: 10_000,
-    });
-
-    ws.onopen = () => setConnected(true);
-    ws.onclose = () => setConnected(false);
-
-    ws.onmessage = (ev) => {
-      let msg: {
+    // Shared socket (lib/activity-socket.ts); frames arrive parsed.
+    /* A named type rather than a `let` the cast can point `typeof` at — the
+       same construction `use-activity-stream.ts` carried, fixed the same way. */
+    type StateFrame = {
+      type?: string;
+      task_id?: string | null;
+      seq?: number;
+      event?: {
         type?: string;
+        state?: OrchestratorState;
+        label?: string;
         task_id?: string | null;
         seq?: number;
-        event?: {
-          type?: string;
-          state?: OrchestratorState;
-          label?: string;
-          task_id?: string | null;
-          seq?: number;
-        };
       };
-      try {
-        msg = JSON.parse(ev.data as string);
-      } catch {
-        return;
-      }
+    };
+    const onMessage = (raw: unknown) => {
+      const msg = (raw ?? {}) as StateFrame;
       if (msg.type !== "agent_activity" || msg.event?.type !== "orchestrator_state") return;
 
       const state = (msg.event?.state ?? "idle") as OrchestratorState;
@@ -251,8 +236,9 @@ export function useOrchestratorState(
       }
     };
 
+    const unsubscribe = subscribeActivity({ onMessage, onStatus: setConnected });
     return () => {
-      ws.close();
+      unsubscribe();
       setConnected(false);
       if (decayTimer.current) window.clearTimeout(decayTimer.current);
       if (minDwellTimer.current) window.clearTimeout(minDwellTimer.current);

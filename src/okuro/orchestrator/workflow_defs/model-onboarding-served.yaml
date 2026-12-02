@@ -1,0 +1,150 @@
+# model-onboarding-served (okuro-produce I6): a Try of a kind okuro serves ITSELF
+# (a language, vision-language or speech model — qualifiers.served_capabilities):
+# fit -> research (its own agent) -> okuro's check of it -> one agent loop (the pull,
+# okuro's activation) -> okuro's own
+# activation result for the bundle(s) the agent hands over. No Recipe, no Module,
+# no go-live question: activation is the owner's standing decision (c3724cfd,
+# 2026-10-15). A failed activation ends the run with its reason (an honest exit).
+# Started by ai_models/onboarding.py. Params: request_id; {task_id} and
+# {task_dir} are builtin.
+id: model-onboarding-served
+name: Model onboarding (served)
+description: 'Onboard one model okuro serves itself: does it fit, an agent researches it and okuro checks
+  the research, one agent pulls it, okuro activates it under its GPU broker and proves it serves.'
+graph:
+  run_policy:
+    auto_approve_risk: high
+  replan_review: false
+  project: okuro-produce
+  edges:
+  - id: e-fit-research
+    source: fit
+    target: research
+  - id: e-research-research-check
+    source: research
+    target: research_check
+  - id: e-research-check-loop
+    source: research_check
+    target: loop
+  - id: e-loop-activation
+    source: loop
+    target: activation
+  nodes:
+  - id: fit
+    type: subtask
+    position:
+      x: 0
+      y: 0
+    data:
+      kind: subtask
+      phase: 1
+      phase_name: Fit
+      risk: LOW
+      prompt: Where does the model fit on this machine, at its real size? The answer is the agent's context;
+        a miss is fit feedback for discovery and never ends the run.
+      job:
+        kind: onboarding_fit
+        label: fit
+        args:
+          request_id: '{request_id}'
+          task_dir: '{task_dir}'
+  - id: research
+    type: subtask
+    position:
+      x: 0
+      y: 50
+    data:
+      kind: subtask
+      phase: 2
+      phase_name: Research
+      role: ai-model-researcher
+      risk: MED
+      complexity: strategic
+      review: 'off'
+      no_replan: true
+      wall_budget_h: 2
+      park_cap: 24
+      deliverable: the research report
+      prompt: |
+        Research the model of request {request_id} before anything is built. This is deep
+        work: the next step writes the Recipe's translator, settings and graph (or request)
+        FROM it. The task description above is your context. Write the research to
+        {task_dir}/work/research.md as five numbered sections. Every claim carries its
+        source (the URL or the file path read) and the date it was read (YYYY-MM-DD); a
+        point the sources do not answer says NOT FOUND and where it was looked for, never
+        a guess.
+        ## 1. What the model is: its architecture and size; what it was trained on; how
+        its training captions or prompts looked (length, style, language, structure).
+        ## 2. How it reads words: the text encoder or tokenizer it uses; the prompt
+        format it expects; its length limits and what happens past them; what it
+        ignores or misreads.
+        ## 3. What its makers say: the paper(s); the official prompting guide; official
+        examples and the runtime templates published for it, including any instruction
+        they use to rewrite a user's words; the settings they recommend.
+        ## 4. What it cannot do: the limits its makers state and the failure classes
+        reported in sources.
+        ## 5. How it runs here: the runtime, its nodes or endpoints, the files and
+        modules it needs, read from this machine now (infra_map, infra_provides).
+        Run `okuro recipes research-check {task_dir}/work/research.md` until it says
+        PASS. Write the same report with artifact_write (title "Onboarding research"),
+        then end this step. Download or install nothing yet: the next step does.
+  - id: research_check
+    type: subtask
+    position:
+      x: 0
+      y: 75
+    data:
+      kind: subtask
+      phase: 3
+      phase_name: Research check
+      risk: LOW
+      prompt: 'okuro checks the research: five points, each sourced or NOT FOUND. Incomplete research
+        ends the run with the missing points.'
+      job:
+        kind: onboarding_research
+        label: research check
+        args:
+          request_id: '{request_id}'
+          task_dir: '{task_dir}'
+  - id: loop
+    type: subtask
+    position:
+      x: 0
+      y: 100
+    data:
+      kind: subtask
+      phase: 4
+      phase_name: Onboard
+      role: ai-model-researcher
+      risk: HIGH
+      complexity: strategic
+      review: advisory
+      no_replan: true
+      wall_budget_h: 4
+      park_cap: 24
+      deliverable: an activated model
+      prompt: |
+        Start from the research the previous step wrote and okuro checked:
+        {task_dir}/work/research.md; what it did not settle, find out and add to it.
+        Onboard the model of request {request_id}. The task description above is your
+        context: the owner's intent, this run, okuro's tools, how okuro serves this kind.
+        Hand-over: when the pull made its bundle, write the bundle id, one per line, to
+        {task_dir}/work/okuro-served.txt, then end this step. okuro activates each one
+        under its GPU broker and proves it serves; that result ends the run.
+  - id: activation
+    type: subtask
+    position:
+      x: 0
+      y: 200
+    data:
+      kind: subtask
+      phase: 5
+      phase_name: Activation
+      risk: LOW
+      prompt: okuro activates the bundles the agent handed over and proves each serves.
+      job:
+        kind: onboarding_activation
+        label: okuro's activation
+        args:
+          request_id: '{request_id}'
+          task_dir: '{task_dir}'

@@ -45,7 +45,7 @@
  * rails now ask the same function the same question.
  */
 
-import type { BrandJson, FontFamily } from "@/components/design-engine/types";
+import type { BrandJson, FamilyChoice, FontFamily, FontJson } from "@/components/design-engine/types";
 
 /** The four bands a brand authors against. Mirrors `schema.TYPE_BANDS`. */
 export const TYPE_BANDS = [
@@ -187,15 +187,20 @@ export function assignFaceToBand(
   band: TypeBand,
   descriptor: string,
   faces: Faces | null,
+  /* WHICH BANDS WEAR THIS FAMILY. All four on a one-family brand, which is the
+     default and the behaviour this function always had. With a second family
+     each family lays out only its own bands' faces into its own four slots, and
+     the other family's bands keep their ordinals untouched. */
+  bands: readonly TypeBand[] = TYPE_BANDS,
 ): BandAssignment {
   const table = faces ?? {};
   const current = facesOfBands(font, weights);
   const wanted: Record<TypeBand, string> = { ...current, [band]: descriptor };
 
-  const slots = layOut(TYPE_BANDS.map((b) => wanted[b]), table);
+  const slots = layOut(bands.map((b) => wanted[b]), table);
 
-  const nextWeights = {} as Assignment;
-  for (const b of TYPE_BANDS) {
+  const nextWeights = { ...weights } as Assignment;
+  for (const b of bands) {
     const at = slots.indexOf(wanted[b]);
     // `indexOf` cannot miss: every wanted face is in `placed`, which opens the
     // layout. The fallback exists so a future change to layOut degrades to the
@@ -212,5 +217,116 @@ export function assignFaceToBand(
       slot_4: slots[3],
     },
     weights: nextWeights,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// TWO TYPEFACES — the owner's ruling of 2026-11-25.
+//
+//   "If only the main type is set, it goes everywhere the same. if two types
+//   are set the main type is auto assigned and the other ones can be
+//   overwritten on the role level."
+//
+// Each family owns its four slots; `families.{band}` says which one a band
+// wears; the band's weight ordinal reads ITS family's slots. These helpers are
+// the rail's half of `schema.Brand.family_of` and must resolve the same way.
+// ---------------------------------------------------------------------------
+
+type TypeBrand = Pick<BrandJson, "font" | "font_second" | "families" | "weights">;
+
+const ALL_MAIN: Record<TypeBand, FamilyChoice> = {
+  titles: "main",
+  headings: "main",
+  leads: "main",
+  paragraphs: "main",
+};
+
+/** Which family a band wears. Mirrors `Brand.family_of`: main unless a second exists. */
+export function familyOf(brand: TypeBrand, band: TypeBand): FamilyChoice {
+  return brand.font_second && brand.families?.[band] === "second" ? "second" : "main";
+}
+
+/** The typeface behind a family choice. */
+export function fontOf(brand: TypeBrand, choice: FamilyChoice): FontJson {
+  return choice === "second" && brand.font_second ? brand.font_second : brand.font;
+}
+
+/** The bands that wear one family, in band order. */
+export function bandsWearing(brand: TypeBrand, choice: FamilyChoice): TypeBand[] {
+  return TYPE_BANDS.filter((band) => familyOf(brand, band) === choice);
+}
+
+/** Which face each band wears, each read in its own family. */
+export function bandFacesOf(brand: TypeBrand): Record<TypeBand, string> {
+  const main = facesOfBands(brand.font, brand.weights);
+  if (!brand.font_second) return main;
+  const second = facesOfBands(brand.font_second, brand.weights);
+  const out = {} as Record<TypeBand, string>;
+  for (const band of TYPE_BANDS) out[band] = familyOf(brand, band) === "second" ? second[band] : main[band];
+  return out;
+}
+
+/**
+ * Four slots for a family that was just picked: its measured quad when it has
+ * one, otherwise its own faces heaviest first, the lightest repeated — a family
+ * with one face (a display face often ships just Bold) fills all four with it.
+ * Never descriptors of the family it replaces.
+ */
+export function slotsForFamily(family: FontFamily): Slots {
+  if (family.quad.length === 4) return family.quad as Slots;
+  return layOut([], family.faces);
+}
+
+/** Put a face on a band, inside the family that band wears. */
+export function assignFaceInFamily<B extends TypeBrand>(
+  brand: B,
+  band: TypeBand,
+  descriptor: string,
+  faces: Faces | null,
+): B {
+  const choice = familyOf(brand, band);
+  const next = assignFaceToBand(
+    fontOf(brand, choice),
+    brand.weights,
+    band,
+    descriptor,
+    faces,
+    bandsWearing(brand, choice),
+  );
+  return choice === "second"
+    ? { ...brand, font_second: next.font, weights: next.weights }
+    : { ...brand, font: next.font, weights: next.weights };
+}
+
+/**
+ * Move a band to the other family. Its weight ORDINAL stays: slot 1 is the
+ * heaviest range of whichever family the band wears, so a heavy title stays a
+ * heavy title in the new face.
+ */
+export function setBandFamily<B extends TypeBrand>(brand: B, band: TypeBand, choice: FamilyChoice): B {
+  return { ...brand, families: { ...ALL_MAIN, ...brand.families, [band]: choice } };
+}
+
+/**
+ * Set or clear the second typeface. Clearing also returns every band to main,
+ * so a later second family does not silently re-occupy the bands an old one had.
+ */
+export function setSecondFamily<B extends TypeBrand>(brand: B, family: FontFamily | null): B {
+  if (!family) return { ...brand, font_second: null, families: { ...ALL_MAIN } };
+  const slots = slotsForFamily(family);
+  return {
+    ...brand,
+    font_second: {
+      family: family.family,
+      // The main family's fallback chain: the second face degrades to what the
+      // rest of the brand already falls back to, not to a monospace default.
+      stack: brand.font.stack,
+      slot_1: slots[0],
+      slot_2: slots[1],
+      slot_3: slots[2],
+      slot_4: slots[3],
+      faces: family.faces,
+    },
+    families: { ...ALL_MAIN, ...brand.families },
   };
 }

@@ -33,7 +33,6 @@ defensible, not merely the punchiest.
 from __future__ import annotations
 
 import logging
-import os
 from typing import Any, Optional
 
 logger = logging.getLogger("okuro.prism.hook")
@@ -144,19 +143,11 @@ def _frame_one(topic: dict[str, Any], claims: dict[str, Any], selected_id: str,
         f"CLAIMS (id: statement):\n" + "\n".join(lines) + "\n\n"
         f"SELECTED claim id: {selected_id}\n\nWrite the L1 hook. Return ONLY the JSON object."
     )
-    from okuro.bridge.invoke import invoke
+    from okuro.bridge.isolated import invoke_isolated
     from okuro.prism.generate import _extract_json_span, _lenient_json_loads
 
-    _prev = os.environ.get("MAX_THINKING_TOKENS")
-    os.environ["MAX_THINKING_TOKENS"] = "0"
-    try:
-        res = invoke(prompt=user, system_prompt=_HOOK_SYSTEM, provider=provider,
-                     capability="standard", timeout=120)
-    finally:
-        if _prev is None:
-            os.environ.pop("MAX_THINKING_TOKENS", None)
-        else:
-            os.environ["MAX_THINKING_TOKENS"] = _prev
+    res = invoke_isolated(user, system_prompt=_HOOK_SYSTEM, provider=provider,
+                          capability="standard", timeout=120)
     if not (isinstance(res, dict) and res.get("success")):
         return None
     try:

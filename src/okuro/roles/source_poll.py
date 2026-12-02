@@ -18,6 +18,7 @@
 #   def _apply
 #   def fetch_source
 #   def poll_all
+#   def health_action_title / health_event_id / open_health_actions
 #   def verify_quote
 # AGENT_HEADER_END -->
 """The evidence half of structural role maintenance. No LLM lives here.
@@ -160,15 +161,21 @@ ALARM_REASONS: dict[str, str] = {
         "contributed nothing to this run",
 }
 
-#: Shortest quote ``verify_quote`` will consider, in words after normalisation.
-#:
-#: Without a floor the assert is trivially defeatable: "tools" appears in every
-#: one of the nine registered bodies, so a one-word quote verifies True and the
-#: control certifies nothing. Six words is short enough that no real sentence
-#: from a specification is excluded and long enough that a passing string is a
-#: quote rather than a token. The number is stated in the role body's AC2 so
-#: the agent knows the rule rather than discovering it as a rejection.
-MIN_QUOTE_WORDS = 6
+# MIN_QUOTE_WORDS MOVED — it now lives in
+# ``okuro.orchestrator.reviewer.evidence``, because the orchestrator reviewer
+# asks the same question about a task's citations and two modules holding two
+# floors is the drift that makes the looser one the one agents aim at. The name
+# still resolves from here (see ``__getattr__`` at the bottom of this module),
+# lazily, so nothing that imports it had to change and this module does not
+# reach upward at import time.
+#
+# The number itself, unchanged: without a floor the assert is trivially
+# defeatable — "tools" appears in every one of the nine registered bodies, so a
+# one-word quote verifies True and the control certifies nothing. Six words is
+# short enough that no real sentence from a specification is excluded and long
+# enough that a passing string is a quote rather than a token. It is stated in
+# the role body's AC2 so the agent knows the rule rather than discovering it as
+# a rejection.
 
 #: Below this fraction of the previous stored length, the body has collapsed.
 #: Half is not a tuned number — it is the point past which "they edited the
@@ -847,18 +854,29 @@ def poll_all(db, *, run_id: str | None = None, http=None) -> dict:
 
 
 def health_action_title(source_id: str, alarm: str) -> str:
-    """The title of the source_health action for one (source, alarm).
+    """The title of the health todo for one (source, alarm).
 
-    Deterministic, and keyed on the source ID rather than its NAME, because
-    the dedupe is a UNIQUE index on (source_id, title): a display name that
-    somebody edits would mint a second open row for an alarm that never
-    stopped. The id is the primary key and does not move.
+    Deterministic, and keyed on the source ID rather than its NAME, because a
+    display name that somebody edits would mint a second open item for an
+    alarm that never stopped. The id is the primary key and does not move.
     """
     return f"source {source_id} — {alarm}"
 
 
+def health_event_id(source_id: str, alarm: str) -> str:
+    """The dedupe key for one (source, alarm). Stable across title edits.
+
+    ``todo_add`` deduplicates against ACTIVE rows on ``source_event_id``
+    first and on title+project only as a fallback, so this is the signal that
+    actually carries the guarantee. It is spelled out here because the
+    per-(source, alarm) dedupe is the whole reason the old container had a
+    UNIQUE index, and it had to survive the container being deleted.
+    """
+    return f"roles.source_health:{source_id}:{alarm}"
+
+
 def open_health_actions(db, results: list[dict], run_id: str) -> list[dict]:
-    """Turn this run's alarms into `source_health` rows in the action container.
+    """Turn this run's alarms into todos.
 
     **Amendment A4's last mile.** The poll already detects a dead feed; until
     now the detection lived in an observation row and on a panel, which means
@@ -866,45 +884,58 @@ def open_health_actions(db, results: list[dict], run_id: str) -> list[dict]:
     alarm that nothing tracks is indistinguishable from an alarm nobody raised
     after the week it fired.
 
-    One row per (source, alarm kind), deduplicated while an open one exists —
-    ``arxiv-persona-prompting`` alarms on every run and will keep doing so
-    until arXiv serves uncached queries again, which is the alarm working, not
-    a reason to mint fifty-two identical rows a year.
+    A TODO RATHER THAN A ROW IN ITS OWN CONTAINER. S5 deleted
+    ``role_structure_actions``, which was a second work queue beside the one
+    okuro already has — with its own states, its own panel and its own
+    dedupe index. A dead feed is an item somebody has to act on, which is
+    what a todo is; the old container existed because the structural engine
+    wanted a state machine, and the engine is gone.
 
-    Never fatal. A poll that fetched nine sources and then failed to file a
-    row has still done the thing it was called for, and raising here would
+    One todo per (source, alarm kind), deduplicated while an open one exists
+    — ``arxiv-persona-prompting`` alarms on every run and will keep doing so
+    until arXiv serves uncached queries again, which is the alarm working,
+    not a reason to mint fifty-two identical items a year. The key is
+    :func:`health_event_id`.
+
+    Never fatal. A poll that fetched nine sources and then failed to file an
+    item has still done the thing it was called for, and raising here would
     throw that away — the endpoint's caller would see "source poll failed"
     for a poll that succeeded.
     """
-    from okuro.roles.actions import ActionRefused, propose
+    from okuro.sense.todos import todo_add
 
     opened: list[dict] = []
     for result in results:
         source_id = result.get("source_id")
         for alarm in result.get("alarms") or []:
             try:
-                row = propose(
-                    db,
-                    kind="source_health",
+                row = todo_add(
                     title=health_action_title(source_id, alarm),
-                    created_by="roles.source_poll",
-                    source_id=source_id,
-                    run_id=run_id,
-                    reason=ALARM_REASONS.get(alarm, alarm),
+                    detail=(
+                        f"{ALARM_REASONS.get(alarm, alarm)}\n\n"
+                        f"source : {source_id}\n"
+                        f"alarm  : {alarm}\n"
+                        f"run    : {run_id}\n\n"
+                        f"Raised by the role-structure source poll. Fix the "
+                        f"feed or retire the source in "
+                        f"`role_structure_sources`; closing this todo while "
+                        f"the feed is still dead means the next poll opens it "
+                        f"again."
+                    ),
+                    priority=2,
+                    project="okuro",
+                    source="system",
+                    source_event_id=health_event_id(source_id, alarm),
+                    context={"source_id": source_id, "alarm": alarm,
+                             "run_id": run_id},
                 )
-            except ActionRefused as exc:
-                logger.warning(
-                    "could not open a source_health action for %s/%s: %s",
-                    source_id, alarm, exc,
-                )
-                continue
             except Exception as exc:  # noqa: BLE001 — filing is not the poll
                 logger.warning(
                     "filing the %s alarm for %s raised: %s", alarm, source_id, exc
                 )
                 continue
             opened.append(
-                {"action_id": row["id"], "source_id": source_id, "alarm": alarm}
+                {"todo_id": row["id"], "source_id": source_id, "alarm": alarm}
             )
     return opened
 
@@ -916,35 +947,36 @@ def verify_quote(db, run_id: str, source_id: str, quoted_sentence: str) -> bool:
     cannot pass it does not exist — not "is downgraded", not "is flagged":
     does not exist, and the role body says so in those words.
 
-    Whitespace is normalised on both sides (see :func:`normalise`) and nothing
-    else is. No case folding, no punctuation stripping, no fuzzy match: a
-    quote that has been reworded is not a quote, and a matcher generous enough
-    to accept a paraphrase is generous enough to accept an invention.
+    **The implementation moved, the contract did not.** The comparison, the
+    floor and the SQL now live in
+    :func:`okuro.orchestrator.reviewer.evidence.verify_quote_for_run`, because
+    the orchestrator reviewer needs the identical control for a deliverable's
+    citations and the one thing it must not get is a second matcher. Whitespace
+    is still normalised on both sides and nothing else is; the floor is still
+    :data:`MIN_QUOTE_WORDS` words; the answer is still False when there is no
+    observation for that run, when that observation has no body behind it (a
+    failed fetch), when the sentence is empty, and when it is too short.
 
-    **There is a length floor and it is load-bearing.** A substring assert
-    with no minimum certifies nothing: the word "tools" appears in every one
-    of the nine registered bodies, so a one-word quote passes and the control
-    becomes a rubber stamp an agent can satisfy without reading anything.
-    Anything under :data:`MIN_QUOTE_WORDS` words after normalisation is
-    refused. The number is stated in the role body's AC2, so the rule is
-    something the agent knows rather than something it discovers as a
-    rejection.
-
-    False when there is no observation for that run, when that observation has
-    no body behind it (a failed fetch), when the sentence is empty, and when
-    it is too short — the honest answer to "check this against nothing" is no.
+    The import is deliberately inside the function. It is the only upward
+    reference from ``okuro.roles`` to the reviewer package, and keeping it
+    lazy is what lets the reviewer's module import the poller's
+    :func:`normalise` at module level without the two deadlocking.
     """
-    normalised_quote = normalise(quoted_sentence)
-    if len(normalised_quote.split()) < MIN_QUOTE_WORDS:
-        return False
+    from okuro.orchestrator.reviewer.evidence import verify_quote_for_run
 
-    row = db.fetchone(
-        "SELECT f.body AS body FROM source_fetch_runs r "
-        "JOIN source_fetches f ON f.id = r.fetch_id "
-        "WHERE r.run_id = ? AND r.source_id = ?",
-        (run_id, source_id),
-    )
-    if not row or row["body"] is None:
-        return False
+    return verify_quote_for_run(db, run_id, source_id, quoted_sentence)
 
-    return normalised_quote in normalise(row["body"])
+
+def __getattr__(name: str):
+    """Resolve :data:`MIN_QUOTE_WORDS` from its new home, on demand.
+
+    PEP 562. ``from okuro.roles.source_poll import MIN_QUOTE_WORDS`` still
+    works — for the role body's AC2 tests and for anything else that learned
+    the name here — while the value has exactly one
+    definition. Lazy for the same reason :func:`verify_quote`'s import is.
+    """
+    if name == "MIN_QUOTE_WORDS":
+        from okuro.orchestrator.reviewer.evidence import MIN_QUOTE_WORDS
+
+        return MIN_QUOTE_WORDS
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

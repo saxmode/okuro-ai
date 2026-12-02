@@ -106,13 +106,19 @@ def _thin_staleness(full: dict) -> dict:
 
 
 def _clip(text: Any, limit: int) -> str | None:
-    """Trim to `limit`, marking the cut so a truncated field never reads whole."""
+    """Trim to `limit`, marking the cut so a truncated field never reads whole.
+
+    Whitespace is tidied WITHIN each line and blank lines are dropped, but the
+    author's line breaks stay: they were collapsed to spaces until 2026-10-29,
+    which the owner called a bug (okuro-kanban b4) — a resume line written as
+    "decide A\nthen run B" is two steps, not one sentence.
+    """
     if text is None:
         return None
-    s = str(text).strip()
+    lines = [" ".join(line.split()) for line in str(text).splitlines()]
+    s = "\n".join(line for line in lines if line)
     if not s:
         return None
-    s = " ".join(s.split())
     return s if len(s) <= limit else s[: limit - 1].rstrip() + "…"
 
 
@@ -188,7 +194,7 @@ def _phase_rollup(db) -> dict[str, dict]:
     return out
 
 
-def _current_progress(db) -> dict[str, dict]:
+def _current_progress(db, full_resume: bool = False) -> dict[str, dict]:
     """The newest progress row per project. One query.
 
     `progress` is upserted per (project, agent), so a project worked by two
@@ -217,6 +223,12 @@ def _current_progress(db) -> dict[str, dict]:
             "next_steps": _clip(r["next_steps"], _NEXT_CLIP),
             "blockers": _clip(r["blockers"], _BLOCKER_CLIP),
         }
+        # The resume line UNTOUCHED, only where the clip cut it, and only for
+        # a reader that renders an expand (see projects_overview full_resume).
+        if full_resume:
+            whole = (r["next_steps"] or "").strip()
+            if whole and _clip(whole, _NEXT_CLIP) != whole:
+                out[r["project"]]["next_steps_full"] = whole
     return out
 
 
@@ -375,6 +387,7 @@ def projects_overview(
     touched_within_days: float | None = None,
     slugs: list[str] | None = None,
     since: str | None = None,
+    full_resume: bool = False,
 ) -> dict[str, Any]:
     """One compact row per project — the read a projects list is built on.
 
@@ -397,6 +410,11 @@ def projects_overview(
             Off by default, so the payload every existing caller receives is
             byte-identical — the compaction work this module exists to protect
             is not worth spending on a field most callers never read.
+        full_resume: add ``progress.next_steps_full`` — the resume line
+            untouched — to every row whose ``next_steps`` the clip cut. For the
+            projects page's expand (owner ruling 2026-09-07, clip-with-expand);
+            off by default for the same reason as ``since``: an agent reading
+            ~100 rows pays for every character.
 
     Returns a dict with ``projects`` (list of compact rows) and ``meta``
     stating what was counted, what was filtered, and what was NOT computed —
@@ -412,7 +430,7 @@ def projects_overview(
         rows = [r for r in rows if r["id"] in wanted]
 
     phases = _phase_rollup(db)
-    progress = _current_progress(db)
+    progress = _current_progress(db, full_resume=full_resume)
     todos = _todo_counts(db)
     brain = _brain_rollup(db)
 

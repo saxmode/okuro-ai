@@ -1,0 +1,13 @@
+-- 265_model_unit_safety — a soft, owner-overridable code-safety verdict per unit.
+--
+-- The pull path (ai_models.acquire.register_unit) now scans each freshly
+-- pulled unit for embedded-code risk (ai_models.safety.scan_unit): pickle
+-- formats (.bin/.pt/.pth/.ckpt/.pkl) can run code on load, so they are flagged
+-- and, when picklescan finds a dangerous import, quarantined; safetensors/gguf
+-- carry no code path and read clean. It NEVER blocks a pull — the verdict is
+-- shown on the Try card and the owner decides (charter: usable first).
+--
+-- NULL = not yet scanned (every row before this migration, and any unit a scan
+-- could not read). A JSON blob: {level, reasons[], pickle_files[], findings[],
+-- scanner, scanned_at}. level in (clean|flagged|quarantined|unscanned).
+ALTER TABLE model_units ADD COLUMN safety TEXT;

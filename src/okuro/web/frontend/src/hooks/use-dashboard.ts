@@ -27,6 +27,12 @@ interface BrainData {
     status: string;
     project: string;
     created_at: string;
+    /** Whether the owner endorsed it (okuro.sense.provenance). */
+    authority?: "owner_decision" | "agent_proposal" | "evidence" | "unverified" | null;
+    /** His words when endorsed. */
+    owner_quote?: string | null;
+    /** Whether his words were found in his own messages (migration 291). */
+    quote_status?: "unchecked" | "found" | "not_found" | null;
   }>;
   memory: Array<{
     id: string;
@@ -36,6 +42,12 @@ interface BrainData {
     confidence: number;
     source_agent: string;
     created_at: string;
+    /** Whether the owner endorsed it (okuro.sense.provenance). */
+    authority?: "owner_decision" | "agent_proposal" | "evidence" | "unverified" | null;
+    /** His words when endorsed. */
+    owner_quote?: string | null;
+    /** Whether his words were found in his own messages (migration 291). */
+    quote_status?: "unchecked" | "found" | "not_found" | null;
   }>;
   tools: Array<{
     id: string;
@@ -140,18 +152,21 @@ export function useDashboardTelemetry() {
   });
 }
 
-export function useDashboardGpu() {
+// `pollMs` is for the side panel's SYSTEM drawer, which polls the same two
+// endpoints at its own pace (`shell/components/SystemOverview.tsx`). Same query
+// key, so both observers share one cache and one request per tick.
+export function useDashboardGpu(pollMs = 8_000) {
   return useQuery({
     queryKey: ["dashboard", "gpu"],
     queryFn: () => api<GpuData>("/api/gpu"),
-    refetchInterval: usePaneInterval(8_000),
+    refetchInterval: usePaneInterval(pollMs),
   });
 }
 
-export function useHost() {
+export function useHost(pollMs = 8_000) {
   return useQuery({
     queryKey: ["host"],
     queryFn: () => api<HostData>("/api/host"),
-    refetchInterval: usePaneInterval(8_000),
+    refetchInterval: usePaneInterval(pollMs),
   });
 }

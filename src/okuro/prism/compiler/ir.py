@@ -355,9 +355,35 @@ class Recipient:
     person_id: str = ""
     brand: str = ""              # resolved brand slug (disambiguated)
     role: str = ""
-    lens: str = ""               # anonymized cognitive lens text (person_lens)
+    # A SHORT LABEL (a target group's size, its preset): a persona chip prints
+    # lens[:40] on the deck (authoring/recipient_slots.py), so no instruction
+    # text belongs here. "" for a person.
+    lens: str = ""
+    # The reader's words for a model: profile v2 registry instruction text
+    # (peer.profile_v2.reader_ops.deck_reader) — the ONLY thing about the
+    # reader the recipient prompt carries. "" = no v2 guidance.
+    guidance: str = ""
+    # Engine B's own knobs (module policy, kind, jargon, depth, entry rung) on
+    # v1 axis names, from v2 values (registry.to_v1). Code only: never sent to
+    # a model (owner decision 2026-11-21).
     sliders: dict[str, int] = field(default_factory=dict)
-    source: str = "archetype"    # "people-graph" | "web" | "archetype"
+    source: str = "archetype"    # "people-graph" | "target-group" | "web" | "archetype"
+    # Per-value AccessForAll usage from the firewalled profile ({axis:
+    # required|preferred|...}). Carried so the group merge can honour
+    # "required never floors" — without it a composite cannot tell a
+    # reader's non-negotiable from a leaning.
+    value_usage: dict[str, str] = field(default_factory=dict)
+    # A "target-group" reader's members, firewalled: [{sliders, value_usage,
+    # slider_confidence}] — no ids, no names. Empty for a person.
+    members: list[dict[str, Any]] = field(default_factory=list)
+    # The rung THIS reader enters at (L1-L4, prism.audience.resolve_entry_rung).
+    # "" = no person behind the reader, so it casts no vote in the group.
+    entry_rung: str = ""
+    # Which profile this reader was resolved from — peer.cognitive_profile.
+    # profile_stamp of the firewalled value the profile stage consumed.
+    # "" = resolved before the stamp existed (a cached profile).
+    profile_version: str = ""
+    profile_hash: str = ""
 
 
 @dataclass
@@ -373,6 +399,20 @@ class AudienceProfile:
     depth_ceiling_rung: str = "L3"
     prefer_modules: list[str] = field(default_factory=list)
     avoid_modules: list[str] = field(default_factory=list)
+    # Axes where one reader's REQUIRED value exceeds the group floor: a real
+    # conflict (one needs what another cannot follow), surfaced to the
+    # prompts rather than resolved silently.
+    usage_conflicts: list[str] = field(default_factory=list)
+    # Where the deck OPENS for this audience, L1-L4 display vocabulary:
+    # shallowest reader wins, clamped to depth_ceiling_rung. Stamped onto the
+    # deck2 doc as `entry_rung`. "" = not resolved (a profile cached before
+    # the field existed) — the deck then carries no entry rung at all.
+    entry_rung: str = ""
+    # The readers' stamps as one (peer.cognitive_profile.combine_profile_stamps),
+    # stamped onto the deck2 doc as `profile_version` + `profile_hash`. "" = a
+    # profile cached before the field existed — the deck then carries none.
+    profile_version: str = ""
+    profile_hash: str = ""
     composite: bool = False              # True when >1 recipient blended
     needs_disambiguation: Optional[list[dict[str, Any]]] = None
 

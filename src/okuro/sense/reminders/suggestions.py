@@ -239,7 +239,9 @@ def accept_suggestion(
         when_due=when_due,
         urgency=urgency,
         source="agent",
-        context={"suggestion_id": suggestion_id, "source_type": row.get("source_type")},
+        # proposed by an agent, accepted by the owner: the owner's reminder
+        context={"suggestion_id": suggestion_id, "source_type": row.get("source_type"),
+                 "audience": "owner"},
     )
 
     db.execute(

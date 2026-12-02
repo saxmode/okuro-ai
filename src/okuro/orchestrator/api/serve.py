@@ -90,6 +90,11 @@ def main() -> None:
         )
         return
 
+    # uvicorn owns SIGTERM and returns once it has drained; the thread joins
+    # at interpreter exit are what nothing else bounds.
+    from okuro.system import exit_deadline
+
+    exit_deadline.arm_at_exit("okuro-orchestrator")
     try:
         _run(app, HOST, PORT)
     except OSError as exc:
@@ -104,6 +109,60 @@ def main() -> None:
 
         logger.error("%s", bind_failure_line(SERVICE_ORCHESTRATOR, PORT, exc))
         raise
+    except SystemExit as exc:
+        # The branch above never sees a bind failure: uvicorn catches the
+        # bind's OSError itself, logs the bare "[Errno 98] …" and calls
+        # sys.exit(1) (uvicorn/server.py startup, todo a5862252). So the
+        # journal said "address already in use" and never who held the port.
+        if exc.code not in (0, None):
+            _say_port_holder(PORT)
+        raise
+
+
+def _say_port_holder(port: int) -> None:
+    """After a failed start: name what holds the port, if anything but us."""
+    try:
+        from okuro.system.service_port import check
+
+        holder = check("okuro-orchestrator", port=port)
+    except Exception:  # noqa: BLE001 — a diagnostic never hides the exit
+        logger.debug("port holder unreadable", exc_info=True)
+        return
+    if holder.state not in ("free", "service", "unknown"):
+        logger.error("okuro-orchestrator could not start — %s", holder.line())
+
+
+class QuietReadsFilter(logging.Filter):
+    """Drop uvicorn access lines for SUCCESSFUL reads (GET/HEAD, status < 400).
+
+    The web UI polls (live-agents, active-roles, task gates, doctor, health
+    alerts …): measured 2026-10-05, ~8,900 of 14,088 user-journal lines in an
+    hour were "GET … 200 OK" from this process. They carry no signal and
+    crowd job history out of the journal. Writes (POST/PUT/PATCH/DELETE) and
+    every 4xx/5xx still log. Record args are uvicorn's
+    (client, method, path, http_version, status)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if not isinstance(args, tuple) or len(args) < 5:
+            return True
+        try:
+            status = int(args[4])
+        except (TypeError, ValueError):
+            return True
+        return not (str(args[1]).upper() in ("GET", "HEAD") and status < 400)
+
+
+def _log_config() -> dict:
+    """uvicorn's own logging config with QuietReadsFilter on the access handler."""
+    import copy
+
+    from uvicorn.config import LOGGING_CONFIG
+
+    cfg = copy.deepcopy(LOGGING_CONFIG)
+    cfg.setdefault("filters", {})["quiet_reads"] = {"()": QuietReadsFilter}
+    cfg["handlers"]["access"].setdefault("filters", []).append("quiet_reads")
+    return cfg
 
 
 def _run(app, host: str, port: int) -> None:
@@ -113,6 +172,7 @@ def _run(app, host: str, port: int) -> None:
         app,
         host=host,
         port=port,
+        log_config=_log_config(),
         # Do NOT trust X-Forwarded-For. uvicorn's default (proxy_headers=True,
         # trust loopback) rewrites request.client to the XFF value with port 0,
         # which (a) makes a Caddy-proxied phone appear as its LAN IP → fails the

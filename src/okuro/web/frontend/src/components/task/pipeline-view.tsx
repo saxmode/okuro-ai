@@ -1,8 +1,9 @@
-import { memo, useRef, useMemo, useState, useCallback } from "react";
-import { ChevronDown, ChevronRight } from "lucide-react";
+import { memo, useEffect, useRef, useMemo, useState, useCallback } from "react";
+import { ChevronDown, ChevronRight, Cpu, Trash2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { formatDuration } from "@/lib/format";
 import type {
+  ColorClass,
   Intervention,
   PhaseSummary,
   SubtaskSummary,
@@ -13,12 +14,13 @@ import { renderTone } from "@/lib/color-class";
 import { ConnectionSVG, type Connection } from "./connection-svg";
 import { InterventionCard } from "./intervention-card";
 import { STEP_LOWER, stepLabel } from "@/lib/nouns";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
+import { edgeStatus, partIsLive, partRole, phaseEdgeStatus, phaseRole } from "@/lib/process";
+import { hiddenSteps, indexProjection, isMoving, toneRole, type ProjectionIndex } from "@/lib/projection";
+import type { ProjectionPart, ProjectionQuestion, ProjectionStep } from "@/types/projection";
+import { Dock, dockRow, useDockToast, type DockItem, type DockSelection } from "@/components/ui/dock";
+import { InSurface, useListSelection } from "@/components/ui/dock-surface";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
+import { PartProgress } from "./part-progress";
 
 interface PipelineViewProps {
   /**
@@ -80,6 +82,21 @@ export const PipelineView = memo(function PipelineView({
   );
   const isMultiPhaseParallel = parallelSet.size > 1;
   const containerRef = useRef<HTMLDivElement>(null);
+  // B6 feed — every word, tone and motion on a node or step divider comes
+  // from snapshot.projection when the backend sends it (the old per-part
+  // labels contradict it: MEASURED task-20260727-233927, 2026-10-10).
+  const feed: ProjectionIndex = useMemo(
+    () => indexProjection(snapshot?.projection),
+    [snapshot],
+  );
+
+  // The plan as it stands (owner 2026-10-12, fb55aa4a): a plan change is
+  // not a node, and the steps a change replaced are gone from the flow. A
+  // proposed change is asked in the deck (its overlay shows both plans).
+  const flowPhases = useMemo(() => {
+    const hidden = hiddenSteps(feed);
+    return phases.filter((p) => !hidden.has(p.id));
+  }, [phases, feed]);
 
   // FIX C — a trailing continuation (intervention with no materialized
   // phase yet) is IN-FLIGHT while the engine is still planning/active, and
@@ -97,12 +114,14 @@ export const PipelineView = memo(function PipelineView({
   // and any `unknown`-source historical entries. Initial description and
   // user-typed continuations are the cards that actually represent the
   // user's intent in the flow chart.
+  // a queued prompt deleted from the Dock leaves at once; its DELETE waits for the toast (Undo)
+  const [goneIvs, setGoneIvs] = useState<ReadonlySet<string>>(new Set());
   const visibleInterventions = useMemo(
     () =>
       (interventions ?? []).filter(
-        (iv) => iv.source === "initial" || iv.source === "user_typed",
+        (iv) => (iv.source === "initial" || iv.source === "user_typed") && !goneIvs.has(iv.id),
       ),
-    [interventions],
+    [interventions, goneIvs],
   );
 
   // Group interventions by the phase id they sit ABOVE. Sort by ts so
@@ -176,13 +195,16 @@ export const PipelineView = memo(function PipelineView({
       // completed one. Snapshot's phase.state === "done" is authoritative;
       // falls back to status. blocked_review / failed / running phases stay
       // expanded so the user sees the situation immediately.
-      const isCleanDone = (p.state ?? p.status) === "done";
+      const fs = feed.steps.get(p.id)?.state.key;
+      const isCleanDone = fs
+        ? fs === "done" || fs === "skipped" || fs === "replaced"
+        : (p.state ?? p.status) === "done";
       const autoCollapse = isCleanDone && p.id !== lastDoneId;
       const collapsed = override === undefined ? autoCollapse : override;
       if (collapsed) set.add(p.id);
     }
     return set;
-  }, [phases, collapseOverride]);
+  }, [phases, collapseOverride, feed]);
 
   const togglePhase = useCallback(
     (phaseId: number, currentlyCollapsed: boolean) => {
@@ -194,6 +216,31 @@ export const PipelineView = memo(function PipelineView({
     },
     [],
   );
+
+  // L-2: a step row wider than the area scrolls sideways — bring the part
+  // the feed puts in focus (the one that needs you, or is working) into the
+  // middle of its row, so the node the status line talks about is in view.
+  // Only the row scrolls; the page does not jump.
+  const focusPart = snapshot?.projection?.focus?.part_id ?? null;
+  useEffect(() => {
+    if (!focusPart) return;
+    const card = containerRef.current?.querySelector<HTMLElement>(
+      `[data-subtask-id="${CSS.escape(focusPart)}"]`,
+    );
+    const row = card?.closest<HTMLElement>('[data-testid^="step-row-"]');
+    if (!card || !row) return;
+    const centre = () => {
+      if (row.scrollWidth <= row.clientWidth) return;
+      const left = card.getBoundingClientRect().left - row.getBoundingClientRect().left + row.scrollLeft;
+      row.scrollLeft = Math.max(0, left - (row.clientWidth - card.offsetWidth) / 2);
+    };
+    centre();
+    // The column settles its width after mount (side panel, stored split),
+    // so centre again when the row's size changes.
+    const ro = new ResizeObserver(centre);
+    ro.observe(row);
+    return () => ro.disconnect();
+  }, [focusPart, collapsedIds]);
 
   const phaseAnchorId = (phaseId: number) => `phase-${phaseId}`;
 
@@ -213,21 +260,50 @@ export const PipelineView = memo(function PipelineView({
       const last = lastSubtaskOf(p);
       return last ? last.id : null;
     };
-    const incomingAnchors = (p: PhaseSummary, status: string): {
+    // A line moves only while the feed says its target part is live (MR1,
+    // MR9); its colour is the target node's feed tone.
+    const partEdge = (s: SubtaskSummary): { status: string; role: ColorClass } => {
+      const v = feed.parts.get(s.id);
+      if (!v) return { status: edgeStatus(s), role: partRole(s) };
+      const legacy = edgeStatus(s);
+      const status = isMoving(v.state.motion)
+        ? "running"
+        : legacy === "running"
+          ? "active"
+          : legacy;
+      return { status, role: toneRole(v.state.tone) };
+    };
+    // The line INTO a step (from the step above, or the last intervention
+    // card) ends at the step divider, which is the junction; the divider
+    // fans out to the step's parts. One line per step boundary instead of
+    // one per part — with L-2 rows a part can be scrolled out of view.
+    const stepEdge = (p: PhaseSummary): { status: string; role: ColorClass } => {
+      const v = feed.steps.get(p.id);
+      if (!v) return { status: phaseEdgeStatus(p), role: phaseRole(p) };
+      const moving = v.parts.some((pt) => isMoving(pt.state.motion));
+      const legacy = phaseEdgeStatus(p);
+      return {
+        status: moving ? "running" : legacy === "running" ? "active" : legacy,
+        role: toneRole(v.state.tone),
+      };
+    };
+    const junctionId = (p: PhaseSummary) => `step-anchor-${p.id}`;
+    const incomingAnchors = (p: PhaseSummary): {
       id: string;
       status: string;
+      role: ColorClass;
     }[] => {
       if (collapsedIds.has(p.id)) {
-        return [{ id: phaseAnchorId(p.id), status }];
+        return [{ id: phaseAnchorId(p.id), status: phaseEdgeStatus(p), role: phaseRole(p) }];
       }
-      return noDepSubtasksOf(p).map((s) => ({ id: s.id, status: s.status }));
+      return noDepSubtasksOf(p).map((s) => ({ id: s.id, ...partEdge(s) }));
     };
 
     // Intra-phase explicit dependencies — only when the phase is open
     // (when collapsed, subtasks aren't rendered so their edges have no
     // DOM anchors and would be drawn against `[data-subtask-id]` lookup
     // misses anyway).
-    for (const phase of phases) {
+    for (const phase of flowPhases) {
       if (collapsedIds.has(phase.id)) continue;
       for (const st of phase.subtasks) {
         const deps = st.dependencies ?? [];
@@ -236,7 +312,8 @@ export const PipelineView = memo(function PipelineView({
             id: `${depId}->${st.id}`,
             fromId: depId,
             toId: st.id,
-            status: st.status,
+            // Live by the same predicate as the node (job steps included).
+            ...partEdge(st),
           });
         }
       }
@@ -248,90 +325,129 @@ export const PipelineView = memo(function PipelineView({
     //   prev_phase_outgoing → i_1 → i_2 → … → i_k → phase_N_incoming
     // When prev or N is collapsed, the corresponding endpoint is the
     // phase-anchor synthetic id instead of a subtask id.
-    for (const phase of phases) {
-      const ivs = interventionsByPhase.get(phase.id) ?? [];
-      const incomings = incomingAnchors(phase, phase.status);
-      const prevPhase = phases.find((p) => p.id === phase.id - 1);
+    const intoStep = (
+      phase: PhaseSummary,
+      fromId: string,
+      incomings: { id: string; status: string; role: ColorClass }[],
+    ) => {
+      if (collapsedIds.has(phase.id)) {
+        // Folded: the divider itself is the step's one anchor.
+        for (const target of incomings) {
+          conns.push({ id: `${fromId}->${target.id}`, fromId, toId: target.id, status: target.status, role: target.role });
+        }
+        return;
+      }
+      const j = junctionId(phase);
+      conns.push({ id: `${fromId}->${j}`, fromId, toId: j, ...stepEdge(phase) });
+      for (const target of incomings) {
+        conns.push({ id: `${j}->${target.id}`, fromId: j, toId: target.id, status: target.status, role: target.role });
+      }
+    };
+
+    // The cards between two steps — the owner's prompts — chained in order:
+    // the line from the step above runs through each of them (a hidden step
+    // is not in the flow, so no line crosses it).
+    const chain = (fromId: string | null, ids: string[]): string | null => {
+      let prev = fromId;
+      for (const id of ids) {
+        if (prev) conns.push({ id: `${prev}->${id}`, fromId: prev, toId: id, status: "done" });
+        prev = id;
+      }
+      return prev;
+    };
+
+    flowPhases.forEach((phase, i) => {
+      const prevPhase = i > 0 ? flowPhases[i - 1]! : null;
       const prevOut = prevPhase ? outgoingAnchor(prevPhase) : null;
+      const between = (interventionsByPhase.get(phase.id) ?? []).map((iv) => iv.id);
+      const from = chain(prevOut, between);
+      if (from) intoStep(phase, from, incomingAnchors(phase));
+    });
 
-      if (ivs.length > 0) {
-        if (prevOut) {
-          conns.push({
-            id: `${prevOut}->${ivs[0]!.id}`,
-            fromId: prevOut,
-            toId: ivs[0]!.id,
-            status: "done",
-          });
-        }
-        for (let i = 0; i < ivs.length - 1; i++) {
-          conns.push({
-            id: `${ivs[i]!.id}->${ivs[i + 1]!.id}`,
-            fromId: ivs[i]!.id,
-            toId: ivs[i + 1]!.id,
-            status: "done",
-          });
-        }
-        const tail = ivs[ivs.length - 1]!;
-        for (const target of incomings) {
-          conns.push({
-            id: `${tail.id}->${target.id}`,
-            fromId: tail.id,
-            toId: target.id,
-            status: target.status,
-          });
-        }
-      } else if (prevOut) {
-        for (const target of incomings) {
-          conns.push({
-            id: `${prevOut}->${target.id}`,
-            fromId: prevOut,
-            toId: target.id,
-            status: target.status,
-          });
-        }
-      }
-    }
-
-    // Trailing interventions — anchored past the last phase. Chain them
-    // off the outgoing anchor of the last phase so they read as "happened
-    // after the work", not as orphans.
-    if (trailingInterventions.length > 0 && phases.length > 0) {
-      const lastPhase = phases[phases.length - 1]!;
-      const lastOut = outgoingAnchor(lastPhase);
-      if (lastOut) {
-        conns.push({
-          id: `${lastOut}->${trailingInterventions[0]!.id}`,
-          fromId: lastOut,
-          toId: trailingInterventions[0]!.id,
-          status: "done",
-        });
-      }
-      for (let i = 0; i < trailingInterventions.length - 1; i++) {
-        conns.push({
-          id: `${trailingInterventions[i]!.id}->${trailingInterventions[i + 1]!.id}`,
-          fromId: trailingInterventions[i]!.id,
-          toId: trailingInterventions[i + 1]!.id,
-          status: "done",
-        });
-      }
+    // Past the last step: the trailing interventions — chained off the last
+    // step's outgoing anchor so they read as "happened after the work", not
+    // as orphans.
+    const lastPhase = flowPhases[flowPhases.length - 1];
+    if (lastPhase) {
+      chain(outgoingAnchor(lastPhase), trailingInterventions.map((iv) => iv.id));
     }
 
     return conns;
-  }, [phases, interventionsByPhase, trailingInterventions, collapsedIds]);
+  }, [flowPhases, interventionsByPhase, trailingInterventions, collapsedIds, feed]);
+
+  /* ELEMENT MODE (owner 2026-11-27): a part card and a queued prompt carry no controls of their own.
+     A click still does what it did (selects the part for the side panel; opens the prompt's full
+     text) and picks it; the Dock comes to it with its functions: a part not started yet = Model ▸
+     (Haiku · Sonnet · Opus); a queued prompt = Delete (Undo — the request goes when the toast ends).
+     Before: a model dropdown in the card, a hover-revealed trash with a confirm row. */
+  const dockOwnRef = useRef<HTMLDivElement | null>(null);
+  const setRoot = useCallback((el: HTMLDivElement | null) => {
+    containerRef.current = el;
+    dockOwnRef.current = el;
+  }, []);
+  const { surface, sel } = useListSelection(dockOwnRef);
+  const dockToast = useDockToast();
+  const { ref: coPartActions } = useCopresenceTarget("ui:task.part-actions", "Part functions");
+  const { ref: coPromptActions } = useCopresenceTarget("ui:task.prompt-actions", "Queued prompt functions");
+  const pickedKey = sel.selected?.key ?? "";
+  const pickedPart = pickedKey.startsWith("part:")
+    ? phases.flatMap((p) => p.subtasks).find((st) => `part:${st.id}` === pickedKey)
+    : undefined;
+  const pickedPrompt = pickedKey.startsWith("prompt:") && onDeleteIntervention
+    ? trailingInterventions.find((iv) => `prompt:${iv.id}` === pickedKey)
+    : undefined;
+  const partItems: DockItem[] = pickedPart && onModelOverride && overridable(pickedPart, feed.parts.get(pickedPart.id)) ? (() => {
+    const now = (pickedPart.model_override || pickedPart.planned_model || pickedPart.model_used || "").toLowerCase();
+    return [{
+      id: "el:model", icon: Cpu, primary: true, member: "ui:task.part-actions",
+      label: `Model — ${now ? MODEL_WORD[now as ModelName] ?? now : "planned"}`,
+      open: () => ({ kind: "values" as const, closeOnAnswer: true,
+        values: MODELS.map((m) => ({ id: m, label: MODEL_WORD[m], selected: m === now })),
+        onPick: (m: string) => onModelOverride(pickedPart.id, m) }),
+    }];
+  })() : [];
+  const promptItems: DockItem[] = pickedPrompt && onDeleteIntervention ? [{
+    id: "el:delete", icon: Trash2, label: "Delete the queued prompt — Undo in the toast", member: "ui:task.prompt-actions",
+    onSelect: () => {
+      const iv = pickedPrompt;
+      sel.clear("Delete");
+      const flip = (on: boolean) => setGoneIvs((g) => {
+        const next = new Set(g);
+        if (on) next.add(iv.id); else next.delete(iv.id);
+        return next;
+      });
+      flip(true);
+      dockToast("Deleted the queued prompt", {
+        action: { label: "Undo", onClick: () => flip(false) },
+        onGone: (how) => { if (how === "ended") onDeleteIntervention(iv.id); },
+      });
+    },
+  }] : [];
+  const pickedItems = partItems.length ? partItems : promptItems;
+  const dockSelection: DockSelection | null = sel.selected && pickedItems.length
+    ? { key: sel.selected.key, element: sel.selected.element, items: pickedItems, onClear: (how) => sel.clear(how) }
+    : null;
+  const dock = (
+    <InSurface surface={surface}>
+      <Dock id="task-pipeline" label={partItems.length ? "Part functions" : "Queued prompt functions"}
+        containerRef={surface} groups={[]} selection={dockSelection}
+        rootRef={partItems.length ? coPartActions : coPromptActions} />
+    </InSurface>
+  );
 
   if (phases.length === 0) {
     return (
-      <div className="flex h-32 items-center justify-center text-sm text-tertiary">
+      <div ref={dockOwnRef} className="flex h-32 items-center justify-center text-sm text-tertiary">
         Waiting for plan...
       </div>
     );
   }
 
   return (
-    <div ref={containerRef} className="relative space-y-5 px-10 py-4">
+    <div ref={setRoot} className="relative space-y-5 px-10 py-4">
       <ConnectionSVG connections={connections} containerRef={containerRef} />
 
-      {phases.map((phase) => {
+      {flowPhases.map((phase) => {
         const isCollapsed = collapsedIds.has(phase.id);
         return (
           <div key={phase.id} className="flex flex-col items-center gap-3">
@@ -355,20 +471,31 @@ export const PipelineView = memo(function PipelineView({
               isCollapsed={isCollapsed}
               onClick={() => togglePhase(phase.id, isCollapsed)}
               parallel={isMultiPhaseParallel && parallelSet.has(phase.id)}
+              step={feed.steps.get(phase.id)}
+              question={feed.byStep.get(phase.id)}
             />
 
-            {/* Subtask row — only when open */}
+            {/* Part row — only when open. L-2 (owner 2026-10-10): every part
+                of a step sits side by side in ONE row; the row scrolls
+                sideways when wider than the area, it never wraps. */}
             {!isCollapsed && (
-              <div className="relative z-10 flex flex-wrap justify-center gap-3">
-                {phase.subtasks.map((st) => (
-                  <SubtaskCard
-                    key={st.id}
-                    subtask={st}
-                    selected={st.id === selectedSubtask}
-                    onSelect={() => onSelectSubtask?.(st.id)}
-                    onModelOverride={onModelOverride}
-                  />
-                ))}
+              <div
+                className="relative z-10 w-full overflow-x-auto overscroll-x-contain pb-1"
+                data-testid={`step-row-${phase.id}`}
+              >
+                <div className="mx-auto flex w-max flex-nowrap gap-3 px-1">
+                  {phase.subtasks.map((st) => (
+                    <SubtaskCard
+                      key={st.id}
+                      subtask={st}
+                      view={feed.parts.get(st.id)}
+                      question={feed.openByPart.get(st.id)}
+                      selected={st.id === selectedSubtask}
+                      onSelect={() => onSelectSubtask?.(st.id)}
+                      onModelOverride={onModelOverride}
+                    />
+                  ))}
+                </div>
               </div>
             )}
           </div>
@@ -389,7 +516,7 @@ export const PipelineView = memo(function PipelineView({
             <div key={iv.id} className="relative z-10 flex justify-center">
               <InterventionCard
                 intervention={iv}
-                onDelete={onDeleteIntervention}
+                deletable={!!onDeleteIntervention}
               />
             </div>
           ))}
@@ -414,12 +541,20 @@ export const PipelineView = memo(function PipelineView({
           )}
         </div>
       ))}
+      {dock}
     </div>
   );
 });
 
 const MODELS = ["haiku", "sonnet", "opus"] as const;
 type ModelName = (typeof MODELS)[number];
+/** A model in the Dock's words. */
+const MODEL_WORD: Record<ModelName, string> = { haiku: "Haiku", sonnet: "Sonnet", opus: "Opus" };
+
+/** A part whose model can still be changed: not started, and run by a model (a job step is not). */
+function overridable(st: SubtaskSummary, view?: ProjectionPart): boolean {
+  return st.status === "pending" && (!view || view.worker.kind === "ai");
+}
 
 const MODEL_COLOR: Record<ModelName, string> = {
   haiku: "text-tertiary",
@@ -429,24 +564,42 @@ const MODEL_COLOR: Record<ModelName, string> = {
 
 function SubtaskCard({
   subtask,
+  view,
+  question,
   selected,
   onSelect,
   onModelOverride,
 }: {
   subtask: SubtaskSummary;
+  /** B6 feed view of this part; absent on older backends. */
+  view?: ProjectionPart;
+  /** The open question about this part — the node marker. */
+  question?: ProjectionQuestion;
   selected: boolean;
   onSelect: () => void;
   onModelOverride?: (subtaskId: string, model: string) => void;
 }) {
+  if (view) {
+    return (
+      <FeedPartCard
+        subtask={subtask}
+        view={view}
+        question={question}
+        selected={selected}
+        onSelect={onSelect}
+        onModelOverride={onModelOverride}
+      />
+    );
+  }
   const isBlockedByGate = !!subtask.blocked_by_gate;
   const blockingGatePhase = subtask.blocking_gate_phase ?? 0;
-  // C10 — single source of truth: subtask.color_class (BE-supplied).
-  // The closed 5-token enum routes through renderTone for the four
-  // Tailwind classes. Pre-snapshot data falls through to the neutral
-  // row, which keeps the card visible without the FE re-deriving status.
-  const style = renderTone(subtask.color_class);
+  // C10 — single source of truth: subtask.color_class (BE-supplied), read
+  // through partRole — the SAME call the edge into this card uses, so node
+  // and edge cannot disagree (owner ruling 2026-10-05: in flight = accent).
+  const style = renderTone(partRole(subtask));
 
-  const isRunning = subtask.status === "running";
+  // An agent running OR the job behind a job step running (lib/process).
+  const isRunning = partIsLive(subtask);
   const model =
     subtask.model_override ||
     subtask.planned_model ||
@@ -455,13 +608,17 @@ function SubtaskCard({
   const modelKey = model.toLowerCase() as ModelName;
   const modelColor = MODEL_COLOR[modelKey] ?? "text-tertiary";
   const hasOverride = !!subtask.model_override;
-  const canOverride = subtask.status === "pending" && !!onModelOverride;
+  const canOverride = overridable(subtask) && !!onModelOverride;
 
   const artifacts = subtask.artifacts ?? (subtask.artifact ? [subtask.artifact] : []);
 
   return (
     <div
+      // a Dock element while its model can change: a click selects the part AND picks it (Model ▸)
+      {...(canOverride ? dockRow(`part:${subtask.id}`, { shape: "tile" }) : {})}
       data-subtask-id={subtask.id}
+      // a part of the task okuro reads, card by card (shell/chat/parts.ts)
+      data-okuro-part=""
       onClick={onSelect}
       role="button"
       tabIndex={0}
@@ -608,53 +765,18 @@ function SubtaskCard({
 
       {/* Meta row: model + duration + risk */}
       <div className="mt-1 flex items-center gap-2">
-        {model &&
-          (canOverride ? (
-            <DropdownMenu>
-              <DropdownMenuTrigger
-                onClick={(e) => e.stopPropagation()}
-                className={cn(
-                  "rounded px-1 py-0.5 text-3xs case-label tracking-wider outline-none transition-colors hover:text-accent",
-                  modelColor,
-                  hasOverride && "border-b border-dashed border-warning",
-                )}
-                aria-label={`Model: ${model}. Click to change.`}
-              >
-                {model}
-              </DropdownMenuTrigger>
-              <DropdownMenuContent
-                align="start"
-                className="min-w-[10rem] p-0.5"
-                onClick={(e) => e.stopPropagation()}
-              >
-                {MODELS.map((m) => (
-                  <DropdownMenuItem
-                    key={m}
-                    onSelect={(e) => {
-                      e.preventDefault();
-                      onModelOverride?.(subtask.id, m);
-                    }}
-                    className={cn(
-                      "px-2 py-1 text-3xs case-label tracking-wider",
-                      m === modelKey ? "text-accent" : MODEL_COLOR[m],
-                    )}
-                  >
-                    {m}
-                  </DropdownMenuItem>
-                ))}
-              </DropdownMenuContent>
-            </DropdownMenu>
-          ) : (
-            <span
-              className={cn(
-                "rounded px-1 py-0.5 text-3xs case-label tracking-wider",
-                modelColor,
-                hasOverride && "border-b border-dashed border-warning",
-              )}
-            >
-              {model}
-            </span>
-          ))}
+        {/* the model in words; changing it is the Dock's Model ▸ at the card */}
+        {model && (
+          <span
+            className={cn(
+              "rounded px-1 py-0.5 text-3xs case-label tracking-wider",
+              modelColor,
+              hasOverride && "border-b border-dashed border-warning",
+            )}
+          >
+            {model}
+          </span>
+        )}
         {subtask.duration > 0 && (
           <span className="text-3xs text-tertiary">
             {formatDuration(subtask.duration)}
@@ -688,6 +810,119 @@ function SubtaskCard({
   );
 }
 
+
+/**
+ * A part node worded by the B6 feed: "{Role}" + state word, the model that
+ * ran, the machine-work bar, the quality-check round, why (failed / stopped
+ * / waiting), a marker when a question is about this part, and its newest
+ * document. No role ids, part numbers, verdict codes or tier words.
+ */
+function FeedPartCard({
+  subtask,
+  view,
+  question,
+  selected,
+  onSelect,
+  onModelOverride,
+}: {
+  subtask: SubtaskSummary;
+  view: ProjectionPart;
+  question?: ProjectionQuestion;
+  selected: boolean;
+  onSelect: () => void;
+  onModelOverride?: (subtaskId: string, model: string) => void;
+}) {
+  const style = renderTone(toneRole(view.state.tone));
+  const live = isMoving(view.state.motion);
+  const w = view.worker;
+  const canOverride = overridable(subtask, view) && !!onModelOverride;
+  const newest = view.documents[0];
+
+  return (
+    <div
+      // a Dock element while its model can change: a click selects the part AND picks it (Model ▸)
+      {...(canOverride ? dockRow(`part:${subtask.id}`, { shape: "tile" }) : {})}
+      data-subtask-id={subtask.id}
+      data-part-state={view.state.key}
+      // a part of the task okuro reads, card by card (shell/chat/parts.ts)
+      data-okuro-part=""
+      onClick={onSelect}
+      role="button"
+      tabIndex={0}
+      aria-label={`${w.role.name}: ${view.state.word}`}
+      title={view.title || undefined}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onSelect();
+        }
+      }}
+      className={cn(
+        "relative w-[220px] shrink-0 cursor-pointer overflow-hidden rounded border py-2 pl-3 pr-3 text-left transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50",
+        style.border,
+        style.bg,
+        selected && "ring-2 ring-accent/60",
+        live && "shadow-[0_0_12px_var(--color-accent-subtle)]",
+      )}
+    >
+      <div className={cn("absolute left-0 top-0 h-full w-1", style.rail)} />
+
+      <div className="truncate text-2xs font-medium text-fg">{w.role.name}</div>
+      <div className={cn("truncate text-3xs font-bold case-label tracking-wider", style.text)}>
+        {view.state.word}
+      </div>
+
+      <div className="mt-0.5 flex items-center gap-2">
+        {/* the model in words; changing it is the Dock's Model ▸ at the card */}
+        <span className="truncate text-3xs text-fg-muted">
+          {w.kind === "ai" ? w.model.display : w.text}
+        </span>
+        {subtask.duration > 0 && (
+          <span className="shrink-0 text-3xs text-tertiary">{formatDuration(subtask.duration)}</span>
+        )}
+      </div>
+
+      {view.progress && (
+        <PartProgress progress={view.progress} testId="node-progress" className="mt-1.5" />
+      )}
+
+      {view.review && (
+        <div className="mt-1 text-3xs text-fg-muted" data-testid="node-review">
+          {view.review.text}
+        </div>
+      )}
+
+      {view.why && (
+        <p className={cn("mt-1 line-clamp-2 text-3xs leading-snug", style.text)} title={view.why}>
+          {view.why}
+        </p>
+      )}
+
+      {question && (
+        <div
+          className="mt-1.5 inline-flex items-center gap-1 rounded border border-warning/60 bg-warning-subtle/60 px-1.5 py-0.5 text-3xs font-bold text-warning"
+          data-testid="node-question-marker"
+        >
+          Question for you
+        </div>
+      )}
+
+      {newest && (
+        <div
+          className="mt-1.5 truncate border-t border-border/40 pt-1.5 text-3xs text-fg-muted"
+          title={newest.title}
+          data-testid="node-documents"
+        >
+          <span className="text-tertiary">▸</span> {newest.title}
+          {view.document_count > 1 && (
+            <span className="text-tertiary"> · +{view.document_count - 1} more</span>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /**
  * PhaseDivider — section opener for every phase, present in both states.
  * Thin full-width line on each side, label + chevron in the middle. When
@@ -705,12 +940,71 @@ function PhaseDivider({
   isCollapsed,
   onClick,
   parallel = false,
+  step,
+  question,
 }: {
   phase: PhaseSummary;
   isCollapsed: boolean;
   onClick: () => void;
   parallel?: boolean;
+  /** B6 feed view of this step; absent on older backends. */
+  step?: ProjectionStep;
+  /** The open or later question about this step. */
+  question?: ProjectionQuestion;
 }) {
+  if (step) {
+    const tone = renderTone(toneRole(step.state.tone));
+    const finished = step.parts.filter((pt) => pt.state.key === "done").length;
+    return (
+      <button
+        type="button"
+        data-testid={`phase-divider-${phase.id}`}
+        data-step-state={step.state.key}
+        data-subtask-id={isCollapsed ? `phase-${phase.id}` : undefined}
+        // What research names a closed step by: its parts' ids (open, the
+        // cards carry their own) — okuro opens the step it reads (watch.ts).
+        data-okuro-ids={isCollapsed ? phase.subtasks.map((s) => s.id).join(" ") || undefined : undefined}
+        onClick={onClick}
+        aria-expanded={!isCollapsed}
+        aria-label={`${isCollapsed ? "Expand" : "Collapse"} ${step.label}: ${step.name}`}
+        className={cn(
+          "group relative z-10 flex w-full items-center gap-3 self-stretch py-1 text-left text-2xs transition-colors hover:text-fg focus-visible:rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40",
+          tone.text,
+        )}
+      >
+        <span className="h-px flex-1 bg-border" aria-hidden="true" />
+        <span
+          className="flex min-w-0 items-center gap-2"
+          data-subtask-id={isCollapsed ? undefined : `step-anchor-${phase.id}`}
+        >
+          {isCollapsed ? (
+            <ChevronRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+          ) : (
+            <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
+          )}
+          <span className="truncate text-fg-muted">
+            {step.label}: {step.name}
+          </span>
+          <span className="text-tertiary/60">·</span>
+          <span className={cn("shrink-0 font-bold case-label tracking-wider", tone.text)}>
+            {step.state.word}
+          </span>
+          {isCollapsed && step.parts.length > 1 && (
+            <span className="shrink-0 text-tertiary">
+              {finished} of {step.parts.length} done
+            </span>
+          )}
+          {step.why && <span className="truncate text-tertiary">— {step.why}</span>}
+          {question?.status === "open" && !step.why && (
+            <span className="shrink-0 text-warning" data-testid="divider-question-marker">
+              — question below
+            </span>
+          )}
+        </span>
+        <span className="h-px flex-1 bg-border" aria-hidden="true" />
+      </button>
+    );
+  }
   // C10 — phase tone reads phase.color_class + phase.label only. The BE
   // already resolves the screenshot-bug case where every subtask is done
   // but the phase is blocked_review: snapshot writes color_class=warning,
@@ -728,6 +1022,7 @@ function PhaseDivider({
       type="button"
       data-testid={`phase-divider-${phase.id}`}
       data-subtask-id={isCollapsed ? `phase-${phase.id}` : undefined}
+      data-okuro-ids={isCollapsed ? phase.subtasks.map((s) => s.id).join(" ") || undefined : undefined}
       onClick={onClick}
       aria-expanded={!isCollapsed}
       aria-label={`${isCollapsed ? "Expand" : "Collapse"} ${STEP_LOWER} ${phase.id}: ${phase.name}`}
@@ -737,7 +1032,10 @@ function PhaseDivider({
       )}
     >
       <span className="h-px flex-1 bg-border" aria-hidden="true" />
-      <span className="flex items-center gap-2 whitespace-nowrap">
+      <span
+        className="flex items-center gap-2 whitespace-nowrap"
+        data-subtask-id={isCollapsed ? undefined : `step-anchor-${phase.id}`}
+      >
         {isCollapsed ? (
           <ChevronRight
             className="h-3 w-3 shrink-0 transition-transform group-hover:translate-x-0.5"

@@ -8,7 +8,8 @@
 #          ComfyUI, workflows, nodes, samplers, or checkpoints.
 # index:
 #   GET  /presets            (style picker)
-#   GET  /readiness          (setup_needed | ready, in human words)
+#   GET  /readiness          (setup_needed | ready, in human words; cloud choice)
+#   POST /setup              (409: a local model is onboarded in Discoveries)
 #   POST /generate           (preset + prompt -> images)
 #   GET  /library            (result tiles — bytes resolve via the asset store)
 #   GET  /image/{name}       (serve a just-generated file out of the output dir)
@@ -26,7 +27,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query
@@ -60,53 +60,30 @@ def list_presets(modality: str | None = None) -> dict:
 def readiness(preset: str = Query(...)) -> dict:
     """Is generation ready for this preset — in human words, no ComfyUI jargon.
 
-    LOCAL presets need BOTH a runtime (okuro's ComfyUI installed, or an explicit
-    endpoint hook) AND a model for the preset's family (else setup must still
-    download one). A hook implies an externally-managed instance whose models
-    okuro doesn't track, so a hook alone counts as ready.
-
-    CLOUD presets need neither — only a bridge media provider that is installed
-    AND authenticated. That distinction matters: a CLI that is present but signed
-    out is a different fix from one that isn't installed, so the message says
-    which.
+    A style renders on the cloud choice (okuro curates no local model,
+    Onboarding v2 P5): it needs a bridge media provider that is installed AND
+    authenticated. A CLI that is present but signed out is a different fix
+    from one that isn't installed, so the message says which. A local picture
+    model is onboarded in Discoveries, never set up from here.
     """
-    from okuro.inference import comfy_install, comfy_presets as cp, gen_tools
+    from okuro.inference import comfy_presets as cp
 
     from okuro.bridge import media
 
     p = cp.get_preset(preset)
     if p is None:
         raise HTTPException(status_code=404, detail=f"unknown preset {preset!r}")
-
-    has_local_choice = cp.ENGINE_LOCAL in p.engines
     cloud = media.availability(media.IMAGE)
-
-    installed = comfy_install.is_installed() if has_local_choice else False
-    hooked = bool(os.environ.get("OKURO_COMFYUI_ENDPOINTS")) if has_local_choice else False
-    has_model = bool(gen_tools.resolve_model_for_family(p.family)) if has_local_choice else False
-    runtime_ready = installed or hooked
-    local_ready = has_local_choice and (hooked or (installed and has_model))
-
-    # Ready if ANY choice can run. A style that offers both engines works the
-    # moment either side is usable — that is the whole point of the choice axis.
-    if local_ready or cloud["available"]:
+    if cloud["available"]:
         state, message = "ready", "Ready to generate"
-    elif has_local_choice:
-        # okuro CAN fix a local gap itself, so prefer that instruction over the
-        # cloud one — a download beats asking the user to install a CLI.
-        state = "setup_needed"
-        message = ("Download a model for this style" if runtime_ready
-                   else "Set up image generation")
     else:
         state, message = "setup_needed", cloud["message"]
-
     return {
         "preset": p.id, "family": p.family,
         "engines": sorted(p.engines), "needs_gpu": p.needs_gpu,
-        "comfy_installed": installed, "has_model": has_model,
-        "runtime_ready": runtime_ready,
-        # okuro can only self-serve a LOCAL gap; it cannot sign in to a user's CLI.
-        "self_service": has_local_choice,
+        "comfy_installed": False, "has_model": False, "runtime_ready": False,
+        # okuro cannot sign in to a user's CLI, and sets up no local model
+        "self_service": False,
         "provider": cloud["provider"], "provider_state": cloud["state"],
         "state": state, "message": message,
     }
@@ -135,46 +112,25 @@ class SetupBody(BaseModel):
     org_revenue_usd: float | None = None
 
 
+#: What a local set-up request is answered with: okuro downloads no curated
+#: local model (owner D6; Onboarding v2 P5, decision Q2 = A).
+ONBOARD_IN_DISCOVERIES = "Onboard a picture model in Discoveries"
+
+
 @router.post("/setup")
 def setup(body: SetupBody) -> dict:
-    """Start first-time setup for a style (Gap A): install engine → download a
-    model → prepare it. Returns a job_id; stream progress from
-    ``/setup/progress/{job_id}``. Consent is required (installs GPL ComfyUI +
-    downloads a model)."""
-    from okuro.inference import comfy_presets as cp, studio_setup
-    from okuro.inference.studio_jobs import JOBS
+    """Refused (409): okuro sets up no local picture model of its own choice —
+    a model is onboarded in Discoveries (owner decision Q2 = A). The cloud
+    choice needs no set-up from here: it is a CLI the user signs into."""
+    from okuro.inference import comfy_presets as cp
 
-    family = body.family
-    model_hint = None
-    if body.preset:
-        p = cp.get_preset(body.preset)
-        if p is None:
-            raise HTTPException(status_code=404, detail=f"unknown preset {body.preset!r}")
-        if cp.ENGINE_LOCAL not in p.engines:
-            # Nothing to install: every choice for this style runs through a CLI
-            # the user owns and signs into themselves. okuro must not pretend it
-            # can automate someone else's vendor login.
-            from okuro.bridge import media
+    from okuro.bridge import media
 
-            raise HTTPException(status_code=409, detail={
-                "state": "manual_setup",
-                "message": media.availability(media.IMAGE)["message"]})
-        family, model_hint = p.family, p.model_hint
-    if not family:
-        raise HTTPException(status_code=400, detail="preset or family is required")
-    if not body.consent:
-        raise HTTPException(
-            status_code=400,
-            detail="consent required — setup installs the engine and downloads a model")
-
-    def _target(job):
-        return studio_setup.run_setup(
-            family=family, model_hint=model_hint, consent=True,
-            org_revenue_usd=body.org_revenue_usd,
-            progress=lambda phase, message, pct=None: job.emit(phase, message, pct))
-
-    job = JOBS.run_async("setup", _target)
-    return {"job_id": job.id, "state": job.state}
+    if body.preset and cp.get_preset(body.preset) is None:
+        raise HTTPException(status_code=404, detail=f"unknown preset {body.preset!r}")
+    raise HTTPException(status_code=409, detail={
+        "state": "onboard", "message": ONBOARD_IN_DISCOVERIES,
+        "cloud": media.availability(media.IMAGE)["message"]})
 
 
 async def _stream_job(job_id: str):
@@ -302,9 +258,9 @@ def _generate_payload(r: dict) -> dict:
 def generate(body: GenerateBody) -> dict:
     """Generate from a style preset + a plain prompt. Returns image URLs.
 
-    No model needs to be named — okuro auto-solves an installed model for the
-    preset's family (Gap B). When nothing is installed yet, returns 409 so the
-    UI can route the user to setup instead of showing a raw error.
+    No model needs to be named — the style's cloud choice renders it; a named
+    installed model runs on its registered workflow. When nothing can run,
+    returns 409 so the UI can route the user instead of showing a raw error.
     """
     from okuro.bridge.media import MediaUnavailable
     from okuro.inference import gen_tools
@@ -324,7 +280,7 @@ def generate(body: GenerateBody) -> dict:
     except MediaUnavailable as exc:  # cloud CLI missing or signed out
         raise HTTPException(status_code=409,
                             detail={"state": "manual_setup", "message": str(exc)})
-    except ValueError as exc:  # no model available for the family -> needs setup
+    except ValueError as exc:  # no model available -> needs setup
         raise HTTPException(status_code=409,
                             detail={"state": "setup_needed", "message": str(exc)})
     except Exception as exc:  # licence/edition/generation errors -> friendly 4xx/5xx

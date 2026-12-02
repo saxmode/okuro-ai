@@ -1,0 +1,30 @@
+-- <!-- AGENT_HEADER
+-- role: code
+-- purpose: 168 — a conversation can switch an outside tool surface off for
+--   itself, without changing what the install as a whole permits.
+-- index: content
+-- AGENT_HEADER_END -->
+-- Migration 168 — sessions_inline.tool_surfaces
+--
+-- WHAT THIS COLUMN IS FOR. okuro can proxy allowlisted MCP servers that are
+-- not its own (``external_mcp`` in ~/.okuro/config.yaml, off by default). The
+-- config says which servers EXIST for this install. This column says which of
+-- them are live for ONE conversation, so the user can take an outside server
+-- out of the current chat without editing config and without touching any
+-- other session.
+--
+-- IT CAN ONLY NARROW. The writer refuses a server that is not already enabled
+-- in config, so a row here can never grant reach the install has not granted.
+-- Shape:  {"disabled": ["docs", "fs"]}  — absent/empty means every configured
+-- server is on for this session.
+--
+-- WHY NOT approval_overrides. That column is POLICY — whether a call asks,
+-- auto-runs or is denied. This one is VISIBILITY — whether the tool is listed
+-- to the model at all. A tool the model never sees cannot be argued into;
+-- folding the two would make "off" indistinguishable from "denied every time",
+-- which reads very differently in a transcript.
+--
+-- ADD COLUMN with a default, so every existing row reads as "nothing off".
+-- Idempotent via the _migrations ledger. No machine paths.
+
+ALTER TABLE sessions_inline ADD COLUMN tool_surfaces TEXT NOT NULL DEFAULT '{}';

@@ -2,7 +2,7 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: ACE lesson lifecycle — closed target vocabulary, idempotent evidence counters, hysteretic status transitions, and emission onto the EXISTING improvement lifecycle.
-# index: imports | LESSON_TARGETS | validate_target_ref | VEC_TABLE | store_candidate | embed_lesson | observe_evidence | recount | transition | emit_lesson_improvements | run_lesson_maintenance | lesson_report
+# index: imports | LESSON_TARGETS | validate_target_ref | VEC_TABLE | RUN_KEY_SQL | count_independent_runs | store_candidate | merge_evidence | embed_lesson | current_cluster | observe_evidence | recount | transition | emit_lesson_improvements | run_lesson_maintenance | lesson_report
 # AGENT_HEADER_END -->
 """What happens to a lesson after it is mined.
 
@@ -218,6 +218,55 @@ def validate_target_ref(target_ref: str | None) -> bool:
     return bool(row)
 
 
+# ---------------------------------------------------------------------------
+# Independent runs — what a lesson is ranked and activated on (M2, 2026-11-24)
+# ---------------------------------------------------------------------------
+# corroboration_count counts DISTINCT SESSIONS, and one fan-out run is dozens
+# of sessions: a research parent that spawns 40 verifier subagents writes 41
+# transcripts that all show the same defect because they all got the same
+# brief. Measured over the 907 lessons on 2026-11-24: 79% of the 7,759
+# evidence sessions are subagents, the #1 lesson by corroboration (x421) rests
+# on 8 runs, 81 rows sit below 3 runs, and the median row counts each run 1.7
+# times. Ranking on sessions put the least independent evidence at the top.
+#
+# A RUN is a top-level session plus every subagent it spawned. Claude Code
+# writes a subagent to <project>/<parent-session-id>/subagents/<agent>.jsonl,
+# so the run key of a subagent is the directory name before /subagents/ — the
+# parent's own session id, which is what makes a parent and its subagents ONE
+# run when both are evidence. Every other session (top-level, other providers,
+# codex exec, a session missing from agent_sessions) is its own run: no parent
+# can be read off it, and counting it once is the conservative direction.
+#
+# ONE definition, in SQL, because two writers need it: this module at mining
+# time, and the *_lesson_independent_runs migration's backfill of the rows
+# that already exist. The migration cannot import Python, so it carries this
+# exact expression and a test pins the two texts together
+# (tests/sense/distill/test_miner_ranking.py).
+RUN_KEY_SQL = (
+    "COALESCE(CASE WHEN instr(s.source_path, '/subagents/') > 0 THEN "
+    "substr(substr(s.source_path, 1, instr(s.source_path, '/subagents/') - 1), "
+    "length(rtrim(substr(s.source_path, 1, instr(s.source_path, '/subagents/') - 1), "
+    "replace(substr(s.source_path, 1, instr(s.source_path, '/subagents/') - 1), '/', ''))) + 1) "
+    "END, e.value)"
+)
+
+
+def count_independent_runs(db, session_ids) -> int:
+    """Distinct runs among ``session_ids`` — see :data:`RUN_KEY_SQL`."""
+    sessions = sorted({str(s) for s in session_ids or ()})
+    if not sessions:
+        return 0
+    row = db.fetchone(
+        f"""
+        SELECT COUNT(DISTINCT {RUN_KEY_SQL}) AS n
+        FROM json_each(?) e
+        LEFT JOIN agent_sessions s ON s.session_id = e.value
+        """,
+        (json.dumps(sessions, ensure_ascii=False),),
+    ) or {}
+    return int(row.get("n") or 0)
+
+
 def store_candidate(db, *, lesson_text: str, lesson_class: str,
                     target_surface: str, target_ref: str | None,
                     markers: list, cluster_id: int,
@@ -232,15 +281,16 @@ def store_candidate(db, *, lesson_text: str, lesson_class: str,
     from . import RUBRIC_VERSION
 
     sessions = sorted({str(s) for s in evidence_session_ids})
+    runs = count_independent_runs(db, sessions)
     with db.write():
         cur = db.execute(
             """
             INSERT INTO distill_lessons
                 (lesson_text, lesson_class, status, evidence_session_ids,
                  cluster_id, rubric_version, target_surface, target_ref,
-                 markers, corroboration_count, status_changed_at,
-                 last_evidence_at)
-            VALUES (?, ?, 'candidate', ?, ?, ?, ?, ?, ?, ?,
+                 markers, corroboration_count, independent_runs,
+                 status_changed_at, last_evidence_at)
+            VALUES (?, ?, 'candidate', ?, ?, ?, ?, ?, ?, ?, ?,
                     datetime('now'), datetime('now'))
             """,
             (
@@ -248,7 +298,7 @@ def store_candidate(db, *, lesson_text: str, lesson_class: str,
                 json.dumps(sessions, ensure_ascii=False),
                 int(cluster_id), RUBRIC_VERSION, target_surface, target_ref,
                 json.dumps(sorted(set(markers)), ensure_ascii=False),
-                len(sessions),
+                len(sessions), runs,
             ),
         )
         lesson_id = int(cur.lastrowid)
@@ -271,6 +321,88 @@ def store_candidate(db, *, lesson_text: str, lesson_class: str,
         log.info("mining: lesson #%s stored from cluster %s (%s)",
                  lesson_id, cluster_id, model)
     return lesson_id
+
+
+def merge_evidence(db, lesson_id: int, session_ids) -> dict:
+    """Add a re-mined duplicate's evidence to the row it paraphrases (M3).
+
+    Before this, mining DROPPED a duplicate together with its evidence, so a
+    row never gained a session after the week it was written — 763 of the 907
+    rows were mined on or before 2026-10-04 and still hold zero later sessions
+    (measured 2026-11-24). Now the row it duplicates absorbs the sessions and
+    its counts are recomputed from the union, so re-mining corroborates instead
+    of either duplicating or going stale.
+
+    What it never touches: ``status``, ``approved_*``, ``retired_reason``.
+
+    * **retired** — refused, nothing written. The owner retired it; adding
+      evidence would grow a row he decided against, and nothing here revives
+      one (retirement is terminal, see :func:`transition`).
+    * **active** — only sessions that STARTED before activation are added.
+      A later session in the lesson's cluster is :func:`observe_evidence`'s to
+      judge for or against, and ``distill_lesson_evidence``'s primary key would
+      let an 'evidence' row written here silently pre-empt that verdict. A
+      session with no ``first_ts`` cannot be placed and is held back too.
+    * **candidate** — every session is added.
+
+    Same two-timestamp trap as :func:`observe_evidence`: ``first_ts`` is
+    ISO-8601 with ``T``/``Z``, ``status_changed_at`` is space-separated.
+    """
+    incoming = sorted({str(s) for s in session_ids or ()})
+    with db.write():
+        row = db.fetchone(
+            "SELECT id, status, status_changed_at, evidence_session_ids "
+            "FROM distill_lessons WHERE id = ?",
+            (int(lesson_id),),
+        )
+        if row is None:
+            return {"merged": False, "reason": "missing", "lesson_id": int(lesson_id)}
+        if row["status"] == "retired":
+            return {"merged": False, "reason": "retired", "lesson_id": int(lesson_id)}
+
+        held_back = 0
+        if row["status"] == "active" and incoming:
+            placeable = {
+                r["session_id"]
+                for r in db.fetchall(
+                    """
+                    SELECT s.session_id FROM json_each(?) e
+                    JOIN agent_sessions s ON s.session_id = e.value
+                    WHERE s.first_ts IS NOT NULL
+                      AND s.first_ts <= strftime('%Y-%m-%dT%H:%M:%SZ', ?)
+                    """,
+                    (json.dumps(incoming), row["status_changed_at"]),
+                )
+            }
+            held_back = len(incoming) - len(placeable)
+            incoming = sorted(placeable)
+
+        existing = set(_json_list(row["evidence_session_ids"]))
+        added = [s for s in incoming if s not in existing]
+        union = sorted(existing | set(added))
+        runs = count_independent_runs(db, union)
+        db.execute(
+            """
+            UPDATE distill_lessons
+               SET evidence_session_ids = ?, corroboration_count = ?,
+                   independent_runs = ?, updated_at = datetime('now')
+             WHERE id = ? AND status != 'retired'
+            """,
+            (json.dumps(union, ensure_ascii=False), len(union), runs,
+             int(lesson_id)),
+        )
+        for sid in added:
+            db.execute(
+                """
+                INSERT INTO distill_lesson_evidence (lesson_id, session_id, verdict)
+                VALUES (?, ?, 'evidence')
+                ON CONFLICT(lesson_id, session_id) DO NOTHING
+                """,
+                (int(lesson_id), sid),
+            )
+    return {"merged": True, "lesson_id": int(lesson_id), "added": len(added),
+            "held_back": held_back, "corroboration": len(union),
+            "independent_runs": runs}
 
 
 def embed_lesson(db, lesson_id: int, lesson_text: str) -> bool:
@@ -310,6 +442,24 @@ def embed_lesson(db, lesson_id: int, lesson_text: str) -> bool:
     return True
 
 
+def current_cluster(db, lesson: dict) -> int | None:
+    """The cluster holding most of the lesson's evidence sessions today (ties: the lower id), or None when none of
+    them is clustered any more."""
+    sessions = _json_list(lesson.get("evidence_session_ids"))
+    if not sessions:
+        return lesson["cluster_id"]
+    row = db.fetchone(
+        """
+        SELECT f.cluster_id, COUNT(*) AS n
+        FROM json_each(?) e JOIN distill_facets f ON f.session_id = e.value
+        WHERE f.cluster_id IS NOT NULL
+        GROUP BY f.cluster_id ORDER BY n DESC, f.cluster_id LIMIT 1
+        """,
+        (json.dumps([str(s) for s in sessions], ensure_ascii=False),),
+    )
+    return int(row["cluster_id"]) if row else None
+
+
 def observe_evidence(db, lesson: dict) -> dict:
     """Record how post-activation sessions in this lesson's cluster behaved.
 
@@ -327,7 +477,10 @@ def observe_evidence(db, lesson: dict) -> dict:
     quietly select the whole corpus. Same trap ``pipeline.py`` documents.
     """
     markers = set(_json_list(lesson["markers"]))
-    cluster_id = lesson["cluster_id"]
+    # The cluster the lesson's OWN evidence sits in now, not the id stored at mining time: cluster_corpus relabels
+    # the whole corpus whenever new facets embed, so the stored id names an unrelated cluster after the next
+    # re-cluster (todo d8e54824 item 2).
+    cluster_id = current_cluster(db, lesson)
     if cluster_id is None or not markers:
         return {"considered": 0, "for": 0, "against": 0}
 
@@ -429,7 +582,10 @@ def transition(db, lesson: dict, *, threshold: int) -> str | None:
     harmful = int(lesson["harmful_count"] or 0)
 
     if status == "candidate":
-        if int(lesson["corroboration_count"] or 0) < threshold:
+        # Independent RUNS, not sessions (M2, 2026-11-24): one fan-out run of
+        # 40 subagents is one observation of a defect, not 40. Bracketed like
+        # every field here, so a row selected without the column raises.
+        if int(lesson["independent_runs"] or 0) < threshold:
             return None
         # Corroboration is NECESSARY AND NOT SUFFICIENT (the owner, 2026-08-15).
         # A mined lesson becomes a rule he has to live under, so the cluster
@@ -490,7 +646,11 @@ _REVIEW_SNIPPET_CHARS = 240
 
 
 def lessons_for_review(db=None, limit: int = 20, status: str = "candidate") -> list[dict]:
-    """Lessons awaiting a decision, best-corroborated first.
+    """Lessons awaiting a decision, most independent runs first.
+
+    Ranked on ``independent_runs``, then sessions: by sessions alone the top
+    of the queue was the most fanned-out evidence, not the most recurrent
+    defect (see :data:`RUN_KEY_SQL`).
 
     Evidence is summarised from the tier-1 facets of the sessions that asserted
     the defect — the same rows mining counted — rather than from raw events.
@@ -506,11 +666,12 @@ def lessons_for_review(db=None, limit: int = 20, status: str = "candidate") -> l
     rows = db.fetchall(
         """
         SELECT id, lesson_text, lesson_class, target_surface, target_ref,
-               cluster_id, corroboration_count, markers, evidence_session_ids,
-               status, created_at, approved_by, approved_at, retired_reason
+               cluster_id, corroboration_count, independent_runs, markers,
+               evidence_session_ids, status, created_at, approved_by,
+               approved_at, retired_reason
         FROM distill_lessons
         WHERE status = ?
-        ORDER BY corroboration_count DESC, id
+        ORDER BY independent_runs DESC, corroboration_count DESC, id
         LIMIT ?
         """,
         (status, int(limit)),
@@ -784,13 +945,14 @@ def emit_lesson_improvements(db=None, limit: int = 20) -> dict:
     rows = db.fetchall(
         """
         SELECT id, lesson_text, lesson_class, target_surface, target_ref,
-               markers, cluster_id, corroboration_count, evidence_session_ids
+               markers, cluster_id, corroboration_count, independent_runs,
+               evidence_session_ids
         FROM distill_lessons
         WHERE status = 'active'
           AND approved_at IS NOT NULL
           AND improvement_id IS NULL
           AND target_surface IS NOT NULL
-        ORDER BY corroboration_count DESC, id
+        ORDER BY independent_runs DESC, corroboration_count DESC, id
         LIMIT ?
         """,
         (int(limit),),
@@ -808,9 +970,9 @@ def emit_lesson_improvements(db=None, limit: int = 20) -> dict:
         imp_id = str(uuid.uuid4())
         title = f"[lesson] {str(row['lesson_text'])[:160]}"
         rationale = (
-            f"Mined from distill cluster {row['cluster_id']}, corroborated by "
-            f"{row['corroboration_count']} distinct sessions "
-            f"({row['lesson_class']})."
+            f"Mined from distill cluster {row['cluster_id']}, asserted in "
+            f"{row['independent_runs']} independent runs "
+            f"({row['corroboration_count']} distinct sessions; {row['lesson_class']})."
         )
 
         signal_id = None
@@ -825,6 +987,7 @@ def emit_lesson_improvements(db=None, limit: int = 20) -> dict:
                     "target_ref": row["target_ref"],
                     "markers": markers,
                     "cluster_id": row["cluster_id"],
+                    "independent_runs": row["independent_runs"],
                     "corroboration": row["corroboration_count"],
                     "baseline_rate": baseline,
                     "lesson_class": row["lesson_class"],
@@ -892,9 +1055,9 @@ def run_lesson_maintenance(db=None, threshold: int | None = None) -> dict:
 
     lessons = db.fetchall(
         """
-        SELECT id, status, markers, cluster_id, corroboration_count,
-               helpful_count, harmful_count, status_changed_at, last_evidence_at,
-               approved_at
+        SELECT id, status, markers, cluster_id, evidence_session_ids, corroboration_count,
+               independent_runs, helpful_count, harmful_count,
+               status_changed_at, last_evidence_at, approved_at
         FROM distill_lessons
         WHERE status IN ('candidate', 'active')
         ORDER BY id
@@ -923,8 +1086,9 @@ def run_lesson_maintenance(db=None, threshold: int | None = None) -> dict:
             # was fetched, and `transition` reads every one of those columns.
             row = dict(db.fetchone(
                 "SELECT id, status, markers, cluster_id, corroboration_count, "
-                "helpful_count, harmful_count, status_changed_at, "
-                "last_evidence_at, approved_at FROM distill_lessons WHERE id = ?",
+                "independent_runs, helpful_count, harmful_count, "
+                "status_changed_at, last_evidence_at, approved_at "
+                "FROM distill_lessons WHERE id = ?",
                 (row["id"],),
             ))
 

@@ -51,11 +51,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import {
   ChevronDown,
+  Copy,
   Loader2,
   PanelRight,
   Play,
   Redo2,
   Save,
+  Trash2,
   Undo2,
 } from "lucide-react";
 
@@ -118,6 +120,9 @@ import {
 import { cn } from "@/lib/utils";
 import type { LeafViewProps } from "@/shell/views/registry";
 import { sectionSlugs } from "@/shell/views/sections";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
+import { Dock, dockRow, useDockToast, type DockItem } from "@/components/ui/dock";
+import { DockFunctionsProvider, useElementDock } from "@/hooks/use-element-dock";
 
 const BRAND_ID = "okuro";
 
@@ -219,6 +224,8 @@ const PLAY_SECTION = SECTIONS.indexOf("play");
 type Panel = "none" | "insert" | "style" | "generate" | "assets" | "tailor";
 
 export function SlidesPage({ id: pathId, view = 0, onSelectView }: Partial<LeafViewProps> = {}) {
+  // CO-PRESENCE: the editor's Generate button is a step of okuro's guide (the topic box opens under it).
+  const { ref: coGenerateRef } = useCopresenceTarget("ui:slides.generate", "Generate");
   const [params] = useSearchParams();
   const navigate = useNavigate();
 
@@ -242,7 +249,6 @@ export function SlidesPage({ id: pathId, view = 0, onSelectView }: Partial<LeafV
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [dragFrom, setDragFrom] = useState<number | null>(null);
   const [presenting, setPresenting] = useState(false);
-  const [deleting, setDeleting] = useState(false);
   const [flows, setFlows] = useState<{ id: string; name?: string }[]>([]);
   const [brands, setBrands] = useState<BrandSummary[]>([]);
   const [tailorPerson, setTailorPerson] = useState("");
@@ -611,16 +617,18 @@ export function SlidesPage({ id: pathId, view = 0, onSelectView }: Partial<LeafV
     return p?.display_name || p?.name || id;
   }, [people]);
 
+  // sent when the gallery's Undo toast ends (DeckGallery); a refusal throws, so the card comes back
   const removeDeck = useCallback(async (id: string) => {
-    setDeleting(true);
     try {
       await slidesApi.remove(id);
-      setStatus("deck deleted");
-      const decks = await refreshList();
-      if (deckId === id) openDeck(null, { replace: true });
-      if (decks.length === 0) setStatus("no decks");
-    } catch (e) { setStatus(`delete failed: ${(e as Error).message}`); }
-    setDeleting(false);
+    } catch (e) {
+      setStatus(`delete failed: ${(e as Error).message}`);
+      throw e;
+    }
+    setStatus("deck deleted");
+    const decks = await refreshList();
+    if (deckId === id) openDeck(null, { replace: true });
+    if (decks.length === 0) setStatus("no decks");
   }, [refreshList, deckId, openDeck]);
 
   const newDeck = useCallback(async () => {
@@ -659,6 +667,43 @@ export function SlidesPage({ id: pathId, view = 0, onSelectView }: Partial<LeafV
   const dupSlide = () => { if (!deck) return; const { deck: d, newIndex } = duplicateSlide(deck, index); edit(d); setIndex(newIndex); };
   const blankSlide = () => { if (!deck) return; const { deck: d, newIndex } = addBlankSlide(deck); edit(d); setIndex(newIndex); };
   const delSlide = (i: number) => { if (!deck) return; const { deck: d, newIndex } = removeSlide(deck, i); edit(d); setIndex(newIndex); setSelectedIds([]); };
+  // ELEMENT MODE (owner 2026-11-27): a thumbnail, a layer row and an asset tile carry no icons of
+  // their own; a click still does what it did (show the slide, select the element, insert the
+  // asset) and picks the item, and the page's one Dock comes to it with its functions. The
+  // layer rows and asset tiles answer for themselves (useDockFunctions under the provider).
+  const dockToast = useDockToast();
+  const { ref: coSlideActions } = useCopresenceTarget("ui:slides.slide-actions", "Slide functions");
+  const { ref: coLayerActions } = useCopresenceTarget("ui:slides.layer-actions", "Layer functions");
+  const { ref: coAssetActions } = useCopresenceTarget("ui:slides.asset-actions", "Asset functions");
+  const elementDock = useElementDock((key): DockItem[] | null => {
+    const i = deck && key.startsWith("slide:") ? deck.slides.findIndex((x) => `slide:${x.id}` === key) : -1;
+    if (!deck || i < 0) return null;
+    const removed = deck.slides[i]!;
+    return [
+      { id: "el:duplicate", icon: Copy, label: "Duplicate slide (shared element ids morph)", primary: true, member: "ui:slides.slide-actions",
+        onSelect: () => { const { deck: d, newIndex } = duplicateSlide(deck, i); edit(d); setIndex(newIndex); } },
+      ...(deck.slides.length > 1 ? [{ id: "el:delete", icon: Trash2, label: "Delete slide — Undo in the toast (⌘Z puts it back too)",
+        member: "ui:slides.slide-actions",
+        onSelect: () => {
+          elementDock.sel.clear("Delete");
+          delSlide(i);
+          dockToast(`Deleted slide ${i + 1}`, { action: { label: "Undo", onClick: () => setDeck((cur) => {
+            if (!cur || cur.slides.some((x) => x.id === removed.id)) return cur;
+            const slides = [...cur.slides];
+            slides.splice(Math.min(i, slides.length), 0, removed);
+            setPast((pp) => [...pp, cur].slice(-HISTORY_CAP));
+            setDirty(true);
+            setIndex(i);
+            return { ...cur, slides };
+          }) } });
+        } }] : []),
+    ];
+  });
+  const { surface: editSurface } = elementDock;
+  const setEditRoot = useCallback((el: HTMLDivElement | null) => { rootRef.current = el; editSurface(el); }, [editSurface]);
+  const pickedKind = elementDock.key?.split(":")[0];
+  const slidesDockRoot = pickedKind === "slide" ? coSlideActions : pickedKind === "layer" ? coLayerActions
+    : pickedKind === "asset" ? coAssetActions : undefined;
   const reorder = (from: number, to: number) => { if (!deck) return; edit(moveSlide(deck, from, to)); setIndex(to); };
   const addLayout = (kind: LayoutKind) => { if (!deck) return; const { deck: d, newIndex } = insertLayoutSlide(deck, index, kind); edit(d); setIndex(newIndex); setSelectedIds([]); };
   const applyThemeByName = (name: string) => { const th = THEMES.find((t) => t.name === name); if (deck && th) edit(applyTheme(deck, th)); };
@@ -682,7 +727,6 @@ export function SlidesPage({ id: pathId, view = 0, onSelectView }: Partial<LeafV
           onOpen={(id) => openDeck(id)}
           onDelete={removeDeck}
           onNew={newDeck}
-          deleting={deleting}
           status={status}
         />
         {/* The generate panel is reachable from the gallery too, because
@@ -708,8 +752,9 @@ export function SlidesPage({ id: pathId, view = 0, onSelectView }: Partial<LeafV
     );
   }
 
-  const disclosure = (p: Panel, label: string) => (
+  const disclosure = (p: Panel, label: string, coRef?: React.Ref<HTMLButtonElement>) => (
     <Button
+      ref={coRef}
       size="sm"
       variant={panel === p ? "default" : "outline"}
       aria-expanded={panel === p}
@@ -721,7 +766,8 @@ export function SlidesPage({ id: pathId, view = 0, onSelectView }: Partial<LeafV
   );
 
   return (
-    <div ref={rootRef} className="flex h-full min-h-0 flex-col gap-2">
+    <DockFunctionsProvider value={elementDock.host}>
+    <div ref={setEditRoot} className="relative flex h-full min-h-0 flex-col gap-2">
       {/* ── header ─────────────────────────────────────────────────────────
           R1: no title of its own. The deck's NAME is editable here, which is
           the one identity this surface owns. */}
@@ -803,7 +849,7 @@ export function SlidesPage({ id: pathId, view = 0, onSelectView }: Partial<LeafV
           <span className="@4xl:hidden">{disclosure("insert", "Insert")}</span>
           <span className="@4xl:hidden">{disclosure("style", "Style")}</span>
           {disclosure("assets", "Assets")}
-          {disclosure("generate", "Generate")}
+          {disclosure("generate", "Generate", coGenerateRef)}
           {disclosure("tailor", "Tailor")}
           <Button
             size="sm"
@@ -1035,29 +1081,20 @@ export function SlidesPage({ id: pathId, view = 0, onSelectView }: Partial<LeafV
             {deck.slides.map((s, i) => (
               <div
                 key={s.id}
+                {...dockRow(`slide:${s.id}`, { shape: "tile" })}
+                aria-label={`Slide ${i + 1}`}
                 draggable
                 onDragStart={() => setDragFrom(i)}
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={() => { if (dragFrom !== null && dragFrom !== i) reorder(dragFrom, i); setDragFrom(null); }}
                 onClick={() => { setIndex(i); setSelectedIds([]); }}
                 className={cn(
-                  "group relative w-32 shrink-0 cursor-pointer rounded-md border p-1 @4xl:w-auto",
+                  "relative w-32 shrink-0 cursor-pointer rounded-md border p-1 @4xl:w-auto",
                   i === index ? "border-accent" : "border-border hover:border-accent",
                 )}
               >
                 <div className="mb-0.5 flex items-center justify-between">
                   <span className="type-small text-tertiary">{i + 1}</span>
-                  {deck.slides.length > 1 && (
-                    <button
-                      type="button"
-                      onClick={(e) => { e.stopPropagation(); delSlide(i); }}
-                      aria-label={`Delete slide ${i + 1}`}
-                      title="Delete this slide (⌘Z puts it back)"
-                      className="type-small text-error opacity-0 transition-opacity focus-visible:opacity-100 group-hover:opacity-100"
-                    >
-                      ✕
-                    </button>
-                  )}
                 </div>
                 <SlideThumb deck={deck} slideIndex={i} width={112} />
               </div>
@@ -1129,7 +1166,12 @@ export function SlidesPage({ id: pathId, view = 0, onSelectView }: Partial<LeafV
       {presenting && (
         <PresentMode deck={deck} onExit={() => setPresenting(false)} surface={rootRef.current} />
       )}
+      {mode === "edit" && (
+        <Dock id="slides-edit" label="Slide, layer and asset functions" containerRef={elementDock.containerRef} groups={[]}
+          selection={elementDock.selection} rootRef={slidesDockRoot} />
+      )}
     </div>
+    </DockFunctionsProvider>
   );
 }
 
@@ -1145,10 +1187,14 @@ function GeneratePanel({
   generating: boolean;
   onGenerate: () => void;
 }) {
+  // CO-PRESENCE: the topic and Generate — the user's; Generate asks a model to write the deck.
+  const { ref: coTopicRef } = useCopresenceTarget("ui:slides.topic", "Deck topic");
+  const { ref: coConfirmRef } = useCopresenceTarget("ui:slides.generate-confirm", "Generate");
   if (!open) return null;
   return (
     <div className="flex flex-wrap items-center gap-2 rounded-md border border-border p-2">
       <Input
+        ref={coTopicRef}
         value={topic}
         onChange={(e) => setTopic(e.target.value)}
         onKeyDown={(e) => { if (e.key === "Enter") onGenerate(); }}
@@ -1171,7 +1217,7 @@ function GeneratePanel({
           <Button key={m} size="sm" variant={genMode === m ? "default" : "outline"} onClick={() => setGenMode(m)}>{m}</Button>
         ))}
       </div>
-      <Button size="sm" onClick={onGenerate} disabled={!topic.trim() || generating}>
+      <Button ref={coConfirmRef} size="sm" onClick={onGenerate} disabled={!topic.trim() || generating}>
         {generating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
         {generating ? "generating…" : "Generate"}
       </Button>

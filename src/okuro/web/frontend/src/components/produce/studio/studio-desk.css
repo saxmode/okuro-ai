@@ -1,0 +1,401 @@
+/* THE STUDIO WORKSPACE — studio-desk.tsx (option A, slice S1, 2026-11-21).
+ *
+ * IN NORMAL FLOW, IN ITS SECTION OF THE LEAF — NEVER OVER OKURO'S SHELL (owner rule
+ * 2026-11-21: "Do not touch okuro ui"). The Produce leaf bounds itself to the
+ * frame's leaf box for a canvas section (the shell's canvas-leaf function,
+ * shell/mounts/deliver-produce) and `.sws` takes what the leaf's tabs and banner
+ * leave: 100 % of its section. Studio reads ONE value of the shell's: the
+ * clearance the shell publishes for a canvas leaf's bottom chrome,
+ * `--sh-canvas-foot` (shell.css: "a reader's var(--sh-canvas-foot, 0px) is right
+ * everywhere"; globals.css lifts React Flow's panels by it too), so the toolbar and
+ * the panels end above the corner actions. Nothing else of the shell is read,
+ * measured, covered or restyled. More room is the shell's own Full screen.
+ *
+ * THE CANVAS IS FULL BLEED UNDER THE TOP LINE AND NEVER MOVES. The
+ * guide and the toolbar float over it; panels dock beside it. Nothing that is laid out
+ * around the canvas takes its size from text that arrives late: every region
+ * is absolutely placed, a late word sits in a fixed slot or last in its row.
+ *
+ * DOCKING IS KEYED TO THE STUDIO PANE, NEVER THE WINDOW (a container query on
+ * `.sws`): a panel docks beside the canvas when the pane is at least 1100 px
+ * wide, else it lies over the canvas. The chat panel narrows the pane, so a
+ * docked chat changes the answer. The old 96rem / 100rem / 144rem desk
+ * thresholds are retired.
+ *
+ * Every value is the design engine's (tokens, .type-* roles, ds-* classes);
+ * Studio decides only the layout. */
+.sws {
+  container: sws / inline-size;
+  position: relative;
+  height: 100%;
+  min-height: 0;
+  isolation: isolate;
+  overflow: hidden;
+  background: var(--color-background-base);
+  color: var(--color-fg-primary);
+  /* THE TOP LINE: one row of controls and a gap round it — the Library, which flow
+     is open and Run all, Full screen and Shots side by side — and two rows only on a
+     pane under 720 px (--sws-top-h: what all of it takes) */
+  --sws-nav-h: calc(var(--row-default) + var(--sws-gap) * 2);
+  --sws-top-h: var(--sws-nav-h);
+  --sws-gap: var(--spacing-sm);
+  --sws-lib-w: min(100%, 40rem);
+  --sws-insp-w: min(100%, 48rem);
+  /* what a DOCKED panel takes from the canvas (0 while it lies over it, or is closed) */
+  --sws-left: 0px;
+  --sws-right: 0px;
+  /* what an OPEN panel takes from the chrome over the canvas (the band, the guide, the
+     toolbar): they never hide under a panel that lies over the canvas */
+  --sws-cl: 0px;
+  --sws-cr: 0px;
+}
+
+/* a container query styles the container's CHILDREN, never `.sws` itself: the
+   docked widths are set on each region */
+@container sws (min-width: 1100px) {
+  .sws[data-lib] > * { --sws-left: var(--sws-lib-w); }
+  .sws[data-insp] > * { --sws-right: var(--sws-insp-w); }
+}
+/* the chrome steps aside for an open panel — except on a phone-wide pane, where an
+   open panel is the whole screen until it is closed */
+@container sws (min-width: 720px) {
+  .sws[data-lib] > * { --sws-cl: var(--sws-lib-w); }
+  .sws[data-insp] > * { --sws-cr: var(--sws-insp-w); }
+}
+
+/* ---- canvas: full bleed between docked panels, from under the top line ------ */
+/* NOTHING OF THE CANVAS SHOWS THROUGH THE TOP LINE (Library review 2026-11-22, defect 2:
+   the dress image peeked between "Saved" and "Run all", and lay blurred under the pills).
+   The top line is a row of pills with the workspace's ground between them, so the canvas
+   starts under it — the free part started there already (seenArea); the guide, the
+   toolbar and the hints still float over the canvas as glass. */
+.sws-canvas {
+  position: absolute;
+  z-index: 0;
+  top: var(--sws-top-h);
+  bottom: 0;
+  left: var(--sws-left);
+  right: var(--sws-right);
+}
+.sws-canvas > .sws-flow { position: absolute; inset: 0; }
+.sws-loading { padding: var(--sws-top-h) var(--sws-gap) 0; }
+/* steps out of view (EdgeHints, option C): small glass hints in the band the opening
+   keeps clear at the free part's top and bottom; placed by studio-tab in px */
+.sws-hints { position: absolute; inset: 0; z-index: 6; pointer-events: none; }
+.sws-hint {
+  position: absolute;
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  height: var(--row-dense);
+  padding: 0 var(--spacing-xs);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sws-hint:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+
+/* ---- the top line ------------------------------------------------------------ */
+/* It spans the workspace's top, above both panels (they start under it): Library ·
+   which flow is open (the band) … Run all · Full screen · Shots. The band takes what
+   the other groups leave and its flow pill shortens first (the save line); the
+   groups that cannot shorten give way by the pane's width (below). */
+.sws-nav {
+  position: absolute;
+  z-index: 3;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--sws-top-h);
+  padding: var(--sws-gap);
+  display: grid;
+  align-items: center;
+  gap: var(--sws-gap);
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas: "start band end";
+  pointer-events: none;
+}
+.sws-nav > * { pointer-events: auto; min-width: 0; }
+.sws-nav-start { grid-area: start; }
+.sws-nav-end { grid-area: end; }
+/* the band spans its column, but only its two pills take a pointer: the canvas
+   between them stays the canvas */
+.sws-nav > .sws-band {
+  grid-area: band;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sws-gap);
+  pointer-events: none;
+}
+.sws-band > * { pointer-events: auto; min-width: 0; }
+.sws-band > .sws-band-start { pointer-events: none; flex: 0 1 auto; }
+.sws-band-start > * { pointer-events: auto; }
+.sws-band > .sws-band-end { flex: none; }
+.sws-nav-start,
+.sws-nav-end,
+.sws-band-start,
+.sws-band-end {
+  display: flex;
+  align-items: center;
+  gap: var(--sws-gap);
+  min-width: 0;
+}
+.sws-nav-end,
+.sws-band-end { justify-self: end; }
+/* each group on the top line is a pill of the engine's glass (GLASS in
+   studio-desk.tsx): the canvas shows between the pills, and blurred under them */
+.sws-nav > :not(.sws-band),
+.sws-band-end {
+  height: var(--row-default);
+  padding: 0 var(--spacing-xs);
+}
+.sws-nav > :empty { display: none; }
+
+/* ON THE GLASS (the over-media contract): text is the glass's primary ink only —
+   every child takes it, except a control that paints its own solid fill (the
+   primary Run all, a destructive badge), whose text answers its own fill. A field
+   or a bordered button on glass draws no ground of its own: no dark box on the
+   pill; its edge is its ink. */
+.sws-glass { border-radius: var(--radius-md); }
+.sws-glass *:not([data-variant="default"], [data-variant="default"] *, [data-variant="destructive"], [data-variant="destructive"] *) {
+  color: inherit !important;
+}
+.sws-glass :is([data-variant="outline"], [data-variant="secondary"]),
+.sws-glass .sws-field {
+  background-color: transparent;
+  border-color: currentColor;
+  box-shadow: none;
+}
+.sws-glass :is([data-variant="outline"], [data-variant="secondary"], [data-variant="ghost"]):hover {
+  background-color: color-mix(in srgb, currentColor 12%, transparent);
+}
+/* a native menu's list is drawn by the browser on its own ground: give it the kit's */
+.sws-glass .sws-field option { color: var(--color-fg-primary); background-color: var(--color-background-base); }
+/* a glass box holds only what it shows (the extension banner draws nothing while silent) */
+.sws-glass:empty { display: none; }
+
+/* a pill: one line of controls on the glass */
+.sws-pill {
+  display: flex;
+  align-items: center;
+  gap: var(--sws-gap);
+  min-width: 0;
+  height: var(--row-default);
+  padding: 0 var(--spacing-xs);
+}
+
+/* a field on a line (the flow picker) */
+.sws-field {
+  max-width: 100%;
+  height: var(--row-dense);
+  padding: 0 var(--spacing-xs);
+  border: var(--border-width-thin) solid var(--color-border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--color-background-base);
+  color: var(--color-fg-primary);
+}
+.sws-flow-pick { width: var(--field-xs); }
+@container sws (min-width: 860px) {
+  .sws-flow-pick { width: var(--field-sm); }
+}
+
+/* THE SAVE LINE: last in the flow's group, it shortens itself — never the band */
+.sws-save {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--color-fg-secondary);
+}
+
+/* AN ESTIMATE'S SLOT: one width whatever the words, so a late estimate never moves
+   a neighbour; the whole sentence is its title and stays in the DOM (sr-only part) */
+.sws-est {
+  display: inline-block;
+  flex: none;
+  inline-size: 19ch;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--color-fg-secondary);
+}
+.sws-band-end .sws-est { inline-size: 10ch; text-align: end; }
+.sws-verb { display: flex; align-items: center; gap: var(--spacing-xs); flex: none; }
+
+/* ---- over the canvas ---------------------------------------------------------- */
+.sws-guide {
+  position: absolute;
+  z-index: 2;
+  top: calc(var(--sws-top-h) + var(--sws-gap));
+  left: calc(var(--sws-cl) + var(--sws-gap));
+  right: calc(var(--sws-cr) + var(--sws-gap));
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--sws-gap);
+  pointer-events: none;
+}
+.sws-guide > * { pointer-events: auto; max-width: min(100%, var(--field-md) * 2); }
+.sws-guide > .sws-note { padding: var(--spacing-xs) var(--sws-gap); }
+.sws-middle {
+  position: absolute;
+  z-index: 2;
+  top: calc(var(--sws-top-h) + var(--row-default) + var(--sws-gap) * 2);
+  bottom: calc(var(--sh-canvas-foot) + var(--row-default) * 2);
+  left: calc(var(--sws-cl) + var(--sws-gap));
+  right: calc(var(--sws-cr) + var(--sws-gap));
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+}
+.sws-middle > * {
+  pointer-events: auto;
+  width: min(100%, var(--field-md) * 2.5);
+  max-height: 100%;
+  overflow-y: auto;
+  background: var(--color-background-base);
+}
+
+/* REACT FLOW'S ZOOM CONTROLS stand as a COLUMN at the canvas's bottom right, beside
+   the toolbar, which keeps one button of room for them — on every pane, so the
+   toolbar keeps its width on a narrow one (Studio's pane is the leaf's column, beside
+   the side panel and the chat) and the canvas above both keeps its whole width for a
+   step at 100 % (design W9, 360 px). They step aside for a panel that lies over the
+   canvas, as the band and the toolbar do, so fit view stays in reach with Shots open
+   on a pane too narrow to dock it; a docked panel is already beside the canvas
+   (--sws-cr equals --sws-right): no offset. */
+.sws-canvas .react-flow__controls {
+  flex-direction: column;
+  margin-right: calc(15px + var(--sws-cr) - var(--sws-right));
+}
+
+/* THE TOOLBAR floats bottom left, above the corner actions' line. It wraps only by
+   the pane's width: every word in it that arrives late sits in a fixed slot. */
+.sws-tools {
+  position: absolute;
+  z-index: 3;
+  left: calc(var(--sws-cl) + var(--sws-gap));
+  bottom: calc(var(--sh-canvas-foot) + var(--sws-gap));
+  /* the zoom controls' column stands at the canvas's bottom right: the toolbar keeps
+     its room (one button of a dense row) */
+  max-width: calc(100% - var(--sws-cl) - var(--sws-cr) - var(--sws-gap) * 3 - var(--row-dense));
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sws-gap);
+  padding: var(--spacing-xs);
+}
+.sws-tools-group { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sws-gap); }
+.sws-step-pick { width: var(--field-xs); }
+/* a narrower pane: a button shows its icon only (its name stays its label) under
+   1200 px; Run all's estimate gives way under 860 px, the toolbar's under 1200 px
+   (each stays on its button's title) */
+@container sws (max-width: 1199px) {
+  .sws-tools .sws-label,
+  .sws-nav .sws-label,
+  /* ...and Step's and Run to here's estimates are read from their buttons' titles:
+     the toolbar keeps to one row, so the free part keeps the height for a step at
+     100 % (design W9) */
+  .sws-tools .sws-est { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+}
+@container sws (max-width: 859px) {
+  .sws-band-end .sws-est { display: none; }
+}
+/* A PHONE-WIDE PANE (under 560 px: a phone; a leaf beside the docked chat) — THE LEAN
+   CHROME (owner review 2026-11-22: "not even ONE step at 100 % can be seen whole on a
+   phone"). Every row of chrome is height the canvas needs: the top line stays ONE row
+   (Library · which flow is open … Run all · Full screen · Shots, icons; the flow picker
+   takes what is left), the toolbar ONE row of icon buttons (Words, Picture or sound,
+   Step, Run to here — their names stay their labels; adding a step is the Library's
+   Steps tab here), and React Flow's zoom controls lie as a row beside it, on the same
+   line. Measured at 390 x 844: a free area of 356 x 407 (it was 315 x 269). */
+@container sws (max-width: 559px) {
+  .sws-nav .sws-short { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .sws-flow-pick { width: auto; min-width: 0; flex: 1 1 auto; }
+  .sws-band-start > .sws-pill { min-width: 0; flex: 1 1 auto; }
+}
+/* ...and the toolbar keeps ONE row on every pane under 720 px (it wrapped to two
+   between 560 and 640) */
+@container sws (max-width: 719px) {
+  .sws-tools .sws-short { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .sws-tools .sws-add-step { display: none; }
+  .sws-canvas .react-flow__controls { flex-direction: row; }
+  .sws-tools { max-width: calc(100% - var(--sws-gap) * 3 - var(--row-dense) * 4); }
+}
+@container sws (max-width: 719px) {
+  /* a pane under 720 px (a phone; a desktop leaf beside the side panel and the chat):
+     an open panel IS the pane, under the top line, until it is closed — nothing is
+     left half-covered beside it */
+  .sws > * { --sws-lib-w: 100%; --sws-insp-w: 100%; }
+  /* ...and what it covers is not on screen: okuro's co-presence never points at a
+     step, Next or a tool lying under it */
+  :is(.sws[data-lib], .sws[data-insp]) > :is(.sws-canvas, .sws-middle, .sws-guide, .sws-tools) { visibility: hidden; }
+}
+
+/* ---- the panels: under the top line, from it down to the corner actions' line --- */
+.sws-lib,
+.sws-insp {
+  position: absolute;
+  z-index: 4;
+  /* under the whole top line (both its rows on a narrow pane): which flow is open and
+     Run all stay in reach while a panel is open */
+  top: var(--sws-top-h);
+  /* the shell's corner actions float over the window's bottom right: a panel ends
+     above their line, as a page's last row does (--sh-canvas-foot, 0 on a phone) */
+  bottom: var(--sh-canvas-foot, 0px);
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--color-background-base);
+}
+.sws-lib {
+  left: 0;
+  width: var(--sws-lib-w);
+  border-right: var(--border-width-hair) solid var(--color-border-subtle);
+}
+.sws-lib:not([data-open]) { display: none; }
+.sws-insp {
+  right: 0;
+  width: var(--sws-insp-w);
+  border-left: var(--border-width-hair) solid var(--color-border-subtle);
+}
+/* the Inspector's content scrolls in the Inspector, its end above the corner actions */
+.sws-insp > * {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding-bottom: var(--sh-canvas-foot);
+  border-left-width: 0;
+}
+.sws-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sws-gap);
+  padding: var(--sws-gap) var(--sws-gap) 0;
+}
+.sws-lib-tabs { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+.sws-lib .sws-lib-tablist[data-orientation] { padding: 0 var(--sws-gap); flex: none; }
+.sws-panel-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: var(--sws-gap); }
+.sws-lib .sws-tab[data-orientation] { margin-top: 0; }
+.sws-tab[data-state="inactive"] { display: none; }
+.sws-tab > * + * { margin-top: var(--sws-gap); }
+.sws-panel-foot {
+  flex: none;
+  padding: var(--sws-gap);
+  border-top: var(--border-width-hair) solid var(--color-border-subtle);
+}
+/* the open flow's tools at the Library's foot: ONE row — its name, then New · Clear ·
+   Delete as icons (S4: the panel's height is the list's) */
+.sws-flowtools { display: flex; align-items: center; gap: var(--spacing-xs); min-width: 0; }
+.sws-flowtools > .sws-flow-name { flex: 1 1 auto; min-width: 0; height: var(--row-dense); }
+.sws-steps { display: flex; flex-direction: column; gap: var(--spacing-xs); }
+.sws-steps > button { justify-content: flex-start; height: auto; min-height: var(--row-dense); white-space: normal; text-align: start; }
+
+/* a card over the canvas (a notice, a problem): on the glass, with room around its words */
+.sws-card { padding: var(--spacing-xs) var(--sws-gap); }
+/* the Undo of a removed step: its words shorten, its button stays */
+.sws-undo { display: flex; align-items: center; gap: var(--sws-gap); min-width: 0; }
+.sws-undo > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* a shield over the canvas (read-only flow, a lock): its words under the top line
+   and the Next line, where the middle of the canvas starts */
+.sws-shield { padding-top: calc(var(--row-default) + var(--sws-gap) * 2); }

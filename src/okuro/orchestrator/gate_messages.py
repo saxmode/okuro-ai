@@ -78,6 +78,7 @@ CAUSE_PHRASES: dict[str, str] = {
     "reviewer_unavailable": "the quality-checker service was briefly unreachable",
     "NEEDS_USER": "a trade-off only you can decide",
     "SUBAGENT_FAIL": "the step could not finish after repeated attempts",
+    "PERMANENT": "a failure no retry can fix",
     "INFRA": "a temporary connection problem with the AI service",
     "timeout": "the step ran longer than its time budget",
 }
@@ -236,6 +237,124 @@ def _summary_line(text: str, cap: int = 140) -> str:
     return _trim(body.rstrip(" :"), cap)
 
 
+# The blocked_review actions every surface accepts — the card offers a subset,
+# MCP orchestrator_approve validates against this, the override endpoint
+# implements them. The cards used to offer "skip", which MCP rejected and the
+# endpoint silently treated as override.
+BLOCKED_REVIEW_ACTIONS: tuple[str, ...] = ("retry", "override", "decide", "replan",
+                                           # WP A4 — the spent-budget moment only
+                                           "continue", "stop")
+
+#: Permanent causes the OWNER fixes outside the plan (a login, a token, a
+#: licence, a consent): once fixed, running the same step again is the
+#: answer, so Retry stays — named after the fix. Every other permanent cause
+#: (a file the source does not list, nothing downloadable, the same failure
+#: twice on the same input …) is fixed only by changing the plan: the card
+#: offers the plan change and never recommends Retry (live
+#: task-20261016-092045: "Press Retry" on a failure no retry could change).
+#: ``refused`` (a source answered 403 — for this client or this account,
+#: ai_models.source_http) is fixed outside the plan too: the account's access
+#: on the model's page, or okuro's client; a re-plan would only swap the model
+#: the owner chose (task-20261016-092045 step 6.1: Cloudflare refused okuro's
+#: downloader, the fix was okuro's).
+FIXED_OUTSIDE_THE_PLAN = frozenset({"auth", "credential", "licence", "consent", "refused"})
+
+
+# ---------------------------------------------------------------------------
+# A step parked waiting on the owner (blocked_review): THE words, one source.
+#
+# "Quality check" is a CLAIM — that a reviewer ran and did not pass the work.
+# It is said only with its evidence: a reviewer verdict that failed, or the
+# reviewer's findings. Every other park (a failed part, a failure no retry can
+# fix, a checker that could not run, the AI's own question, a stalled plan) is
+# named by the engine's own presentation, or by a sentence that claims nothing
+# beyond "it stopped". Live task-20261016-092045 step 6: a FAILED PULL read
+# "Step 6 did not pass the quality check" while the engine's card said "Step 6
+# couldn't finish … not a quality-check flag" (the feed fell back to the
+# quality wording for every cause it did not list). The feed, its answer
+# history, the API's refusal, a gate's refusal, the accept record and the
+# engine's re-park all read these words from blocked_step_words().
+# ---------------------------------------------------------------------------
+
+#: reviewer verdicts that mean a quality check RAN and did not pass
+CHECK_FAILED_VERDICTS = frozenset({"FAIL", "CAP", "NEEDS_USER"})
+#: park causes that are never a failed check, whatever else the record holds
+NOT_A_FAILED_CHECK = frozenset({"infra", "permanent", "subagent_fail", "owner_question",
+                                "agent_question", "stuck", "budget"})
+#: park reasons that are never a failed check
+NOT_A_FAILED_CHECK_REASONS = frozenset({"part_failed", "no_subtasks_ready"})
+
+#: WP A4 (plan v2 §1a #3, watcher 2026-10-23) — the EXIT cards: the run
+#: cannot go on for a reason that is not the work's fault. Each names its own
+#: cause and what Continue costs; the answers are Continue and Stop (never
+#: Override). The reason class rides in the card data (``reason_class``).
+#: "cannot run here" (cause permanent) keeps its own card and answers.
+EXIT_CLASSES: tuple[str, ...] = ("budget", "stuck", "infra")
+
+
+def exit_continue_words(reason_class: str, ctx: dict | None = None) -> str:
+    """What Continue does and costs on an exit card — TRUE words only: a
+    Continue starts the step again in a new session (there is no resume of
+    the old one yet) and keeps the notes of the try it ends (no supersede;
+    the new session's brief carries them)."""
+    ctx = ctx or {}
+    if reason_class == "budget":
+        return (f"another {ctx.get('budget_label') or 'budget'}; the step starts again "
+                "and keeps the notes of this try")
+    if reason_class == "infra":
+        return (f"one more try of up to {ctx.get('clock_label') or 'its time limit'}; "
+                "the step starts again and keeps the notes of this try")
+    if reason_class == "stuck":
+        return ("okuro checks the waiting steps again; each failed step gets one more "
+                "try and keeps the notes of its last try")
+    return ""
+
+CHECK_FAILED_SUBJECT = "{step} did not pass the quality check"
+CHECK_FAILED_WHY = "The quality check flagged an issue; the step waits for you."
+CHECK_FAILED_CLAIM = "did not pass its quality check"
+CHECK_FAILED_HEADLINE = "Quality check"
+CHECK_FAILED_ISSUE_WORD = "The check says"
+STOPPED_SUBJECT = "{step} couldn't finish"
+STOPPED_WHY = "The step stopped and waits for your answer."
+STOPPED_CLAIM = "stopped and waits for your answer"
+STOPPED_HEADLINE = "Step stopped"
+STOPPED_ISSUE_WORD = "What happened"
+
+
+def check_failed(*, verdict: str = "", cause: str = "", findings=None,
+                 reason: str = "") -> bool:
+    """THE evidence rule behind the words "quality check": a reviewer verdict
+    that failed (:data:`CHECK_FAILED_VERDICTS`) or the reviewer's findings —
+    and a park whose cause / reason is not something else."""
+    if str(cause or "") in NOT_A_FAILED_CHECK:
+        return False
+    if str(reason or "") in NOT_A_FAILED_CHECK_REASONS:
+        return False
+    return str(verdict or "").upper() in CHECK_FAILED_VERDICTS or bool(findings)
+
+
+def blocked_step_words(step, *, verdict: str = "", cause: str = "", reason: str = "",
+                       findings=None, presentation: dict | None = None) -> dict:
+    """The owner's words for a step parked waiting on him, from the park's
+    evidence: ``{check_failed, subject, why, claim, headline, issue_word,
+    from_engine}``. With a failed review: the quality-check sentence. Else:
+    the engine's own presentation (headline / explanation, ``from_engine``),
+    or — no presentation — "{step} couldn't finish" / "stopped and waits for
+    your answer", which claim nothing the record does not hold."""
+    label = step_label(step)
+    if check_failed(verdict=verdict, cause=cause, findings=findings, reason=reason):
+        return {"check_failed": True, "subject": CHECK_FAILED_SUBJECT.format(step=label),
+                "why": CHECK_FAILED_WHY, "claim": CHECK_FAILED_CLAIM,
+                "headline": CHECK_FAILED_HEADLINE, "issue_word": CHECK_FAILED_ISSUE_WORD,
+                "from_engine": False}
+    pres = presentation or {}
+    head = str(pres.get("headline") or "").strip()
+    expl = str(pres.get("explanation") or "").strip()
+    return {"check_failed": False, "subject": head or STOPPED_SUBJECT.format(step=label),
+            "why": expl or STOPPED_WHY, "claim": STOPPED_CLAIM, "headline": STOPPED_HEADLINE,
+            "issue_word": STOPPED_ISSUE_WORD, "from_engine": bool(head or expl)}
+
+
 def humanize_gate(kind: str, cause: str, ctx: dict | None = None) -> GateMessage:
     """Build a plain-language GateMessage for a gate.
 
@@ -314,23 +433,62 @@ def _build_gate_message(kind: str, cause: str, ctx: dict | None = None) -> GateM
     part = part_label(subtask) if subtask else f"this {STEP_NOUN_LOWER}"
 
     if kind == "blocked_review":
+        # Every option below is one of BLOCKED_REVIEW_ACTIONS — the actions the
+        # override endpoint and MCP orchestrator_approve accept (R13/R11).
+        if cause == "infra" and ctx.get("infra_source") == "agent":
+            # WP A4 review F6 — the AI service the PART runs on kept failing
+            # (server / network errors through the retries and the recovery
+            # ladder). Its own words: the checker words below described a
+            # fault this park never had.
+            return GateMessage(
+                headline=f"{step_label(phase)}: the AI service kept failing",
+                explanation=(
+                    f"{part.capitalize()} stopped because the AI service it runs on "
+                    f"kept failing (server or network errors) through "
+                    f"{_plural(attempts, 'attempt')}. Nothing was judged about the work."
+                ),
+                action=f"Continue: {exit_continue_words('infra', ctx)}. Stop: end this run.",
+                options=["continue", "stop"],
+                recommended="continue",
+                technical_details=raw,
+            )
         if cause == "infra":
             return GateMessage(
                 headline=f"{step_label(phase)}: quality check couldn't run",
+                # R13 — the copy describes what the buttons DO. It used to say
+                # "nothing was changed … Retry runs the check again" while Retry
+                # re-ran the whole part and replaced its output.
                 explanation=(
-                    "Your work is fine — nothing was changed. The quality-checker "
-                    f"couldn't complete its check of {part}. Sometimes this is a "
-                    "brief blip that Retry clears; but if Retry keeps returning you "
-                    "here, the check is failing repeatably on this deliverable and "
-                    "retrying will not help."
+                    f"Your work is fine — the quality check of {part} could not "
+                    "run, so its result has not been checked yet. This is a fault "
+                    "in the checker, not a judgement about the work."
                 ),
                 action=(
-                    "Press Retry to run the check again. If the same message comes "
-                    "straight back, use Override to accept the work as-is and "
-                    "continue."
+                    f"Retry runs {part} again and checks the new result — the "
+                    "current output is replaced. Override accepts the current "
+                    "output without a check and continues."
                 ),
-                options=["retry", "override", "skip"],
+                options=["retry", "override"],
                 recommended="retry",
+                technical_details=raw,
+            )
+        if cause == "budget":
+            # WP A4 — a drawn step spent its whole wall budget. Not a failure
+            # card and not "cannot run here": the agent ran out of time. The
+            # words say what happened and what each answer does (watcher
+            # decision, words-the-owner-saw rule): Continue gives exactly
+            # the same budget again in a new session that keeps the notes of
+            # this try; Stop ends the run.
+            budget = str(ctx.get("budget_label") or "time")
+            # the noun is the drawn node's ``deliverable`` (the author's
+            # words), else the step's label — no task-type words here
+            noun = str(ctx.get("deliverable") or "").strip() or f"finishing {step_label(phase)}"
+            return GateMessage(
+                headline=f"{step_label(phase)}: the time budget is used up",
+                explanation=f"The agent used its {budget} budget without {noun}.",
+                action=f"Continue: {exit_continue_words('budget', ctx)}. Stop: end this run.",
+                options=["continue", "stop"],
+                recommended="",
                 technical_details=raw,
             )
         if cause == "decision":
@@ -345,7 +503,7 @@ def _build_gate_message(kind: str, cause: str, ctx: dict | None = None) -> GateM
                     "Retry with a note telling the AI what to do, or Override to "
                     "accept it as-is and continue."
                 ),
-                options=["retry", "override", "skip"],
+                options=["retry", "override", "decide"],
                 # A bare Retry (no new guidance) on a trade-off the AI already
                 # couldn't settle after N rounds tends to just repeat the same
                 # cycle — the action copy itself frames productive retry as
@@ -362,20 +520,128 @@ def _build_gate_message(kind: str, cause: str, ctx: dict | None = None) -> GateM
                     "No steps are ready to run and none are in progress — the plan "
                     "is waiting on something that never arrived."
                 ),
-                action="Review the remaining steps, then Retry or Skip to continue.",
-                options=["retry", "skip"],
-                recommended="retry",
+                action=f"Continue: {exit_continue_words('stuck', ctx)}. Stop: end this run.",
+                options=["continue", "stop"],
+                recommended="continue",
+                technical_details=raw,
+            )
+        if cause == "permanent":
+            # F4 — a failure a retry cannot change, ended on its first attempt.
+            # plain_reason is AUTHORED (okuro.jobs.failure templates), still
+            # routed through _summary_line like any text this branch did not
+            # write itself.
+            why = _summary_line(str(ctx.get("plain_reason", "") or ""), 240)
+            if ctx.get("permanent_cause") == "auth":
+                return GateMessage(
+                    headline=f"{step_label(phase)}: the Claude CLI login was rejected",
+                    explanation=(
+                        f"{part.capitalize()} cannot run until the login works. "
+                        "Trying again now would fail the same way, so it was not retried."
+                    ),
+                    action="Run `claude` and `/login`, then press Retry.",
+                    options=["retry", "override"],
+                    recommended="retry",
+                    technical_details=raw,
+                )
+            if ctx.get("permanent_cause") in FIXED_OUTSIDE_THE_PLAN:
+                return GateMessage(
+                    headline=f"{step_label(phase)} can't run as set up",
+                    explanation=(
+                        f"{part.capitalize()} stopped for a reason a retry cannot fix"
+                        + (f": {why}" if why else "")
+                        + ". It was not retried."
+                    ),
+                    action="Fix the cause, then press Retry — or Override to accept and "
+                           "continue.",
+                    options=["retry", "override"],
+                    recommended="retry",
+                    technical_details=raw,
+                )
+            if ctx.get("can_replan") is False:
+                # a drawn workflow that takes no plan change: its owner
+                # changes the workflow — no button can fix it, none is pushed
+                return GateMessage(
+                    headline=f"{step_label(phase)} can't run as drawn",
+                    explanation=(
+                        f"{part.capitalize()} stopped for a reason trying again cannot fix"
+                        + (f": {why}" if why else "")
+                        + ". It was not tried again."
+                    ),
+                    action="Change the workflow, then press Retry — or Override to accept "
+                           "and continue without it.",
+                    options=["retry", "override"],
+                    recommended="",
+                    technical_details=raw,
+                )
+            return GateMessage(
+                headline=f"{step_label(phase)} can't run as planned",
+                explanation=(
+                    f"{part.capitalize()} stopped for a reason trying again cannot fix"
+                    + (f": {why}" if why else "")
+                    + ". It was not tried again."
+                ),
+                action=(
+                    "Change the plan: okuro plans this step again around the problem "
+                    "(a new download still asks you first). Or accept and continue "
+                    "without it."
+                ),
+                options=["replan", "override"],
+                recommended="replan",
+                technical_details=raw,
+            )
+        if cause == "owner_question":
+            # Owner decision 2026-10-12 (retries = A): the AI reported the work
+            # as partial and every open question is the owner's — not retried.
+            return GateMessage(
+                headline=f"{step_label(phase)}: the AI reported its work as partial",
+                explanation=(
+                    f"{part.capitalize()} could not finish without your answer, so it "
+                    "was not tried again. Its question to you is in the list."
+                ),
+                action=(
+                    "Answer the question to run it again with your answer — or "
+                    "Override to accept the work as it is (the question stays open)."
+                ),
+                options=["override"],
+                recommended="override",
+                technical_details=raw,
+            )
+        if cause == "agent_question":
+            # The AI asked the owner (an open_question in the event log) and
+            # the quality check waits for that answer — not a failed check.
+            # MEASURED task-20261015-114946: this read "quality check didn't
+            # pass" over a check whose score was PASS.
+            question = _summary_line(str(ctx.get("question", "") or ""), 300)
+            return GateMessage(
+                headline=f"{step_label(phase)}: the AI asks you a question",
+                explanation=(
+                    (f"{part.capitalize()} asked: “{question}”" if question
+                     else f"{part.capitalize()} asked you a question.")
+                    + (" The quality check found nothing to fix — the step waits only "
+                       "for your answer." if ctx.get("check_passed")
+                       else " The step waits for your answer.")
+                ),
+                action=(
+                    "Try again with a note that answers it — the part runs again with "
+                    "your answer. Or accept the work as it is; that also counts as "
+                    "your answer."
+                ),
+                options=["retry", "override", "decide"],
+                recommended="decide",
                 technical_details=raw,
             )
         if cause == "subagent_fail":
+            # a failed job step names its own reason (job_step.failure_result)
+            why = _summary_line(str(ctx.get("plain_reason", "") or ""), 240)
             return GateMessage(
                 headline=f"{step_label(phase)} couldn't finish",
                 explanation=(
-                    f"{part.capitalize()} failed after {_plural(attempts, 'attempt')}. This is "
-                    "a real failure, not a quality-check flag."
+                    f"{part.capitalize()} failed after {_plural(attempts, 'attempt')}"
+                    + (f": {why}" if why else "")
+                    + ". This is a real failure, not a quality-check flag."
                 ),
                 action="Press Retry to try again, or Override to accept and continue.",
-                options=["retry", "override", "skip"],
+                options=["retry", "override"],
                 recommended="retry",
                 technical_details=raw,
             )
@@ -387,7 +653,7 @@ def _build_gate_message(kind: str, cause: str, ctx: dict | None = None) -> GateM
                 "result, or something the check flagged, needs a look."
             ),
             action="Retry against the flagged issues, or Override to accept as-is.",
-            options=["retry", "override", "skip"],
+            options=["retry", "override"],
             recommended="retry",
             technical_details=raw,
         )
@@ -469,6 +735,23 @@ def _build_gate_message(kind: str, cause: str, ctx: dict | None = None) -> GateM
                     str(ctx.get("basis_refusal", "") or ""),
                 ) if p
             ),
+        )
+
+    if kind == "job":
+        # O5 — an engine job step. Not a question: the run resumes by itself
+        # when the job settles (the API's job watcher), so there are no
+        # buttons and nothing to recommend.
+        n = int(ctx.get("count", 1) or 1)
+        what = "a background job" if n == 1 else f"{n} background jobs"
+        return GateMessage(
+            headline=f"{step_label(phase)}: waiting on {what}",
+            explanation=(
+                f"{part_label(subtask) if subtask else 'This step'} runs as a "
+                "durable job, outside any agent. It keeps running across "
+                "restarts; a night skip or a GPU wait only delays it."
+            ),
+            action="Nothing to do — the run continues on its own when the job finishes.",
+            technical_details=raw,
         )
 
     if kind == "subtask_approval":

@@ -5,7 +5,7 @@
 //   catalogue so an invalid role cannot be authored.
 // AGENT_HEADER_END -->
 import React from "react";
-import { STEP } from "@/lib/nouns";
+import { STEP, STEP_LOWER } from "@/lib/nouns";
 
 import { Switch } from "@/components/ui/switch";
 import type { RoleInfo } from "@/types/api";
@@ -14,9 +14,15 @@ import {
   COMPLEXITIES,
   DEFAULT_COMPLEXITY,
   DEFAULT_RISK,
+  JOB_LABEL_MAX,
+  JOB_ROLE,
   RISKS,
+  jobArgsSummary,
+  jobOf,
+  jobRunsAgent,
   nodeIssues,
   type Complexity,
+  type DecisionGateData,
   type NodeData,
   type Risk,
 } from "./contract";
@@ -49,6 +55,7 @@ export function WorkflowInspector({ nodeId, data, roles, knownPhases, onChange }
   const criteria = data.acceptance_criteria ?? [];
   const outputs = data.outputs ?? [];
   const fanOn = !!data.fan_out;
+  const gate = data.decision_gate as DecisionGateData | undefined;
 
   // Grouped by domain so a 90-role catalogue is navigable; ids stay the values
   // because the id is what the compiler matches against.
@@ -66,6 +73,12 @@ export function WorkflowInspector({ nodeId, data, roles, knownPhases, onChange }
   // role deleted since) must stay selectable, or opening the inspector would
   // silently rewrite it to the first role in the list.
   const roleMissing = !!data.role && roles.length > 0 && !roleIds(roles).includes(String(data.role));
+
+  // F2 — a job node. Its role field depends on whether the job runs an agent.
+  const job = jobOf(data);
+  const agentJob = jobRunsAgent(job);
+  const drawnRole = String(data.role ?? "").trim();
+  const argsRole = String(job?.args?.role ?? "").trim();
 
   return (
     <div data-testid="wf-inspector" data-node-id={nodeId}>
@@ -110,17 +123,62 @@ export function WorkflowInspector({ nodeId, data, roles, knownPhases, onChange }
         </div>
       </div>
 
+      {job && (
+        <div className="wf-field" data-testid="wf-job">
+          <div className="wf-label">Job</div>
+          <div>
+            <span className="wf-chip">{String(job.kind)}</span>
+          </div>
+          <div className="wf-hint">{jobArgsSummary(job)}</div>
+          <input
+            className="wf-input"
+            aria-label="Label"
+            placeholder="label — e.g. text encoder"
+            maxLength={JOB_LABEL_MAX}
+            value={String(job.label ?? "")}
+            onChange={(e) => set({ job: { ...job, label: e.target.value } })}
+          />
+          <div className="wf-hint">
+            What you read in the activity log: “Downloading the {String(job.label ?? "").trim() || "…"}”.
+            Empty: the file name.
+          </div>
+          <pre className="wf-job-args" aria-label="Job arguments">
+            {JSON.stringify(job.args ?? {}, null, 2)}
+          </pre>
+          <div className="wf-hint">
+            An engine job step, not an agent: okuro runs it as a durable job.
+            {job.args_file ? ` More arguments come from ${String(job.args_file)} when it starts.` : ""}{" "}
+            Read-only here — authored in the graph, kept on every save.
+          </div>
+        </div>
+      )}
+
+      {job && !agentJob ? (
+        <div className="wf-field" data-testid="wf-no-role">
+          <div className="wf-label">Role</div>
+          <div className="wf-hint">
+            None — a {String(job.kind)} job runs no agent, so a role would have no effect.
+          </div>
+          {drawnRole && drawnRole !== JOB_ROLE && (
+            <button type="button" className="fd-btn" onClick={() => set({ role: "" })}>
+              Clear role '{drawnRole}'
+            </button>
+          )}
+        </div>
+      ) : (
       <div className="wf-field">
         <label className="wf-label" htmlFor="wf-role">
-          Role
+          {agentJob ? "Agent role" : "Role"}
         </label>
         <select
           id="wf-role"
-          className={"wf-select" + (data.role ? "" : " invalid")}
+          className={"wf-select" + (data.role || job ? "" : " invalid")}
           value={String(data.role ?? "")}
           onChange={(e) => set({ role: e.target.value })}
         >
-          <option value="">— pick a role —</option>
+          <option value="">
+            {agentJob ? `— from the job: ${argsRole || "researcher (default)"} —` : "— pick a role —"}
+          </option>
           {roleMissing && (
             <option value={String(data.role)}>{String(data.role)} (not in catalogue)</option>
           )}
@@ -137,7 +195,15 @@ export function WorkflowInspector({ nodeId, data, roles, knownPhases, onChange }
         {roles.length === 0 && (
           <div className="wf-hint">Role catalogue unavailable — Compile will check it.</div>
         )}
+        {agentJob && (
+          <div className="wf-hint" data-testid="wf-agent-role-hint">
+            The {String(job?.kind)} job runs an agent as this role — it becomes the job's{" "}
+            <code>args.role</code>
+            {drawnRole && argsRole && drawnRole !== argsRole ? ` (replacing ${argsRole})` : ""}.
+          </div>
+        )}
       </div>
+      )}
 
       <div className="wf-field">
         <label className="wf-label" htmlFor="wf-prompt">
@@ -185,7 +251,7 @@ export function WorkflowInspector({ nodeId, data, roles, knownPhases, onChange }
               placeholder="list name, e.g. topics"
               aria-label="Fan out over"
               value={String(data.fan_out?.over ?? "")}
-              onChange={(e) => set({ fan_out: { over: e.target.value } })}
+              onChange={(e) => set({ fan_out: { ...data.fan_out, over: e.target.value } })}
             />
             <div className="wf-hint" data-testid="wf-fanout-hint">
               ONE PART PER ITEM. This node becomes N parts at runtime — one
@@ -196,6 +262,26 @@ export function WorkflowInspector({ nodeId, data, roles, knownPhases, onChange }
           </>
         )}
       </div>
+
+      {gate && (
+        <div className="wf-field" data-testid="wf-gate">
+          <div className="wf-label">Decision gate</div>
+          <div>
+            {gate.id && <span className="wf-chip">{String(gate.id)}</span>}{" "}
+            {(gate.options ?? []).map((o, i) => (
+              <span key={String(o.id ?? i)} className="wf-chip">
+                {String(o.label ?? o.id ?? "")}
+              </span>
+            ))}
+          </div>
+          {gate.prompt && <div className="wf-hint">{String(gate.prompt)}</div>}
+          <div className="wf-hint">
+            Read-only here — authored in the graph, kept on every save.
+            {gate.subject_from_phase !== undefined &&
+              ` Asked after ${STEP_LOWER} ${String(gate.subject_from_phase)}.`}
+          </div>
+        </div>
+      )}
 
       <div className="wf-field">
         <div className="wf-row">

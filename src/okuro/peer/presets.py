@@ -187,7 +187,6 @@ def generate_preset_llm(role_query: str) -> dict[str, Any] | None:
         '  "cognitive": {\n'
         '    "attention_span": "short|moderate|long",\n'
         '    "expertise_level": {"domain": "expert|working|variable"},\n'
-        '    "learning_style": "...",\n'
         '    "pet_peeves": ["...","..."]\n'
         "  },\n"
         '  "questionnaire_hints": ["...","...","..."]\n'

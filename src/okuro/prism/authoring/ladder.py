@@ -100,7 +100,11 @@ _ASIDE_SHAPES = ("narrative", "quote")
 class RenderedUnit:
     """One authored unit + its accuracy metadata. ``rendered_items`` (N) is what
     this level shows; ``total_items`` (M) is what the claim carries. N < M => a
-    deficit the accuracy accounting surfaces ('N of M — all M in L4')."""
+    deficit the accuracy accounting surfaces ('N of M — all M in L4').
+
+    ``rendered_columns`` / ``total_columns`` do the same for a TABLE's columns
+    (P1.8): a level showing 7 of a source table's 12 columns says so. 0 = the
+    unit shows no table."""
 
     claim_ids: tuple[str, ...]
     component: str
@@ -108,6 +112,8 @@ class RenderedUnit:
     rendered_items: int
     total_items: int
     dominant_claim: str
+    rendered_columns: int = 0
+    total_columns: int = 0
 
 
 @dataclass(frozen=True)
@@ -291,10 +297,14 @@ def body_signature(units: list[RenderedUnit]) -> tuple[str, ...]:
 def shared_same_family(shallow: list[RenderedUnit], deep: list[RenderedUnit]) -> bool:
     """True when EVERY non-focal claim shared by two adjacent levels keeps the SAME
     render family across them (a repeated band, not a re-composition) — R32 (b). An
-    empty shared set returns False (nothing is repeated)."""
-    focal = {u.dominant_claim for u in shallow if u.emphasis == "focal"}
-    fam_s = {u.dominant_claim: render_family(u.component) for u in shallow}
-    fam_d = {u.dominant_claim: render_family(u.component) for u in deep}
+    empty shared set returns False (nothing is repeated).
+
+    Keyed by the claims a unit COVERS (``claim_ids``), not the one it renders: on
+    the workflow path each level renders its own authored block, and only the
+    cited facts are shared between levels. For a mined unit the two coincide."""
+    focal = {c for u in shallow if u.emphasis == "focal" for c in u.claim_ids}
+    fam_s = {c: render_family(u.component) for u in shallow for c in u.claim_ids}
+    fam_d = {c: render_family(u.component) for u in deep for c in u.claim_ids}
     shared = [c for c in fam_s if c in fam_d and c not in focal]
     return bool(shared) and all(fam_s[c] == fam_d[c] for c in shared)
 
@@ -440,11 +450,17 @@ def author_ladder(topic: TopicSource, family: str | None = None) -> LadderDoc:
     mined = topic.mined_claim_ids()
     l4 = L4Doc(topic.topic_id, topic.title, topic.master_doc, tuple(mined))
 
-    return LadderDoc(
+    ladder = LadderDoc(
         topic_id=topic.topic_id, family=fam, claims=claims, grounding=grounding,
         plans=plans, units=units, loads=loads, densities=densities, l4=l4,
         synthesized_title=synth_title, degraded=degraded,
     )
+    # The gate's padding rule is part of the collapse too (P2.4, K3): a kept level
+    # that adds too little source information over the one above it would fail
+    # the gate, so this collapse and the gate share one rule. Lazy import: the
+    # gate imports this module.
+    from okuro.prism.authoring.gate import collapse_padding
+    return collapse_padding(ladder, topic)[0]
 
 
 __all__ = ["RenderedUnit", "L4Doc", "LadderDoc", "author_ladder"]

@@ -3,6 +3,7 @@ import { Ban, Check, Eraser, Hand, Pencil, Trash2 } from "lucide-react";
 import { notesApi } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { FrameOverlay } from "@/shell/components/PageTitle";
 
 // Strokes live in an unbounded WORLD coordinate space; a viewport (pan + zoom)
 // maps world → screen, so the canvas is effectively infinite and zoomable.
@@ -23,38 +24,42 @@ import { cn } from "@/lib/utils";
  *
  * The seven strokes map onto the tiers the kit actually publishes rather than
  * onto seven invented hues: the two ink tiers, the four status tones, and the
- * accent. Each carries a fallback so a kit that publishes nothing still draws.
+ * accent. No fallbacks: the engine declares every one of them for every kit.
  * A stroke is STORED as its resolved value, which is right — ink you picked is
  * a property of the drawing, not of today's theme.
  */
 /* The field is `cssVar` and not `token`: the secret git-guard reads
    `token: "…"` as a credential, and it is right to — a name that means one
-   thing to a scanner and another to us is a name worth changing. */
-const INK_VARS: ReadonlyArray<{ cssVar: string; fallback: string; label: string }> = [
-  { cssVar: "--color-fg-primary", fallback: "#e6e6e6", label: "Ink" },
-  { cssVar: "--color-fg-inverse", fallback: "#111111", label: "Inverse" },
-  { cssVar: "--color-status-error", fallback: "#ff5c5c", label: "Error" },
-  { cssVar: "--color-status-warning", fallback: "#ffcf5c", label: "Warning" },
-  { cssVar: "--color-status-success", fallback: "#5cff9d", label: "Success" },
-  { cssVar: "--color-status-info", fallback: "#5cb2ff", label: "Info" },
-  { cssVar: "--color-accent", fallback: "#c98cff", label: "Accent" },
+   thing to a scanner and another to us is a name worth changing.
+
+   NO FALLBACK LITERALS (owner ruling 2026-10-05: every colour comes from the
+   design engine). The engine sheet declares every one of these on :root for
+   every kit, so a fallback could only ever paint a colour the kit does not
+   have — which is exactly how the retired v1 black outlived its kit here. */
+const INK_VARS: ReadonlyArray<{ cssVar: string; label: string }> = [
+  { cssVar: "--color-fg-primary", label: "Ink" },
+  { cssVar: "--color-fg-inverse", label: "Inverse" },
+  { cssVar: "--color-status-error", label: "Error" },
+  { cssVar: "--color-status-warning", label: "Warning" },
+  { cssVar: "--color-status-success", label: "Success" },
+  { cssVar: "--color-status-info", label: "Info" },
+  { cssVar: "--color-accent", label: "Accent" },
 ];
 
 /** One kit value, resolved against the live document. */
-function kit(cssVar: string, fallback: string): string {
-  if (typeof document === "undefined") return fallback;
-  const v = getComputedStyle(document.documentElement).getPropertyValue(cssVar).trim();
-  return v || fallback;
+function kit(cssVar: string): string {
+  if (typeof document === "undefined") return "";
+  return getComputedStyle(document.documentElement).getPropertyValue(cssVar).trim();
 }
 
 /** The palette, in the order the swatches render. */
 function inkColors(): string[] {
-  return INK_VARS.map((t) => kit(t.cssVar, t.fallback));
+  return INK_VARS.map((t) => kit(t.cssVar));
 }
 
 /** The canvas ground — the kit's own base, so it flips with the appearance. */
 function groundColor(): string {
-  return kit("--color-background-base", "#131313");
+  return kit("--color-background-base");
 }
 
 const SIZES = [3, 6, 12];
@@ -208,7 +213,7 @@ export function ScribbleWindow({ drawingId, noteId, onCreated, onClose, onDelete
   const [zoomPct, setZoomPct] = useState(100);
 
   /* The default is the kit's primary ink, resolved once on mount. */
-  const [color, setColor] = useState<string>(() => inkColors()[0] ?? "#e6e6e6");
+  const [color, setColor] = useState<string>(() => inkColors()[0] ?? "");
   const [size, setSize] = useState<number>(DEFAULT_SIZE);
   const [erase, setErase] = useState(false);
   const [hand, setHand] = useState(false);
@@ -668,11 +673,11 @@ export function ScribbleWindow({ drawingId, noteId, onCreated, onClose, onDelete
     />
   );
 
-  return (
+  const surface = (place: string) => (
     <div
       className={cn(
         "scribble-window flex select-none flex-col bg-surface/95 backdrop-blur-sm",
-        fill === "region" ? "absolute inset-0 z-10" : "fixed inset-0 z-50",
+        place,
       )}
       style={{ WebkitUserSelect: "none", WebkitTouchCallout: "none" }}
     >
@@ -764,5 +769,14 @@ export function ScribbleWindow({ drawingId, noteId, onCreated, onClose, onDelete
         />
       </div>
     </div>
+  );
+
+  /* "screen" is a modal over the whole window, so it renders in the frame's
+     overlay layer (FrameOverlay): `fixed inset-0` inside the leaf scroller is
+     fixed to the scrolled page, not the window. "region" stays in its parent. */
+  return fill === "region" ? (
+    surface("absolute inset-0 z-10")
+  ) : (
+    <FrameOverlay>{surface("fixed inset-0 z-50")}</FrameOverlay>
   );
 }

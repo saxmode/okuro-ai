@@ -2,7 +2,8 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: Role resolution: match tasks to roles via embedding similarity.
-# index: imports | def seed_role_embeddings | def match_roles | def match_role
+#   Every match_roles call logs its decision (telemetry.match_log, kind "role").
+# index: imports | def seed_role_embeddings | def match_roles | def _log_decision | def match_role
 # AGENT_HEADER_END -->
 """Role resolution: match tasks to roles via embedding similarity."""
 
@@ -148,6 +149,10 @@ def match_roles(
     draft, or THIS HOST CANNOT EMBED. Callers (orchestrator panel proposer,
     MCP tools, CLI) decide what to do with an empty result — never re-wrap
     silently.
+
+    Every call is one line in the match-decision log (kind ``role``): the
+    query, the candidates with similarity and match_type, the threshold, and
+    why nothing matched — so a role the caller then discards is explainable.
     """
     # Role matching is dense-only: there is no BM25 arm for vec_roles, so an
     # air host has nothing to fall back TO. Degrade to "no role matched" —
@@ -158,6 +163,8 @@ def match_roles(
     from okuro.cortex.tier_policy import host_can_embed
 
     if not host_can_embed():
+        _log_decision(task_description, [], threshold, top_k, panel_only,
+                      declined="host cannot embed")
         return []
 
     # QUERY side: wrap with the instruction prefix for instruction-tuned tiers
@@ -171,6 +178,8 @@ def match_roles(
         "vec_roles", emb_bytes, limit=max(top_k, top_k * _CANDIDATE_OVERFETCH)
     )
     if not raw:
+        _log_decision(task_description, [], threshold, top_k, panel_only,
+                      declined="vec_roles empty")
         return []
 
     results: list[dict] = []
@@ -212,7 +221,26 @@ def match_roles(
         })
         if len(results) >= top_k:
             break
+    _log_decision(task_description, results, threshold, top_k, panel_only)
     return results
+
+
+def _log_decision(query: str, results: list[dict], threshold: float, top_k: int,
+                  panel_only: bool, *, declined: str | None = None) -> None:
+    """One match_roles decision into the match-decision log. Never raises."""
+    from okuro.telemetry import match_log
+
+    chosen = next((r["id"] for r in results if r["match_type"] == "matched"), None)
+    if chosen is None and declined is None:
+        declined = "below threshold" if results else "no eligible role"
+    extra = {"threshold": threshold, "top_k": top_k, "panel_only": panel_only}
+    if declined:
+        extra["declined"] = declined
+    match_log.record(
+        "role", query, chosen, rule="semantic",
+        candidates=[{"id": r["id"], "score": r["similarity"],
+                     "match_type": r["match_type"]} for r in results],
+        **extra)
 
 
 def match_role(task_description: str) -> dict:

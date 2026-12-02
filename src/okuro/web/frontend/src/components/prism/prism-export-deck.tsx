@@ -328,7 +328,8 @@ export function PrismExportDeck({ payload }: { payload: ExportPayload }) {
       {/* Peek — a section's full detail in a modal, without leaving the deck. */}
       {peekFacet && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={() => setPeekFacet(null)}>
-          <div className="flex h-[85vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-border shadow-2xl" style={canvasStyle} onClick={(e) => e.stopPropagation()}>
+          {/* a deck with no theme still gets a ground: the panel floats over a scrim (todo 57115cfd) */}
+          <div data-prism-peek className="flex h-[85vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-border bg-surface-elevated text-fg shadow-2xl" style={canvasStyle} onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center gap-2 border-b border-border px-4 py-2">
               <span className="text-xs uppercase tracking-wide opacity-60">Peek</span>
               <button onClick={() => setPeekFacet(null)} className="ml-auto rounded px-2 py-0.5 text-sm opacity-60 transition-opacity hover:opacity-100">✕ close</button>

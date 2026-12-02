@@ -1,4 +1,6 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router";
+import { CharterProposals } from "@/components/project/charter-proposals";
 import { useQuery } from "@tanstack/react-query";
 import {
   CornerDownLeft,
@@ -15,12 +17,21 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import {
+  STATE_META,
+  STATE_ORDER,
+  ageLabel,
+  StateDot,
+  CostChips,
+  ResumeOrAbsence,
+} from "@/components/projects/project-facts";
 import { sectionSlugs } from "@/shell/views/sections";
 import type { LeafViewProps } from "@/shell/views/registry";
 import { cn } from "@/lib/utils";
 import { usePaneFirstActive } from "@/lib/pane-active";
-import { displayAgent, parseApiDate } from "@/lib/format";
+import { parseApiDate } from "@/lib/format";
 import { useSectionTitle } from "@/shell/components/PageTitle";
+import { SectionSwitch } from "@/shell/components/SectionSwitch";
 import {
   applyWindow,
   boardState,
@@ -59,148 +70,6 @@ import {
  * Backend: GET /api/projects → sense/overview.py::projects_overview.
  */
 
-// ── State chips ──────────────────────────────────────────────────────
-
-const STATE_META: Record<
-  BoardState,
-  { label: string; dot: string; chip: string; hint: string }
-> = {
-  rotting: {
-    label: "ROTTING",
-    dot: "bg-error",
-    chip: "bg-error/15 text-error",
-    hint: "No activity in 14d, and it still owes you urgent todos or a blocker.",
-  },
-  stale: {
-    label: "STALE",
-    dot: "bg-warning",
-    chip: "bg-warning/15 text-warning",
-    hint: "The project moved but nobody logged what changed — treat the status below as unverified.",
-  },
-  unverifiable: {
-    label: "UNVERIFIABLE",
-    dot: "bg-fg-faint",
-    chip: "bg-fg-faint/15 text-tertiary",
-    hint: "Progress was declared, but no git repo and no dated rows exist to confirm or contradict it.",
-  },
-  live: {
-    label: "LIVE",
-    dot: "bg-success",
-    chip: "bg-success/15 text-success",
-    hint: "Progress is in step with the newest independent activity.",
-  },
-  quiet: {
-    label: "QUIET",
-    dot: "bg-fg-faint",
-    chip: "bg-fg-faint/15 text-tertiary",
-    hint: "No activity in 14d, and nothing urgent outstanding.",
-  },
-  archive: {
-    label: "ARCHIVE?",
-    dot: "bg-border-hover",
-    chip: "bg-surface-subtle text-disabled",
-    hint: "No activity in 90d and no open todos. Nothing here is waiting for you.",
-  },
-};
-
-const STATE_ORDER: BoardState[] = [
-  "rotting",
-  "stale",
-  "live",
-  "unverifiable",
-  "quiet",
-  "archive",
-];
-
-/** Render an age the way the reader thinks about it, never as a raw float. */
-function ageLabel(days: number | null | undefined): string {
-  if (days === null || days === undefined) return "—";
-  if (days < 1 / 24) return "just now";
-  if (days < 1) return `${Math.round(days * 24)}h ago`;
-  if (days < 30) return `${Math.round(days)}d ago`;
-  return `${Math.round(days / 30)}mo ago`;
-}
-
-/**
- * The dot, and the evidence behind it. Every age the verdict was computed
- * from is in the tooltip — including the ones that are absent, said as
- * "no repo" / "no rows" rather than left out, because a reader cannot tell an
- * omitted signal from a signal that reported zero.
- */
-function StateDot({ row }: { row: ProjectRow }) {
-  const state = boardState(row);
-  const meta = STATE_META[state];
-  const s = row.staleness;
-
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <span
-          className={cn("size-2.5 shrink-0 rounded-full", meta.dot)}
-          aria-label={meta.label}
-        />
-      </TooltipTrigger>
-      <TooltipContent className="max-w-xs">
-        <div className="flex flex-col gap-1 text-xs">
-          <span className="font-medium">{meta.label}</span>
-          <span className="text-muted-foreground">{meta.hint}</span>
-          <span className="mt-1 grid grid-cols-[auto_1fr] gap-x-3 tabular-nums">
-            <span className="text-muted-foreground">progress</span>
-            <span>
-              {s.progress_age_days === undefined
-                ? "never logged"
-                : ageLabel(s.progress_age_days)}
-            </span>
-            <span className="text-muted-foreground">git HEAD</span>
-            <span>
-              {s.repo_age_days === undefined ? "no repo" : ageLabel(s.repo_age_days)}
-            </span>
-            <span className="text-muted-foreground">newest row</span>
-            <span>
-              {s.brain_age_days === undefined ? "no rows" : ageLabel(s.brain_age_days)}
-            </span>
-          </span>
-        </div>
-      </TooltipContent>
-    </Tooltip>
-  );
-}
-
-// ── Cost chips ───────────────────────────────────────────────────────
-
-/**
- * Line 4. `no charter` and `no path` are COST chips, not neutral counts — each
- * one is re-learning every future session on that project has to pay for.
- */
-function CostChips({ row }: { row: ProjectRow }) {
-  const { open_todos = 0, urgent_todos = 0, brain_rows } = row.counts;
-  const phases = row.phases;
-
-  return (
-    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 type-small text-tertiary tabular-nums">
-      {urgent_todos > 0 && (
-        <span className="font-medium text-error">urgent ×{urgent_todos}</span>
-      )}
-      {open_todos > 0 && <span>todos {open_todos}</span>}
-      {typeof brain_rows === "number" && <span>brain {brain_rows}</span>}
-      {/* total 0 means NO PLAN DECLARED, which is not the same fact as 0% done
-          — so a project without a plan gets no bar at all, not an empty one.
-          Labelled "plan" rather than the project_phases noun: the plan-nouns
-          guard owns that word for the ORCHESTRATOR's units, and borrowing its
-          replacement ("Step") here would contradict project_status and every
-          memory, which call these a project's phases. */}
-      {phases.total > 0 && (
-        <span>
-          plan {phases.done ?? 0}/{phases.total}
-        </span>
-      )}
-      {!row.has_charter && <span className="text-warning">no charter</span>}
-      {!row.path_known && <span className="text-warning">no path</span>}
-      {row.provisional && <span>provisional</span>}
-    </div>
-  );
-}
-
 // ── Card ─────────────────────────────────────────────────────────────
 
 /**
@@ -208,7 +77,7 @@ function CostChips({ row }: { row: ProjectRow }) {
  * match down the column instead of re-parsing each one. Lines 3 and 4 are
  * ABSENT rather than empty when they have nothing to say.
  */
-function ProjectCard({ row }: { row: ProjectRow }) {
+function ProjectCard({ row, threshold }: { row: ProjectRow; threshold?: number }) {
   const state = boardState(row);
   const meta = STATE_META[state];
   const progress = row.progress;
@@ -217,7 +86,7 @@ function ProjectCard({ row }: { row: ProjectRow }) {
     <li className="rounded-lg border border-border bg-surface-elevated px-4 py-3 transition-colors hover:border-border-hover">
       {/* 1 — identity */}
       <div className="flex items-center gap-2">
-        <StateDot row={row} />
+        <StateDot row={row} threshold={threshold} />
         <span className="truncate font-medium text-fg">{row.slug}</span>
         <Badge className={cn("shrink-0 text-2xs tracking-wide", meta.chip)}>
           {meta.label}
@@ -230,27 +99,14 @@ function ProjectCard({ row }: { row: ProjectRow }) {
       {/* 2 — the resume line, verbatim, or the absence of one said out loud */}
       <div className="mt-2 flex gap-2">
         <CornerDownLeft className="mt-0.5 size-3.5 shrink-0 text-tertiary" />
-        {progress?.next_steps ? (
-          <p className="type-small text-fg-muted">
-            {progress.next_steps}{" "}
-            <span className="whitespace-nowrap text-tertiary">
-              — {displayAgent(progress.agent)}, {ageLabel(progress.age_days)}
-            </span>
-          </p>
-        ) : (
-          <p className="type-small text-disabled">
-            {progress
-              ? `no resume — ${displayAgent(progress.agent)} closed without next_steps, ${ageLabel(progress.age_days)}`
-              : "no resume — nothing was ever logged for this project"}
-          </p>
-        )}
+        <ResumeOrAbsence progress={progress} />
       </div>
 
       {/* 3 — blocker, only when there is one */}
       {progress?.blockers && (
         <div className="mt-1.5 flex gap-2">
           <TriangleAlert className="mt-0.5 size-3.5 shrink-0 text-warning" />
-          <p className="type-small text-warning">{progress.blockers}</p>
+          <p className="min-w-0 type-small break-words text-warning">{progress.blockers}</p>
         </div>
       )}
 
@@ -440,13 +296,26 @@ function CoverageNote({
 
 // ── Page ─────────────────────────────────────────────────────────────
 
-export function ProjectsPage({ view: section }: Partial<LeafViewProps> = {}) {
+export function ProjectsPage({ view: section, onSelectView }: Partial<LeafViewProps> = {}) {
   /* Local fallback for every context without the shell — `?embed=1`, a unit
      test — exactly as `pane-active`'s default is `true`. */
   const [localSection] = useState(0);
   const windowDays = DAYS_OF_SECTION(section ?? localSection);
   const [stateFilter, setStateFilter] = useState<BoardState | null>(null);
   const [query, setQuery] = useState("");
+
+  /* `?project=<slug>` SEEDS THE SLUG FILTER — it is how the human queue's
+     "Open" verb lands on one project (an agent's prose ask has no answer path,
+     so the verb opens the project whose resume line it is). An EFFECT, not the
+     initial state: the shell keeps leaves mounted, so this page is often
+     already alive when the address changes, and a useState initialiser would
+     read the parameter once and never again. The filter stays the user's to
+     edit or clear afterwards. */
+  const [params] = useSearchParams();
+  const projectParam = params.get("project");
+  useEffect(() => {
+    if (projectParam !== null) setQuery(projectParam);
+  }, [projectParam]);
 
   /**
    * Record the visit ONCE per mount, and hold its reference point still.
@@ -562,6 +431,15 @@ export function ProjectsPage({ view: section }: Partial<LeafViewProps> = {}) {
     () => ({
       actions: (
         <>
+          {/* The window IS the section (TOUCHED · QUARTER · ALL) — this switch
+              is the only way to reach the second and third without a URL. */}
+          <SectionSwitch
+            topic="work"
+            leaf="projects"
+            view={section ?? localSection}
+            onSelectView={onSelectView}
+            ariaLabel="Time window"
+          />
           {STATE_ORDER.filter((s) => stateCounts[s]).map((s) => (
             <FilterPill
               key={s}
@@ -582,7 +460,7 @@ export function ProjectsPage({ view: section }: Partial<LeafViewProps> = {}) {
       ),
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [stateFilter, stateCounts, query],
+    [stateFilter, stateCounts, query, section, onSelectView],
   );
   useSectionTitle(header);
 
@@ -598,6 +476,10 @@ export function ProjectsPage({ view: section }: Partial<LeafViewProps> = {}) {
         Where you left off — the last thing each agent said to do next, newest
         first by what is worth acting on.
       </p>
+
+      {/* A charter an agent proposed waits here for the owner's tap (option B,
+          okuro.sense.charter_proposals). Renders nothing while nothing waits. */}
+      <CharterProposals />
 
       {/* Zone 1 — the diff, above the board. Reads the WHOLE registry, never
           the windowed subset: something that moved while you were away is news
@@ -651,7 +533,11 @@ export function ProjectsPage({ view: section }: Partial<LeafViewProps> = {}) {
       {visible.length > 0 && (
         <ul className="flex flex-col gap-2">
           {visible.map((row) => (
-            <ProjectCard key={row.slug} row={row} />
+            <ProjectCard
+              key={row.slug}
+              row={row}
+              threshold={data?.meta?.stale_threshold_days}
+            />
           ))}
         </ul>
       )}

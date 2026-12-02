@@ -7,6 +7,7 @@
 #   def port_is_free
 #   def pick_install_ports
 #   def write_ports
+#   def _unit_declared_port
 #   def ensure_install_ports
 #   def reassign_ports
 # AGENT_HEADER_END -->
@@ -145,6 +146,34 @@ def write_ports(ports: dict, path: Optional[Path] = None) -> Path:
     return path
 
 
+_UNIT_PORT_VAR = {
+    "orchestrator": "OKURO_PORT",
+    "embed": "OKURO_EMBED_PORT",
+    "daemon": "OKURO_MCP_HTTP_PORT",
+}
+
+
+def _unit_declared_port(key: str, host: str = "127.0.0.1") -> Optional[int]:
+    """The port this install's own unit runs ``key`` on, while it is still
+    this install's to keep: free, or held by this install. A unit port held
+    by ANOTHER install is a collision to fix, not a declaration to keep."""
+    from okuro.system.port_registry import _unit_port
+
+    port = _unit_port(_UNIT_PORT_VAR[key])
+    if port is None:
+        return None
+    if port_is_free(port, host):
+        return port
+    try:
+        from okuro.system.install_identity import verify_port
+
+        if verify_port(key, port, host=host).ours:
+            return port
+    except Exception:  # noqa: BLE001 — cannot tell: not ours to keep
+        log.debug("port %d: owner not verifiable", port, exc_info=True)
+    return None
+
+
 def ensure_install_ports(host: str = "127.0.0.1") -> dict:
     """Ports for a FRESH install — allocate and persist on first run.
 
@@ -164,6 +193,19 @@ def ensure_install_ports(host: str = "127.0.0.1") -> dict:
     }
     if all(have.values()):
         return {k: int(v) for k, v in have.items()}
+
+    # An install older than the ports block declares its ports in its own
+    # units only (port_registry._unit_port). Headless `okuro init` now claims
+    # too, and re-running it on such an install — its services up on those
+    # very ports, so they test busy — would otherwise move it off the ports
+    # its clients and Caddy are pinned to.
+    for key in SERVICE_KEYS:
+        if not have.get(key):
+            have[key] = _unit_declared_port(key, host)
+    if all(have.values()):
+        merged = {k: int(have[k]) for k in SERVICE_KEYS}
+        write_ports(merged)
+        return merged
 
     picked = pick_install_ports(host)
     merged = {k: int(have[k]) if have.get(k) else picked[k] for k in SERVICE_KEYS}

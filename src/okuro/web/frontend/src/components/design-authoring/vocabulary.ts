@@ -90,7 +90,16 @@ export interface AuthoringVocabulary {
   dim: string;
 
   /* ── controls ──────────────────────────────────────────────────────────── */
-  /** A small toggle. Carries `aria-pressed`; the component never styles it. */
+  /**
+   * A small toggle. The component never styles it.
+   *
+   * IT CARRIES `aria-pressed` OR `aria-checked`, and a host's rule has to answer
+   * BOTH. A chip in a `role="radiogroup"` — the signal ink choice is the one —
+   * publishes `aria-checked`, because that is the state a radio has; a chip that
+   * is a standalone toggle publishes `aria-pressed`. A host styling only the
+   * second renders the first with no selected state at all, which is how the ink
+   * selection stayed invisible until 2026-09-23.
+   */
   chip: string;
   /** A form control — an input or a select. */
   control: string;

@@ -5,13 +5,14 @@
 # index:
 #   imports
 #   def _load_strategy
-#   def _get_channel_registry
+#   def reminder_audience
 #   def create_reminder
 #   def list_reminders
 #   def snooze_reminder
 #   def dismiss_reminder
 #   def acknowledge_reminder
 #   def evaluate_due
+#   def _is_due_step / def _wants_push   (a due owner reminder pushes once)
 #   def _handle_escalation
 # AGENT_HEADER_END -->
 """Reminder engine — CRUD operations (MCP tools) and eval loop (timer).
@@ -32,7 +33,6 @@ from typing import Optional
 
 from .strategy import compute_strategy, BehavioralStrategy
 from .cascade import generate_cascade
-from ..channels.base import Message, DeliveryStatus
 
 log = logging.getLogger("okuro.reminders")
 
@@ -48,10 +48,15 @@ def _load_strategy() -> BehavioralStrategy:
         return compute_strategy({})
 
 
-def _get_channel_registry():
-    """Lazy-import ChannelRegistry to avoid circular imports."""
-    from ..channels import ChannelRegistry
-    return ChannelRegistry()
+def reminder_audience(source: Optional[str], context: Optional[dict]) -> str:
+    """Who a reminder is for. ``context.audience`` wins (set_reminder's
+    ``audience`` argument); else a reminder an agent or the system wrote for
+    an agent is ``agent`` and everything else ``owner``. An ``agent``
+    reminder never reaches the desktop (okuro.notify audience guard)."""
+    aud = str((context or {}).get("audience") or "").lower()
+    if aud in ("owner", "agent"):
+        return aud
+    return "agent" if str(source or "") == "agent" else "owner"
 
 
 # ============================================================
@@ -311,8 +316,8 @@ def evaluate_due() -> dict:
 
     # Get due steps
     rows = db.fetchall(
-        """SELECT rc.id as cascade_id, rc.reminder_id, rc.channels, rc.step,
-                  r.what, r.context, r.urgency
+        """SELECT rc.id as cascade_id, rc.reminder_id, rc.channels, rc.step, rc.fire_at,
+                  r.what, r.context, r.urgency, r.source, r.when_due
            FROM reminder_cascade rc
            JOIN reminders r ON r.id = rc.reminder_id
            WHERE rc.status = 'pending' AND rc.fire_at <= ?
@@ -320,29 +325,60 @@ def evaluate_due() -> dict:
         (lookahead,),
     )
 
+    # quiet hours: the first run after the night sends the ONE morning push;
+    # every run expires lapsed owner-notice items and retries failed pushes
+    try:
+        from okuro.notify.owner import flush
+
+        flush()
+    except Exception:  # noqa: BLE001 — a digest never stops reminders
+        log.exception("morning digest failed")
+
     if not rows:
         return {"sent": 0, "failed": 0}
 
     log.info("Processing %d due cascade steps", len(rows))
-    registry = _get_channel_registry()
+    from okuro.notify.deliver import RETIRED_FOR_OWNER, send as deliver
+    from okuro.notify.templates import reminder as reminder_notice
 
     for step in rows:
         cascade_id = step["cascade_id"]
         channels = json.loads(step["channels"]) if isinstance(step["channels"], str) else step["channels"]
         context = json.loads(step["context"]) if isinstance(step.get("context"), str) else (step.get("context") or {})
 
-        message = Message(
-            title=step.get("what", "Reminder"),
-            body=step.get("what", ""),
-            urgency=step.get("urgency", 3),
-            format="brief",
-            source="reminder",
-            source_id=step.get("reminder_id"),
-            context=context,
+        notice = reminder_notice(
+            step.get("what", ""),
+            urgency=int(step.get("urgency") or 3),
+            audience=reminder_audience(step.get("source"), context),
+            key=f"reminder:{step.get('reminder_id')}",
+            notice=context.get("notice") if isinstance(context.get("notice"), dict) else None,
         )
-
-        results = registry.send(channels, message)
-        any_sent = any(r.status == DeliveryStatus.SENT or r.status == DeliveryStatus.ACKNOWLEDGED for r in results)
+        # The cascade re-fires on purpose (−2 h, −30 min, −5 min): each step is
+        # its own send, so okuro.notify's dedupe must not swallow it.
+        # A reminder the owner (or an agent for the owner) set for a time is
+        # delivered AT that time, night or not; system-made notices riding on a
+        # reminder (quota, lessons) follow quiet hours like every other notice.
+        structured = isinstance(context.get("notice"), dict)
+        owner_timed = not structured and step.get("source") != "system"
+        quiet = None if not owner_timed else False
+        if notice.audience == "owner" and not notice.test:
+            # Only okuro talks to the owner (ruling 2026-11-12): no desktop
+            # pop-up, no ntfy. His phone rings once, at the due step (below);
+            # a lead-up nudge has nothing left to send and is simply done.
+            channels = [c for c in channels if c not in RETIRED_FOR_OWNER]
+        if _wants_push(step, notice, owner_timed) and "push" not in channels:
+            channels = list(channels) + ["push"]
+        if not channels:
+            db.execute("UPDATE reminder_cascade SET status = 'sent', sent_at = ? WHERE id = ?",
+                       (now, cascade_id))
+            continue
+        results = deliver(notice, channels, dedupe=False, quiet=quiet)
+        refused = [r for r in results if r["status"] == "refused"]
+        if refused and not any(r["status"] == "sent" for r in results):
+            # agent-audience reminder whose cascade only named push channels:
+            # it belongs in the next agent's bootstrap, never on the desktop
+            results += deliver(notice, ["bootstrap"], dedupe=False, quiet=False)
+        any_sent = any(r["status"] in ("sent", "acknowledged") for r in results)
 
         if any_sent:
             db.execute(
@@ -369,10 +405,41 @@ def evaluate_due() -> dict:
     except Exception as e:
         log.warning("Escalation failed: %s", e)
         escalated = 0
+        escalation_error = str(e) or type(e).__name__
+    else:
+        escalation_error = None
 
     summary = {"sent": sent, "failed": failed, "escalated": escalated}
+    if escalation_error:
+        summary["escalation_error"] = escalation_error
     log.info("Eval complete: %s", summary)
     return summary
+
+
+def _is_due_step(step: dict) -> bool:
+    """The cascade step that fires AT the due time (not a lead-up nudge)."""
+    try:
+        fire = datetime.fromisoformat(str(step.get("fire_at")))
+        due = datetime.fromisoformat(str(step.get("when_due")))
+    except (TypeError, ValueError):
+        return False
+    fire = fire if fire.tzinfo else fire.replace(tzinfo=timezone.utc)
+    due = due if due.tzinfo else due.replace(tzinfo=timezone.utc)
+    return fire >= due
+
+
+def _wants_push(step: dict, notice, owner_timed: bool) -> bool:
+    """A due owner reminder pushes ONCE, at its due step, to okuro's own
+    notifications — its tap opens the reminder's row (owner ruling
+    2026-11-03). One the owner set for a time always does, night or not; one
+    okuro made (quota, lessons) only when it needs him (okuro.notify.owner
+    push rule: warning/urgent with a real action) and follows quiet hours."""
+    from okuro.notify.notice import OWNER
+    from okuro.notify.owner import pushable
+
+    if notice.audience != OWNER or notice.test or not _is_due_step(step):
+        return False
+    return owner_timed or pushable(notice)
 
 
 def _handle_escalation() -> int:

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # <!-- AGENT_HEADER
 # role: code
-# purpose: CLI streaming adapters for inline web sessions (claude + codex + antigravity).
+# purpose: Streaming adapters for inline web sessions (claude + codex + antigravity CLIs, local-model loop).
 # index: imports | public re-exports
 # AGENT_HEADER_END -->
 """CLI streaming adapters for inline web sessions.
@@ -21,6 +21,8 @@ Public surface:
 - :class:`CodexStreamAdapter` — spawn-per-turn, codex-assigned thread_id.
 - :class:`AntigravityStreamAdapter` — spawn-per-turn, prose output, private
   ``$HOME`` per session (agy's only MCP-scoping seam).
+- :class:`LocalStreamAdapter` — no subprocess: an in-process agent loop over
+  an activated local model, tools over the session's own ``/mcp/v1`` bearer.
 - :class:`StreamRegistry` — in-memory session map (one instance per
   process via :func:`get_registry`).
 - :data:`UNIFIED_EVENT_TYPES` — names the contract doc §2.1 pins.
@@ -30,6 +32,10 @@ Everything here speaks the unified-event protocol in
 ``docs/research/cli-streaming-contract.md``.
 """
 
+from .announce import (
+    AdapterAnnouncementFilter,
+    AnnouncementPolicy,
+)
 from .claude import (
     UNIFIED_EVENT_TYPES,
     ClaudeStreamAdapter,
@@ -43,6 +49,7 @@ from .codex import (
     CodexStreamAdapter,
     translate_codex_event,
 )
+from .local import LocalStreamAdapter
 from .registry import (
     AdapterNotImplemented,
     SessionAlreadyTerminal,
@@ -54,10 +61,13 @@ from .registry import (
 )
 
 __all__ = [
+    "AdapterAnnouncementFilter",
     "AdapterNotImplemented",
+    "AnnouncementPolicy",
     "AntigravityStreamAdapter",
     "ClaudeStreamAdapter",
     "CodexStreamAdapter",
+    "LocalStreamAdapter",
     "SessionAlreadyTerminal",
     "SessionEventBus",
     "SessionNotFound",

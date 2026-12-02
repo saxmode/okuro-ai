@@ -19,12 +19,16 @@ LENS used to rewrite documents (e.g. a slide deck dropped on them).
 Pure + DB-free + reproducible (no LLM). Research backing in
 docs/research/people-profiling-v2/{knowledge,cognitive,communication,role-priors}.md.
 
-Captured directly (slider answers, high confidence):
-  need_for_cognition (NCS-6), rational + experiential (REI), density (CLT),
-  construal (Trope & Liberman), regulatory_focus (Higgins).
+Captured directly as a stated preference (high confidence):
+  information_depth (its own detail card), density (CLT), construal
+  (Trope & Liberman), regulatory_focus (Higgins).
+One card standing in for a multi-item instrument (medium confidence — a
+proxy, NOT the validated score): need_for_cognition (construct of NCS-6),
+  rational + experiential (constructs of the REI), numeracy (SNS),
+  graph_literacy (SGL). The instruments themselves are an optional module.
 Mapped from a trait (medium confidence):
   format ← visual↔verbal (OSIVQ), decision_framing ← ambiguity/closure (MSTAT),
-  information_depth ← NfC, time_horizon ← construal.
+  lead_with ← NfC, time_horizon ← construal.
 Role prior (low confidence, overridden by answers):
   lead_with + pace ← seniority (BLUF/Minto; Jaques stratified systems).
 Knowledge → PER-AREA jargon (expertise-reversal, Kalyuga 2003) + global floor,
@@ -39,9 +43,16 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from okuro.peer.cognitive_profile import SLIDER_NAMES
+from okuro.peer.instruments import (
+    CONF_VALIDATED,
+    available_packs,
+    response_id,
+    score_instruments,
+)
 
 # ── confidence tiers ────────────────────────────────────────────────────
-CONF_DIRECT = 0.95      # answered as a slider, used as-is
+CONF_DIRECT = 0.95      # a preference asked as itself, used as-is
+CONF_SINGLE_CARD = 0.75  # ONE card standing in for a multi-item instrument
 CONF_MAPPED = 0.75      # derived from one answered trait via a reasoned mapping
 CONF_PRIOR = 0.50       # role/seniority prior, meant to be overridden
 CONF_OVERCLAIM = 0.60   # derived jargon, self-assessment looked inflated
@@ -62,7 +73,7 @@ from okuro.peer.survey_i18n import catalogue as _catalogue
 _EN_STRINGS = _catalogue("en").strings
 
 _COGNITIVE_IDS: tuple[str, ...] = (
-    "need_for_cognition", "rational", "experiential", "visual_verbal",
+    "need_for_cognition", "detail", "rational", "experiential", "visual_verbal",
     "density", "ambiguity", "numeracy", "graph_literacy",
 )
 _ANGLE_IDS: tuple[str, ...] = ("construal", "regulatory_focus")
@@ -81,7 +92,7 @@ def _bank(ids: tuple[str, ...]) -> dict[str, tuple[str, str, str]]:
 
 
 # ── universal palette (profession-agnostic) ─────────────────────────────
-UNIVERSAL_DOMAINS: tuple[str, ...] = tuple(_EN_STRINGS["knowledge"]["domains"])
+UNIVERSAL_DOMAINS: tuple[str, ...] = tuple(_EN_STRINGS["knowledge"]["domains"].values())
 FUNCTION_OPTIONS: tuple[str, ...] = (
     UNIVERSAL_DOMAINS + (_EN_STRINGS["knowledge"]["function_other"],)
 )
@@ -92,12 +103,20 @@ DEPTH_ANCHORS: tuple[str, ...] = tuple(_EN_STRINGS["knowledge"]["depth_anchors"]
 
 # Cognitive + angle item banks — DERIVED from the English catalogue, so the
 # axis vocabulary has one definition and it sits next to its translations.
-# The two quant axes carry one item each from the validated short forms
-# (subjective numeracy, Fagerlin et al. 2007 / SNS-3; subjective graph
-# literacy, Garcia-Retamero et al. 2016). ONE ITEM IS A SOFT PRIOR, NOT THE
-# VALIDATED SCORE — the full instruments are 3 and 4 items.
 COGNITIVE_SLIDERS: dict[str, tuple[str, str, str]] = _bank(_COGNITIVE_IDS)
 ANGLE_SLIDERS: dict[str, tuple[str, str, str]] = _bank(_ANGLE_IDS)
+
+# Axes whose construct is DEFINED by a multi-item validated instrument but
+# which the survey asks as ONE paraphrased card: need_for_cognition (NCS-6,
+# 6 items), rational + experiential (REI, 20 items each in REI-40), numeracy
+# (subjective numeracy, SNS-3, 3 items) and graph_literacy (subjective graph
+# literacy, SGL, 4 items). One card is a proxy for the construct, not the
+# instrument's score, so it is stored at CONF_SINGLE_CARD — never at
+# CONF_DIRECT, which would tell every consumer a validated score exists.
+# Owner ruling PR2, 2026-09-22.
+_SINGLE_CARD_PROXIES: frozenset[str] = frozenset({
+    "need_for_cognition", "rational", "experiential", "numeracy", "graph_literacy",
+})
 
 # ── step sequence: ONE definition of order, copy and tier ───────────────
 #
@@ -106,10 +125,18 @@ ANGLE_SLIDERS: dict[str, tuple[str, str, str]] = _bank(_ANGLE_IDS)
 # means — the same hand-maintained-mirror class that already shipped an
 # 8-of-17 MCP schema and a card bank per renderer.
 #
-# CORE measures two axes and derives four. need_for_cognition alone yields
-# information_depth + lead_with (both CONF_MAPPED in score_survey) and itself
-# (CONF_DIRECT); visual_verbal yields format. So four of the axes a rewrite
-# leans on hardest come out of two taps.
+# CORE asks three cards. need_for_cognition yields itself (CONF_SINGLE_CARD)
+# and lead_with (CONF_MAPPED); detail yields information_depth (CONF_DIRECT);
+# visual_verbal yields format (CONF_MAPPED). information_depth used to be
+# 6 - need_for_cognition, which made two of the three pre-registered
+# blind-check axes one measurement; it has its own card since ruling PR3
+# (2026-09-22), in the core because the blind check needs it there.
+#
+# NO CARD MAPS TO THE NEUTRAL 3. Multi-card axes carry four cards at
+# 0 / 1.25 / 3.75 / 5, which _to15 sends to 1 / 2 / 4 / 5; two-card axes send
+# 0 / 5. A middle card used to land exactly on the neutral default, which is
+# indistinguishable from "never measured" and which the blind check refuses
+# as untestable (PR3). tests/peer/test_survey_testable_cards.py holds it.
 #
 # `axes` lists the axis ids a step MEASURES — the contract the card banks in
 # questionnaire.tsx and offline_survey.py are pinned against by
@@ -120,6 +147,7 @@ _STEPS: tuple[dict[str, Any], ...] = (
     {"id": "you", "tier": "core", "axes": []},
     {"id": "nfc", "tier": "core",
      "axes": ["need_for_cognition"]},
+    {"id": "detail", "tier": "core", "axes": ["detail"]},
     {"id": "format", "tier": "core", "axes": ["visual_verbal"]},
     # The gate. Everything after it is optional and the recipient is told so.
     {"id": "more", "tier": "core", "axes": []},
@@ -289,18 +317,64 @@ def survey_form(lang: str | None = None) -> dict[str, Any]:
         copy = s["steps"].get(step["id"], {})
         steps.append({**step, **{k: v for k, v in copy.items()}})
 
+    # The optional validated module (peer.instruments): offered only when a
+    # licensed, validated item pack for THIS language sits in the owner's
+    # store. One item per screen, so both transports render it with their
+    # generic single-axis card screen and send it with the other cards. The
+    # item wording is the pack's; only the chrome comes from the catalogue.
+    cognitive = _items(_COGNITIVE_IDS)
+    module_keys = list(_MODULE_KEYS)
+    packs = available_packs(cat.lang)
+    if packs:
+        chrome = s["steps"]["validated_item"]
+        item_steps = []
+        for pack in packs:
+            inst = pack.instrument
+            for key in pack.order:
+                rid = response_id(inst, key)
+                cognitive.append({
+                    "id": rid,
+                    "statement": pack.items[key],
+                    "low": pack.anchors[1],
+                    "high": pack.anchors[inst.points],
+                    "scale": [1, inst.points],
+                    # The published response format: numbered points, with
+                    # the anchors the source labels and no invented ones.
+                    "cards": [
+                        {"value": p, "label": str(p), "helper": pack.anchors.get(p, "")}
+                        for p in range(1, inst.points + 1)
+                    ],
+                })
+                item_steps.append({
+                    "id": rid, "tier": "module", "module": "validated",
+                    "axes": [rid], "name": chrome["name"],
+                    "heading": pack.items[key], "hint": chrome["hint"],
+                })
+        # Before the recap, which _STEPS keeps last.
+        steps = steps[:-1] + item_steps + steps[-1:]
+        module_keys.append("validated")
+
     know = s["knowledge"]
+    from okuro.peer.survey_i18n import NOTICE_VERSION
+
     return {
         "lang": cat.lang,
+        # Shown before the first question. {sender} is filled in by the
+        # renderer from the per-survey sender; the version travels back in
+        # the consent record.
+        "notice": {"version": NOTICE_VERSION, **s["notice"]},
         "identity": {
-            "function_options": [*know["domains"], know["function_other"]],
+            "function_options": [*know["domains"].values(), know["function_other"]],
             # Stable keys, identical in every language — the scorer reads
             # these. Only the labels below are translated.
             "seniority_options": list(know["seniority"]),
             "seniority_labels": dict(know["seniority"]),
         },
         "knowledge": {
+            # Stable topic keys, identical in every language — a pick stores
+            # the key. Only the labels are translated.
             "starter_domains": list(know["domains"]),
+            "starter_domain_labels": dict(know["domains"]),
             "depth_scale": [0, 5],
             "depth_anchors": list(know["depth_anchors"]),
             "depth_helpers": list(know["depth_helpers"]),
@@ -311,14 +385,14 @@ def survey_form(lang: str | None = None) -> dict[str, Any]:
             "recency_labels": dict(know["recency"]),
             "confidence_scale": [0, 100],
         },
-        "cognitive": _items(_COGNITIVE_IDS),
+        "cognitive": cognitive,
         "angle": _items(_ANGLE_IDS),
         # Order, tier and measured axes — both transports render from this
         # rather than restating it. Copied out, not aliased: a renderer
         # mutating the returned dict must not reach the module.
         "steps": steps,
         "modules": [
-            {"key": m, **s["modules"][m]} for m in _MODULE_KEYS
+            {"key": m, **s["modules"][m]} for m in module_keys
         ],
         "ui": dict(s["ui"]),
     }
@@ -392,7 +466,7 @@ def score_survey(response: dict[str, Any]) -> dict[str, Any]:
             "weaknesses": [{"area","mode":"explain"|"skip"}],
             "confidence": 0-100
           },
-          "cognitive": {need_for_cognition,rational,experiential,visual_verbal,density,ambiguity},  # 0-5
+          "cognitive": {need_for_cognition,detail,rational,experiential,visual_verbal,density,ambiguity,numeracy,graph_literacy},  # 0-5
           "angle": {construal,regulatory_focus}  # 0-5
         }
     """
@@ -415,10 +489,12 @@ def score_survey(response: dict[str, Any]) -> dict[str, Any]:
         set_axis(axis, val, CONF_PRIOR)
 
     # 2) Mapped/derived from a single answered trait (medium precedence).
+    #    information_depth is NOT derived here any more: it has its own card
+    #    (step 3). Deriving it from NfC made the two axes collinear, and an
+    #    unanswered detail card must leave it unmeasured, not borrowed.
     nfc = _num(cog, "need_for_cognition")
     if nfc is not None:
         nfc15 = _to15(nfc)
-        set_axis("information_depth", _invert(nfc15), CONF_MAPPED)  # high NfC → detailed
         set_axis("lead_with", _invert(nfc15), CONF_MAPPED)          # high NfC → ok with context
     vv = _num(cog, "visual_verbal")
     if vv is not None:
@@ -430,19 +506,41 @@ def score_survey(response: dict[str, Any]) -> dict[str, Any]:
     if cl is not None:
         set_axis("time_horizon", _to15(cl), CONF_MAPPED)            # abstract/why → strategic
 
-    # 3) Direct trait sliders (highest precedence — answered as-is).
-    #    numeracy + graph_literacy are asked under their registry ids, so they
-    #    land here rather than needing a mapping in step 2.
+    # 3) Answered cards (highest precedence — answered as-is). A preference
+    #    asked as itself is CONF_DIRECT; a single card standing in for an
+    #    instrument is CONF_SINGLE_CARD. numeracy + graph_literacy are asked
+    #    under their registry ids, so they land here rather than needing a
+    #    mapping in step 2.
     for axis in ("need_for_cognition", "rational", "experiential", "density",
                  "numeracy", "graph_literacy"):
         v = _num(cog, axis)
         if v is not None:
-            set_axis(axis, _to15(v), CONF_DIRECT)
+            set_axis(axis, _to15(v),
+                     CONF_SINGLE_CARD if axis in _SINGLE_CARD_PROXIES else CONF_DIRECT)
+    # The detail card asks the information_depth preference itself, only in
+    # the direction a person reads it (big picture → every detail), while
+    # the registry runs 1 = detailed … 5 = high-level concept. Hence the
+    # inversion, at CONF_DIRECT.
+    dt = _num(cog, "detail")
+    if dt is not None:
+        set_axis("information_depth", _invert(_to15(dt)), CONF_DIRECT)
     if cl is not None:
         set_axis("construal", _to15(cl), CONF_DIRECT)
     rf = _num(ang, "regulatory_focus")
     if rf is not None:
         set_axis("regulatory_focus", _to15(rf), CONF_DIRECT)
+
+    # 3b) Validated short forms (the optional module). A COMPLETE scale is
+    #     the instrument's score and replaces the single card for the same
+    #     construct; an incomplete one scores nothing (peer.instruments).
+    instrument_prov: dict[str, dict[str, Any]] = {}
+    for axis, res in score_instruments(cog).items():
+        set_axis(axis, res["value"], CONF_VALIDATED)
+        instrument_prov[axis] = {
+            "instrument": res["instrument"],
+            "raw_mean": res["raw_mean"],
+            "items": res["items"],
+        }
 
     # 4) Knowledge → jargon (global floor) + per-area + topics + weaknesses.
     know = _score_knowledge(response.get("knowledge") or {})
@@ -454,13 +552,15 @@ def score_survey(response: dict[str, Any]) -> dict[str, Any]:
     stamp = _now()
     provenance = {
         axis: {"value": sliders[axis], "confidence": confidence[axis],
-               "source": _SOURCE, "updated_at": stamp}
+               "source": _SOURCE, "updated_at": stamp,
+               **(instrument_prov.get(axis) or {})}
         for axis in sliders
     }
 
-    learning_style = None
-    if vv is not None:
-        learning_style = "visual" if _to15(vv) >= 4 else ("text" if _to15(vv) <= 2 else None)
+    # The visual/verbal answer drives the `format` axis above and nothing
+    # else. It no longer becomes cognitive.learning_style (PEOPLE-NG,
+    # 2026-10-29): "visual learner" is the meshing construct, which a model
+    # reads as a persona trait. Stored values from earlier surveys stay.
 
     return {
         "sliders": sliders,
@@ -469,7 +569,6 @@ def score_survey(response: dict[str, Any]) -> dict[str, Any]:
         "topic_interests": know["topic_interests"],
         "knowledge_areas": know["knowledge_areas"],
         "weaknesses": know["weaknesses"],
-        "learning_style": learning_style,
         "over_claim_flags": 1 if know["over_claim"] else 0,
         "identity": {
             "profession": (identity.get("profession") or None),
@@ -529,8 +628,6 @@ def survey_to_delta(
         cognitive["knowledge_areas"] = scored["knowledge_areas"]
     if scored["weaknesses"]:
         cognitive["weaknesses"] = scored["weaknesses"]
-    if scored["learning_style"]:
-        cognitive["learning_style"] = scored["learning_style"]
     for k in ("profession", "function", "seniority"):
         if scored["identity"].get(k):
             cognitive[k] = scored["identity"][k]

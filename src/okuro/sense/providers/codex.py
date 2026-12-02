@@ -90,7 +90,33 @@ sys.exit(0)
 class CodexAdapter(ProviderAdapter):
     name = "codex"
 
-    _HOOK_FILENAME = "okuro-user-prompt.py"
+    def skills_dir(self) -> str:
+        """Codex reads user skills from $HOME/.agents/skills (developers.openai.com/codex/skills, read
+        2026-11-21); $<name> or the /skills picker starts one."""
+        return os.path.expanduser("~/.agents/skills")
+
+    # Hook script names, events and matchers (per-turn profile, Context Relay, subagent contract) come from the
+    # hook-spec registry (okuro.sense.providers._hook_registry), never from a constant here.
+
+    def footprint(self) -> list[dict]:
+        """Everything okuro writes for Codex. config.toml and hooks.json are the user's: okuro's
+        developer_instructions line, its [mcp_servers.*] tables and its hook handlers go — nothing else."""
+        from . import _footprint as fp
+        from ._profile_compliance import COMM_DIRECTIVE_CLOSER
+
+        scripts, names = fp.hook_scripts(self.name, ".codex/hooks", retired=self._RETIRED_HOOK_FILENAMES)
+        return [
+            fp.owned_file(".codex/AGENTS.md", role="instructions"),
+            fp.owned_toml_key(".codex/config.toml", "developer_instructions", COMM_DIRECTIVE_CLOSER,
+                              role="instructions", when="the profile yields a communication directive"),
+            *scripts,
+            fp.owned_hooks(".codex/hooks.json", names),
+            fp.owned_file(f".codex/rules/{self.HYGIENE_RULES_FILENAME}"),
+            *fp.skill_files(self.name, ".agents/skills"),
+            *fp.mcp_entries(self.name),
+            fp.owned_file(".codex/instructions.md", role="instructions",
+                          legacy="Codex's instruction file before AGENTS.md; install archives it"),
+        ]
 
     def detect(self) -> bool:
         return (
@@ -183,11 +209,12 @@ class CodexAdapter(ProviderAdapter):
         except ModuleNotFoundError:  # pragma: no cover
             log.warning("codex: tomllib unavailable; skipping developer_instructions")
             return []
-        try:
-            import toml  # writer (comment-free round-trip of the KV line only)
-        except ModuleNotFoundError:  # pragma: no cover
-            log.warning("codex: toml writer unavailable; skipping developer_instructions")
-            return []
+        # The KV-line writer is tomlkit, a declared dependency. It was the
+        # third-party ``toml`` package, which pyproject never declared: when
+        # the venv lost it, every write was skipped with a warning. tomlkit
+        # renders the directive byte-identically (measured against toml
+        # 0.10.2), so an installed config.toml stays idempotent.
+        import tomlkit
 
         config_path = os.path.join(codex_dir, "config.toml")
         existing_text = ""
@@ -208,7 +235,7 @@ class CodexAdapter(ProviderAdapter):
 
         # Render the single KV line via the toml encoder so quoting/escaping
         # of the multi-line directive is correct.
-        kv_line = toml.dumps({"developer_instructions": directive}).strip()
+        kv_line = tomlkit.dumps({"developer_instructions": directive}).strip()
 
         # Idempotency: already the first line? nothing to do.
         if existing_text.startswith(kv_line + "\n") or existing_text.strip() == kv_line:
@@ -288,14 +315,15 @@ class CodexAdapter(ProviderAdapter):
             # field names — which no documentation or web source stated.
             "shell_tool": "Bash",
             "command_field": "tool_input.command",
-            # COVERAGE, corrected 2026-07-29. The record said "Bash only".
-            # openai/codex#20204 (OPEN, updated 2026-06-14) measures which
-            # handlers actually implement pre_tool_use_payload: shell,
-            # unified_exec, apply_patch and mcp. Every other handler returns
-            # the trait default None. So it is 4 handlers — not 1, and not the
-            # "all local function tools" the vendor doc claims. apply_patch
-            # and mcp are gateable on Codex today and okuro is not using them.
-            "tool_coverage": ("shell", "unified_exec", "apply_patch", "mcp"),
+            # COVERAGE, corrected twice. 2026-07-29: "Bash only" -> the 4
+            # handlers openai/codex#20204 listed (shell, unified_exec,
+            # apply_patch, mcp). 2026-11-24: that list was already stale —
+            # PR #23757 (merged 2026-05-23) routes every LOCAL function tool
+            # through the tool hooks (artifact 4ece2788), and the WP5 live
+            # probe on codex 0.170.0 MEASURED PreToolUse firing for
+            # collaborationspawn_agent and collaborationwait_agent, which are
+            # neither of the four. Hosted tools (WebSearch) are not covered.
+            "tool_coverage": ("shell", "unified_exec", "apply_patch", "mcp", "local_function_tools"),
             # STILL UNPINNED, deliberately. Returning {"decision":"allow"} made
             # Codex log `hook: PreToolUse Failed`, so that shape is wrong. The
             # binary embeds `permissionDecision` and `hookSpecificOutput`,
@@ -314,13 +342,55 @@ class CodexAdapter(ProviderAdapter):
                         "allow_managed_hooks_only in requirements.toml lets an "
                         "enterprise deployment ignore okuro's hooks entirely",
             "degradation": (
-                "capability and input shape confirmed, but no okuro gate is "
-                "emitted for Codex — enforcement here is instructions-only "
-                "until the deny contract is observed rather than inferred. "
-                "Coverage is 4 tool handlers (shell, unified_exec, "
-                "apply_patch, mcp), NOT all tools — upstream issue open, so "
-                "any Codex gate covers those four and nothing else"
+                "since 2026-11-24 the hook-spec registry emits okuro's tool "
+                "gates here (check-system, check-store, check-grep, "
+                "check-git-stash on PreToolUse(Bash)) and the subagent closeout, "
+                "on the DOCUMENTED deny contract — the deny shape is still not "
+                "observed live; the closeout's continuation was (probe "
+                "2026-11-24). The subagent brief is declared no-seam: the spawn "
+                "payload is encrypted. Codex skips every new or changed hook "
+                "until the owner trusts it in /hooks (untrusted_hooks() names "
+                "them), so a fresh install enforces nothing until then. No "
+                "read-file tool exists, so check-read is declared no-seam. See "
+                "event_capabilities()"
             ),
+        }
+
+    def event_capabilities(self) -> dict:
+        """Per event kind (artifact 4ece2788, 2026-11-24; contracts cross-read in openai/codex codex-rs
+        hooks/src/events/*.rs on main the same day). Nothing here was observed firing on a live Codex."""
+        from ._hook_registry import EventCapability as C
+
+        src = "D learn.chatgpt.com/docs/hooks + M codex 0.170.0 binary strings (artifact 4ece2788, 2026-11-24)"
+        rs = "; D codex-rs hooks/src/events/{} parse_completed and its unit tests (main, read 2026-11-24)"
+        return {
+            "session_start": C("SessionStart", False, "plain stdout or hookSpecificOutput.additionalContext -> "
+                                                     "developer context", src, can_inject=True),
+            "pre_turn": C("UserPromptSubmit", True, '{"decision": "block", "reason"} or exit 2 (reason on '
+                                                    "stderr); additionalContext -> developer context", src, can_inject=True),
+            "pre_tool": C("PreToolUse", True,
+                          'exit 0 + {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": '
+                          '"deny", "permissionDecisionReason"}}, or exit 2 + stderr; "ask" is unsupported (the tool '
+                          "runs); an error or timeout lets the tool run",
+                          "M input shape from a live payload 2026-07-27 (memory ebafeb30); deny NOT observed live; "
+                          + src + rs.format("pre_tool_use.rs"), can_inject=True),
+            "post_tool": C("PostToolUse", False, 'decision "block" or exit 2 replaces the tool result; '
+                                                 "continue:false stops processing", src, can_inject=True),
+            "stop": C("Stop", True, '{"decision": "block", "reason"} -> continuation prompt; exit 0 needs JSON or '
+                                    "empty stdout", src + rs.format("stop.rs"), can_inject=True),
+            "subagent_start": C("SubagentStart", False, "plain stdout or additionalContext -> the subagent's "
+                                                        "developer context; continue:false does not stop the "
+                                                        "spawn. The spawn tool cannot be gated on PreToolUse "
+                                                        "either: it reaches hooks as collaborationspawn_agent with "
+                                                        "an encrypted message (M live probe 2026-11-24), so okuro "
+                                                        "declares the subagent brief no-seam here",
+                                src + "; M codex 0.170.0 exec probe 2026-11-24", can_inject=True),
+            "subagent_stop": C("SubagentStop", True, 'exit 0 + {"decision": "block", "reason"} (non-empty reason) '
+                                                     "-> continuation; or exit 2 + stderr; empty stdout = allow",
+                               src + rs.format("stop.rs"), can_inject=True),
+            "pre_compact": C("PreCompact", True, "continue:false stops before compacting; okuro never gates it "
+                                                 "(owner decision D1: a PreCompact stop aborts the whole turn)",
+                             src),
         }
 
     def install_hooks(self) -> list[str]:
@@ -343,12 +413,14 @@ class CodexAdapter(ProviderAdapter):
 
         from ._profile_compliance import atomic_write_json, write_profile_turn_context
 
-        # 1. Hook script.
-        hook_path = os.path.join(hooks_dir, self._HOOK_FILENAME)
+        # 1. Hook script (the registry's turn-profile emission; its body is USER_PROMPT_HOOK).
+        from ._hook_registry import TURN_PROFILE, emission, render_emission
+
+        turn = emission(self.name, TURN_PROFILE)
+        hook_path = os.path.join(hooks_dir, turn.filename)
         try:
             from ._profile_compliance import atomic_write_text
-            atomic_write_text(hook_path, USER_PROMPT_HOOK)
-            os.chmod(hook_path, 0o755)
+            atomic_write_text(hook_path, render_emission(turn), mode=0o755)
             generated.append(hook_path)
         except OSError as e:
             log.warning("codex: hook script write failed: %s", e)
@@ -369,6 +441,37 @@ class CodexAdapter(ProviderAdapter):
         except Exception as e:  # noqa: BLE001
             log.warning("codex: profile-turn-context.txt refresh failed: %s", e)
 
+        # 4. Secret hygiene rule 2: execpolicy rules forbidding the commands
+        #    that print a secret value (okuro.keyring.agent_deny).
+        try:
+            generated.append(self.install_secret_rules(codex_dir))
+        except OSError as e:
+            log.warning("codex: secret rules write failed: %s", e)
+
+        # 5. Context Relay: save request + reload pointer, and PreCompact to
+        #    record the compaction. Codex is NEVER gated (owner decision D1): a
+        #    PreCompact stop aborts its whole turn (codex-rs compact.rs), so the
+        #    PreCompact hook only warns the user (systemMessage).
+        try:
+            generated.extend(self.install_context_relay(codex_dir))
+        except Exception as e:  # noqa: BLE001
+            log.warning("codex: context relay install failed: %s", e)
+
+        # 6. Hook-spec registry emitters (subagent closeout on SubagentStop,
+        #    the tool gates on PreToolUse(Bash)); retired okuro hooks
+        #    (okuro-subagent-brief.py) leave hooks.json here too.
+        try:
+            generated.extend(self.install_registry_hooks(codex_dir))
+        except Exception as e:  # noqa: BLE001
+            log.warning("codex: registry hooks install failed: %s", e)
+
+        # 7. Codex SKIPS a new or changed hook until the owner trusts it: say
+        #    which of okuro's are inert, once, through the owner-notice door.
+        try:
+            self.notify_untrusted_hooks(codex_dir)
+        except Exception as e:  # noqa: BLE001
+            log.warning("codex: hook trust check failed: %s", e)
+
         log.info(
             "codex: installed UserPromptSubmit hook %s. Trust it once via the "
             "`/hooks` command inside codex (non-managed command hooks are "
@@ -376,6 +479,248 @@ class CodexAdapter(ProviderAdapter):
             hook_path,
         )
         return generated
+
+    def install_context_relay(self, codex_dir: str | None = None) -> list[str]:
+        """Write the relay hook and register it on every event the hook-spec registry's Codex context-relay rows
+        name (PostToolUse, UserPromptSubmit, SessionStart(compact), PreCompact) in ``~/.codex/hooks.json``.
+        Every other group is preserved; ours is found by script basename, so a re-install replaces rather than
+        duplicates it. Like every non-managed Codex hook it runs only after the owner trusts it once with
+        ``/hooks``; the command is the script path alone, so it never changes with the installer's interpreter.
+        """
+        from ._hook_registry import CONTEXT_RELAY, Emission, entries, render_emission
+        from ._profile_compliance import atomic_write_json, atomic_write_text
+
+        rows = [e for e in entries(self.name, CONTEXT_RELAY) if isinstance(e, Emission)]
+        codex_dir = codex_dir or os.path.expanduser("~/.codex")
+        hooks_dir = os.path.join(codex_dir, "hooks")
+        os.makedirs(hooks_dir, exist_ok=True)
+        hook_path = os.path.join(hooks_dir, rows[0].filename)
+        atomic_write_text(hook_path, render_emission(rows[0]), mode=0o755)
+
+        hooks_json_path = os.path.join(codex_dir, "hooks.json")
+        data: dict = {}
+        if os.path.isfile(hooks_json_path):
+            with open(hooks_json_path) as f:
+                loaded = json.load(f)  # a corrupt file raises: never rewrite blind
+            if isinstance(loaded, dict):
+                data = loaded
+        before = json.dumps(data, sort_keys=True)
+        block = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+        basename = os.path.basename(hook_path)
+
+        for em in rows:
+            groups = block.get(em.native_event) if isinstance(block.get(em.native_event), list) else []
+            group: dict = {"hooks": [{
+                "type": "command",
+                # The script path alone (its shebang names okuro's interpreter): Codex's trust hash
+                # covers this string, and '"{sys.executable}" …' flipped between the daemon
+                # (.venv/libexec/okuro-daemon) and the CLI (.venv/bin/python) — inert until re-trusted
+                # after every such reinstall (todo 29e8ede6).
+                "command": f'"{hook_path}"',
+                "timeout": 10,
+                "statusMessage": "okuro: context relay",
+            }]}
+            if em.matcher:
+                group = {"matcher": em.matcher, **group}
+            # IN PLACE, like every registry group: the group index is part of Codex's trust key, and a second okuro
+            # group on the same event (rule-warn on PostToolUse) would otherwise swap places with this one on every
+            # reinstall and leave both untrusted.
+            block[em.native_event] = _place_group(groups, group, basename)
+        data["hooks"] = block
+        if json.dumps(data, sort_keys=True) != before:
+            atomic_write_json(hooks_json_path, data)
+        return [hook_path, hooks_json_path]
+
+    # -----------------------------------------------------------------
+    # Hook-spec registry emitters + Codex hook trust
+    # -----------------------------------------------------------------
+
+    def install_registry_hooks(self, codex_dir: str | None = None) -> list[str]:
+        """Write each registry emission's script and register it in ``~/.codex/hooks.json``.
+
+        The command is the script path alone (its shebang names okuro's interpreter), so it does not change when
+        the installer runs under another interpreter path: Codex's trust hash covers the DECLARATION, and a changed
+        command string would make the hook inert again until re-trusted. Ours (found by script basename) is replaced
+        IN PLACE, keeping its group index, which is part of Codex's trust key. Every other group is kept.
+        """
+        from ._hook_registry import NoSeam, emission_list, render_emission
+        from ._profile_compliance import atomic_write_json, atomic_write_text
+
+        codex_dir = codex_dir or os.path.expanduser("~/.codex")
+        hooks_dir = os.path.join(codex_dir, "hooks")
+        os.makedirs(hooks_dir, exist_ok=True)
+        hooks_json_path = os.path.join(codex_dir, "hooks.json")
+        data: dict = {}
+        if os.path.isfile(hooks_json_path):
+            with open(hooks_json_path) as f:
+                loaded = json.load(f)  # a corrupt file raises: never rewrite blind
+            if isinstance(loaded, dict):
+                data = loaded
+        before = json.dumps(data, sort_keys=True)
+        block = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+        out: list[str] = self._remove_retired_hooks(block, hooks_dir)
+        for entry in self.hook_emissions().values():
+            for gap in (entry if isinstance(entry, tuple) else (entry,)):
+                if isinstance(gap, NoSeam):
+                    log.info("codex: %s declared no-seam%s (%s); carried by %s", gap.spec,
+                             f" at {gap.seam}" if gap.seam else "", gap.reason, gap.fallback)
+            if isinstance(entry, NoSeam):
+                continue
+            for em in emission_list(entry):
+                if em.adapter_installed:  # per-turn profile, Context Relay: their own installers, trusted shape
+                    continue
+                path = os.path.join(hooks_dir, em.filename)
+                if path not in out:
+                    atomic_write_text(path, render_emission(em), mode=0o755)
+                    out.append(path)
+                group: dict = {"hooks": [{
+                    "type": "command",
+                    "command": f'"{path}"',
+                    "timeout": 10,
+                    "statusMessage": f"okuro: {em.spec}",
+                }]}
+                if em.matcher:
+                    group = {"matcher": em.matcher, **group}
+                block[em.native_event] = _place_group(block.get(em.native_event), group, em.filename)
+        data["hooks"] = block
+        if json.dumps(data, sort_keys=True) != before:
+            atomic_write_json(hooks_json_path, data)
+        out.append(hooks_json_path)
+        return out
+
+    #: okuro scripts Codex no longer gets. A reinstall drops their handlers from every event of hooks.json (so
+    #: they also leave the trust notice) and deletes the file when it carries okuro's generated-file line.
+    #: okuro-subagent-brief.py: retired 2026-11-24 (owner, todo a3931a14 option A) — the spawn payload is
+    #: encrypted and the tool name namespaced, so it could never read a brief (registry: subagent-brief no-seam).
+    #: Removing its PreToolUse group moves every later okuro group in that event up by one index, and the index
+    #: is part of Codex's trust key, so those handlers read as changed until the owner trusts them once more.
+    _RETIRED_HOOK_FILENAMES = frozenset({"okuro-subagent-brief.py"})
+
+    @classmethod
+    def _remove_retired_hooks(cls, block: dict, hooks_dir: str) -> list[str]:
+        """Drop retired okuro handlers from ``block`` in place (a group left empty goes, an event left empty goes)
+        and delete their okuro-written scripts. Returns the deleted paths."""
+        retired = {os.path.join(hooks_dir, n) for n in cls._RETIRED_HOOK_FILENAMES}
+
+        def _retired(handler: object) -> bool:
+            return isinstance(handler, dict) and any(r in str(handler.get("command", "")) for r in retired)
+
+        for event in list(block):
+            groups = block[event]
+            if not isinstance(groups, list):
+                continue
+            kept = []
+            for g in groups:
+                inner = g.get("hooks") if isinstance(g, dict) else None
+                if isinstance(inner, list) and any(_retired(h) for h in inner):
+                    rest = [h for h in inner if not _retired(h)]
+                    if rest:
+                        kept.append({**g, "hooks": rest})
+                    continue
+                kept.append(g)
+            if kept != groups:
+                if kept:
+                    block[event] = kept
+                else:
+                    del block[event]
+        removed: list[str] = []
+        for path in sorted(retired):
+            try:
+                with open(path, errors="replace") as f:
+                    ours = "Auto-generated by okuro" in f.read(4096)
+                if ours:
+                    os.unlink(path)
+                    removed.append(f"deleted:{path}")
+            except OSError:
+                continue
+        return removed
+
+    def untrusted_hooks(self, codex_dir: str | None = None) -> list[dict]:
+        """okuro's handlers in ``~/.codex/hooks.json`` that Codex will SKIP: never trusted, or changed since.
+
+        Codex keys trust per handler as ``<hooks.json path>:<event_snake>:<group>:<handler>`` in ``config.toml``
+        ``[hooks.state."<key>"] trusted_hash`` and compares it to :func:`codex_hook_hash` of the current
+        declaration (codex-rs hooks/src/engine/discovery.rs). A handler the owner disabled is not reported.
+        Read-only: okuro never writes ``trusted_hash``.
+        """
+        codex_dir = codex_dir or os.path.expanduser("~/.codex")
+        hooks_json_path = os.path.join(codex_dir, "hooks.json")
+        if not os.path.isfile(hooks_json_path):
+            return []
+        with open(hooks_json_path) as f:
+            data = json.load(f)
+        state: dict = {}
+        config_path = os.path.join(codex_dir, "config.toml")
+        if os.path.isfile(config_path):
+            import tomllib
+
+            with open(config_path, "rb") as f:
+                cfg = tomllib.load(f)
+            hooks_cfg = cfg.get("hooks") if isinstance(cfg.get("hooks"), dict) else {}
+            state = hooks_cfg.get("state") if isinstance(hooks_cfg.get("state"), dict) else {}
+        ours = os.path.join(os.path.abspath(os.path.join(codex_dir, "hooks")), "okuro-")
+        key_source = os.path.abspath(hooks_json_path)
+        problems: list[dict] = []
+        block = data.get("hooks") if isinstance(data, dict) and isinstance(data.get("hooks"), dict) else {}
+        for event, groups in block.items():
+            for gi, group in enumerate(groups if isinstance(groups, list) else []):
+                handlers = group.get("hooks") if isinstance(group, dict) else None
+                for hi, handler in enumerate(handlers if isinstance(handlers, list) else []):
+                    if not (isinstance(handler, dict) and ours in str(handler.get("command", ""))):
+                        continue
+                    key = f"{key_source}:{codex_event_label(event)}:{gi}:{hi}"
+                    st = state.get(key) if isinstance(state.get(key), dict) else {}
+                    if st.get("enabled") is False:
+                        continue
+                    trusted = st.get("trusted_hash")
+                    if trusted == codex_hook_hash(event, group, handler):
+                        continue
+                    script = re.findall(r"okuro-[\w.-]+\.py", str(handler.get("command", "")))
+                    problems.append({"key": key, "event": event, "script": script[0] if script else "",
+                                     "status": "untrusted" if trusted is None else "changed since trusted"})
+        return problems
+
+    TRUST_NOTICE_KEY = "codex-hook-trust"
+
+    def notify_untrusted_hooks(self, codex_dir: str | None = None) -> dict | None:
+        """ONE owner notice while okuro hooks are untrusted in Codex; resolved once all of them are trusted."""
+        from okuro.notify.notice import Notice
+        from okuro.notify.owner import INBOX_LINK, notify_owner, resolve
+
+        problems = self.untrusted_hooks(codex_dir)
+        if not problems:
+            resolve(self.TRUST_NOTICE_KEY, why="fixed")
+            return None
+        names = sorted({p["script"] for p in problems if p["script"]})
+        notice = Notice(
+            headline=f"Codex is skipping {len(problems)} okuro hook{'s' if len(problems) != 1 else ''} "
+                     "until you trust them",
+            action="Open Codex, type /hooks and trust the okuro hooks it lists as new or changed.",
+            why="Codex runs a new or changed hook only after you approve it, so those okuro checks do not run "
+                "there yet",
+            details="\n".join(f"{p['event']}: {p['script']} ({p['status']}) — trust key {p['key']}"
+                              for p in problems) + ("\nScripts: " + ", ".join(names) if names else ""),
+            severity="normal",
+            source="okuro.providers.codex",
+            dedupe_key=self.TRUST_NOTICE_KEY,
+            link=INBOX_LINK,
+        )
+        return notify_owner(notice)
+
+    HYGIENE_RULES_FILENAME = "okuro-secrets.rules"
+
+    def install_secret_rules(self, codex_dir: str | None = None) -> str:
+        """Write ``~/.codex/rules/okuro-secrets.rules`` (okuro-owned file)."""
+        from okuro.keyring.agent_deny import codex_rules_text
+
+        from ._profile_compliance import atomic_write_text
+
+        codex_dir = codex_dir or os.path.expanduser("~/.codex")
+        rules_dir = os.path.join(codex_dir, "rules")
+        os.makedirs(rules_dir, exist_ok=True)
+        path = os.path.join(rules_dir, self.HYGIENE_RULES_FILENAME)
+        atomic_write_text(path, codex_rules_text())
+        return path
 
     def _merge_hooks_json(self, hooks_json_path: str, hook_path: str) -> dict:
         """Return the hooks.json dict with okuro's UserPromptSubmit group merged in.
@@ -405,19 +750,9 @@ class CodexAdapter(ProviderAdapter):
 
         basename = os.path.basename(hook_path)
 
-        def _is_ours(group: object) -> bool:
-            if not isinstance(group, dict):
-                return False
-            inner = group.get("hooks")
-            if not isinstance(inner, list):
-                return False
-            for h in inner:
-                if isinstance(h, dict) and basename in str(h.get("command", "")):
-                    return True
-            return False
-
-        cleaned = [g for g in groups if not _is_ours(g)]
-        cleaned.append({
+        # IN PLACE (its group index is part of Codex's trust key): remove-and-append moved it behind the relay on
+        # every reinstall, and only the relay's own remove-and-append moved it back.
+        hooks_block["UserPromptSubmit"] = _place_group(groups, {
             "hooks": [
                 {
                     "type": "command",
@@ -426,12 +761,76 @@ class CodexAdapter(ProviderAdapter):
                     "statusMessage": "okuro: injecting profile context",
                 }
             ],
-        })
-
-        hooks_block["UserPromptSubmit"] = cleaned
+        }, basename)
         data["hooks"] = hooks_block
         return data
 
     def get_subagent_protocol(self, bootstrap_context: str) -> str:
         from .template import build_subagent_protocol
         return build_subagent_protocol()
+
+
+# Context Relay hook for Codex (PostToolUse, UserPromptSubmit,
+# SessionStart(compact)). Thin over okuro.relay; Codex names the event in the
+# payload's hook_event_name. Silent on any failure.
+CONTEXT_RELAY_HOOK = """#!/usr/bin/env python3
+# Context Relay hook (Codex). Auto-generated by okuro. Do not edit manually.
+import sys
+try:
+    from okuro.relay.hook import main
+except Exception:
+    sys.exit(0)
+sys.exit(main(["codex"]))
+"""
+
+
+# ── Codex hook trust: reproduce the declaration hash Codex compares ─────────────
+
+def codex_event_label(event: str) -> str:
+    """Codex's trust-key label for a hooks.json event name: ``PreToolUse`` -> ``pre_tool_use``
+    (codex-rs hooks/src/lib.rs hook_event_key_label)."""
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", event).lower()
+
+
+def codex_hook_identity(event: str, group: dict, handler: dict) -> str:
+    """The canonical text Codex hashes for one handler: its group with the matcher kept and ``hooks`` cut down to
+    this handler (``async`` defaulted to false), plus ``event_name``, as sorted compact JSON (codex-rs
+    hooks/src/engine/discovery.rs hook_hash + config/src/fingerprint.rs version_for_toml).
+
+    MEASURED 2026-11-24 on Codex 0.170.0: this reproduces all 4 ``trusted_hash`` values in this machine's
+    config.toml, byte for byte. Only handler fields okuro writes (type, command, timeout, statusMessage) were in
+    that sample; a field Codex normalises differently would surface as a false "changed since trusted"."""
+    identity: dict = {"event_name": codex_event_label(event), "hooks": [{"async": False, **handler}]}
+    if isinstance(group, dict) and group.get("matcher") is not None:
+        identity["matcher"] = group["matcher"]
+    return json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def codex_hook_hash(event: str, group: dict, handler: dict) -> str:
+    """``sha256:<hex>`` exactly as Codex stores it in ``[hooks.state."<key>"] trusted_hash``."""
+    import hashlib
+
+    return "sha256:" + hashlib.sha256(codex_hook_identity(event, group, handler).encode("utf-8")).hexdigest()
+
+
+def _place_group(groups: object, group: dict, basename: str) -> list:
+    """``groups`` with okuro's group for ``basename`` replaced where it already sits (its index is part of the
+    trust key) or appended when absent; a duplicate of ours further down is dropped."""
+    current = groups if isinstance(groups, list) else []
+
+    def _ours(g: object) -> bool:
+        inner = g.get("hooks") if isinstance(g, dict) else None
+        return isinstance(inner, list) and any(
+            isinstance(h, dict) and basename in str(h.get("command", "")) for h in inner)
+
+    out, placed = [], False
+    for g in current:
+        if _ours(g):
+            if not placed:
+                out.append(group)
+                placed = True
+            continue
+        out.append(g)
+    if not placed:
+        out.append(group)
+    return out

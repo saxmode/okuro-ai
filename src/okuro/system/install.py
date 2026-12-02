@@ -6,7 +6,10 @@
 #   imports
 #   def project_root
 #   def get_service_registry
+#   def get_optional_service_registry
 #   def install_all_services
+#   def missing_services / def install_missing_services
+#   def refresh_installed_unit (deploy: installed unit -> shipped spec)
 # AGENT_HEADER_END -->
 """CLI-agnostic service registry + install helper.
 
@@ -36,6 +39,7 @@ from okuro.system.port_registry import service_ports
 from okuro.system.service_manager import (
     DarwinServiceManager,
     ServiceSpec,
+    TimerSpec,
     get_service_manager,
 )
 
@@ -75,18 +79,26 @@ def _apply_embed_config_to_specs(
 
 
 def project_root() -> Path:
-    """Best-effort okuro project root (where the installed package lives)."""
+    """The install's checkout — where its git tree, venv and base units live.
+
+    A process running a serving tree (okuro.system.serving) still answers the
+    checkout it came from: the base unit's WorkingDirectory, the refresh's
+    "is this unit ours" check and every git operation key on the checkout,
+    never on the tree that happens to serve.
+    """
     try:
         import okuro
+        from okuro.system.serving import source_checkout
 
-        # src/okuro/__init__.py → src/okuro → src → repo root
-        return Path(okuro.__file__).resolve().parent.parent.parent
+        # src/okuro/__init__.py → src/okuro → src → code root
+        return source_checkout(Path(okuro.__file__).resolve().parent.parent.parent)
     except Exception:
         return Path.cwd()
 
 
 def get_service_registry(
     project_root_override: Optional[Path] = None,
+    serving_tree: Optional[Path] = None,
 ) -> dict[str, ServiceSpec]:
     """Return the built-in registry of okuro services.
 
@@ -100,8 +112,20 @@ def get_service_registry(
     Per-service binaries (rather than a shared ``okuro`` interpreter)
     let Activity Monitor / ``ps -o comm`` distinguish the orchestrator
     from the daemon from the embed server at a glance.
+
+    ``serving_tree`` renders the units to RUN that tree (``PYTHONPATH``; the
+    working directory stays the checkout) — how launchd and Windows
+    definitions select a tree, having no drop-ins. On systemd the base unit
+    carries no tree and it arrives as a drop-in
+    (okuro.system.serving.point_services_at).
     """
     root = project_root_override or project_root()
+    if serving_tree is not None:
+        from okuro.system.serving import environment_for
+
+        tree_env = environment_for(Path(serving_tree))
+    else:
+        tree_env = {}
 
     # Ports come from THIS INSTALL's declared set (env → config → default),
     # never from a module constant. A constant in a unit template is a
@@ -131,7 +155,7 @@ def get_service_registry(
                 "okuro.orchestrator.api.serve",
             ],
             working_directory=root,
-            environment=dict(orchestrator_env),
+            environment={**orchestrator_env, **tree_env},
             # Spawns claude/codex/agy for decomposition + bridge calls.
             # Those CLIs' auth credentials live in the user's keychain with
             # ACL scoped to the Aqua session — without this binding the
@@ -153,6 +177,7 @@ def get_service_registry(
                 # Sourced from port_registry — keeps the unit value in
                 # lock-step with embed_port() so they can never drift apart.
                 **embed_env,
+                **tree_env,
                 "HF_HUB_OFFLINE": "1",
                 "TRANSFORMERS_OFFLINE": "1",
             },
@@ -173,14 +198,49 @@ def get_service_registry(
                 "okuro.daemon",
             ],
             working_directory=root,
-            environment=dict(daemon_env),
+            environment={**daemon_env, **tree_env},
             # Hosts the HTTP MCP surface that subagents (claude/codex/
             # agy) call back into, and runs the capability harvester
             # which itself spawns claude. Same Aqua-binding requirement
             # as the orchestrator.
             requires_gui_session=True,
         ),
+        # The watcher of the watcher: the daemon pushes okuro's health
+        # causes, but cannot push its own death. Every 5 min, outside the
+        # daemon, this pushes "the daemon is down" / "its health checks
+        # stopped" and sends the held morning digest (okuro.system.health_push).
+        "okuro-health-watch": ServiceSpec(
+            name="okuro-health-watch",
+            description="okuro-health-watch — tells the owner when okuro's daemon is down",
+            exec_start=[
+                str(ensure_okuro_interpreter("okuro-health-watch")),
+                "-m",
+                "okuro.system.health_push",
+                "--watch",
+            ],
+            working_directory=root,
+            environment=dict(tree_env),
+            service_type="oneshot",
+            # exit 75 = the watch could not do its job (job_status)
+            success_exit_status=(75,),
+            timer=TimerSpec(interval_seconds=300, on_boot_sec=300),
+        ),
     }
+
+
+def get_optional_service_registry() -> dict[str, ServiceSpec]:
+    """Services okuro installs ONLY on an explicit user action.
+
+    Deliberately separate from :func:`get_service_registry`, which
+    :func:`install_all_services` installs wholesale during onboarding. A unit
+    listed here exists only after its own installer ran (the bundled SearXNG:
+    Settings › Keys or ``okuro service searxng install``); the registry is how
+    a backend that must look a spec up by name (``ForegroundManager.start``)
+    can still start it.
+    """
+    from okuro.websearch.searxng import SERVICE_NAME, service_spec
+
+    return {SERVICE_NAME: service_spec()}
 
 
 def install_all_services(
@@ -205,7 +265,18 @@ def install_all_services(
         logger.warning("service manager unavailable: %s", exc)
         return {"_manager": f"unavailable: {exc}"}
 
-    registry = get_service_registry()
+    # A unit installed on a machine that already serves a tree must run that
+    # tree too. systemd gets it as a drop-in after the install (below), so the
+    # base unit stays "which install"; launchd/Windows carry it in the
+    # definition itself.
+    from okuro.system import serving
+
+    tree = serving.serving_root()
+    from okuro.system.service_manager import LinuxServiceManager as _Linux
+
+    render_tree = None if isinstance(mgr, _Linux) else tree
+    registry = (get_service_registry(serving_tree=render_tree) if render_tree
+                else get_service_registry())
     if names is not None:
         registry = {k: v for k, v in registry.items() if k in names}
 
@@ -215,9 +286,12 @@ def install_all_services(
     # truth for unit-file Environment lines. load_or_init() returns the
     # existing config untouched if present (the meta-requirement of v2),
     # or runs hardware detection and writes the recommendation if absent.
-    # NEVER overwrites an existing file.
+    # NEVER overwrites an existing file — except to keep it runnable: this is
+    # where a tier gets pinned into the offline embed unit, so its model is
+    # fetched now (a person is setting up, online) or the tier that ships with
+    # okuro is pinned instead (embed.config.ensure_runnable, F4 3.3.0).
     try:
-        embed_cfg = load_embed_config()
+        embed_cfg = load_embed_config(fetch=True)
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "embed config load_or_init failed (%s) — services install "
@@ -263,4 +337,190 @@ def install_all_services(
             logger.warning("service install failed (%s): %s", name, exc)
             results[name] = f"error: {exc}"
 
+    if tree is not None and isinstance(mgr, _Linux):
+        try:
+            units = serving.point_services_at(tree)
+            results["_serving"] = f"{tree.name[:9]} ({len(units)} unit(s))"
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("could not point the units at %s: %s", tree, exc)
+            results["_serving"] = f"error: {exc}"
+
     return results
+
+
+def missing_services() -> list[str]:
+    """Registry services with no unit on this machine (status ``not-found``)."""
+    mgr = get_service_manager()
+    return [n for n in get_service_registry() if mgr.status(n).get("state") == "not-found"]
+
+
+def install_missing_services(start: bool = True) -> dict[str, str]:
+    """Install, enable and start every registry service this machine lacks.
+
+    Onboarding installs the registry wholesale; nothing did that again on an
+    update, so a service a later release added never reached an existing
+    install (okuro-health-watch in 3.2.0: absent on every upgraded box).
+    State-based on purpose — a diff of unit files between two commits misses
+    every service added in a release the user skipped. ``{}`` when nothing is
+    missing; otherwise :func:`install_all_services`' result.
+    """
+    try:
+        names = missing_services()
+    except (NotImplementedError, RuntimeError) as exc:
+        return {"_manager": f"unavailable: {exc}"}
+    if not names:
+        return {}
+    return install_all_services(names=names, start=start)
+
+
+# ---------------------------------------------------------------------------
+# Refresh an installed unit to the shipped spec (the deploy drain's step)
+# ---------------------------------------------------------------------------
+
+#: Environment keys the registry decides even by their ABSENCE: the embed
+#: config pops CUDA_VISIBLE_DEVICES when the device is not cuda. Every other
+#: key an installed unit carries that the shipped spec does not set — PATH
+#: from an older installer, an owner's OKURO_HOME — is kept on refresh.
+_DROPPED_BY_CONFIG = frozenset({"CUDA_VISIBLE_DEVICES"})
+
+
+def _unit_values(text: str) -> tuple[dict[str, str], dict[str, str]]:
+    """``([Service] key -> value, Environment name -> value)`` of a unit."""
+    import shlex
+
+    service: dict[str, str] = {}
+    env: dict[str, str] = {}
+    section = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line
+            continue
+        if section != "[Service]" or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        if key == "Environment":
+            try:
+                tokens = shlex.split(value)
+            except ValueError:
+                tokens = [value]
+            for token in tokens:
+                var, sep, val = token.partition("=")
+                if sep:
+                    env[var] = val
+        else:
+            service[key] = value
+    return service, env
+
+
+def refresh_installed_unit(name: str, *, check: bool = False) -> dict:
+    """Re-render an INSTALLED unit from the shipped spec, the way okuro installs.
+
+    Nothing re-rendered a unit after install, so installed units drift from
+    the source: measured 2026-10-19, okuro-daemon's (written 2026-05-12) said
+    Restart=on-failure while :meth:`ServiceSpec.to_systemd_unit` has said
+    Restart=always since July. The deploy drain calls this before its restart
+    (:func:`okuro.system.deploy_drain.refresh_deploy_units`).
+
+    The rewrite is :meth:`LinuxServiceManager.install` — the same write and
+    ``daemon-reload`` as a fresh install — with the embed config applied as
+    :func:`install_all_services` applies it. It never starts, stops or
+    restarts anything; the deploy's own restart puts the new unit to work.
+
+    Refuses, touching nothing, when:
+
+    * the unit is not installed — a refresh never installs (``not-installed``);
+    * the unit belongs to ANOTHER install — a different checkout
+      (``WorkingDirectory``) or okuro home (its ``OKURO_HOME``, default
+      ``~/.okuro``) than this process's (``foreign``). Decided before the
+      registry is built, so a test or a worktree pointed at a temp home can
+      never rewrite the live unit;
+    * the renamed interpreter copy is unavailable, so the shipped ExecStart
+      would fall back to the bare venv python (``skipped``).
+
+    Environment keys the shipped spec does not set are carried over (see
+    :data:`_DROPPED_BY_CONFIG` for the one exception). ``check=True`` reports
+    the diff and writes nothing. Returns ``{"status", "path", "diff",
+    "reason"}`` with status one of: unsupported, not-installed, foreign,
+    unknown-service, skipped, unchanged, would-rewrite, rewritten.
+    """
+    import difflib
+
+    from okuro.db.engine import okuro_home
+    from okuro.system.service_manager import LinuxServiceManager
+
+    result: dict = {"status": "", "path": None, "diff": [], "reason": ""}
+    try:
+        mgr = get_service_manager()
+    except (NotImplementedError, RuntimeError) as exc:
+        result.update(status="unsupported", reason=str(exc))
+        return result
+    if not isinstance(mgr, LinuxServiceManager):
+        result.update(status="unsupported",
+                      reason="refresh is implemented for systemd user units only")
+        return result
+
+    path = mgr._service_path(name)
+    result["path"] = str(path)
+    if not path.is_file():
+        result.update(status="not-installed",
+                      reason="no unit installed; a refresh never installs one")
+        return result
+    installed = path.read_text()
+    service, installed_env = _unit_values(installed)
+
+    # IDENTITY FIRST: only this install's own unit is ever rewritten.
+    unit_home = Path(installed_env.get("OKURO_HOME") or (Path.home() / ".okuro")).expanduser()
+    workdir = service.get("WorkingDirectory")
+    if workdir and Path(workdir).expanduser().resolve() != project_root().resolve():
+        result.update(status="foreign",
+                      reason=f"the unit runs checkout {workdir}, not {project_root()}")
+        return result
+    if unit_home.resolve() != okuro_home().resolve():
+        result.update(status="foreign",
+                      reason=f"the unit serves okuro home {unit_home}, not {okuro_home()}")
+        return result
+
+    spec = get_service_registry().get(name)
+    if spec is None:
+        result.update(status="unknown-service", reason="okuro ships no unit by this name")
+        return result
+    if Path(spec.exec_start[0]).name != name:
+        result.update(status="skipped", reason=(
+            f"the renamed interpreter copy is unavailable (ExecStart would be "
+            f"{spec.exec_start[0]}); the unit is left as installed"))
+        return result
+
+    try:
+        embed_cfg = load_embed_config()
+    except Exception as exc:  # noqa: BLE001 — same tolerance as install_all_services
+        logger.warning("embed config unavailable (%s) — refreshing %s without "
+                       "tier/device pinning from config", exc, name)
+        embed_cfg = None
+    if embed_cfg is not None:
+        _apply_embed_config_to_specs({name: spec}, embed_cfg)
+    for var, value in installed_env.items():
+        if var in spec.environment:
+            continue
+        if embed_cfg is not None and var in _DROPPED_BY_CONFIG:
+            continue
+        spec.environment[var] = value
+
+    rendered = spec.to_systemd_unit()
+    result["diff"] = [
+        line for line in difflib.unified_diff(
+            installed.splitlines(), rendered.splitlines(), lineterm="", n=0)
+        if line[:1] in "+-" and not line.startswith(("+++", "---"))
+    ]
+    if rendered == installed:
+        result["status"] = "unchanged"
+        return result
+    if check:
+        result["status"] = "would-rewrite"
+        return result
+    mgr.install(spec)  # writes the unit (+ timer) and runs daemon-reload
+    result["status"] = "rewritten"
+    logger.info("refreshed %s to the shipped spec: %s", path, "; ".join(result["diff"]))
+    return result

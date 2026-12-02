@@ -13,6 +13,7 @@ import {
 import { cn } from "@/lib/utils";
 import type { ContinuationSuggestion, TaskStatus } from "@/types/api";
 import { parseApiDate } from "@/lib/format";
+import { onContinuePrefill } from "@/lib/continue-prefill";
 
 // Matches backend _MAX_UPLOAD_BYTES (main.py).
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
@@ -30,6 +31,12 @@ interface ContinueBarProps {
   onRetry: () => void;
   onSuggest: () => void;
   suggesting?: boolean;
+  /** The task this bar continues — lets "Run it again with your answer"
+   *  (owner decision D2 = B) pre-fill the composer. */
+  taskId?: string;
+  /** Owner decision D3 = A — an owner question is open: the proposed next
+   *  steps fold to one line so the Pipeline keeps its room. */
+  foldSuggestions?: boolean;
 }
 
 // Single source of truth: which actions are available for a given task
@@ -45,7 +52,10 @@ interface AvailableActions {
 
 function availableActions(status: TaskStatus): AvailableActions {
   switch (status) {
+    // B4 — stopped by the owner's answer: nothing to retry or resume;
+    // Continue adds work (state.revive_refusal). Shares done's row.
     case "done":
+    case "stopped":
       return { retry: false, resume: false, suggest: true };
     // Terminal but incomplete: offer Retry (revive the failed subtask, which
     // un-strands everything held behind it) alongside suggestions.
@@ -90,6 +100,8 @@ export function ContinueBar({
   onRetry,
   onSuggest,
   suggesting = false,
+  taskId,
+  foldSuggestions = false,
 }: ContinueBarProps) {
   const [input, setInput] = useState("");
   const [files, setFiles] = useState<File[]>([]);
@@ -104,6 +116,17 @@ export function ContinueBar({
   // dominated that view. Collapse it behind a compact trigger; the user opens
   // it when they actually want to add a follow-up.
   const [composerOpen, setComposerOpen] = useState(false);
+  const [suggestionsOpen, setSuggestionsOpen] = useState(false);
+
+  // D2 = B — the owner asked to run the work again with their answer: open
+  // the composer with it. Sending stays the owner's click.
+  useEffect(() => {
+    if (!taskId) return;
+    return onContinuePrefill(taskId, (text) => {
+      setInput(text);
+      setComposerOpen(true);
+    });
+  }, [taskId]);
 
   const activeSuggestions = suggestions.filter((s) => !s.dismissed);
   const actions = availableActions(taskStatus);
@@ -166,7 +189,18 @@ export function ContinueBar({
   return (
     <div className="space-y-2 px-10 py-2">
       {/* Suggestion node cards */}
-      {activeSuggestions.length > 0 && (
+      {activeSuggestions.length > 0 && foldSuggestions && !suggestionsOpen && (
+        <button
+          type="button"
+          onClick={() => setSuggestionsOpen(true)}
+          aria-expanded={false}
+          data-testid="suggestions-folded"
+          className="text-3xs case-label tracking-wider text-tertiary hover:text-fg-muted"
+        >
+          Proposed next steps · {activeSuggestions.length} · show
+        </button>
+      )}
+      {activeSuggestions.length > 0 && (!foldSuggestions || suggestionsOpen) && (
         <>
           <div className="text-3xs case-label tracking-wider text-tertiary">
             Proposed next steps · click to review

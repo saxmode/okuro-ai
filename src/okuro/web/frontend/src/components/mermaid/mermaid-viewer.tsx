@@ -12,6 +12,45 @@ import { Code2, Maximize2, Minus, Plus } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { resolvePaint } from "@/lib/palette";
+
+/** Mermaid derives every colour with its own maths, so it needs LITERALS — a
+ *  var() breaks it. The theme is therefore read off the ACTIVE engine sheet at
+ *  render time (owner ruling 2026-10-05: every colour comes from the design
+ *  engine), and the viewer re-renders when the sheet changes. This replaces a
+ *  hardcoded `theme: "dark"` that ignored both the kit and light appearance. */
+function engineTheme(accent?: string): Record<string, string | boolean> {
+  const v = (name: string) => resolvePaint(`var(${name})`);
+  let dark = true;
+  try {
+    dark = document.documentElement.dataset.appearance !== "light";
+  } catch {
+    /* no document (tests): keep the dark default */
+  }
+  const ground = v("--color-background-base");
+  const raised = v("--color-background-elevated");
+  const subtle = v("--color-background-subtle");
+  const ink = v("--color-foreground-primary");
+  const line = v("--color-borders-default");
+  const theme: Record<string, string | boolean> = { darkMode: dark };
+  const set = (key: string, value: string) => {
+    if (value) theme[key] = value;
+  };
+  set("background", ground);
+  set("mainBkg", raised);
+  set("primaryColor", raised);
+  set("secondaryColor", subtle);
+  set("tertiaryColor", subtle);
+  set("clusterBkg", subtle);
+  set("edgeLabelBackground", ground);
+  set("primaryTextColor", ink);
+  set("textColor", ink);
+  set("primaryBorderColor", line);
+  set("nodeBorder", line);
+  set("clusterBorder", line);
+  set("lineColor", resolvePaint(accent || "var(--color-accent)"));
+  return theme;
+}
 
 const MIN_SCALE = 0.2;
 const MAX_SCALE = 5;
@@ -54,6 +93,13 @@ export function MermaidViewer({
   const [renderCode, setRenderCode] = useState(code);
   const [t, setT] = useState<Transform>({ s: 1, tx: 0, ty: 0 });
   const didFit = useRef(false);
+  // Bumped on every engine-sheet change so the diagram re-renders in the new kit.
+  const [sheet, setSheet] = useState(0);
+  useEffect(() => {
+    const bump = () => setSheet((n) => n + 1);
+    window.addEventListener("okuro:engine-sheet-changed", bump);
+    return () => window.removeEventListener("okuro:engine-sheet-changed", bump);
+  }, []);
   const drag = useRef<{ x: number; y: number; tx: number; ty: number } | null>(null);
 
   // Reseed the scratch draft from the prop whenever the user hasn't touched it,
@@ -102,14 +148,14 @@ export function MermaidViewer({
         const mermaid = (await import("mermaid")).default;
         mermaid.initialize({
           startOnLoad: false,
-          theme: "dark",
+          theme: "base",
           securityLevel: "loose",
           flowchart: { htmlLabels: true },
           // Brand law: monospace only. Without this, mermaid's dark theme leaks
           // its trebuchet-ms default onto every node label (a mono-brand violation).
           themeVariables: {
             fontFamily: "var(--font-mono, 'JetBrains Mono', ui-monospace, 'SF Mono', 'Cascadia Code', 'Roboto Mono', Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace)",
-            ...(accent ? { lineColor: accent } : {}),
+            ...engineTheme(accent),
           },
         });
         const { svg } = await mermaid.render("mmv-" + rid(), renderCode);
@@ -137,7 +183,7 @@ export function MermaidViewer({
     return () => {
       cancelled = true;
     };
-  }, [renderCode, accent, fit]);
+  }, [renderCode, accent, fit, sheet]);
 
   // Wheel zoom toward the cursor. Native non-passive listener → preventDefault
   // stops the page scrolling under the diagram.

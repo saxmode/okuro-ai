@@ -25,6 +25,7 @@ import zoomStageCss from "@kit/zoom-stage.css?raw";
 // stay valid classic scripts for the standalone gallery.
 import "@kit/zoom-stage.js";
 import "@kit/reveal.js";
+import { rootToHost } from "./kit-css";
 
 /** The kit's zoom-stage API (board/zoom-stage.js). */
 export interface PrismZoomStageApi {
@@ -41,20 +42,6 @@ declare global {
     PrismZoomStage?: PrismZoomStageApi;
     PrismReveal?: PrismRevealApi;
   }
-}
-
-/**
- * Rewrite `:root` / `body` / `html` selectors to `:host` so the kit's token and
- * theme cascade (authored for the light DOM document root) applies inside a
- * shadow root. Deterministic, load-time only — the kit files on disk are never
- * edited. `:root[data-theme="X"]` must become the functional `:host(...)` form.
- */
-function rootToHost(css: string): string {
-  return css
-    .replace(/:root\[([^\]]+)\]/g, ":host($1)")
-    .replace(/:root\b/g, ":host")
-    .replace(/^\s*body\s*\{/gm, ":host {")
-    .replace(/^\s*html\s*\{/gm, ":host {");
 }
 
 /** The full kit stylesheet for a deck shadow root, in gallery load order:
@@ -76,7 +63,13 @@ export const KIT_SHADOW_CSS: string = [
  * The prior inline-<script> injection was blocked by the production CSP.
  */
 export function ensureKitGlobals(): void {
-  /* globals are installed at module load by the side-effect imports */
+  /* The window globals are installed at module load by the side-effect imports
+     above. Do not start this comment with the word "globals": ESLint reads a
+     block comment whose first token is `globals` as a CONFIGURATION DIRECTIVE
+     and declares every following word as a global variable. It did — `are`,
+     `installed`, `at`, `module`, `load`, `by`, `the`, `side-effect` and
+     `imports` were each reported as an unused global the first time the lint
+     gate ran (2026-10-01). Nine findings from one English sentence. */
 }
 
 export function zoomStageApi(): PrismZoomStageApi | undefined {

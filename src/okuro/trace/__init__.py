@@ -2,7 +2,7 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: okuro.trace — raw execution-trace store backing Meta-Harness P1.
-# index: def ingest_all
+# index: def ingest_all | def run_detectors | def ingest_task
 # AGENT_HEADER_END -->
 """okuro.trace — raw agent execution-trace store.
 
@@ -20,7 +20,8 @@ Implemented providers:
 
 * ``claude-code`` — reads ``~/.claude/projects/**/*.jsonl``
 * ``codex``       — reads ``~/.codex/sessions/**/rollout-*.jsonl``
-* ``antigravity`` — reads ``~/.gemini/antigravity-cli/conversations/*.db``
+* ``antigravity`` — reads ``~/.gemini/antigravity-cli/conversations/*.db`` (JSON transcript first)
+* ``cursor``      — reads ``~/.cursor/projects/*/agent-transcripts/**/*.jsonl``
 * ``gemini``      — reads ``~/.gemini/tmp/**/chats/session-*.json``
                     (HISTORICAL: the Gemini CLI was retired 2026-07-18; the
                     165 archived files are frozen but still the only record
@@ -34,6 +35,7 @@ import logging
 from .antigravity import ingest_antigravity
 from .claude_code import ingest as ingest_claude_code
 from .codex import ingest as ingest_codex
+from .cursor import ingest as ingest_cursor
 from .gemini import ingest as ingest_gemini
 
 logger = logging.getLogger(__name__)
@@ -63,6 +65,7 @@ def ingest_all(*, force: bool = False) -> dict:
         ("claude-code", ingest_claude_code),
         ("codex", ingest_codex),
         ("antigravity", ingest_antigravity),
+        ("cursor", ingest_cursor),
         ("gemini", ingest_gemini),
     ):
         try:
@@ -73,10 +76,85 @@ def ingest_all(*, force: bool = False) -> dict:
     return results
 
 
+def run_detectors(*, since: str | None = None) -> dict:
+    """The two Stop-time detectors over what ingest just stored, every
+    provider (:mod:`okuro.trace.detectors`), then the agent-protocol rule
+    detectors over every session, subagents included
+    (:mod:`okuro.trace.rule_detectors`, under ``"rules"``; log only). A rule
+    run that crashes is one more error of this unit, never a lost result.
+    A module attribute so the ingest-task tests can stand it in without
+    touching a live store."""
+    from . import rule_detectors
+    from .detectors import run
+
+    out = run(since=since)
+    try:
+        out["rules"] = rule_detectors.run(since=since)
+        out["errors"] = out.get("errors", 0) + out["rules"].get("errors", 0)
+    except Exception as e:  # noqa: BLE001 — the profile detectors' result stands
+        logger.exception("trace: rule detectors failed")
+        out["rules"] = {"error": f"{type(e).__name__}: {e}"}
+        out["errors"] = out.get("errors", 0) + 1
+    return out
+
+
+def ingest_task() -> dict:
+    """Daemon entry for ``trace-ingest`` (``trace_index`` keeps :func:`ingest_all`).
+
+    The scheduler never reads a handler's return value (it records how the
+    handler ENDED), so the per-provider ``{"error": ...}`` and an ingester's
+    ``errors`` count were invisible on this path. Now a crashed ingester, or
+    one whose files failed, makes the run partial — all of them, skipped
+    (okuro.system.job_status).
+
+    After the ingesters, the profile-compliance and codebase-intel detectors
+    score the replies just stored (``results["detectors"]``). They run HERE,
+    not in :func:`ingest_all`, so a manual ``trace_index`` never appends to
+    the violations log as a side effect. A detector failure counts as one
+    failed unit, like an ingester's.
+    """
+    import time
+
+    from okuro.system.job_status import finish
+
+    # indexed_at's format and clock (SQLite datetime('now') is system UTC):
+    # a first detector run covers what THIS ingest touched, nothing older.
+    since = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+    results = ingest_all()
+    try:
+        results["detectors"] = run_detectors(since=since)
+    except Exception as e:
+        logger.exception("trace: ingest-time detectors failed")
+        results["detectors"] = {"error": f"{type(e).__name__}: {e}"}
+    failed = []
+    ingesters_failed = 0
+    for name, r in results.items():
+        if not isinstance(r, dict):
+            continue
+        if r.get("error"):
+            failed.append(f"{name}: {r['error']}")
+        elif isinstance(r.get("errors"), int) and r["errors"] > 0:
+            unit = "session(s)" if name == "detectors" else "file(s)"
+            failed.append(f"{name}: {r['errors']} {unit} failed")
+        else:
+            continue
+        ingesters_failed += name != "detectors"
+    # `done` counts INGESTERS only. The detectors succeeding over nothing new
+    # must not turn a run whose every ingester crashed into a partial one;
+    # the detectors failing still makes a run partial.
+    ingesters = sum(1 for k in results if k != "detectors")
+    finish(ingesters - ingesters_failed, len(failed), "trace ingesters",
+           why="; ".join(failed)[:300])
+    return results
+
+
 __all__ = [
     "ingest_all",
+    "ingest_task",
+    "run_detectors",
     "ingest_antigravity",
     "ingest_claude_code",
     "ingest_codex",
+    "ingest_cursor",
     "ingest_gemini",
 ]

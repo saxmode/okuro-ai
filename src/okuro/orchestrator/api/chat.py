@@ -56,12 +56,20 @@ def _get_chat_pool() -> ProcessPoolExecutor:
     if _mp.parent_process() is not None:
         raise RuntimeError("chat pool must not be created inside a worker process")
     if _CHAT_POOL is None:
-        try:
-            ctx = _mp.get_context("forkserver")
-        except ValueError:  # forkserver unavailable on this platform
-            ctx = _mp.get_context("spawn")
-        _CHAT_POOL = ProcessPoolExecutor(max_workers=1, mp_context=ctx)
+        # Workers exit with this process however it ends (okuro.system.owned_pool).
+        from okuro.system.owned_pool import owned_pool
+
+        _CHAT_POOL = owned_pool(1)
     return _CHAT_POOL
+
+
+def shutdown_chat_pool() -> None:
+    """Stop the chat pool at server shutdown (orchestrator lifespan); the next
+    chat builds a new one."""
+    global _CHAT_POOL
+    pool, _CHAT_POOL = _CHAT_POOL, None
+    if pool is not None:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _run_chat_invoke(user: str, system: str, provider: str | None, sink_path: str) -> dict:
@@ -289,6 +297,13 @@ async def chat_stream(payload: dict):
     conversation_id = (payload.get("conversation_id") or "").strip() or None
     if not prompt:
         raise HTTPException(400, "prompt required")
+    # Draining for a deploy restart: a turn started now would be cut by it.
+    from okuro.mcp.drain import refusing
+
+    retry = refusing()
+    if retry is not None:
+        raise HTTPException(503, f"okuro is restarting for an update — send again in {retry} s",
+                            headers={"Retry-After": str(retry)})
 
     def _finalize_events(text: str, provider_id: str | None, model: str | None) -> list[dict]:
         """Strip any greeting, pull out ⟦ACTION⟧ markers, build the NDJSON
@@ -428,4 +443,16 @@ async def chat_stream(payload: dict):
         for ev in _finalize_events(res.get("output") or "", res.get("provider"), res.get("model")):
             yield line(ev)
 
-    return StreamingResponse(gen(), media_type="application/x-ndjson")
+    async def counted():
+        # Every turn, either path, counted for the deploy drain: a restart
+        # kills the reply mid-sentence (todo ad3116a6).
+        from okuro.system.inflight import CHAT_TURNS
+
+        token = CHAT_TURNS.enter("POST /api/chat")
+        try:
+            async for chunk in gen():
+                yield chunk
+        finally:
+            CHAT_TURNS.leave(token)
+
+    return StreamingResponse(counted(), media_type="application/x-ndjson")

@@ -2,10 +2,9 @@ import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "re
 import { Crepe } from "@milkdown/crepe";
 import { editorViewCtx } from "@milkdown/kit/core";
 import { callCommand, replaceAll } from "@milkdown/kit/utils";
-import { TextSelection } from "@milkdown/kit/prose/state";
+import { NodeSelection, TextSelection } from "@milkdown/kit/prose/state";
 import {
   createCodeBlockCommand,
-  insertHrCommand,
   toggleEmphasisCommand,
   toggleInlineCodeCommand,
   toggleLinkCommand,
@@ -22,8 +21,10 @@ import "@milkdown/crepe/theme/common/style.css";
 import "@milkdown/crepe/theme/nord-dark.css";
 // Loaded last so its okuro-token overrides win over the nord-dark theme.
 import "./wysiwyg-theme.css";
+// the editor's box and the Dock's room at the end of the text
+import "./note-toolbar.css";
 
-import { NoteFormatToolbar, type ToolbarCmd } from "./note-format-toolbar";
+import type { ToolbarCmd } from "./note-format-toolbar";
 import { imageFilesFrom, uploadImageToMarkdown } from "@/lib/note-images";
 import { tokenizeApiSrc } from "@/lib/slides-api";
 
@@ -32,6 +33,13 @@ import { tokenizeApiSrc } from "@/lib/slides-api";
 export interface WysiwygEditorHandle {
   insertAtCursor: (text: string) => void;
   focus: () => void;
+  /** one formatting command on the selection (the page's Dock sends them); `arg` = a link's address */
+  run: (cmd: ToolbarCmd, arg?: string) => void;
+  /** the editor's own selection: text chosen (`empty` false) and whether the editor has the focus.
+   *  Read from ProseMirror's state, so it holds while the focus is in the Dock's Link field. */
+  selection: () => { empty: boolean; focused: boolean } | null;
+  /** the selected text's box on screen (the Dock flies to it), or null */
+  selectionRect: () => DOMRect | null;
 }
 
 interface Props {
@@ -41,8 +49,6 @@ interface Props {
   noteId?: string | null;
   placeholder?: string;
   className?: string;
-  /** Show the persistent formatting bar (user-toggleable). Default true. */
-  showToolbar?: boolean;
 }
 
 /**
@@ -51,12 +57,12 @@ interface Props {
  * unchanged), so [[wikilinks]] and ![[drawing:id]] embeds survive as literal
  * text. Lifecycle is imperative (mirrors note-editor.tsx): the instance is
  * created once and external value changes are diffed in without clobbering
- * the caret. Crepe's own selection toolbar is disabled — we ship a persistent
- * bar instead, the notes analogue of okuro-flow's edit bar.
+ * the caret. Crepe's own selection toolbar is disabled — the formatting is the
+ * page's Dock (component.dock): with a text selection it flies to the selection
+ * holding note-format-toolbar.tsx's commands, and runs them through `run`.
  */
 export const WysiwygEditor = forwardRef<WysiwygEditorHandle, Props>(
-  function WysiwygEditor({ value, onChange, noteId, placeholder, className, showToolbar = true }, ref) {
-    const wrapRef = useRef<HTMLDivElement | null>(null);
+  function WysiwygEditor({ value, onChange, noteId, placeholder, className }, ref) {
     const hostRef = useRef<HTMLDivElement | null>(null);
     const crepeRef = useRef<Crepe | null>(null);
     const [ready, setReady] = useState(false);
@@ -68,6 +74,14 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, Props>(
     // Last markdown we emitted or pushed in — lets the value effect tell an
     // external change apart from an echo of the user's own typing.
     const lastValueRef = useRef(value);
+    // WHAT THE EDITOR MADE OF THE LAST VALUE PUSHED IN (create, replaceAll), until the person
+    // changes it. Milkdown reports a pushed-in document as markdownUpdated in ITS OWN
+    // spelling ("- a" comes back "* a"), so a note opened with no edit was written back
+    // re-spelled (measured 2026-11-28: PUT /api/notes/<id> on every open). That echo is the
+    // page's own value, not the person's edit: onChange stays silent for it (class A11,
+    // __tests__/correctness/editor-no-write-on-open.test.ts). Cleared at the first real
+    // edit, so an undo back to the loaded text still reaches the page.
+    const pushedRef = useRef<string | null>(null);
 
     // Run a ProseMirror text insertion at the caret. `back` leaves the caret
     // that many chars from the end of the inserted text (e.g. inside [[ ]]).
@@ -93,14 +107,12 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, Props>(
       crepe.editor.action((ctx) => ctx.get(editorViewCtx).focus());
     };
 
-    // Link needs an href — toggleLinkCommand throws without one. Prompt for the
-    // URL; wrap the selection, or insert the URL as its own linked text when
-    // nothing is selected.
-    const applyLink = () => {
+    // Link needs an href — toggleLinkCommand throws without one. The address comes
+    // from the Dock's Link field; it wraps the selection, or is inserted as its own
+    // linked text when nothing is selected.
+    const applyLink = (href: string) => {
       const crepe = crepeRef.current;
-      if (!crepe) return;
-      const href = window.prompt("Link URL")?.trim();
-      if (!href) return;
+      if (!crepe || !href) return;
       crepe.editor.action((ctx) => {
         const view = ctx.get(editorViewCtx);
         const { state } = view;
@@ -115,7 +127,24 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, Props>(
       crepe.editor.action((ctx) => ctx.get(editorViewCtx).focus());
     };
 
-    const runCmd = (cmd: ToolbarCmd) => {
+    // [[ the selection ]] — a wikilink to the words chosen; at a bare caret, [[ ]]
+    // with the caret inside (the old bar's insert)
+    const wrapWikilink = () => {
+      const crepe = crepeRef.current;
+      if (!crepe) return;
+      crepe.editor.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        const { from, to, empty } = view.state.selection;
+        if (empty) { insertText("[[]]", 2); return; }
+        const words = view.state.doc.textBetween(from, to, " ");
+        const tr = view.state.tr.insertText(`[[${words}]]`, from, to);
+        tr.setSelection(TextSelection.create(tr.doc, from + 2, from + 2 + words.length));
+        view.dispatch(tr);
+        view.focus();
+      });
+    };
+
+    const runCmd = (cmd: ToolbarCmd, arg?: string) => {
       switch (cmd) {
         case "bold": return call(toggleStrongCommand.key);
         case "italic": return call(toggleEmphasisCommand.key);
@@ -128,18 +157,51 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, Props>(
         case "ordered": return call(wrapInOrderedListCommand.key);
         case "quote": return call(wrapInBlockquoteCommand.key);
         case "codeblock": return call(createCodeBlockCommand.key);
-        case "link": return applyLink();
-        case "hr": return call(insertHrCommand.key);
+        case "link": return applyLink(arg ?? "");
         case "undo": return call(undoCommand.key);
         case "redo": return call(redoCommand.key);
-        case "wikilink": return insertText("[[]]", 2);
+        case "wikilink": return wrapWikilink();
       }
+    };
+
+    // ProseMirror's view, or null before Crepe is ready
+    const viewOf = () => {
+      const crepe = crepeRef.current;
+      if (!crepe) return null;
+      try { return crepe.editor.action((ctx) => ctx.get(editorViewCtx)); } catch { return null; }
     };
 
     useImperativeHandle(ref, () => ({
       insertAtCursor: (text: string) => insertText(text),
       focus: () =>
         crepeRef.current?.editor.action((ctx) => ctx.get(editorViewCtx).focus()),
+      run: runCmd,
+      selection: () => {
+        const view = viewOf();
+        if (!view) return null;
+        const sel = view.state.selection;
+        // a picked image or drawing is a node, not words: it has no formatting
+        return { empty: sel.empty || sel instanceof NodeSelection, focused: view.hasFocus() };
+      },
+      selectionRect: () => {
+        const view = viewOf();
+        if (!view) return null;
+        const { from, to } = view.state.selection;
+        try {
+          // the words' own box, built from ProseMirror's positions (the live DOM selection
+          // is in the Dock's field while Link is open)
+          const a = view.domAtPos(from);
+          const b = view.domAtPos(to);
+          const range = document.createRange();
+          range.setStart(a.node, a.offset);
+          range.setEnd(b.node, b.offset);
+          const r = range.getBoundingClientRect();
+          if (r.width || r.height) return r;
+        } catch { /* a position between blocks: the caret boxes below */ }
+        const s = view.coordsAtPos(from);
+        const e = view.coordsAtPos(to);
+        return new DOMRect(Math.min(s.left, e.left), s.top, Math.abs(e.left - s.left), e.bottom - s.top);
+      },
     }));
 
     // Mount once. Crepe.create() is async, so guard against unmount-before-ready.
@@ -166,6 +228,8 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, Props>(
       });
       crepe.on((listener) => {
         listener.markdownUpdated((_ctx, markdown) => {
+          if (pushedRef.current !== null && markdown === pushedRef.current) return;
+          pushedRef.current = null;
           lastValueRef.current = markdown;
           onChangeRef.current(markdown);
         });
@@ -176,6 +240,7 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, Props>(
           return;
         }
         crepeRef.current = crepe;
+        pushedRef.current = crepe.getMarkdown();
         setReady(true);
       });
       return () => {
@@ -198,6 +263,7 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, Props>(
       if (value === crepe.getMarkdown()) return;
       lastValueRef.current = value;
       crepe.editor.action(replaceAll(value));
+      pushedRef.current = crepe.getMarkdown();
     }, [value, ready]);
 
     // Paste/drop an image → upload → insert ![alt](url). Capture phase so we
@@ -253,13 +319,10 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, Props>(
     }, [ready]);
 
     return (
-      <div ref={wrapRef} className={className} style={{ position: "relative", minHeight: 0 }}>
-        <div
-          ref={hostRef}
-          className="milkdown-host overflow-y-auto"
-          style={{ position: "absolute", inset: 0 }}
-        />
-        {showToolbar && <NoteFormatToolbar onCmd={runCmd} disabled={!ready} containerRef={wrapRef} />}
+      // `nft-wrap` / `nft-host`: the editor's geometry (note-toolbar.css) — the host fills
+      // the wrapper; its text keeps room at the end for the page's Dock
+      <div className={`nft-wrap ${className ?? ""}`} style={{ position: "relative", minHeight: 0 }}>
+        <div ref={hostRef} className="milkdown-host nft-host overflow-y-auto" />
       </div>
     );
   },

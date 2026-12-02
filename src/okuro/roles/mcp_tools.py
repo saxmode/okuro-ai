@@ -2,7 +2,8 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: Roles module tools — role framework.
-# index: imports | def _text | def create_role | def promote_role | def get_tools | async def handle_tool | def _handle_action_tool
+# index: imports | def _text | def create_role | def promote_role | def get_tools |
+#        def _shelf_tools | def _handle_shelf | async def handle_tool
 # AGENT_HEADER_END -->
 """Roles module tools — role framework.
 
@@ -22,6 +23,40 @@ def _text(data) -> list[TextContent]:
     if isinstance(data, str):
         return [TextContent(type="text", text=data)]
     return [TextContent(type="text", text=json.dumps(data, indent=2, default=str))]
+
+
+#: The purpose line of roles_list's compact view, in characters.
+_ROLES_LIST_PURPOSE_CAP = 90
+
+
+def _one_line(text: str, cap: int = _ROLES_LIST_PURPOSE_CAP) -> str:
+    """``text`` on one line, cut at a word boundary to at most ``cap`` chars."""
+    flat = " ".join((text or "").split())
+    if len(flat) <= cap:
+        return flat
+    cut = flat[: cap - 1].rsplit(" ", 1)[0].rstrip(" ,;:.-")
+    return cut + "…"
+
+
+def _compact_roles(rows: list[dict]) -> str:
+    """roles_list's default view: one line per role, grouped by domain.
+
+    The full dump is every column of every row as indented JSON — 72,733 chars
+    for 111 roles (measured 2026-11-28; 63,256 for 101 on 2026-08-27, the top
+    persisted tool result of a 13-day transcript sweep). A caller listing roles
+    wants to pick one; the body comes from roles_get. So: id, tier and a
+    one-line purpose under its domain (todo 237cefa9, fix plan v7 W1b).
+    """
+    by_domain: dict[str, list[dict]] = {}
+    for row in rows:
+        by_domain.setdefault(row["domain"] or "-", []).append(row)
+    lines = [f"{len(rows)} roles. One line each — `roles_get(role_id)` for a role, "
+             'roles_list(detail="full") for every field.']
+    for domain in sorted(by_domain):
+        lines.append(f"\n## {domain}")
+        lines.extend(f"- {r['id']} [{r['tier']}]: {_one_line(r['description'])}"
+                     for r in by_domain[domain])
+    return "\n".join(lines)
 
 
 def _canonical_tiers() -> tuple[str, ...]:
@@ -448,21 +483,22 @@ def promote_role(arguments: dict) -> dict | str:
 
 
 def get_tools() -> list[Tool]:
-    # Imported HERE rather than at module scope because this module is
-    # imported by the MCP server before the database exists, and `actions`
-    # is cheap but the house style in this file is local imports.
-    from okuro.roles.actions import (
-        AGENT_PROPOSABLE_KINDS as _PROPOSABLE,
-        KINDS as ACTION_KINDS,
-    )
-
     return [
         Tool(
             name="roles_list",
             description="List available expert roles.",
             inputSchema={
                 "type": "object",
-                "properties": {"domain": {"type": "string", "description": "Filter by domain"}},
+                "properties": {
+                    "domain": {"type": "string", "description": "Filter by domain"},
+                    "detail": {
+                        "type": "string",
+                        "enum": ["compact", "full"],
+                        "default": "compact",
+                        "description": "compact: one line per role (id, tier, purpose) "
+                                       "under its domain. full: every field as JSON.",
+                    },
+                },
             },
         ),
         Tool(
@@ -479,7 +515,9 @@ def get_tools() -> list[Tool]:
                 "`maintenance` block naming the research required before "
                 "high-stakes execution. `level` picks the fidelity grade; "
                 "'full' is the on-demand references tier and is the only way "
-                "to read a body that dispatch truncated."
+                "to read a body that dispatch truncated. A role with a shelf "
+                "(documents it reads from) also gets a cited 'From your "
+                "shelf' block; pass `task_hint` to pick its passages."
             ),
             inputSchema={
                 "type": "object",
@@ -493,6 +531,14 @@ def get_tools() -> list[Tool]:
                             "Fidelity grade to return. Falls back down the "
                             "chain when the requested grade is empty, and "
                             "the response reports the grade actually served."
+                        ),
+                    },
+                    "task_hint": {
+                        "type": "string",
+                        "description": (
+                            "The task at hand. When the role has a shelf, "
+                            "the 'From your shelf' block cites the shelf "
+                            "passages most relevant to it."
                         ),
                     },
                 },
@@ -766,303 +812,117 @@ def get_tools() -> list[Tool]:
                 "required": ["role_id"],
             },
         ),
+        *_shelf_tools(),
+    ]
+
+
+def _shelf_tools() -> list[Tool]:
+    """The shelf verbs — a role's shelf is the ingested files it reads from."""
+    role_file = {
+        "role_id": {"type": "string"},
+        "file_id": {"type": "string", "description": "okuro.files id (file_list / file_search)"},
+    }
+    return [
         Tool(
-            name="roles_actions_list",
+            name="roles_shelf_add",
             description=(
-                "List structural role-maintenance actions — the backlog of "
-                "changes to what a role IS, as opposed to what it knows. "
-                "Filter by `state` (proposed, researched, planned, critiqued, "
-                "approved, implemented, verified, rejected, superseded) or by "
-                "`kind` ('finding' from the researcher, 'source_health' from "
-                "the poller, 'internal' from okuro's own audit of its store)."
+                "Put an ingested file on a role's shelf, so roles_get cites it "
+                "when the role is adopted. Containers (zip/folder) are refused "
+                "— add their files. Adding again only updates the note."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {**role_file, "note": {"type": "string"}},
+                "required": ["role_id", "file_id"],
+            },
+        ),
+        Tool(
+            name="roles_shelf_remove",
+            description="Take a file off a role's shelf. The file itself is kept.",
+            inputSchema={"type": "object", "properties": role_file,
+                         "required": ["role_id", "file_id"]},
+        ),
+        Tool(
+            name="roles_shelf_list",
+            description=(
+                "List a role's shelf: title, kind, units, live claim count, "
+                "and when claims were last learned from each file."
+            ),
+            inputSchema={"type": "object", "properties": {"role_id": {"type": "string"}},
+                         "required": ["role_id"]},
+        ),
+        Tool(
+            name="roles_shelf_search",
+            description=(
+                "Search ONLY the files on a role's shelf. Returns cited units: "
+                "title, locator (page / slide / timestamp), text, similarity."
             ),
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "state": {"type": "string"},
-                    # From the module, not a literal: a kind that can be opened
-                    # and then not listed is invisible in the panel the
-                    # approval happens in.
-                    "kind": {"type": "string", "enum": list(ACTION_KINDS)},
-                    "limit": {"type": "integer", "default": 50},
+                    "role_id": {"type": "string"},
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer", "default": 6},
                 },
+                "required": ["role_id", "query"],
             },
         ),
         Tool(
-            name="roles_actions_get",
+            name="roles_shelf_learn",
             description=(
-                "One structural action with its full append-only event log — "
-                "every state it passed through, who moved it and why, "
-                "including the moves backwards."
+                "Extract claims from one shelf file into the knowledge graph "
+                "(provenance: the file's evidence artifact). One LLM call. "
+                "Without confirm=true it only returns the estimate (units, "
+                "chars, approx tokens, whether the extractor's input cap cuts "
+                "the file). Idempotent."
             ),
             inputSchema={
                 "type": "object",
-                "properties": {"action_id": {"type": "string"}},
-                "required": ["action_id"],
-            },
-        ),
-        Tool(
-            name="roles_actions_propose",
-            description=(
-                "Open a structural finding for consideration. The gate is "
-                "CODE, not a criterion, and which code depends on `kind`. "
-                "kind='finding' (the default) is about an EXTERNAL source: "
-                "the quoted sentence must appear in the body okuro stored for "
-                "that run and source (six-word minimum). kind='internal' is "
-                "okuro measuring ITSELF — no source, no quote; instead "
-                "`evidence_artifact_id` must name an artifact that exists, "
-                "`okuro_element` must name a section label or micro key, and "
-                "every id in `affected_role_ids` is RE-MEASURED here: a role "
-                "that already carries the element refuses the whole proposal. "
-                "`okuro_element` must in both cases name something that "
-                "exists — a designer constant, a section label, a fidelity "
-                "grade or a `roles` column. A refusal writes nothing and says "
-                "which gate said no. Agents propose; only the human approves."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "title": {
-                        "type": "string",
-                        "description": "One line naming what changed.",
-                    },
-                    "kind": {
-                        "type": "string",
-                        "enum": list(_PROPOSABLE),
-                        "description": (
-                            "'finding' (default) needs source_id, run_id and "
-                            "quoted_sentence. 'internal' needs "
-                            "evidence_artifact_id, okuro_element and "
-                            "affected_role_ids instead. 'source_health' is "
-                            "NOT reachable here: an agent that could mint one "
-                            "could report a feed as broken without ever "
-                            "fetching it."
-                        ),
-                    },
-                    "evidence_artifact_id": {
-                        "type": "string",
-                        "description": (
-                            "kind='internal' only: the artifact holding the "
-                            "measurement. It must exist — an internal finding "
-                            "whose evidence cannot be opened is a citation to "
-                            "nothing."
-                        ),
-                    },
-                    "source_id": {"type": "string"},
-                    "run_id": {
-                        "type": "string",
-                        "description": (
-                            "The poll run whose stored body the quote is "
-                            "checked against. A quote from any other run has "
-                            "nothing behind it."
-                        ),
-                    },
-                    "quoted_sentence": {
-                        "type": "string",
-                        "description": (
-                            "Verbatim from the stored body. Not a paraphrase: "
-                            "the check is a substring assert, and a matcher "
-                            "loose enough to accept a rewording is loose "
-                            "enough to accept an invention."
-                        ),
-                    },
-                    "okuro_element": {
-                        "type": "string",
-                        "description": (
-                            "The ONE okuro element this bears on, e.g. "
-                            "'roles.designer.FULL_REQUIRED', 'EXPERTISE', "
-                            "'micro', 'roles.tier'."
-                        ),
-                    },
-                    "evidence_url": {"type": "string"},
-                    "affected_role_ids": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": (
-                            "Explicit role ids. A count is refused — it cannot "
-                            "be checked, diffed or wrong in a way anyone notices."
-                        ),
-                    },
-                    "research_artifact_id": {"type": "string"},
-                    "created_by": {"type": "string"},
-                    "reason": {"type": "string"},
-                },
-                # `okuro_element` is required for both kinds; the source/quote
-                # trio is required only for 'finding' and is checked in the
-                # dispatch, because JSON Schema cannot express "these three
-                # unless kind='internal'" in a form every MCP client renders.
-                "required": ["title", "okuro_element"],
-            },
-        ),
-        Tool(
-            name="roles_actions_transition",
-            description=(
-                "Move a structural action along its state machine. "
-                "`approved` is NOT reachable here and that is deliberate: it "
-                "is the single human decision gate and it lives behind a "
-                "loopback endpoint. Reachable: researched, planned, critiqued "
-                "(each needs its artifact id), implemented (needs a migration "
-                "id or a diff artifact), verified (needs before/after fit "
-                "snapshots under the same rubric), rejected and superseded "
-                "(each needs a reason)."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "action_id": {"type": "string"},
-                    "to_state": {
-                        "type": "string",
-                        "enum": [
-                            "researched", "planned", "critiqued",
-                            "implemented", "verified", "rejected",
-                            "superseded",
-                        ],
-                    },
-                    "actor": {"type": "string"},
-                    "reason": {"type": "string"},
-                    "artifact_id": {
-                        "type": "string",
-                        "description": (
-                            "The artifact this state claims exists — research, "
-                            "plan, critique, or the diff for implemented."
-                        ),
-                    },
-                    "migration_id": {"type": "string"},
-                    "affected_role_ids": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                    },
-                    "fit_before": {"type": "array", "items": {"type": "object"}},
-                    "fit_after": {"type": "array", "items": {"type": "object"}},
-                },
-                "required": ["action_id", "to_state", "actor"],
-            },
-        ),
-        # ── the update pipeline ──────────────────────────────────────
-        #
-        # Five verbs, one per step, and `approve` is not among them for the
-        # same reason it is not among the transitions: it is the owner's. The
-        # implement verb is REACHABLE by an agent and refuses on any state but
-        # `approved`, which makes it the fourth fence rather than a way past
-        # the other three.
-        Tool(
-            name="roles_update_plan",
-            description=(
-                "Compute what an approved-track structure action would change, "
-                "and take the fit baseline it will later be judged against. "
-                "Runs on a `researched` row. `instructions` carries the "
-                "operations — add_section, rename_section, remove_section, "
-                "rewrite_block, sweep_string, set_field, rebuild_grade — and "
-                "an operation outside that vocabulary is refused rather than "
-                "approximated. Writes a plan artifact and moves the row to "
-                "`planned`. NOTHING in the store is changed."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "action_id": {"type": "string"},
-                    "actor": {"type": "string"},
-                    "instructions": {
-                        "type": "object",
-                        "description": (
-                            "{\"operations\": [{\"op\": ..., ...}]}. Omit to "
-                            "re-plan with the operations already stored — "
-                            "which is a repeat of the same instruction, not a "
-                            "second chance to write a different one."
-                        ),
-                    },
-                },
-                "required": ["action_id", "actor"],
-            },
-        ),
-        Tool(
-            name="roles_update_critique",
-            description=(
-                "Hand the stored plan to a model that owns none of it, in "
-                "chunks under the size a single bridge call reliably returns "
-                "from. A chunk that times out is reported as a failure and "
-                "never as a clean pass. Moves a `planned` row to `critiqued`."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "action_id": {"type": "string"},
-                    "actor": {"type": "string"},
-                },
-                "required": ["action_id", "actor"],
-            },
-        ),
-        Tool(
-            name="roles_update_dry_run",
-            description=(
-                "The diff a human approves: explicit role ids grouped by "
-                "carrier (migration-carried vs database-only), five COMPLETE "
-                "before/after bodies, budgets and gate readings on both sides, "
-                "and the guard's answer for every body. Stored as an evidence "
-                "artifact and linked on the row. Changes no state and writes "
-                "no role."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "action_id": {"type": "string"},
-                    "samples": {"type": "integer", "default": 5},
-                },
-                "required": ["action_id"],
-            },
-        ),
-        Tool(
-            name="roles_update_implement",
-            description=(
-                "Apply the approved plan. REFUSES unless the row is "
-                "`approved` — approval is the owner's and no agent verb reaches "
-                "it. Snapshots the store first, emits a migration for the "
-                "roles a migration carries whose bodies the CONTENT guard "
-                "passes, writes the rest directly, and moves the row to "
-                "`implemented`. The generated migration file is left in the "
-                "worktree for review; it is not applied here."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "action_id": {"type": "string"},
-                    "actor": {"type": "string"},
-                    "worktree": {
-                        "type": "string",
-                        "description": (
-                            "Where the generated migration is written. "
-                            "Defaults to the tree this okuro is running from."
-                        ),
-                    },
-                },
-                "required": ["action_id", "actor"],
-            },
-        ),
-        Tool(
-            name="roles_update_verify",
-            description=(
-                "Re-score the affected roles and compare against the baseline "
-                "stored at plan time. The caller supplies no numbers: that is "
-                "the point, because the party asking to be verified must not "
-                "choose what it is measured against. Moves `implemented` to "
-                "`verified`, or leaves it implemented with the refusal recorded."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "action_id": {"type": "string"},
-                    "actor": {"type": "string"},
-                },
-                "required": ["action_id", "actor"],
+                "properties": {**role_file,
+                               "confirm": {"type": "boolean", "default": False}},
+                "required": ["role_id", "file_id"],
             },
         ),
     ]
 
 
+def _handle_shelf(name: str, arguments: dict):
+    """Run one shelf verb. Unknown ids and refusals come back as text, not raises."""
+    from okuro.roles import shelf
+
+    try:
+        if name == "roles_shelf_add":
+            return shelf.shelf_add(arguments["role_id"], arguments["file_id"],
+                                   arguments.get("note"), added_by="mcp")
+        if name == "roles_shelf_remove":
+            removed = shelf.shelf_remove(arguments["role_id"], arguments["file_id"])
+            return {"removed": removed}
+        if name == "roles_shelf_list":
+            return {"role_id": arguments["role_id"],
+                    "files": shelf.shelf_list(arguments["role_id"])}
+        if name == "roles_shelf_search":
+            return {"hits": shelf.shelf_search(arguments["role_id"], arguments["query"],
+                                               limit=int(arguments.get("limit") or 6))}
+        if name == "roles_shelf_learn":
+            if not arguments.get("confirm"):
+                est = shelf.shelf_learn_estimate(arguments["role_id"], arguments["file_id"])
+                return {"estimate": est,
+                        "next": "call again with confirm=true to run the extractor"}
+            return shelf.shelf_learn(arguments["role_id"], arguments["file_id"])
+    except KeyError as exc:
+        return f"Not found: {exc.args[0] if exc.args else exc}"
+    except shelf.ShelfError as exc:
+        return f"Refused: {exc}"
+    return None
+
+
 async def handle_tool(name: str, arguments: dict) -> list[TextContent]:
     if name == "roles_list":
         from okuro.roles import list_roles
-        return _text(list_roles(domain=arguments.get("domain")))
+        rows = list_roles(domain=arguments.get("domain"))
+        if (arguments.get("detail") or "compact") == "full":
+            return _text(rows)
+        return _text(_compact_roles(rows))
 
     if name == "roles_get":
         import os as _os
@@ -1125,7 +985,19 @@ async def handle_tool(name: str, arguments: dict) -> list[TextContent]:
             except Exception:
                 pass
 
-        return _text(_format_role_assumption(role, maintenance))
+        text = _format_role_assumption(role, maintenance)
+        # The shelf block: cited passages from the documents this role reads
+        # from. Best-effort — a shelf failure must never break adoption.
+        try:
+            from okuro.roles.shelf import shelf_brief
+
+            brief = shelf_brief(role_id, arguments.get("task_hint"))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("roles_get: shelf block skipped for %s: %s", role_id, exc)
+            brief = ""
+        if brief:
+            text = f"{text}\n\n{brief}"
+        return _text(text)
 
     if name == "roles_match":
         from okuro.roles.resolver import match_role
@@ -1168,218 +1040,9 @@ async def handle_tool(name: str, arguments: dict) -> list[TextContent]:
             limit=arguments.get("limit", 5),
         ))
 
-    if name.startswith("roles_actions_"):
-        return _text(_handle_action_tool(name, arguments))
-
-    if name.startswith("roles_update_"):
-        return _text(_handle_update_tool(name, arguments))
+    if name.startswith("roles_shelf_"):
+        out = _handle_shelf(name, arguments)
+        if out is not None:
+            return _text(out)
 
     return _text(f"Unknown tool: {name}")
-
-
-def _handle_action_tool(name: str, arguments: dict):
-    """The four action verbs, sharing one refusal shape.
-
-    A refusal comes back as ``{"refused": "<the gate that said no>"}`` rather
-    than as an exception, because an MCP error is rendered to the agent as a
-    tool failure and the agent retries it identically. A refusal with the
-    reason in it is a refusal the agent can act on — and every message from
-    ``ActionRefused`` names the gate.
-    """
-    from okuro.db import get_db
-    from okuro.roles.actions import (
-        AGENT_REACHABLE_STATES,
-        ActionRefused,
-        get_action,
-        list_actions,
-        propose,
-        transition,
-    )
-
-    db = get_db()
-
-    try:
-        if name == "roles_actions_list":
-            return list_actions(
-                db,
-                state=arguments.get("state"),
-                kind=arguments.get("kind"),
-                limit=arguments.get("limit", 50),
-            )
-
-        if name == "roles_actions_get":
-            row = get_action(db, arguments["action_id"])
-            return row or {"refused": f"no action {arguments['action_id']}"}
-
-        if name == "roles_actions_propose":
-            # `source_health` STAYS UNREACHABLE. It was the whole reason `kind`
-            # used to be absent here: a source_health row is the poller's
-            # observation about a feed, and an agent that could mint one could
-            # report a source as broken without ever fetching it. `internal`
-            # does not carry that hazard — it cannot be minted either, because
-            # propose re-measures every role it names.
-            kind = arguments.get("kind") or "finding"
-            if kind not in ("finding", "internal"):
-                return {
-                    "refused": (
-                        f"kind {kind!r} is not proposable over MCP. 'finding' "
-                        f"needs a verified quote, 'internal' a reproducible "
-                        f"measurement; 'source_health' belongs to the poller, "
-                        f"which is the only thing that has fetched the feed."
-                    )
-                }
-            if kind == "finding":
-                missing = [k for k in ("source_id", "run_id", "quoted_sentence")
-                           if not arguments.get(k)]
-                if missing:
-                    return {
-                        "refused": (
-                            f"kind='finding' needs {', '.join(missing)} — the "
-                            f"quote is checked against the body that run "
-                            f"fetched, and without all three there is no "
-                            f"stored body to check it against. An internal "
-                            f"audit with no vendor source is kind='internal'."
-                        )
-                    }
-            return propose(
-                db,
-                kind=kind,
-                title=arguments["title"],
-                created_by=arguments.get("created_by") or "mcp-agent",
-                source_id=arguments.get("source_id"),
-                run_id=arguments.get("run_id"),
-                evidence_url=arguments.get("evidence_url"),
-                quoted_sentence=arguments.get("quoted_sentence"),
-                okuro_element=arguments["okuro_element"],
-                affected_role_ids=arguments.get("affected_role_ids"),
-                research_artifact_id=arguments.get("research_artifact_id"),
-                evidence_artifact_id=arguments.get("evidence_artifact_id"),
-                reason=arguments.get("reason"),
-            )
-
-        if name == "roles_actions_transition":
-            to_state = arguments["to_state"]
-            if to_state not in AGENT_REACHABLE_STATES:
-                return {
-                    "refused": (
-                        f"{to_state!r} is not reachable over MCP. Approval is "
-                        f"the single human decision gate; it lives on a "
-                        f"loopback endpoint and no agent verb reaches it."
-                    )
-                }
-            return transition(
-                db,
-                arguments["action_id"],
-                to_state,
-                actor=arguments["actor"],
-                reason=arguments.get("reason"),
-                artifact_id=arguments.get("artifact_id"),
-                migration_id=arguments.get("migration_id"),
-                affected_role_ids=arguments.get("affected_role_ids"),
-                fit_before=arguments.get("fit_before"),
-                fit_after=arguments.get("fit_after"),
-            )
-    except ActionRefused as exc:
-        return {"refused": str(exc)}
-    except KeyError as exc:
-        return {"refused": f"missing required argument: {exc}"}
-
-    return {"refused": f"Unknown tool: {name}"}
-
-
-#: What each pipeline verb REQUIRES, checked before the call rather than
-#: caught after it. See :func:`_handle_update_tool`.
-_UPDATE_REQUIRED: dict[str, tuple[str, ...]] = {
-    "roles_update_plan": ("action_id", "actor"),
-    "roles_update_critique": ("action_id", "actor"),
-    "roles_update_dry_run": ("action_id",),
-    "roles_update_implement": ("action_id", "actor"),
-    "roles_update_verify": ("action_id", "actor"),
-}
-
-
-def _handle_update_tool(name: str, arguments: dict):
-    """The five pipeline verbs, sharing the action verbs' refusal shape.
-
-    ``{"refused": …}`` rather than an exception, for the reason
-    ``_handle_action_tool`` already states: an MCP error renders as a tool
-    failure and the agent retries it identically, while a refusal carrying the
-    gate that said no is something the agent can act on.
-
-    ARGUMENTS ARE CHECKED UP FRONT, AND ONLY TYPED REFUSALS ARE CAUGHT. This
-    used to wrap the whole pipeline call in ``except KeyError`` and report
-    every one as "missing required argument" — so a ``KeyError`` raised deep
-    inside the planner, by a plan payload missing a key it expected, came back
-    to the agent as a complaint about ITS arguments. The agent then re-sent
-    the same correct call. Worse, the real fault was hidden at the exact
-    moment the row might have been left half written.
-
-    So the arguments are validated here, against the schema this module
-    publishes, and the ``except`` list below is the two exceptions the
-    pipeline raises deliberately. Anything else is an internal error and
-    surfaces as one, with the traceback in the log.
-
-    ``implement`` is reachable here and refuses on any state but ``approved``.
-    That is deliberate and it is not a relaxation of the human gate: the gate
-    is the transition INTO approved, which no verb on this surface can make.
-    An agent may carry out a decision the owner has already taken; it may not
-    take it.
-    """
-    from okuro.db import get_db
-    from okuro.roles.actions import ActionRefused
-    from okuro.roles.repair_plan import EmitRefused
-    from okuro.roles import structural_update as pipeline
-
-    missing = [k for k in _UPDATE_REQUIRED.get(name, ())
-               if not str(arguments.get(k) or "").strip()]
-    if missing:
-        return {"refused": f"missing required argument: {', '.join(missing)}"}
-
-    db = get_db()
-    try:
-        if name == "roles_update_plan":
-            return pipeline.plan(
-                db,
-                arguments["action_id"],
-                arguments["actor"],
-                instructions=arguments.get("instructions"),
-            )
-
-        if name == "roles_update_critique":
-            return pipeline.critique(
-                db, arguments["action_id"], arguments["actor"])
-
-        if name == "roles_update_dry_run":
-            return pipeline.dry_run(
-                db, arguments["action_id"],
-                samples=arguments.get("samples", pipeline.DIFF_SAMPLES))
-
-        if name == "roles_update_implement":
-            return pipeline.implement(
-                db, arguments["action_id"], arguments["actor"],
-                worktree=arguments.get("worktree"))
-
-        if name == "roles_update_verify":
-            return pipeline.verify(
-                db, arguments["action_id"], arguments["actor"])
-    except (ActionRefused, EmitRefused) as exc:
-        # UpdateRefused subclasses ActionRefused, so one clause covers the
-        # pipeline's gates, the state machine's and the emitter's.
-        return {"refused": str(exc)}
-    except Exception as exc:  # noqa: BLE001
-        # NOT reported as a refusal. A refusal is an answer; this is a fault,
-        # and calling it a refusal teaches the agent that the gate said no
-        # when nothing did.
-        logger.exception("pipeline verb %s failed on %s", name,
-                         arguments.get("action_id"))
-        return {
-            "error": f"{name} failed: {type(exc).__name__}: {exc}",
-            "action_id": arguments.get("action_id"),
-            "note": (
-                "This is an internal error, not a gate. The row was left as "
-                "the last completed step put it; read it with "
-                "roles_actions_get before retrying."
-            ),
-        }
-
-    return {"refused": f"Unknown tool: {name}"}

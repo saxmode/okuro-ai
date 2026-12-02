@@ -51,12 +51,21 @@ class Claim:
     # Per-item REAL content bound into component slots (engine 2, W3 item 2). Each
     # item is a (label, detail, meta) triple mined from the source; a component maps
     # these generic slots to its own (card=title/body/footer, list=title/sub,
-    # table row=cells, tag=label). Empty -> renderer falls back to synthetic fill
-    # (flagged by the accuracy accounting; never an invented value). Tuple = hashable
-    # so the frozen Claim stays hashable.
-    items_content: tuple[tuple[str, str, str], ...] = ()
+    # table row=cells, tag=label). Empty -> the renderer shows the claim's text as
+    # ONE item, never synthetic fill (P1.5). Tuple = hashable so the frozen Claim
+    # stays hashable.
+    # A TABLE (P1.8) sets ``columns``; its rows are then full width, one cell per
+    # column, verbatim from the source — never cut to three.
+    items_content: tuple[tuple[str, ...], ...] = ()
+    columns: tuple[str, ...] = ()
 
     def content_items(self) -> list[tuple[str, str, str]]:
+        """The rows as ``(label, detail, meta)`` — what the triple-slot components
+        bind. A table row projects onto its first three cells; ``rows()`` has all."""
+        return [(tuple(t) + ("", "", ""))[:3] for t in self.items_content]
+
+    def rows(self) -> list[tuple[str, ...]]:
+        """Every row at full width (a table's cells, or a triple)."""
         return [tuple(t) for t in self.items_content]
 
 
@@ -107,6 +116,20 @@ class SlidePlan:
     # it to the span tuples the beam may enumerate. None = let the beam choose
     # freely inside the family whitelist (the pre-P4 behaviour).
     arrangement: str | None = None
+    # P3.1 — the assertion this slide LEADS with, and the one line under it.
+    # Chrome, not a unit: it occupies no grid column, competes for no emphasis
+    # slot and enters no fit-set. Written by the headline node from this level's
+    # own blocks and entailed by them (workflow/headline.py), so the band can
+    # never carry a claim the slide does not. Empty = no band, exactly as every
+    # deck built before P3.1 renders.
+    headline: str = ""
+    subhead: str = ""
+    # The section this slide belongs to, and its number — the gold anatomy's
+    # eyebrow. Chrome like the two above. The viewer carries it in its
+    # breadcrumb; an export and a screenshot do not, which is where a reader
+    # loses track of which section they are in.
+    eyebrow: str = ""
+    eyebrow_num: str = ""
 
 
 class SchemaError(ValueError):
@@ -140,11 +163,14 @@ def validate(plan: SlidePlan, claims: dict[str, Claim]) -> list[str]:
         if dc is None:
             errs.append(f"unit {i}: no resolvable claim in {u.claim_ids}")
             continue
-        fit_set = {c.id for c in components_for_shape(dc.shape, plan.fit_threshold)}
-        if u.component not in fit_set:
+        # The whole fit-set, best fit first. It used to print the first six
+        # ALPHABETICALLY, which hid statement and verdict-callout from an agent
+        # re-choosing a verdict (F2). Only placeable components are in it.
+        fit = [c.id for c in components_for_shape(dc.shape, plan.fit_threshold)]
+        if u.component not in fit:
             errs.append(
                 f"unit {i}: component {u.component!r} not in fit-set for shape "
-                f"{dc.shape!r} (fit<{plan.fit_threshold}); allowed: {sorted(fit_set)[:6]}"
+                f"{dc.shape!r} (fit<{plan.fit_threshold}); allowed: {fit}"
             )
 
     # 3. reading_order is a permutation of unit indices.

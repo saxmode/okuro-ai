@@ -194,7 +194,12 @@ def armed_executemany(conn: sqlite3.Connection, sql: str, rows) -> None:
     same bytes it already holds, and the blob write finds the file present and
     does nothing.
     """
-    rows = list(rows)
+    # NO SECRET VALUE IN agent_events / its FTS index (owner rule 2026-10-14):
+    # every string of every row — text, content_json — is redacted before
+    # it is stored. Ids never match a secret, so they pass unchanged.
+    from okuro.keyring.redact import redact
+
+    rows = [redact(r) for r in rows]
     _externalize_blobs(rows)
     rebuilt = _externalize_tuple_rows(rows)
     if rebuilt is not None:

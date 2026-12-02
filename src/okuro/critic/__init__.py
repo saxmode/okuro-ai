@@ -124,8 +124,7 @@ def _parse(text: str) -> dict:
     the CLI providers (claude/codex/antigravity) parse text and IGNORE it,
     and the default routing table sends most capabilities to a CLI. So the
     tolerant path is the ONLY path in practice, not a fallback. Same
-    pattern as ``notes_extract.extractor._parse`` and
-    ``ai_models.prompt_research._parse``.
+    pattern as ``notes_extract.extractor._parse``.
     """
     cleaned = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", (text or "").strip())
     try:

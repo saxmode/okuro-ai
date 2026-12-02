@@ -12,7 +12,9 @@ from .output import console, ok, info, warn
 
 
 def _is_loopback(host: str) -> bool:
-    return host in {"127.0.0.1", "localhost", "::1"}
+    from okuro.net.loopback import is_loopback
+
+    return is_loopback(host)
 
 
 def _default_orchestrator_port() -> int:

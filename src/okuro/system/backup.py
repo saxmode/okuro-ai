@@ -14,7 +14,9 @@
 # AGENT_HEADER_END -->
 """okuro state backup + restore.
 
-Every backup is a self-contained directory under ``~/.okuro/backups/``:
+Every backup is a self-contained directory under the backup root —
+``backup.dir`` in config.yaml (or $OKURO_BACKUP_DIR), default
+``~/.okuro/backups/``; see ``okuro.db.engine.backup_root``:
 
     <UTC-timestamp>-<label>/
         okuro.db          WAL-consistent online copy (sqlite3 .backup API)
@@ -34,6 +36,26 @@ entries in EXCLUDED_ENTRIES, which are regenerable caches (models, indexes,
 build output), clones with their own remotes, and the backups themselves.
 A new kind of user data is therefore backed up on the day it appears.
 
+STORES CONFIGURED OUTSIDE ~/.okuro. The blob store (``blobs.dir``: artifact
+and transcript images) and the cold trace archive (``distill.archive_dir``)
+may live on another volume. Both default inside ~/.okuro — a fresh install
+is covered by the denylist above — but a configured root is not an entry of
+~/.okuro, and was silently left out (found 2026-10-04: 898 MB of blobs).
+They are carried under ``external/<name>/``. Both hold write-once,
+content-addressed files, so a backup HARD-LINKS every file the previous
+backup already holds and copies only what is new: N backups cost one copy
+plus the growth, not N copies. Restore puts back only files missing at the
+store's current root; it never overwrites one.
+
+WHICH HOME, WHICH KEYRING. The okuro home is ``$OKURO_HOME`` when set (what
+every okuro service reads), else the passwd home's ``.okuro`` as before. The
+keyring vault is per UID BY DESIGN (``KeyringStorage``: the passwd home,
+whatever ``$HOME`` or ``$OKURO_HOME`` say), so with ``OKURO_HOME`` set it is
+not inside the okuro home. A backup of the install's own home therefore
+carries the vault the keyring module really uses under ``keyring/``, and a
+restore puts it back there. A caller that names a ``base`` backs up that tree,
+its own ``keyring/`` included, as before.
+
 Restore stops the DB-writer services first (so no stale process holds the
 DB open), snapshots the CURRENT state as a safety net, swaps the files in,
 then restarts. Pure SQLite + the OS-abstracting service manager → identical
@@ -45,6 +67,7 @@ from __future__ import annotations
 import json
 import shutil
 import sqlite3
+import stat
 import subprocess
 import tarfile
 from datetime import datetime, timezone
@@ -100,6 +123,8 @@ EXCLUDED_ENTRIES = frozenset({
     "repos",                               # managed clones with their own remotes
     "proof",                               # regenerable screenshots
     "logs",                                # runtime logs
+    "scratch",                             # agents' working screenshots (swept)
+    "run",                                 # runtime markers of live processes (relay shims)
 })
 
 #: The main database and its WAL sidecars — copied via the sqlite backup
@@ -115,15 +140,38 @@ _START_ORDER = ["okuro-embed", "okuro-daemon", "okuro-orchestrator"]
 # ── paths ───────────────────────────────────────────────────────────────────
 
 def okuro_dir() -> Path:
+    """The okuro home a backup covers: ``$OKURO_HOME`` when set — the home every
+    okuro service reads (``db.engine.okuro_home``) — else the passwd home's
+    ``.okuro``, unchanged for installs that never set it."""
+    env = os.environ.get("OKURO_HOME")
+    if env:
+        return Path(env)
     return real_user_home() / ".okuro"
+
+
+def keyring_dir() -> Path:
+    """The vault this install's keyring module reads and writes. Per UID by
+    design, so it may sit outside :func:`okuro_dir`. Asked of the keyring
+    module, never re-derived here."""
+    from okuro.keyring.storage import KeyringStorage
+
+    return KeyringStorage().keys_file.parent
+
+
+def _keyring_source(base: Path, own_home: bool) -> Path:
+    """The keyring a backup of ``base`` carries: the install's real vault for
+    its own home, else ``base/keyring``."""
+    return keyring_dir() if own_home else Path(base) / "keyring"
 
 
 def db_path() -> Path:
     return okuro_dir() / "okuro.db"
 
 
-def backups_dir() -> Path:
-    return okuro_dir() / "backups"
+def backups_dir(base: Optional[Path] = None) -> Path:
+    """Where backups of ``base`` (default: the live okuro home) live."""
+    from okuro.db.engine import backup_root
+    return backup_root(base or okuro_dir())
 
 
 def _utc_stamp() -> str:
@@ -169,8 +217,13 @@ def _row_counts(db_file: Path) -> dict:
 
 
 def _git_sha() -> Optional[str]:
-    """HEAD sha of the okuro source tree this code runs from (best-effort)."""
+    """The commit of the okuro code this process runs (best-effort)."""
     try:
+        from okuro.system.serving import code_sha
+
+        sha = code_sha(short=True)
+        if sha:
+            return sha
         repo = Path(__file__).resolve().parents[3]  # src/okuro/system/.. → repo
         out = subprocess.run(
             ["git", "-C", str(repo), "rev-parse", "--short", "HEAD"],
@@ -195,11 +248,46 @@ def _backup_db_wal_safe(src: Path, dst: Path) -> None:
         source.close()
 
 
+def _is_special(p: Path) -> bool:
+    """A socket, FIFO or device node — runtime plumbing, not data, and
+    unreadable as a file (opening a socket raises ENXIO). The GPU owner's
+    control socket in ~/.okuro broke every full backup this way (2026-10-04)."""
+    try:
+        mode = p.lstat().st_mode
+    except OSError:
+        return True
+    return not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode))
+
+
+#: Folder names that hold working output, never data: Playwright MCP's
+#: screenshot dumps land in whatever directory an agent works in, including
+#: ~/.okuro/orchestrator (19 MB copied into every backup until 2026-10-04).
+_WORKING_DIRS = frozenset({".playwright-mcp"})
+
+
+def _ignore_special(directory: str, names: list[str]) -> set[str]:
+    return {n for n in names
+            if n in _WORKING_DIRS or _is_special(Path(directory) / n)}
+
+
+def _holds_backups(p: Path, bdir: Path) -> bool:
+    """True when ``p`` is, or contains, the backup root — a backup dir
+    configured INSIDE the okuro home under another name than ``backups``
+    would otherwise be copied into every backup, recursively."""
+    try:
+        r, b = p.resolve(), bdir.resolve()
+    except OSError:
+        return False
+    return r == b or r in b.parents
+
+
 def backup_entries(base: Path) -> list[str]:
     """Every top-level entry of ``base`` a backup carries, sorted."""
+    bdir = backups_dir(Path(base))
     return sorted(
         p.name for p in Path(base).iterdir()
         if p.name not in EXCLUDED_ENTRIES and p.name not in _DB_ENTRIES
+        and not _is_special(p) and not _holds_backups(p, bdir)
     )
 
 
@@ -224,7 +312,7 @@ def _copy_entry(src: Path, dst: Path) -> None:
             dst.unlink() if not dst.is_dir() or dst.is_symlink() else shutil.rmtree(dst)
         os.symlink(os.readlink(src), dst)
     elif src.is_dir():
-        shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
+        shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True, ignore=_ignore_special)
     elif src.suffix == ".db":
         try:
             _backup_db_wal_safe(src, dst)
@@ -234,22 +322,130 @@ def _copy_entry(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
+# ── stores configured outside ~/.okuro ─────────────────────────────────────
+
+EXTERNAL_DIR = "external"
+
+
+def external_stores(base: Path) -> dict[str, Path]:
+    """Configured write-once stores whose root is OUTSIDE ``base`` (inside,
+    the denylist already carries them). Missing roots are skipped."""
+    roots: dict[str, Path] = {}
+    try:
+        from okuro.db.blobs import blob_root
+        roots["blobs"] = blob_root()
+    except Exception:
+        pass
+    try:
+        from okuro.sense.distill.archive import archive_root
+        roots["trace-archive"] = archive_root()
+    except Exception:
+        pass
+    base_r = Path(base).resolve()
+    out = {}
+    for name, root in roots.items():
+        try:
+            r = root.resolve()
+        except OSError:
+            continue
+        if r.is_dir() and r != base_r and base_r not in r.parents:
+            out[name] = r
+    return out
+
+
+def _previous_external(bdir: Path, name: str) -> Optional[Path]:
+    """The newest earlier backup's copy of store ``name``, if any."""
+    for p in sorted(bdir.glob("*-*"), reverse=True):
+        cand = p / EXTERNAL_DIR / name
+        if (p / "manifest.json").exists() and cand.is_dir():
+            return cand
+    return None
+
+
+def _external_new_bytes(src: Path, prev: Optional[Path]) -> int:
+    total = 0
+    for f in src.rglob("*"):
+        if f.is_file() and not f.is_symlink():
+            if prev is None or not (prev / f.relative_to(src)).is_file():
+                total += f.stat().st_size
+    return total
+
+
+def _sync_immutable(src: Path, dst: Path, prev: Optional[Path]) -> dict:
+    """Copy a write-once tree, hard-linking files ``prev`` already holds."""
+    files = linked = copied = copied_bytes = 0
+    for f in src.rglob("*"):
+        if not f.is_file() or f.is_symlink() or f.name.endswith(".tmp"):
+            continue
+        rel = f.relative_to(src)
+        target = dst / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        files += 1
+        old = prev / rel if prev is not None else None
+        if old is not None and old.is_file() and old.stat().st_size == f.stat().st_size:
+            try:
+                os.link(old, target)
+                linked += 1
+                continue
+            except OSError:
+                pass
+        shutil.copy2(f, target)
+        copied += 1
+        copied_bytes += f.stat().st_size
+    return {"files": files, "linked": linked, "copied": copied, "copied_bytes": copied_bytes}
+
+
+def _restore_external(src_dir: Path, base: Path) -> dict:
+    """Put back files missing at each store's CURRENT root; never overwrite."""
+    out: dict[str, int] = {}
+    ext = src_dir / EXTERNAL_DIR
+    if not ext.is_dir():
+        return out
+    roots = external_stores(base)
+    for store in sorted(p for p in ext.iterdir() if p.is_dir()):
+        root = roots.get(store.name)
+        if root is None:
+            continue
+        restored = 0
+        for f in store.rglob("*"):
+            if f.is_file():
+                target = root / f.relative_to(store)
+                if not target.exists():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(f, target)
+                    restored += 1
+        out[store.name] = restored
+    return out
+
+
 # ── create ──────────────────────────────────────────────────────────────────
 
 def create_backup(label: str = "manual", *, include_keyring: bool = True,
                    base: Optional[Path] = None) -> dict:
-    """Snapshot the current okuro state. Returns the manifest (+ ``path``)."""
+    """Snapshot the current okuro state. Returns the manifest (+ ``path``).
+
+    Without ``base`` this is the install's own home, and its keyring is the
+    per-UID vault (:func:`keyring_dir`); with ``base``, that tree as it is.
+    """
+    own_home = base is None
     base = base or okuro_dir()
     src_db = base / "okuro.db"
     if not src_db.exists():
         raise FileNotFoundError(f"no okuro.db at {src_db} — nothing to back up")
 
     db_size = src_db.stat().st_size
-    bdir = base / "backups"
+    bdir = backups_dir(base)
     bdir.mkdir(parents=True, exist_ok=True)
 
-    entries = [e for e in backup_entries(base) if include_keyring or e != "keyring"]
-    total_bytes = db_size + _tree_bytes([base / e for e in entries])
+    keyring_src = _keyring_source(base, own_home)
+    entries = [e for e in backup_entries(base) if e != "keyring"]
+    if include_keyring and keyring_src.is_dir():
+        entries = sorted(entries + ["keyring"])
+    externals = external_stores(base)
+    prev_ext = {n: _previous_external(bdir, n) for n in externals}
+    total_bytes = db_size + _tree_bytes(
+        [keyring_src if e == "keyring" else base / e for e in entries]) + sum(
+        _external_new_bytes(root, prev_ext[n]) for n, root in externals.items())
 
     # Disk safety: prune to (keep-1) FIRST so the new copy reuses freed space,
     # then REFUSE if there still isn't room for the whole backup + 10%
@@ -263,8 +459,9 @@ def create_backup(label: str = "manual", *, include_keyring: bool = True,
         raise OSError(
             f"insufficient disk for backup: need ~{needed / 1e9:.1f} GB, only "
             f"{free / 1e9:.1f} GB free at {bdir}. Free space or prune "
-            f"~/.okuro/backups (or lower OKURO_BACKUP_RETENTION / "
-            f"OKURO_BACKUP_MAX_BYTES)."
+            f"{bdir}, move backups to a bigger volume (`okuro backup dir "
+            f"<path> --move`), or lower OKURO_BACKUP_RETENTION / "
+            f"OKURO_BACKUP_MAX_BYTES."
         )
 
     safe_label = "".join(c if (c.isalnum() or c in "-_") else "-" for c in label) or "manual"
@@ -272,13 +469,45 @@ def create_backup(label: str = "manual", *, include_keyring: bool = True,
     dest = bdir / f"{stamp}-{safe_label}"
     dest.mkdir(parents=True, exist_ok=True)
 
+    try:
+        manifest = _fill_backup(base, dest, src_db, entries, externals, prev_ext,
+                                stamp, safe_label, total_bytes, keyring_src)
+    except BaseException:
+        # a dir without manifest.json is invisible to list/prune but keeps its
+        # disk: never leave one behind
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
+    _prune(bdir, keep=keep)
+    return manifest
+
+
+def _fill_backup(base: Path, dest: Path, src_db: Path, entries: list[str],
+                 externals: dict, prev_ext: dict, stamp: str, safe_label: str,
+                 total_bytes: int, keyring_src: Optional[Path] = None) -> dict:
     _backup_db_wal_safe(src_db, dest / "okuro.db")
 
     # Everything else, by denylist: config, tokens, keyring, personal roles,
     # design kits, the guard list, corpora, deliveries, attachments, flows,
     # stacks, … — whatever is there today and whatever appears tomorrow.
+    keyring_src = keyring_src or base / "keyring"
+    vanished: list[str] = []
     for name in entries:
-        _copy_entry(base / name, dest / name)
+        try:
+            _copy_entry(keyring_src if name == "keyring" else base / name, dest / name)
+        except FileNotFoundError:
+            # listed, then gone: a transient marker (gpu-service.restart is
+            # consumed by the GPU owner within seconds). Nothing to carry.
+            vanished.append(name)
+        except shutil.Error as exc:
+            gone = [e for e in exc.args[0] if "No such file" in str(e[-1])]
+            if len(gone) != len(exc.args[0]):
+                raise
+            vanished.extend(str(Path(e[0]).relative_to(base)) for e in gone)
+    carried_external = {
+        name: dict(_sync_immutable(root, dest / EXTERNAL_DIR / name, prev_ext[name]),
+                   source=str(root))
+        for name, root in externals.items()
+    }
     excluded = sorted(
         p.name for p in base.iterdir() if p.name in EXCLUDED_ENTRIES
     )
@@ -291,17 +520,23 @@ def create_backup(label: str = "manual", *, include_keyring: bool = True,
         "db_bytes": (dest / "okuro.db").stat().st_size,
         "bytes_total": total_bytes,
         "keyring": (dest / "keyring").exists(),
+        # where the carried keyring came from: the per-UID vault for the
+        # install's own home, which may sit outside it (OKURO_HOME set)
+        "keyring_source": str(keyring_src) if "keyring" in entries else None,
+        # a keyring/ inside the home that this install does NOT use: left out
+        "keyring_not_in_use": (str(base / "keyring") if (base / "keyring").is_dir()
+                               and (base / "keyring") != keyring_src else None),
         "entries": entries,
         # kept for readers of older manifests: the carried entries other
         # than the keyring
         "extras": [e for e in entries if e != "keyring"],
         "excluded": excluded,
+        "vanished": vanished,
+        "external": carried_external,
         "counts": _row_counts(dest / "okuro.db"),
     }
     (dest / "manifest.json").write_text(json.dumps(manifest, indent=2))
     manifest["path"] = str(dest)
-
-    _prune(bdir, keep=keep)
     return manifest
 
 
@@ -327,7 +562,7 @@ def list_backups(base: Optional[Path] = None) -> list[dict]:
     """Newest-first. Includes both full backups (dirs) and legacy
     migrate snapshots (okuro-premig-*.db files) so either can be restored."""
     base = base or okuro_dir()
-    bdir = base / "backups"
+    bdir = backups_dir(base)
     out: list[dict] = []
     if not bdir.exists():
         return out
@@ -354,7 +589,7 @@ def list_backups(base: Optional[Path] = None) -> list[dict]:
 def _resolve_backup(backup_id: str, base: Path) -> Path:
     """Return the okuro.db file to restore from, for a full-dir id, a premig
     file name, the literal 'latest', or an absolute path."""
-    bdir = base / "backups"
+    bdir = backups_dir(base)
     if backup_id == "latest":
         items = list_backups(base)
         if not items:
@@ -376,14 +611,19 @@ def _resolve_backup(backup_id: str, base: Path) -> Path:
 
 def restore_backup(backup_id: str, *, manage_services: bool = True,
                    make_safety: bool = True, base: Optional[Path] = None) -> dict:
-    """Stop writers → safety-snapshot current → swap DB (+ keyring) → restart."""
+    """Stop writers → safety-snapshot current → swap DB (+ keyring) → restart.
+
+    Without ``base`` the keyring goes back to the per-UID vault the install
+    reads (:func:`keyring_dir`), wherever ``OKURO_HOME`` points.
+    """
+    own_home = base is None
     base = base or okuro_dir()
     src_db = _resolve_backup(backup_id, base)
     src_dir = src_db.parent
 
     safety = None
     if make_safety and (base / "okuro.db").exists():
-        safety = create_backup("pre-restore", base=base)
+        safety = create_backup("pre-restore", base=None if own_home else base)
 
     stopped: list[str] = []
     if manage_services:
@@ -404,10 +644,14 @@ def restore_backup(backup_id: str, *, manage_services: bool = True,
     restored: list[str] = []
     if src_dir.is_dir():
         for entry in sorted(src_dir.iterdir()):
-            if entry.name in ("okuro.db", "manifest.json"):
+            if entry.name in ("okuro.db", "manifest.json", EXTERNAL_DIR):
                 continue
-            _copy_entry(entry, base / entry.name)
+            target = (_keyring_source(base, own_home) if entry.name == "keyring"
+                      else base / entry.name)
+            _copy_entry(entry, target)
             restored.append(entry.name)
+
+    restored_external = _restore_external(src_dir, base) if src_dir.is_dir() else {}
 
     if manage_services:
         start_services()
@@ -415,6 +659,7 @@ def restore_backup(backup_id: str, *, manage_services: bool = True,
     return {
         "restored_from": str(src_db),
         "restored_entries": restored,
+        "restored_external": restored_external,
         "safety_backup": safety["path"] if safety else None,
         "services_cycled": stopped,
     }
@@ -430,16 +675,17 @@ def export_backup(dest: Path, *, backup_id: Optional[str] = None,
     The archive holds a single top-level dir (the backup id) so import is
     unambiguous.
     """
+    own_home = base is None
     base = base or okuro_dir()
     if backup_id:
-        src_dir = base / "backups" / backup_id
+        src_dir = backups_dir(base) / backup_id
         if not (src_dir / "okuro.db").exists():
             raise FileNotFoundError(f"backup not found: {backup_id}")
         bid = backup_id
         mf = src_dir / "manifest.json"
         manifest = json.loads(mf.read_text()) if mf.exists() else {}
     else:
-        manifest = create_backup(label, base=base)
+        manifest = create_backup(label, base=None if own_home else base)
         src_dir = Path(manifest["path"])
         bid = src_dir.name
 
@@ -457,12 +703,12 @@ def export_backup(dest: Path, *, backup_id: Optional[str] = None,
 
 
 def import_backup(tgz: Path, *, base: Optional[Path] = None) -> dict:
-    """Unpack an exported .tgz into ~/.okuro/backups/. Returns the backup id."""
+    """Unpack an exported .tgz into the backup root. Returns the backup id."""
     base = base or okuro_dir()
     tgz = Path(tgz)
     if not tgz.exists():
         raise FileNotFoundError(f"archive not found: {tgz}")
-    bdir = base / "backups"
+    bdir = backups_dir(base)
     bdir.mkdir(parents=True, exist_ok=True)
     with tarfile.open(tgz, "r:gz") as tar:
         names = tar.getnames()
@@ -477,6 +723,154 @@ def import_backup(tgz: Path, *, base: Optional[Path] = None) -> dict:
         raise ValueError(f"archive did not contain a valid backup ({bid})")
     keyring_present = (imported / "keyring").exists()
     return {"id": bid, "path": str(imported), "keyring": keyring_present}
+
+
+# ── backup location (``backup.dir``) ────────────────────────────────────────
+
+def check_backup_dir(path: str | Path) -> dict:
+    """Can ``path`` hold okuro backups? Never creates or writes anything."""
+    p = Path(str(path)).expanduser()
+    out: dict = {"path": str(p), "exists": p.is_dir(), "writable": False,
+                 "free_bytes": None, "error": None}
+    if not p.is_absolute():
+        out["error"] = "path must be absolute"
+        return out
+    # the nearest existing ancestor decides writability and free space
+    probe = p
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    if not probe.is_dir():
+        out["error"] = f"{probe} is not a directory"
+        return out
+    out["writable"] = os.access(probe, os.W_OK | os.X_OK)
+    out["free_bytes"] = shutil.disk_usage(probe).free
+    if not out["writable"]:
+        out["error"] = f"{probe} is not writable"
+    return out
+
+
+_SKIP_FSTYPES = frozenset({"squashfs", "tmpfs", "devtmpfs", "overlay", "vfat", "efivarfs"})
+
+
+def _volume_dev(p: Path) -> Optional[int]:
+    """Device id of the volume ``p`` lives on (its nearest existing ancestor)."""
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    try:
+        return p.stat().st_dev
+    except OSError:
+        return None
+
+
+def suggest_backup_dirs() -> list[dict]:
+    """Candidate backup directories, ONE per writable local volume, most free
+    space first. Per volume the candidate is: the dir in use if it lives
+    there, else the default dir (home volume) or ``<mount>/okuro-backups``.
+    So the dir in use and the default each appear once, never twice."""
+    import psutil
+
+    current = backups_dir()
+    default = okuro_dir() / "backups"
+    current_dev = _volume_dev(current)
+    home_dev = _volume_dev(okuro_dir())
+    out: list[dict] = []
+    seen: set[int] = set()
+    for part in psutil.disk_partitions(all=False):
+        mp = Path(part.mountpoint)
+        if part.fstype in _SKIP_FSTYPES or str(mp).startswith(("/boot", "/snap", "/System")):
+            continue
+        dev = _volume_dev(mp)
+        if dev is None or dev in seen:
+            continue
+        seen.add(dev)
+        on_home = dev == home_dev
+        if dev == current_dev:
+            path = current
+        else:
+            path = default if on_home else mp / "okuro-backups"
+        check = check_backup_dir(path)
+        if check["error"]:
+            continue
+        out.append({
+            **check,
+            "mountpoint": str(mp),
+            "home_volume": on_home,
+            "in_use": path == current,
+            "is_default": path == default,
+            "items": len(_okuro_items(path)),
+        })
+    out.sort(key=lambda c: c["free_bytes"] or 0, reverse=True)
+    if not any(c["in_use"] for c in out):
+        # in use on a volume the scan skips (network share, filtered fs):
+        # still shown, first, because it is what is in effect
+        out.insert(0, {**check_backup_dir(current), "mountpoint": "",
+                       "home_volume": current_dev == home_dev, "in_use": True,
+                       "is_default": current == default,
+                       "items": len(_okuro_items(current))})
+    return out
+
+
+def _okuro_items(bdir: Path) -> list[Path]:
+    """What okuro itself wrote into a backup root — full backups, premig
+    snapshots, table snapshots. Anything else there is left alone."""
+    if not bdir.is_dir():
+        return []
+    from okuro.db.sqlite import _STORE_SNAPSHOT_DIRNAME
+    return sorted(
+        p for p in bdir.iterdir()
+        if (p.is_dir() and (p / "manifest.json").exists())
+        or (p.is_file() and p.name.startswith("okuro-premig-") and p.suffix == ".db")
+        or (p.is_dir() and p.name == _STORE_SNAPSHOT_DIRNAME)
+    )
+
+
+def set_backup_dir(path: str | Path, *, move: bool = False,
+                   base: Optional[Path] = None) -> dict:
+    """Point every okuro backup at ``path``: writes ``backup.dir`` to
+    config.yaml. With ``move``, the backups okuro already wrote follow it
+    (a move across volumes is copy + delete, one item at a time).
+
+    Moves only when the resolver, re-read AFTER the write, agrees that
+    ``base``'s backups now live at ``path`` — never on a guess."""
+    from okuro.db import engine
+
+    base = base or okuro_dir()
+
+    check = check_backup_dir(path)
+    if check["error"]:
+        raise ValueError(f"cannot use {check['path']} for backups: {check['error']}")
+    new = Path(check["path"])
+    new.mkdir(parents=True, exist_ok=True)
+    old = backups_dir(base)
+
+    import yaml
+    cfg_path = Path(engine.CONFIG_PATH) if engine.CONFIG_PATH is not None else engine.config_path()
+    data: dict = {}
+    if cfg_path.exists():
+        data = yaml.safe_load(cfg_path.read_text()) or {}
+    data["backup"] = {**(data.get("backup") or {}), "dir": str(new)}
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cfg_path.with_name(cfg_path.name + ".tmp")
+    tmp.write_text(yaml.safe_dump(data, sort_keys=False))
+    os.replace(tmp, cfg_path)
+
+    effective = backups_dir(base)
+    moved: list[str] = []
+    if move and effective.resolve() == new.resolve() and old.resolve() != new.resolve():
+        for item in _okuro_items(old):
+            target = new / item.name
+            if target.exists():
+                continue  # never overwrite a backup already at the target
+            shutil.move(str(item), str(target))
+            moved.append(item.name)
+
+    return {
+        "dir": str(effective),
+        "previous": str(old),
+        "moved": moved,
+        "left_behind": [p.name for p in _okuro_items(old)] if old.resolve() != new.resolve() else [],
+        "env_override": os.environ.get(engine.BACKUP_DIR_ENV),
+    }
 
 
 # ── service control (best-effort, OS-abstracted) ────────────────────────────

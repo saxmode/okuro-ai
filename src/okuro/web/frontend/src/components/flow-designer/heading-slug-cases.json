@@ -1,0 +1,50 @@
+{
+  "_about": "ONE heading-slug rule, two implementations: flow_designer/links.py parse_headings (anchor resolution on save) and artifact-headings.ts (ids in the reader). Both test suites read this file; a case that passes one and fails the other is the drift it exists to catch.",
+  "cases": [
+    {
+      "name": "numbered section with parentheses",
+      "markdown": "## 3. Pitfall catalogue (by stage)",
+      "slugs": ["3-pitfall-catalogue-by-stage"]
+    },
+    {
+      "name": "em dash, at-sign and dots collapse",
+      "markdown": "### Stage 0 — Google @northwind.example account and access lists",
+      "slugs": ["stage-0-google-northwindexample-account-and-access-lists"]
+    },
+    {
+      "name": "emphasis, inline code and a link render as their text",
+      "markdown": "## The **bold** `code` [link text](https://example.com/x)",
+      "slugs": ["the-bold-code-link-text"]
+    },
+    {
+      "name": "duplicates get -1, -2 in document order",
+      "markdown": "## Notes\n\ntext\n\n## Notes\n\n### Notes",
+      "slugs": ["notes", "notes-1", "notes-2"]
+    },
+    {
+      "name": "a heading in fenced code is not a heading",
+      "markdown": "# Real\n\n```md\n# not a heading\n```\n\n## Also real",
+      "slugs": ["real", "also-real"]
+    },
+    {
+      "name": "setext headings",
+      "markdown": "Title here\n==========\n\nSub part\n--------",
+      "slugs": ["title-here", "sub-part"]
+    },
+    {
+      "name": "closing hashes and non-ASCII letters",
+      "markdown": "## Ürgent fix ##",
+      "slugs": ["rgent-fix"]
+    },
+    {
+      "name": "a heading of punctuation only",
+      "markdown": "## —",
+      "slugs": ["section"]
+    },
+    {
+      "name": "a thematic break after a blank line is not a heading",
+      "markdown": "Para\n\n---\n\n## After",
+      "slugs": ["after"]
+    }
+  ]
+}

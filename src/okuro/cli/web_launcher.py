@@ -10,7 +10,9 @@
 #   def fetch_onboarding_state
 #   def has_display
 #   def open_in_browser
-#   def open_in_webview
+#   def _boot_page / def _boot_in_console   (the window's own starting / error page)
+#   def _enable_qt_fullscreen   (a page may take the whole screen in the Qt window)
+#   def open_in_webview   (boot= : bring a service up before loading the url)
 #   def serve_until_signal
 # AGENT_HEADER_END -->
 """Shared helpers for launching the FastAPI/uvicorn server from the CLI.
@@ -35,7 +37,7 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 from urllib.error import URLError
 from urllib.request import urlopen
 from okuro.db.engine import okuro_home
@@ -109,6 +111,13 @@ _SW_SELF_HEAL_JS = """
 
 
 _OKURO_PROCESS_NAME = "Okuro"
+
+# THE LAUNCHER'S NAME, AS THE WINDOW MUST REPEAT IT. install.sh [7/11] writes
+# the app-grid / Dock entry as ``<this>.desktop``; a Wayland window is tied to
+# that entry ONLY by its xdg_toplevel app_id being this exact string. Change
+# one, change both — tests/cli/test_web_launcher_engine.py reads install.sh
+# and fails when they drift.
+_DESKTOP_ENTRY_ID = "okuro"
 
 
 def _app_icon_path() -> Optional[Path]:
@@ -243,9 +252,10 @@ def _set_macos_app_icon() -> None:
 def _set_qt_app_identity() -> None:
     """Give the Qt application its own name and icon.
 
-    WHY THIS IS NOT THE macOS BLOCK ABOVE. That block drives AppKit directly
-    because pywebview's cocoa backend creates ``NSApplication`` from pyobjc,
-    and ``NSBundle.mainBundle()`` then resolves to Homebrew's ``Python.app``.
+    WHY THIS IS NOT THE macOS BLOCK ABOVE. That block drives AppKit directly;
+    it was written for pywebview's cocoa backend (no longer used since the
+    2026-10-13 engine pin), which created ``NSApplication`` from pyobjc, and
+    ``NSBundle.mainBundle()`` then resolves to Homebrew's ``Python.app``.
     Under Qt the NSApplication belongs to Qt, so the identity is Qt's to set —
     ``QApplication.applicationName`` / ``applicationDisplayName`` feed the
     macOS Dock title and menu bar, and ``setWindowIcon`` feeds the Dock icon,
@@ -285,6 +295,102 @@ def _set_qt_app_identity() -> None:
         log.debug("Qt identity failed: %r", exc)
 
 
+def _enable_qt_fullscreen(window) -> None:
+    """Let a page in the Qt window go TRULY fullscreen — the whole screen.
+
+    THE SYMPTOM (todo bf252600, owner batch 2 item 4 A, 2026-11-28): the Made
+    playlist player and Slides' present mode only ever filled the WINDOW,
+    because the page read ``document.fullscreenEnabled === false`` and took its
+    window-sized fallback (``made-playlist-player.tsx``, ``present-mode.tsx``).
+
+    WHY IT WAS OFF. pywebview 6.2.1's Qt backend never sets QtWebEngine's
+    ``FullScreenSupportEnabled`` (off by default) and never connects the page's
+    ``fullScreenRequested`` signal — ``platforms/qt.py`` has neither. With the
+    attribute off Chromium reports fullscreen as unavailable to every page; with
+    it on but the signal unanswered, the request is refused.
+
+    WHAT THIS DOES. Turns the attribute on and answers the request: accept it,
+    and move the WINDOW to full screen and back, so the element Chromium makes
+    fullscreen fills the screen and not only the view. Leaving (Esc, the page's
+    own exit) restores what the window was — maximized stays maximized. It keeps
+    pywebview's own ``is_fullscreen`` flag in step, so its ``toggle_fullscreen``
+    still reads the truth.
+
+    WHEN. ``window.events.before_show`` fires inside pywebview's ``BrowserView``
+    constructor on the GUI thread (``should_lock=True``: synchronous), after the
+    page and its profile exist and before the first load — the one moment the
+    page can be configured from the thread that owns it. ``window.native`` is
+    that ``BrowserView`` (a ``QMainWindow``) and ``native.webview`` its view.
+    """
+    native = getattr(window, "native", None)
+    view = getattr(native, "webview", None)
+    if view is None:
+        log.warning("fullscreen not enabled: the Qt window has no web view yet")
+        return
+    try:
+        from qtpy.QtWebEngineWidgets import QWebEngineSettings  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001 — not a QtWebEngine window
+        log.debug("fullscreen not enabled (no QtWebEngine): %r", exc)
+        return
+
+    page = view.page()
+    page.settings().setAttribute(QWebEngineSettings.WebAttribute.FullScreenSupportEnabled, True)
+    was_maximized = {"v": False}
+
+    def _on_request(request) -> None:
+        request.accept()
+        want = bool(request.toggleOn())
+        if want == native.isFullScreen():
+            return
+        if want:
+            was_maximized["v"] = native.isMaximized()
+            native.showFullScreen()
+        elif was_maximized["v"]:
+            native.showMaximized()
+        else:
+            native.showNormal()
+        native.is_fullscreen = want
+
+    page.fullScreenRequested.connect(_on_request)
+
+
+def _bind_qt_window_to_desktop_entry() -> None:
+    """Tell Qt which ``.desktop`` entry this window belongs to — BEFORE it exists.
+
+    THE SYMPTOM THIS CURES (GNOME 50 / Ubuntu 26.04, Wayland only): clicking
+    okuro in the Dock started a second okuro instead of raising the open one,
+    and the running window got its own Dock tile with the Python icon.
+
+    THE MECHANISM, read from Qt 6.11 source (qtbase
+    src/plugins/platforms/wayland/qwaylandwindow.cpp:160-169): when a window's
+    surface is created, Qt sends ``xdg_toplevel.set_app_id`` with
+    ``QGuiApplication::desktopFileName()`` — and when that is empty, with
+    ``QFileInfo(applicationFilePath()).baseName()``. For okuro that path is the
+    interpreter, ``python3.12``, so the app_id was ``python3``. GNOME matches a
+    window to its launcher by app_id, so it found no running ``okuro.desktop``
+    (Dock click = new launch) and showed the window as a separate app.
+
+    WHY IT WORKED BEFORE. Under X11 the same window carried
+    ``WM_CLASS = Okuro`` — Qt's xcb plugin capitalises argv[0]'s basename
+    (``okuro``) — which ``StartupWMClass=Okuro`` matched. Measured on the
+    owner's host: the Xorg log was last written 2026-10-22, the release
+    upgrade ran 2026-10-26, and Ubuntu 26.04 ships no GNOME X11 session — so
+    Qt now loads its Wayland plugin and that match went with it.
+
+    WHY HERE AND NOT IN ``_set_qt_app_identity``. That runs from
+    ``webview.start(func=...)``, after the window is on screen; the app_id is
+    sent once, at surface creation. ``setDesktopFileName`` is static, so it is
+    set before pywebview constructs the QApplication. Harmless on X11, macOS
+    and Windows, which do not read it for window matching.
+    """
+    try:
+        from qtpy.QtGui import QGuiApplication  # noqa: PLC0415
+
+        QGuiApplication.setDesktopFileName(_DESKTOP_ENTRY_ID)
+    except Exception as exc:  # noqa: BLE001 — a window without a Dock match beats no window
+        log.warning("could not bind the window to %s.desktop: %r", _DESKTOP_ENTRY_ID, exc)
+
+
 def _macos_post_start_callback() -> None:
     """Runs on the GUI loop right after ``webview.start`` initialises NSApp.
 
@@ -320,24 +426,32 @@ def pick_free_port(
     Falls back to an OS-assigned ephemeral port if the whole range is taken.
 
     Defaults come from :mod:`okuro.system.port_registry` so we never accidentally
-    hand out a port reserved for a long-running plist (orchestrator on 13333,
-    embed on 13334). Any port in ``reserved`` is skipped even if free — used
-    by the dashboard fallback so it can never squat on the embed port between
-    embed-service restarts.
+    hand out a port reserved for a long-running service (orchestrator on 13333,
+    embed on 13334). Any port in ``reserved`` is skipped even if free.
+
+    THE DEFAULT ``preferred`` USED TO BE ``orchestrator_port()`` — the one port
+    this docstring promised never to hand out. The app window called this with
+    no arguments whenever nothing answered on 13333, which during a service
+    restart meant it took 13333 itself and the service could not bind
+    (measured 2026-11-18, okuro-orchestrator FAILED for seven hours). The
+    default is now the transient wizard port, and a reserved port is handed
+    out only when a caller names it explicitly.
     """
     from okuro.system.port_registry import (
-        orchestrator_port,
         wizard_fallback_range,
+        wizard_port_preferred,
         reserved_okuro_ports,
     )
 
+    explicit = preferred is not None
     if preferred is None:
-        preferred = orchestrator_port()
+        preferred = wizard_port_preferred()
     if fallback_range is None:
         fallback_range = wizard_fallback_range()
     # Always honour the canonical reserved set; callers can extend via the arg.
     skip = set(reserved_okuro_ports()) | (reserved or set())
-    skip.discard(preferred)  # caller asked for it explicitly, that wins.
+    if explicit and preferred not in (reserved or set()):
+        skip.discard(preferred)  # caller asked for it explicitly, that wins.
 
     def _is_free(p: int) -> bool:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -348,7 +462,7 @@ def pick_free_port(
             except OSError:
                 return False
 
-    if _is_free(preferred):
+    if preferred not in skip and _is_free(preferred):
         return preferred
     lo, hi = fallback_range
     for p in range(lo, hi + 1):
@@ -407,16 +521,40 @@ def fetch_onboarding_state(port: int) -> Optional[dict]:
         return None
 
 
+def _macos_gui_session() -> bool:
+    """True when this process belongs to the logged-in user's desktop (Aqua).
+
+    macOS has no DISPLAY to look at. ``launchctl managername`` names the
+    session the process runs in: "Aqua" in Terminal.app and in GUI-bound
+    launch agents, "Background" over SSH or in a background agent (measured
+    on macOS 27, 2026-11-13). Outside Aqua no window can be ours, and the
+    browser fallback's `open` would land on whoever sits at the screen. When
+    the question cannot be answered, keep the old answer (yes).
+    """
+    import subprocess
+
+    try:
+        out = subprocess.run(["launchctl", "managername"], capture_output=True,
+                             text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    name = out.stdout.strip()
+    return name == "Aqua" or not name
+
+
 def has_display() -> bool:
     """Heuristic: can this environment actually open a browser window?
 
     Returns False on typical headless servers (SSH without X forwarding,
-    container with no desktop). On macOS we always say True — `open`
-    works without DISPLAY. Windows ditto.
+    container with no desktop) and on macOS outside the desktop session
+    (SSH, background agents) — an unattended install there must print the
+    URL, not open a window on someone's screen. Windows: always True.
     """
     import sys
 
-    if sys.platform == "darwin" or sys.platform.startswith("win"):
+    if sys.platform == "darwin":
+        return _macos_gui_session()
+    if sys.platform.startswith("win"):
         return True
     # Linux: needs DISPLAY or WAYLAND_DISPLAY
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
@@ -431,106 +569,154 @@ def open_in_browser(url: str) -> bool:
         return False
 
 
-def _pin_webview_backend() -> str:
-    """Choose the rendering backend EXPLICITLY, before ``import webview``.
+def _module_present(name: str) -> bool:
+    """find_spec without its trap: for a dotted name it IMPORTS the parent,
+    and a missing parent raises ModuleNotFoundError instead of returning None
+    (2026-11-13: no PyQt6 installed → the wizard crashed before it could fall
+    back to the browser). Absent, broken or unimportable all mean "no"."""
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
 
-    THE DEFAULT IS NOT A CHOICE, IT IS THE USER'S DESKTOP. ``webview/guilib.py:93``
-    reads::
 
-        forced_gui = 'qt' if 'KDE_FULL_SESSION' in os.environ else None
+def _qt_webengine_installed() -> bool:
+    """True when pywebview's Qt backend can find QtWebEngine (the desktop extra)."""
+    return _module_present("qtpy") and (
+        _module_present("PySide6.QtWebEngineWidgets")
+        or _module_present("PyQt6.QtWebEngineWidgets")
+    )
 
-    and nothing here ever set ``PYWEBVIEW_GUI``. So okuro shipped TWO engines:
-    a KDE session got Qt/QtWebEngine (Chromium), every other Linux session got
-    WebKitGTK. Same build, same version, different renderer — which means no
-    measurement taken on one machine transferred to another.
 
-    WHY QT, AND WHY ON EVERY PLATFORM. WebKitGTK 2.52.6 has no compositor path
-    for animations: measured 2026-09-18 with an external 60fps screen recording
-    of the real window, a ``translateX`` driven by the Web Animations API froze
-    for 633ms under a 700ms main-thread block, behaving identically to an
-    animated ``left``. Chrome 153 held 17ms — one frame — through the same
-    block. The engine cannot be fixed from our side; it is pinned away from.
-    Qt everywhere (rather than Linux-only) is the owner's call: one engine is
-    what makes a gate result mean the same thing for every user.
+def _pin_webview_backend() -> Optional[str]:
+    """THE APP-WINDOW ENGINE POLICY — the one place it is stated.
 
-    AN EXPLICIT ``PYWEBVIEW_GUI`` WINS. This is a default, not a lock — a user
-    debugging a backend-specific problem must be able to ask for the other one.
+    Decided by the owner on 2026-10-13 (memory 126242d4)::
 
-    Returns the backend name that will be used, for logging by the caller.
+        Linux, macOS   qt (QtWebEngine = Chromium), or NO window at all:
+                       None, and the caller opens the user's normal browser
+        Windows        PYWEBVIEW_GUI if set, else qt when installed,
+                       else edgechromium (WebView2 = Chromium)
+
+    Runs before ``import webview``: pywebview reads ``PYWEBVIEW_GUI`` at IMPORT
+    time (``webview/guilib.py``), so a pin written afterwards is read by nobody.
+
+    WHY NOT pywebview's OWN DEFAULT. ``guilib.py:93`` forces qt only on a KDE
+    session, so every other Linux desktop got WebKitGTK from the same build.
+    WebKitGTK 2.52.6 has no compositor path for animations — measured
+    2026-09-18 with a 60fps recording of the real window, a WAAPI
+    ``translateX`` froze for 633ms under a 700ms main-thread block where Chrome
+    153 held 17ms. Nothing on our side can fix that, so on Linux and macOS
+    there is no second window engine any more: no WebKitGTK window, no
+    WKWebView window. Without the desktop extra okuro is a browser tab.
+
+    WHY ``PYWEBVIEW_GUI`` IS IGNORED ON LINUX AND macOS. Qt is the only engine
+    the policy allows there, so the variable could only ever select one the
+    policy forbids (gtk, cocoa). It is overwritten with ``qt`` — a stale value
+    in a user's shell must not bring WebKitGTK back. On Windows it still
+    chooses between qt and edgechromium, both Chromium, so it stays honoured
+    there and Windows behaves exactly as before.
+
+    Returns the backend that will be used, or None for "open the browser".
     """
     override = os.environ.get(_BACKEND_ENV, "").strip().lower()
-    if override:
-        log.info("webview backend: %r (PYWEBVIEW_GUI override, not okuro's default)", override)
-        return override
 
-    if importlib.util.find_spec("qtpy") and (
-        importlib.util.find_spec("PySide6.QtWebEngineWidgets")
-        or importlib.util.find_spec("PyQt6.QtWebEngineWidgets")
-    ):
+    if platform.system() == "Windows":
+        if override:
+            log.info("webview backend: %r (PYWEBVIEW_GUI override, not okuro's default)", override)
+            return override
+        if _qt_webengine_installed():
+            os.environ[_BACKEND_ENV] = "qt"
+            log.info("webview backend: qt (QtWebEngine/Chromium)")
+            return "qt"
+        log.info("webview backend: edgechromium (WebView2/Chromium)")
+        return "edgechromium"
+
+    if override and override != "qt":
+        log.warning(
+            "PYWEBVIEW_GUI=%r ignored — on %s the app window is Qt/QtWebEngine only",
+            override, platform.system(),
+        )
+    if _qt_webengine_installed():
         os.environ[_BACKEND_ENV] = "qt"
         log.info("webview backend: qt (QtWebEngine/Chromium)")
         return "qt"
-
-    # The native backend for this platform, named rather than left to guilib's
-    # own ordering so the log says what actually happened. Windows is already
-    # Chromium (WebView2) and macOS is Apple WebKit, not WebKitGTK — neither
-    # is the engine the pin exists to avoid, so falling back there is cheap.
-    native = {"Linux": "gtk", "Darwin": "cocoa", "Windows": "edgechromium"}.get(
-        platform.system(), "gtk"
-    )
     log.warning(
-        "Qt/QtWebEngine bindings not installed — falling back to %r. "
-        "Install the desktop extra for the Chromium renderer: pip install 'okuro[desktop]'",
-        native,
+        "app window: Qt/QtWebEngine not installed — opening the default browser. "
+        "Install the desktop extra for the app window: pip install 'okuro[desktop]'"
     )
-    return native
+    return None
 
 
-def _grant_gtk_media_permissions(window_uid: str) -> bool:
-    """GTK/WebKit denies ``getUserMedia`` by default (no permission-request
-    handler), so the intake-drawer mic fails with "request is not allowed".
-    Enable media-stream + auto-grant the user-media permission on the WebKit
-    webview for this window. No-op (returns False) on non-GTK backends.
+#: A boot step: called with ``report(message)``, returns None once the page at
+#: ``url`` can be loaded, or the one sentence (cause + fix) to show instead.
+BootFn = Callable[[Callable[[str], None]], Optional[str]]
+
+
+def _boot_page(message: str, *, error: bool = False) -> str:
+    """The window's own page while okuro brings its service up — or, when it
+    cannot, the sentence that says why and what fixes it.
+
+    The app window is frameless, so this page carries what the SPA shell
+    normally provides: a drag strip (pywebview's ``.pywebview-drag-region``)
+    and a close button (the JS bridge's ``close()``). Without them a window
+    stuck on an error could be neither moved nor closed.
     """
+    import html
+
+    head = "okuro could not start" if error else "okuro is starting…"
+    accent = "#e5484d" if error else "#8b8b94"
+    return f"""<!doctype html>
+<html><head><meta charset="utf-8"><title>Okuro</title><style>
+html,body{{margin:0;height:100%;background:#0e0e10;color:#e8e8ea;
+  font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}}
+.bar{{height:36px;display:flex;justify-content:flex-end;align-items:center;padding:0 8px}}
+.bar button{{background:none;border:0;color:#8b8b94;font-size:18px;cursor:pointer;
+  width:32px;height:28px;border-radius:6px}}
+.bar button:hover{{background:#1d1d21;color:#e8e8ea}}
+main{{display:flex;flex-direction:column;justify-content:center;align-items:center;
+  height:calc(100% - 36px);padding:0 32px;text-align:center}}
+h1{{font-size:20px;font-weight:600;margin:0 0 12px}}
+p{{margin:0;max-width:640px;color:{accent};white-space:pre-wrap;user-select:text}}
+</style></head><body>
+<div class="bar pywebview-drag-region"><button title="Close"
+  onclick="window.pywebview&&window.pywebview.api.close()">&#x2715;</button></div>
+<main><h1>{html.escape(head)}</h1><p id="detail">{html.escape(message)}</p></main>
+<script>window.__okuroStatus=function(t){{document.getElementById('detail').textContent=t;}};</script>
+</body></html>"""
+
+
+def _boot_in_console(boot: BootFn) -> bool:
+    """Run ``boot`` where no window can show it: say each step, then the verdict."""
+    from .output import fail, info  # noqa: PLC0415
+
+    def report(msg: str) -> None:
+        if not msg.startswith("waiting for"):  # the per-poll tick is window-only
+            info(msg)
+
     try:
-        import gi
-
-        from webview.platforms.gtk import BrowserView
-
-        for ver in ("4.1", "4.0"):
-            try:
-                gi.require_version("WebKit2", ver)
-                break
-            except Exception:
-                continue
-        from gi.repository import WebKit2 as webkit  # noqa: E402
-
-        bv = getattr(BrowserView, "instances", {}).get(window_uid)
-        wv = getattr(bv, "webview", None) if bv else None
-        if wv is None:
-            return False
-
-        def _on_perm(_wv, request):
-            try:
-                if isinstance(request, webkit.UserMediaPermissionRequest):
-                    request.allow()
-                    return True
-            except Exception:  # noqa: BLE001
-                pass
-            return False
-
-        settings = wv.get_settings()
-        for prop in ("enable-media-stream", "enable-webrtc", "enable-media", "enable-mediasource"):
-            try:
-                settings.set_property(prop, True)
-            except Exception:  # noqa: BLE001
-                pass
-        wv.connect("permission-request", _on_perm)
-        log.info("granted GTK WebKit media (mic) permissions for window %s", window_uid)
-        return True
-    except Exception as exc:  # noqa: BLE001 — non-GTK backend / import failure
-        log.debug("GTK media permission grant skipped: %r", exc)
+        error = boot(report)
+    except Exception as exc:  # noqa: BLE001
+        error = f"okuro could not start ({exc})"
+    if error is not None:
+        fail(error)
         return False
+    return True
+
+
+def _serve_in_browser(url: str, reason: str) -> None:
+    """THE browser fallback: open ``url`` in the user's browser, keep serving.
+
+    One path for every way the window can be unavailable — no window engine
+    under the policy above, pywebview failing to import, ``webview.start``
+    failing — so the user sees the same message whichever one it was.
+    """
+    from .output import warn  # noqa: PLC0415
+
+    log.warning("opening the default browser instead of the app window: %s", reason)
+    warn(f"Opening Okuro in your browser — {reason}")
+    open_in_browser(url)
+    serve_until_signal()
 
 
 def open_in_webview(
@@ -539,20 +725,29 @@ def open_in_webview(
     width: int = 1440,
     height: int = 900,
     private_mode: bool = False,
+    boot: Optional[BootFn] = None,
 ) -> None:
     """Open ``url`` in a native webview window — no browser chrome, no "Not
     secure" banner. BLOCKS the calling thread until the window closes.
 
-    Must be called on the **main thread** (pywebview/GTK/WKWebView/WebView2
-    require the UI loop on the main thread). Uvicorn runs on a daemon
-    background thread, so closing the window ends the process.
+    ``boot`` (2026-11-18): something has to come up before ``url`` can load —
+    the okuro-orchestrator service. The window opens at once on its own
+    "okuro is starting…" page, ``boot`` runs on a background thread with a
+    ``report`` that updates that page, and the window then loads ``url`` —
+    or shows boot's sentence (cause + fix) with a close button. Where no
+    window can open, boot runs in the terminal first and the browser opens
+    only if it succeeded.
 
-    Falls back to ``open_in_browser`` + ``serve_until_signal`` when pywebview
-    or its native backend isn't available (e.g. headless host, WebKit
-    bindings missing).
+    Must be called on the **main thread** (pywebview/Qt/WebView2 require the
+    UI loop on the main thread). Uvicorn runs on a daemon background thread,
+    so closing the window ends the process.
 
-    ``private_mode`` (default False) controls WKWebView / WebView2 / WebKitGTK
-    persistent storage. False = persistent (cookies, localStorage,
+    Falls back to the user's browser (``_serve_in_browser``) when the policy in
+    ``_pin_webview_backend`` names no window engine (Linux/macOS without the
+    desktop extra) or pywebview fails to import or start.
+
+    ``private_mode`` (default False) controls the webview's persistent
+    storage. False = persistent (cookies, localStorage,
     IndexedDB, SW registrations, **back-forward cache including
     scroll-restoration** survive across launches; needed for the dashboard's
     People-graph layout). True = ephemeral (every launch is a fresh state;
@@ -567,6 +762,15 @@ def open_in_webview(
     so didn't see the cached state. cmd_init now passes private_mode=True
     for the wizard.
     """
+    # MUST precede `import webview` — guilib resolves the backend at import
+    # time, so a pin written afterwards is read by nobody.
+    backend = _pin_webview_backend()
+    if backend is None:
+        if boot is not None and not _boot_in_console(boot):
+            return
+        _serve_in_browser(url, "the app window needs the desktop extra: pip install 'okuro[desktop]'")
+        return
+
     # macOS: override Dock title BEFORE pyobjc creates NSApp. Without this,
     # the Dock and cmd-tab show "Python" because NSBundle.mainBundle()
     # resolves to Python.framework's Resources/Python.app — bundle-layout
@@ -574,27 +778,26 @@ def open_in_webview(
     # Python.framework's own bundle resolution.
     _set_macos_process_name()
 
-    # MUST precede `import webview` — guilib resolves the backend at import
-    # time, so a pin written afterwards is read by nobody.
-    backend = _pin_webview_backend()
-
     try:
         import webview
 
         # A REAL DOWNLOAD PATH, FOR THE FIRST TIME ON THE DESKTOP.
-        # `<a download>` is a silent no-op in WKWebView and WebKitGTK — both
-        # ignore the attribute — which is why the artifacts viewer routes
-        # binaries through `open_external` with a tokenised URL instead.
+        # `<a download>` was a silent no-op in the WebKit windows okuro used to
+        # open (WKWebView, WebKitGTK) — which is why the artifacts viewer
+        # routes binaries through `open_external` with a tokenised URL instead.
         # QtWebEngine has an actual download API, and pywebview wires it at
         # qt.py:449-450 — but only when this setting is on, and it ships off.
-        # Turning it on costs nothing on the other backends (they read the
-        # same flag and have no such hook).
+        # Turning it on costs nothing on edgechromium (it reads the same flag
+        # and has no such hook).
         webview.settings["ALLOW_DOWNLOADS"] = True
     except Exception as e:
-        log.warning("pywebview import failed (%s); falling back to default browser", e)
-        open_in_browser(url)
-        serve_until_signal()
+        if boot is not None and not _boot_in_console(boot):
+            return
+        _serve_in_browser(url, f"pywebview failed to import ({e})")
         return
+
+    if backend == "qt":
+        _bind_qt_window_to_desktop_entry()
 
     class _WindowApi:
         """JS bridge for the custom window chrome. The React shell renders its
@@ -602,15 +805,16 @@ def open_in_webview(
         ``window.pywebview.api.*``. Paired with ``frameless=True`` below to
         remove the OS title bar.
 
-        Frameless GTK windows don't get WM-assisted edge-resize on GNOME
-        Mutter, so the shell renders its own 8 resize handles and drives
-        them through ``get_bounds`` + ``resize_to``.
+        Frameless windows don't get WM-assisted edge-resize on GNOME Mutter,
+        so the shell renders its own 8 resize handles and drives them through
+        ``get_bounds`` + ``resize_to``.
         """
 
         MIN_W = 640
         MIN_H = 400
 
-        def __init__(self) -> None:
+        def __init__(self, backend: str) -> None:
+            self._backend = backend
             self.window = None
             self._closing = False
             # Authoritative maximized state is kept in sync with the
@@ -658,34 +862,16 @@ def open_in_webview(
                 self.window.maximize()
 
         def _is_currently_maximized(self) -> bool:
-            """Platform-aware query of the real window state.
+            """The window's real maximized state, as the backend reports it.
 
-            GTK exposes ``is_maximized()`` on Gtk.Window. Cocoa's pywebview
-            ``maximize`` is actually a resize-to-screen — so on mac we
-            detect by comparing window dimensions to screen dimensions.
+            Both remaining backends fire ``events.maximized`` / ``restored``
+            from the toolkit's own state change (pywebview 6.2.1: Qt
+            ``changeEvent`` at qt.py:620-635, WinForms ``on_resize`` at
+            winforms.py:417-430), so the flag ``_wire_events`` keeps IS the OS
+            state. The GTK and Cocoa probes that used to live here went with
+            those backends (memory 126242d4).
             """
-            import sys
-
-            if sys.platform == "darwin":
-                # Cocoa: pywebview's maximize just resizes to the screen.
-                try:
-                    import Cocoa  # type: ignore
-
-                    screen = Cocoa.NSScreen.mainScreen().frame().size
-                    return (
-                        int(self.window.width) >= int(screen.width) - 2
-                        and int(self.window.height) >= int(screen.height) - 2
-                    )
-                except Exception:  # noqa: BLE001
-                    return self._maximized
-            else:
-                try:
-                    from webview.platforms.gtk import BrowserView
-
-                    bv = BrowserView.instances.get(self.window.uid)
-                    return bool(bv and bv.window.is_maximized())
-                except Exception:  # noqa: BLE001
-                    return self._maximized
+            return self._maximized
 
         def _save_bounds(self) -> None:
             try:
@@ -699,71 +885,21 @@ def open_in_webview(
                 self._saved_bounds = None
 
         def _unmaximize(self) -> None:
-            """Exit maximized state cleanly on each platform.
+            """Exit maximized state on the backend that is running.
 
-            GTK: ``Gtk.Window.unmaximize()`` is the only call that actually
-            clears the WM-level maximized flag. pywebview's public
-            ``Window.restore()`` runs ``deiconify + present`` which is
-            WRONG for this — it only unminimizes, leaving the maximized
-            state intact and silently swallowing subsequent resize/move
-            calls. We reach past the public API and call the GTK method
-            directly.
+            Qt: ``Window.restore()`` sets ``Qt.WindowNoState`` (qt.py
+            ``on_window_restore``), which clears the maximized state and
+            hands back Qt's own remembered normal geometry.
 
-            Cocoa: pywebview's maximize is a plain resize, so reversing
-            it is also a plain resize back to the saved bounds.
+            edgechromium (Windows): unchanged from before the engine pin —
+            a raw resize + move back to the bounds saved at maximize time.
             """
-            import sys
-
+            if self._backend == "qt":
+                self.window.restore()
+                return
             b = self._saved_bounds or {"x": 100, "y": 100, "width": 1200, "height": 800}
-
-            if sys.platform == "darwin":
-                self.window.resize(int(b["width"]), int(b["height"]))
-                self.window.move(int(b["x"]), int(b["y"]))
-                return
-
-            # Linux / GTK path: GLib-dispatch the real unmaximize onto the
-            # main thread (UI calls from non-main threads silently fail on
-            # Mutter), then resize+move to the user's saved bounds. The
-            # resize is a no-op while the window is still maximized, so
-            # we schedule it AFTER the unmaximize returns via the same
-            # idle queue.
-            try:
-                from webview.platforms.gtk import BrowserView
-                from gi.repository import GLib  # type: ignore
-
-                bv = BrowserView.instances.get(self.window.uid)
-                if bv is None:
-                    raise RuntimeError("pywebview BrowserView instance missing")
-
-                def _unmax_then_resize():
-                    try:
-                        bv.window.unmaximize()
-                    except Exception as exc:  # noqa: BLE001
-                        log.warning("Gtk.Window.unmaximize failed: %s", exc)
-                    # Resize/move on a fresh idle tick so GTK processes
-                    # the unmaximize first and treats these as
-                    # user-space dimensions, not contested with the WM.
-                    GLib.idle_add(self._apply_saved_bounds, b)
-                    return False  # don't re-run
-
-                GLib.idle_add(_unmax_then_resize)
-                return
-            except Exception as exc:  # noqa: BLE001
-                log.warning("GTK unmaximize path failed (%s); falling back to raw resize", exc)
-
-            # Safety net when we can't reach GTK (import error etc.):
-            # raw resize. Not ideal on a still-maximized GTK window, but
-            # better than a dead button.
             self.window.resize(int(b["width"]), int(b["height"]))
             self.window.move(int(b["x"]), int(b["y"]))
-
-        def _apply_saved_bounds(self, b: dict) -> bool:
-            try:
-                self.window.resize(int(b["width"]), int(b["height"]))
-                self.window.move(int(b["x"]), int(b["y"]))
-            except Exception as exc:  # noqa: BLE001
-                log.warning("restore resize/move failed: %s", exc)
-            return False
 
         def close(self) -> None:
             """Close the window and exit the process.
@@ -855,7 +991,7 @@ def open_in_webview(
             """Open ``url`` in the user's default system browser.
 
             pywebview silently drops ``window.open(url, "_blank")`` and
-            ``<a target="_blank">`` clicks on every backend (GTK/Cocoa/Qt)
+            ``<a target="_blank">`` clicks on every backend (Qt, edgechromium)
             unless the host wires a ``new_window`` handler. Rather than
             wrestling per-backend signals, expose a JS-callable bridge
             that routes via Python's ``webbrowser`` module — same path
@@ -878,12 +1014,13 @@ def open_in_webview(
                 return False
             return open_in_browser(url)
 
-    api = _WindowApi()
+    api = _WindowApi(backend)
 
     try:
         window = webview.create_window(
             title=title,
-            url=url,
+            url=None if boot is not None else url,
+            html=_boot_page("") if boot is not None else None,
             width=width,
             height=height,
             resizable=True,
@@ -899,32 +1036,24 @@ def open_in_webview(
             #       `.pywebview-drag-region`
             #   webview/util.py:379-380      the extra whole-window drag that
             #       easy_drag would add is gated to `edgechromium`
-            #   webview/platforms/gtk.py:229-235 / cocoa.py:462,477
-            #       the NATIVE drag handlers are gated on
-            #       `frameless and easy_drag`
+            #   webview/platforms/qt.py:141,219
+            #       the NATIVE drag handler is gated on `frameless and easy_drag`
             #
             # So the older note here — "easy_drag=True would hijack every
-            # mousedown in the window" — was only ever true on Windows. On GTK
-            # and Cocoa the JS path would do nothing at all; GTK would instead
-            # connect native button-press / motion-notify handlers, which is the
-            # real reason to keep this False, because those would fight the
-            # custom edge-resize bridge in _WindowApi.resize_to above.
+            # mousedown in the window" — was only ever true on Windows. On Qt
+            # the JS path would do nothing at all; Qt would instead drive the
+            # window from its own mouse-move handler, which is the real reason
+            # to keep this False, because that would fight the custom
+            # edge-resize bridge in _WindowApi.resize_to above.
             #
             # The region itself is mounted by the shell (`shell/App.tsx`, styled
             # in `shell/styles/shell.css`); `window-chrome.tsx`, which the old
             # note pointed at, is only reachable from the onboarding wizard, so
             # for the dashboard window there was no drag surface in the DOM at
             # all and the window could not be moved on any host.
-            #
-            # AND THERE IS A FOURTH HOST. webview/guilib.py:93 reads
-            # `forced_gui = 'qt' if 'KDE_FULL_SESSION' in os.environ else None`,
-            # so on a KDE session pywebview selects Qt/QtWebEngine (Chromium),
-            # not WebKitGTK — this module never sets PYWEBVIEW_GUI. Stated here
-            # because the shell's engine sniff assumes Linux implies WebKitGTK;
-            # nothing about the behaviour below depends on it.
             easy_drag=False,
-            # pywebview defaults text_select=False on the GTK / WebKit backend
-            # — drag-to-select is disabled at the webview layer, so no CSS
+            # pywebview defaults text_select=False — drag-to-select is
+            # disabled at the webview layer, so no CSS
             # override (user-select: text on body) reaches the user. Force it
             # on so artifact text, prompts, logs, etc. are selectable.
             text_select=True,
@@ -932,6 +1061,10 @@ def open_in_webview(
         )
         api.window = window
         api._wire_events()
+        if backend == "qt":
+            # TRUE FULLSCREEN for a page that asks (the Made player, Slides'
+            # present mode) — off in pywebview's Qt backend; see the function.
+            window.events.before_show += _enable_qt_fullscreen
         # Self-heal a stale-service-worker-poisoned profile on every load.
         # See _SW_SELF_HEAL_JS — no-op once the profile is clean.
         def _purge_stale_service_worker() -> None:
@@ -944,37 +1077,14 @@ def open_in_webview(
             window.events.loaded += _purge_stale_service_worker
         except Exception as exc:  # noqa: BLE001
             log.debug("could not wire SW self-heal on loaded: %r", exc)
-        # MEDIA PERMISSIONS ARE A PER-BACKEND CONCERN, AND ONLY ONE BACKEND
-        # NEEDS US. Verified in pywebview 6.2.1:
-        #
-        #   qt.py:283   `featurePermissionRequested` is connected, and
-        #   qt.py:293-299 grants MediaAudioCapture / MediaVideoCapture /
-        #               MediaAudioVideoCapture outright, denying everything
-        #               else. So mic and camera work on Qt with no help from
-        #               us — and screen share, clipboard-read and
-        #               notifications are DENIED there. If okuro ever needs
-        #               one of those, this is the seam, not a new hook.
-        #
-        #   gtk.py      ships no permission handler at all, which is why
-        #               _grant_gtk_media_permissions exists. It stays for the
-        #               fallback path, and only runs when we are on GTK.
-        #
-        # Calling the GTK grant on Qt was harmless (it returns False on an
-        # import error) but it logged a failure on every load and read as a
-        # broken mic to anyone looking. Dispatch instead of probing.
-        if backend == "gtk":
-            _media_granted = {"done": False}
-
-            def _grant_media_once() -> None:
-                if _media_granted["done"]:
-                    return
-                if _grant_gtk_media_permissions(window.uid):
-                    _media_granted["done"] = True
-
-            try:
-                window.events.loaded += _grant_media_once
-            except Exception as exc:  # noqa: BLE001
-                log.debug("could not wire media-permission grant on loaded: %r", exc)
+        # MEDIA PERMISSIONS NEED NO CODE HERE. Verified in pywebview 6.2.1:
+        # qt.py:283 connects `featurePermissionRequested` and qt.py:293-299
+        # grants MediaAudioCapture / MediaVideoCapture / MediaAudioVideoCapture
+        # outright, denying everything else. So mic and camera work on Qt with
+        # no help from us — and screen share, clipboard-read and notifications
+        # are DENIED there. If okuro ever needs one of those, this is the seam,
+        # not a new hook. (The WebKitGTK grant that used to sit here went with
+        # that backend; memory 126242d4.)
         # macOS: override Dock icon NOW that NSApp.sharedApplication()
         # exists (pywebview triggers its creation during create_window).
         # Without this, the Dock shows Python.framework's rocket icon
@@ -986,10 +1096,11 @@ def open_in_webview(
         debug = bool(os.environ.get("OKURO_WEBVIEW_DEBUG"))
         # Persistent storage profile so localStorage / cookies survive
         # window close + relaunch — REQUIRED for the dashboard so the
-        # People-graph layout etc. survive. EPHEMERAL for the wizard so
-        # WKWebView's back-forward cache (including scroll restoration)
-        # cannot land the user mid-flow when re-running install.sh after
-        # a failed first attempt.
+        # People-graph layout etc. survive. EPHEMERAL for the wizard so a
+        # persisted back-forward cache (including scroll restoration — first
+        # seen in the WKWebView window okuro used to open on macOS) cannot
+        # land the user mid-flow when re-running install.sh after a failed
+        # first attempt.
         # ``func`` runs on the GUI runloop AFTER pywebview's NSApp is up.
         # That's the earliest moment to override the Dock icon reliably —
         # calling setApplicationIconImage_ before this can be reset by
@@ -1003,9 +1114,36 @@ def open_in_webview(
         # is no QApplication. Running both also covers the Qt-on-macOS case,
         # where Qt owns the identity but AppKit's icon setter still applies to
         # the same shared NSApplication.
+        def run_boot() -> None:
+            import json
+
+            def report(msg: str) -> None:
+                try:
+                    window.evaluate_js(
+                        f"window.__okuroStatus&&window.__okuroStatus({json.dumps(msg)})")
+                except Exception as exc:  # noqa: BLE001 — a missed status line is cosmetic
+                    log.debug("boot status not shown: %r", exc)
+
+            try:
+                error = boot(report)
+            except Exception as exc:  # noqa: BLE001
+                error = f"okuro could not start ({exc})"
+            try:
+                if error is None:
+                    window.load_url(url)
+                else:
+                    log.warning("app window: %s", error)
+                    window.load_html(_boot_page(error, error=True))
+            except Exception as exc:  # noqa: BLE001 — the window was closed meanwhile
+                log.debug("boot result not shown: %r", exc)
+
         def post_start() -> None:
             _set_macos_app_icon()
             _set_qt_app_identity()
+            if boot is not None:
+                # A daemon thread, not pywebview's func thread (non-daemon):
+                # closing the window mid-boot must end the process.
+                threading.Thread(target=run_boot, daemon=True, name="okuro-boot").start()
         if private_mode:
             webview.start(
                 func=post_start,
@@ -1022,9 +1160,9 @@ def open_in_webview(
                 storage_path=storage_path,
             )
     except Exception as e:
-        log.warning("webview.start failed (%s); falling back to default browser", e)
-        open_in_browser(url)
-        serve_until_signal()
+        if boot is not None and not _boot_in_console(boot):
+            return
+        _serve_in_browser(url, f"the app window failed to start ({e})")
 
 
 def serve_until_signal() -> None:

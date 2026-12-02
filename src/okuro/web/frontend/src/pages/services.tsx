@@ -1,4 +1,4 @@
-import { useEffect, useState, useMemo } from "react";
+import { useCallback, useEffect, useState, useMemo } from "react";
 import { useNavigate } from "react-router";
 import { usePaneInterval } from "@/lib/pane-active";
 import type { LeafViewProps } from "@/shell/views/registry";
@@ -28,6 +28,8 @@ import {
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { useSectionTitle } from "@/shell/components/PageTitle";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
+import { CoMark } from "@/shell/components/CoMark";
 
 /**
  * /services — control okuro background services.
@@ -160,6 +162,21 @@ function statePill(state: string, active: boolean): PillVariant {
 export function ServicesPage({ id }: Partial<LeafViewProps> = {}) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  // CO-PRESENCE: the cards are ONE list okuro's guide reads out; their Restart buttons are its group
+  // (each is marked data-okuro-member). The first press only arms Restart — the user confirms.
+  const { ref: coListRef } = useCopresenceTarget("ui:services.list", "The services");
+  const { ref: coRestartRef } = useCopresenceTarget("ui:services.restart", "Restart a service");
+  const gridRef = useCallback(
+    (el: HTMLDivElement | null) => {
+      const a = coListRef(el);
+      const b = coRestartRef(el);
+      return () => {
+        a();
+        b();
+      };
+    },
+    [coListRef, coRestartRef],
+  );
   /**
    * `navigate` IS ABSENT IN NOTHING, but `id` is absent outside the shell
    * (`?embed=1`, a unit test), so the local fallback keeps the detail openable
@@ -307,7 +324,7 @@ export function ServicesPage({ id }: Partial<LeafViewProps> = {}) {
            8px root (globals.css:403-415, the Tailwind scale x2), so both rungs
            clear their requirement with room, and they flip against the named
            `pane` container (shell.css:963). */
-        <div className="grid grid-cols-1 @2xl:grid-cols-2 @4xl:grid-cols-3 gap-3">
+        <div ref={gridRef} className="grid grid-cols-1 @2xl:grid-cols-2 @4xl:grid-cols-3 gap-3">
           {services.map((row) => (
             <ServiceCard
               key={row.name}
@@ -397,6 +414,9 @@ function ServiceCard({
   onActed: () => void;
 }) {
   const pill = statePill(row.state, row.active);
+  // CO-PRESENCE: each card is a service by its name, so okuro's blob can come
+  // to the one it is looking at (shell/chat/watch.ts) and the chat sees it.
+  const { ref: coRef } = useCopresenceTarget(`service:${row.name}`, row.name);
 
   /**
    * R5 (372ccdb2), REVERSIBLE BRANCH — A TWO-STEP ARM, PER ACTION.
@@ -491,7 +511,7 @@ function ServiceCard({
   const canRestart = row.installed && busy === null;
 
   return (
-    <div className="rounded border border-border bg-surface p-3 flex flex-col gap-3">
+    <div ref={coRef} className="rounded border border-border bg-surface p-3 flex flex-col gap-3">
       {/* Header: name + state */}
       <button
         onClick={onOpenDetail}
@@ -501,7 +521,11 @@ function ServiceCard({
           <div className="font-mono text-sm font-medium text-fg truncate">
             {row.name}
           </div>
-          <StatePill variant={pill} label={row.state} />
+          <span className="flex shrink-0 items-center gap-1.5">
+            {/* What okuro did here — read, seen (shell/chat/watch.ts). */}
+            <CoMark entity={`service:${row.name}`} />
+            <StatePill variant={pill} label={row.state} />
+          </span>
         </div>
         <div className="text-2xs text-tertiary line-clamp-2">
           {row.description}
@@ -565,6 +589,8 @@ function ServiceCard({
           variant="outline"
           onClick={() => request("restart")}
           disabled={!canRestart}
+          data-okuro-member="ui:services.restart"
+          data-okuro-value={row.name}
           title={armed === "restart" ? "Click again to restart" : "Restart"}
           aria-label={
             armed === "restart" ? `Confirm restart ${row.name}` : `Restart ${row.name}`

@@ -147,7 +147,10 @@ def crop_version(
     if entry is None or not entry.is_file():
         return _nothing(len(pending), f"no entry document on disk for v{version['seq']}")
 
-    return _run(document, version, pending, entry)
+    # The sync API refuses on a thread with a running asyncio loop — the
+    # redline_open MCP handler's thread when it falls back to a local open.
+    from okuro.offloop import call_off_loop
+    return call_off_loop(_run, document, version, pending, entry)
 
 
 def _entry_path(document: dict, version: dict) -> Optional[Path]:

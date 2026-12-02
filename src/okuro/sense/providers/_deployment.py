@@ -14,6 +14,8 @@
 #   def record
 #   def write_managed
 #   def status
+#   def deploy_consented
+#   def _registered_before_manifest
 # AGENT_HEADER_END -->
 """Provenance record for the instruction files okuro writes into agent homes.
 
@@ -383,12 +385,86 @@ def status(path: str | Path, files: dict[str, dict] | None = None) -> str:
         return "unreadable"
 
 
+def deploy_consented() -> bool:
+    """True once the user has let okuro write into their AI tools' configs.
+
+    The wizard's canon_deploy step is that consent. Every write okuro makes on
+    its own — the regen after a profile save, the daemon's ``refresh`` — must
+    wait for it. Until 3.3.0 neither did: one onboarding save before the
+    consent step wrote ~/.claude, ~/.codex, ~/.cursor and ~/.gemini, even
+    after an explicit "skip".
+
+    THE EVIDENCE IS THIS MANIFEST. Only :func:`write_managed` adds an entry,
+    and once the automatic writers are gated on this function, only an
+    EXPLICIT deploy reaches ``write_managed`` on a home without one: the
+    wizard's consent step and the Settings re-deploy (POST
+    /api/onboarding/canon/deploy), ``okuro canon deploy``, ``okuro init
+    --cli``. An install that deployed on 3.1.0+ already has entries (every
+    write is recorded), so its refresh keeps running.
+
+    PRE-MANIFEST INSTALLS (public 3.0.0-3.0.2) never had this file. For them
+    the evidence is okuro's own MCP server entry in an AI tool's config — see
+    :func:`_registered_before_manifest`.
+
+    File existence is NOT consent: ~/.claude/CLAUDE.md may be the user's own,
+    and before this gate every onboarding save wrote one anyway. An
+    UNREADABLE manifest counts as consent — something wrote it, and only
+    okuro writes it (see :func:`manifest_state`).
+    """
+    state = manifest_state()
+    if state == "unreadable":
+        return True
+    if state == "ok" and load():
+        return True
+    return _registered_before_manifest()
+
+
+def _registered_before_manifest() -> bool:
+    """The upgrade bridge: okuro's MCP entry is in a tool okuro configures.
+
+    Public 3.0.0-3.0.2 kept no manifest, so without this a 3.0.x install that
+    had deployed would read "not consented" after the update: its refresh
+    would stop and update.sh would stop re-deploying, leaving its CLAUDE.md
+    and MCP registration to go stale.
+
+    WHY THIS IS EVIDENCE AND A FILE IS NOT. Measured on 3.0.2 (97acad7) in a
+    sandbox HOME: the writers a user who skipped still hit — the regen after
+    every profile save and the daemon ``refresh`` — wrote 24 files
+    (CLAUDE.md, AGENTS.md, okuro.mdc, hooks, settings.json) and NO MCP
+    config. ``okuro canon deploy`` (= the wizard's deploy step) wrote okuro's
+    server into ~/.claude.json, ~/.codex/config.toml, ~/.cursor/mcp.json and
+    antigravity's mcp_config.json. So on a 3.0.x home an instruction file
+    proves nothing, and okuro's MCP entry proves a deploy ran. In 3.3.0 only
+    explicit commands write that entry: the deploy step / Settings
+    re-deploy, ``okuro canon deploy``, ``okuro init --cli``, ``okuro ports
+    reassign`` (the antigravity bridge writes its own session home, not
+    ~/.gemini). It reads the same source as ``okuro canon status``.
+
+    Known limit, the same as the manifest's: 3.0.1/3.0.2's update.sh ran
+    ``canon deploy`` unconditionally, so a 3.0.0 user who skipped and then
+    updated also has the entry — indistinguishable from a real deploy.
+
+    Only the providers canon writes count; the legacy ~/.mcp.json shadow
+    (pre-3.0) does not. Any error reads as no evidence — consent fails
+    closed.
+    """
+    try:
+        from okuro.cli.mcp_config import registration_status
+
+        providers = registration_status(transport="stdio")["providers"]
+    except Exception:  # noqa: BLE001 — no evidence, not a crash in a writer's gate
+        log.debug("pre-manifest consent check failed", exc_info=True)
+        return False
+    return any(p.get("registered") for p in providers.values())
+
+
 __all__ = [
     "CLOBBER_REPORT_DAYS",
     "MAINTAINER_NOTICE",
     "MANIFEST_FILENAME",
     "MANIFEST_SCHEMA_VERSION",
     "clobbered_recently",
+    "deploy_consented",
     "entry",
     "load",
     "manifest_path",

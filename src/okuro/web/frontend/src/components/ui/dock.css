@@ -1,0 +1,117 @@
+/* THE DOCK (component.dock): engine tokens only — colours from --color-*, the
+   radius from --radius, motion from --motion-dock-* (owner A4A); every size and
+   position is dock-layout.ts's, set by dock.tsx. The glass is the engine's
+   .ds-blur-background.ds-elevated-blurred, the ring 1 px of the ink.
+   THE BAR FLIES BY TRANSFORM, NEVER BY left/top (todo b8fd760e): it sits at the surface's corner
+   and dock.tsx translates it to its place. A left/top glide is layout — every frame of the Dock
+   keeping clear of a toast, or flying home when it leaves, was a layout shift no hand caused
+   (Studio: 0.0015 at 1600 x 1000, its Library's no-shift gate red). A transform is motion only. */
+.dock {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 10;
+  box-sizing: border-box;
+  border-radius: var(--radius);
+  box-shadow: inset 0 0 0 1px var(--color-fg);
+  touch-action: pan-y;
+  transition:
+    transform var(--motion-dock-fly) var(--motion-dock-easing),
+    width var(--motion-dock-fly) var(--motion-dock-easing),
+    opacity var(--motion-dock-in) var(--motion-dock-easing);
+}
+/* nothing at home: invisible there, flies in from home on a pick */
+.dock[data-dock-empty] { opacity: 0; pointer-events: none; }
+.dock-probe { position: absolute; visibility: hidden; pointer-events: none; white-space: nowrap; }
+
+.dock-item {
+  position: absolute;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  /* nested corner: inner = max(0, outer - distance), an item sits DOCK.PAD (8px) inside the bar */
+  border-radius: max(0px, calc(var(--radius) - 8px));
+  background: transparent;
+  color: var(--color-fg);
+  cursor: pointer;
+  font: inherit;
+  clip-path: inset(0 0 0 0);
+  transition:
+    left var(--motion-dock-fly) var(--motion-dock-easing),
+    width var(--motion-dock-fly) var(--motion-dock-easing),
+    clip-path var(--motion-dock-fly) var(--motion-dock-easing),
+    background-color var(--motion-dock-in) ease,
+    box-shadow var(--motion-dock-in) ease,
+    color var(--motion-dock-in) ease;
+  animation: dock-in var(--motion-dock-in) var(--motion-dock-easing) both;
+}
+.dock[data-following] { transition: width var(--motion-dock-fly) var(--motion-dock-easing); }
+.dock[data-swiping] .dock-item { transition: background-color var(--motion-dock-in) ease, box-shadow var(--motion-dock-in) ease; }
+.dock-item:focus-visible { outline: 2px solid var(--color-fg); outline-offset: 2px; }
+.dock-item:hover:not(:disabled):not(.is-primary):not(.is-sep) { background: color-mix(in srgb, var(--color-fg) 10%, transparent); }
+.dock-item:disabled { color: var(--color-fg-subtle); cursor: default; }
+
+.dock-face { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; white-space: nowrap; animation: dock-fade var(--motion-dock-in) ease both; }
+.dock-icon { width: 20px; height: 20px; flex: none; }
+.dock-face.is-spinning .dock-icon { animation: dock-spin 1s linear infinite; }
+
+.dock-item.is-primary { background: var(--color-primary); color: var(--color-primary-foreground); }
+/* a primary that cannot act now looks it (Produce lane: "Make more like this" without a recipe) */
+.dock-item.is-primary:disabled { background: transparent; color: var(--color-fg-muted); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-fg) 22%, transparent); }
+.dock-item.is-primary:hover:not(:disabled) { background: color-mix(in srgb, var(--color-primary) 82%, var(--color-fg)); }
+.dock-item.is-anchor { background: color-mix(in srgb, var(--color-fg) 14%, transparent); box-shadow: inset 0 0 0 1px var(--color-fg); }
+.dock-item.is-ring { box-shadow: inset 0 0 0 2px var(--color-accent); }
+.dock-item.is-anchor.is-ring { box-shadow: inset 0 0 0 1px var(--color-fg), inset 0 0 0 3px var(--color-accent); }
+
+.dock-badge {
+  position: absolute; top: 3px; right: 3px; min-width: 16px; height: 16px; padding: 0 4px; box-sizing: border-box;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--color-accent); color: var(--color-accent-foreground); border-radius: var(--radius);
+}
+.dock-item.has-count .dock-face { padding-bottom: 12px; }
+.dock-count { position: absolute; left: 0; right: 0; bottom: 4px; text-align: center; color: var(--color-fg-muted); }
+
+.dock-item.is-chip { box-shadow: inset 0 0 0 1px var(--color-border); }
+.dock-item.is-chip .dock-face { justify-content: flex-start; padding: 0 12px; }
+.dock-chip-count { margin-left: 7px; color: var(--color-fg-muted); }
+.dock-check { width: 14px; height: 14px; margin-right: 6px; flex: none; }
+.dock-item.is-chip.is-chosen { box-shadow: inset 0 0 0 2px var(--color-accent); background: var(--color-accent-subtle); }
+.dock-item.is-chip.is-anchor { box-shadow: inset 0 0 0 1px var(--color-fg); background: color-mix(in srgb, var(--color-fg) 14%, transparent); }
+.dock-item.is-zero, .dock-item.is-zero .dock-chip-count { color: var(--color-fg-subtle); }
+.dock-item.is-tick { background: color-mix(in srgb, var(--color-accent) 30%, transparent); }
+
+.dock-item.is-sep { width: 1px; background: var(--color-border); pointer-events: none; cursor: default; }
+
+.dock-item.is-input { cursor: text; box-shadow: inset 0 0 0 1px var(--color-fg); display: flex; align-items: center; }
+.dock-input { all: unset; box-sizing: border-box; width: 100%; height: 100%; padding: 0 12px; color: var(--color-fg); }
+.dock-input::placeholder { color: var(--color-fg-subtle); }
+
+.dock-item.is-leaving { pointer-events: none; animation: dock-out var(--motion-dock-out) ease-in forwards; }
+
+.dock-fade { position: absolute; z-index: 3; pointer-events: none; opacity: 0; transition: opacity var(--motion-dock-out) ease; }
+.dock-fade.is-left { background: linear-gradient(90deg, var(--color-surface), transparent); }
+.dock-fade.is-right { background: linear-gradient(270deg, var(--color-surface), transparent); }
+.dock-fade[data-on] { opacity: 1; }
+
+/* the first placement and a re-measure jump; reduced motion = every duration 0, spinners still */
+.dock[data-boot], .dock[data-boot] * { transition: none !important; animation: none !important; }
+@media (prefers-reduced-motion: reduce) {
+  .dock, .dock * { transition: none !important; animation: none !important; }
+}
+
+@keyframes dock-in { from { opacity: 0; transform: scale(0.6); } to { opacity: 1; transform: none; } }
+@keyframes dock-out { from { opacity: 1; transform: none; } to { opacity: 0; transform: scale(0.6); } }
+@keyframes dock-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes dock-spin { to { transform: rotate(360deg); } }
+
+/* an element selected (useDockSelection): it is outlined, the rest of the surface dims */
+[data-dock-selected] { outline: 2px solid var(--color-fg); outline-offset: 2px; }
+[data-dock-focus] [data-dock-element]:not([data-dock-selected]) { opacity: 0.42; transition: opacity var(--motion-dock-in) ease; }
+@media (prefers-reduced-motion: reduce) {
+  [data-dock-focus] [data-dock-element]:not([data-dock-selected]) { transition: none; }
+}
+
+/* the home slot on a graph canvas: where the bar lives at home, as an inset for every fit */
+.dock-home-slot { position: absolute; bottom: 0; pointer-events: none; visibility: hidden; }
+.dock-chip-tag { margin-left: 7px; color: var(--color-accent); }

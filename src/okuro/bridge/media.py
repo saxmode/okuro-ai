@@ -110,6 +110,8 @@ def availability(modality: str = IMAGE) -> dict:
             "authenticated": state.auth.ready, "ready": state.ready,
             "detail": state.auth.detail,
         }
+        if state.auth.state == "off":
+            entry["off"] = True
         checked.append(entry)
         if state.ready:
             return {"available": True, "provider": pid, "state": "ready",
@@ -118,6 +120,13 @@ def availability(modality: str = IMAGE) -> dict:
     if not candidates:
         message = "No provider supports image generation"
         state = "unsupported"
+    elif any(c.get("off") for c in checked):
+        # Installed and switched off (Google's terms) — not "signed out":
+        # signing in would fix nothing, turning it on is the choice.
+        from okuro.system import agy_terms
+
+        message = agy_terms.off_message()
+        state = "off"
     elif any(c["installed"] for c in checked):
         message = "Sign in to the Antigravity CLI — run `agy` and complete sign-in"
         state = "signed_out"
@@ -197,7 +206,9 @@ def _build_instruction(prompt: str, name: str, aspect: Optional[str],
         args.append(f"  AspectRatio: {aspect}")
     if references:
         args.append("  ImagePaths: " + json.dumps(references))
-    return (
+    from .machine_call import mark
+
+    return mark(
         "Call the generate_image tool exactly once, with exactly these arguments:\n"
         + "\n".join(args)
         + "\n\nDo not rewrite, translate, shorten or embellish the Prompt — pass it "
@@ -237,6 +248,11 @@ def _run_tool_prompt(
     conversation id, which names the scratch dir to harvest.
     """
     cmd = [binary, "-p", instruction, *spec.get("flags", [])]
+    from okuro.system import agy_terms
+
+    off = agy_terms.refusal(cmd)
+    if off:  # backstop: generate_image already refused through availability()
+        return [], {"error": off}
     started = time.time()
     try:
         proc = subprocess.run(
@@ -312,6 +328,12 @@ def generate_image(
     """
     if not (prompt or "").strip():
         raise ValueError("generate_image requires a non-empty prompt")
+    # Isolated work (okuro.extensions.isolation): every media provider here is
+    # a cloud CLI, and isolated work never leaves this computer.
+    from okuro.extensions.isolation import REFUSED_CLOUD, active
+
+    if active():
+        raise MediaUnavailable(REFUSED_CLOUD.format(provider="the cloud picture engine"))
 
     avail = availability(IMAGE)
     provider_id = provider or avail.get("provider")

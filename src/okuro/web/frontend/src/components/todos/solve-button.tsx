@@ -2,7 +2,8 @@
  * Solve button + modal — opens a resolution path for a todo.
  *
  * Two paths:
- *   - Direct session (claude / gemini / codex) → mints an inline session
+ *   - Direct session (the providers GET /api/todos/solve/providers lists —
+ *     never a list typed here, todo d5f6df13) → mints an inline session
  *     and opens it inside a right-anchored slide-over panel on the
  *     same window. No popup. The session-bearer never enters the URL
  *     because it is passed directly to the panel as a prop.
@@ -25,7 +26,7 @@
  */
 
 import { useEffect, useRef, useState } from "react";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { Loader2, MessageSquare, Wand2 } from "lucide-react";
 import { Link } from "react-router";
 import { Button } from "@/components/ui/button";
@@ -41,10 +42,12 @@ import { FieldLabel } from "@/components/ui/form-primitives";
 import { toast } from "@/components/ui/toast";
 import { ApiError } from "@/lib/api";
 import { SolveSessionPanel } from "@/components/inline/solve-session-panel";
+import { providerWord } from "@/shell/chat/models";
 import {
   solveApi,
   type SolveMode,
   type SolveProvider,
+  type SolveProviderOption,
   type SolveResult,
 } from "@/lib/solve-api";
 
@@ -53,11 +56,27 @@ const MODE_OPTIONS: Array<{ value: SolveMode; label: string }> = [
   { value: "orchestrator", label: "Orchestrator" },
 ];
 
-const PROVIDER_OPTIONS: Array<{ value: SolveProvider; label: string }> = [
-  { value: "claude", label: "Claude" },
-  { value: "gemini", label: "Gemini" },
-  { value: "codex", label: "Codex" },
-];
+/** The preselected provider when the server offers it and it is installed. */
+const PREFERRED_PROVIDER = "claude";
+
+/** The server's providers as picker options — one not installed is offered
+ *  disabled with the reason, never hidden (the Segmented rule). */
+function providerOptions(list: readonly SolveProviderOption[]) {
+  return list.map((p) => ({
+    value: p.id,
+    label: providerWord(p.id),
+    disabled: !p.available,
+    reason: p.available ? undefined : `${providerWord(p.id)} is not installed on this computer`,
+  }));
+}
+
+/** Keep the pick while the server still offers it installed; else Claude, else the first installed. */
+function pickProvider(current: SolveProvider, list: readonly SolveProviderOption[]): SolveProvider {
+  const usable = list.filter((p) => p.available).map((p) => p.id);
+  if (usable.includes(current)) return current;
+  if (usable.includes(PREFERRED_PROVIDER)) return PREFERRED_PROVIDER;
+  return usable[0] ?? "";
+}
 
 interface SolveButtonProps {
   todoId: string;
@@ -72,6 +91,11 @@ interface SolveButtonProps {
   claimedSessionId?: string | null;
   disabled?: boolean;
   onResolved?: (result: SolveResult) => void;
+  /**
+   * No button: a Dock's Solve (element mode, owner 2026-11-27) mounts it to run the same press —
+   * the dialog, or the claimed session's panel — at once. A new key starts it again.
+   */
+  bare?: boolean;
 }
 
 interface ActiveSession {
@@ -84,6 +108,7 @@ export function SolveButton({
   claimedSessionId,
   disabled,
   onResolved,
+  bare = false,
 }: SolveButtonProps) {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [panelOpen, setPanelOpen] = useState(false);
@@ -141,9 +166,18 @@ export function SolveButton({
     setDialogOpen(true);
   };
 
+  // the Dock's Solve: the press happens as it mounts (once per mount — a new key presses again)
+  const pressed = useRef(false);
+  useEffect(() => {
+    if (!bare || pressed.current) return;
+    pressed.current = true;
+    void reopen();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once, on mount
+  }, []);
+
   return (
     <>
-      <Button
+      {bare ? null : <Button
         size="sm"
         variant={showOpenSessionLabel ? "default" : "outline"}
         onClick={() => {
@@ -165,7 +199,7 @@ export function SolveButton({
           <Wand2 className="h-3.5 w-3.5" aria-hidden="true" />
         )}
         {showOpenSessionLabel ? "Open session" : "Solve"}
-      </Button>
+      </Button>}
       <SolveDialog
         todoId={todoId}
         open={dialogOpen}
@@ -196,7 +230,16 @@ export function SolveDialog({
   onResolved,
 }: SolveDialogProps) {
   const [mode, setMode] = useState<SolveMode>("session");
-  const [provider, setProvider] = useState<SolveProvider>("claude");
+  const [provider, setProvider] = useState<SolveProvider>(PREFERRED_PROVIDER);
+  const providers = useQuery({
+    queryKey: ["solve", "providers"],
+    queryFn: () => solveApi.providers(),
+    enabled: open,
+    staleTime: 60_000,
+  });
+  const offered = providers.data?.providers ?? [];
+  const chosen = pickProvider(provider, offered);
+  const sessionBlocked = mode === "session" && !chosen;
 
   // Hold the latest mutation result so onResolved fires AFTER the
   // dialog has unmounted — avoids React state-during-render warnings
@@ -214,7 +257,7 @@ export function SolveDialog({
     mutationFn: () =>
       solveApi.solve(todoId, {
         mode,
-        provider: mode === "session" ? provider : undefined,
+        provider: mode === "session" ? chosen : undefined,
       }),
     onSuccess: (res) => {
       if (res.mode === "session") {
@@ -256,12 +299,22 @@ export function SolveDialog({
           {mode === "session" && (
             <div data-testid="solve-provider-picker">
               <FieldLabel>Provider</FieldLabel>
-              <Segmented
-                ariaLabel="Session provider"
-                value={provider}
-                onChange={(v) => setProvider(v as SolveProvider)}
-                options={PROVIDER_OPTIONS}
-              />
+              {providers.isPending ? (
+                <p className="type-small text-fg-muted">Reading the providers…</p>
+              ) : providers.isError ? (
+                <p className="type-small text-error">
+                  The providers could not be read: {(providers.error as Error).message}
+                </p>
+              ) : offered.length === 0 ? (
+                <p className="type-small text-fg-muted">No agent on this computer can open a session.</p>
+              ) : (
+                <Segmented
+                  ariaLabel="Session provider"
+                  value={chosen}
+                  onChange={(v) => setProvider(v as SolveProvider)}
+                  options={providerOptions(offered)}
+                />
+              )}
               <p className="mt-2 text-3xs text-tertiary">
                 Opens an inline chat in a right-side panel — same window,
                 no popup.
@@ -281,7 +334,7 @@ export function SolveDialog({
           </Button>
           <Button
             onClick={() => submit.mutate()}
-            disabled={submit.isPending}
+            disabled={submit.isPending || sessionBlocked}
             data-testid="solve-submit"
           >
             {submit.isPending ? (

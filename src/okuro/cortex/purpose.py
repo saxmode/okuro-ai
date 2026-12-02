@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # <!-- AGENT_HEADER
 # role: code
-# purpose: LLM purpose generation for files with weak docstrings — uses bridge fast-draft
+# purpose: One rule for a file's purpose — derived from what the file says about itself, an LLM line only when it says nothing
 # index:
 #   imports
 #   ENRICHMENT_LOG
@@ -10,8 +10,11 @@
 #   FAILURE_RETRY_WINDOW_DAYS
 #   BATCH_SIZE
 #   MAX_PER_CYCLE
+#   ENRICH_BUDGET_S
 #   WEAK_PURPOSE_PATTERNS
 #   def is_weak_purpose
+#   def derive_purpose
+#   def structure_changed
 #   def _build_prompt
 #   def _parse_response
 #   def _log_enrichment
@@ -19,18 +22,36 @@
 #   def recent_failure_count
 #   def generate_purposes
 #   def enrich_sidecar
+#   def churn_alerts
 # AGENT_HEADER_END -->
 """
-LLM purpose generation for files with weak docstrings.
+A file's one-line purpose: derived first, generated only when nothing is there.
 
-Routes to cheapest available model via bridge (capability=fast-draft).
-Default route: local inference (qwen), zero subscription tokens.
-Falls back to docstring-only if no bridge providers available.
+ONE derivation rule (:func:`derive_purpose`) serves the scanner, the enricher
+and the vector index. Until 2026-10-05 there were two: the scanner wrote
+"<stem> module" whenever its parser found no docstring, while the indexer's own
+fallback read the markdown H1 / YAML description — but never ran, because the
+scanner's weak sidecar entry got there first. The enricher then paid a model
+call per file to describe what its title already said (3,955 calls for the
+sources library on 2026-10-04/05).
+
+An LLM line is generated only for a file that says nothing usable about itself,
+and is NOT regenerated because the bytes changed: a purpose changes when the
+file's structure does (:func:`structure_changed`), not on every edit. Measured
+before that rule: 4,163 of 4,202 repeat calls since 2026-07-27 were triggered by
+an edit resetting the purpose, each returning a paraphrase of the last one
+(orchestrator/engine.py: 33 calls, 33 wordings of one meaning).
+
+Model choice is the bridge's, by capability + tier: ``fast-draft`` runs on its
+routing entry (claude/haiku) and falls back to the local gateway's fast tier
+when that CLI is unavailable or its call fails (bridge config
+``fallback_local``).
 """
 
 import json
 import logging
 import re
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -47,6 +68,13 @@ FAILURE_RETRY_BUDGET = 3
 FAILURE_RETRY_WINDOW_DAYS = 7
 BATCH_SIZE = 10
 MAX_PER_CYCLE = 1000
+# Wall-clock budget for the LLM calls of ONE cortex tick, across every
+# directory and root. MAX_PER_CYCLE caps a single directory, so it never bounded
+# a tick: on 2026-10-04 ~3,000 new source-library transcripts at ~11.4 s per
+# serial fast-draft call held one tick for 10.5 h and every tick after it
+# skipped. With the budget a backlog drains over many ticks instead, and the
+# index step of every root still runs each tick.
+ENRICH_BUDGET_S = 120.0
 
 # Purposes that indicate the parser couldn't extract a meaningful description
 WEAK_PURPOSE_PATTERNS = re.compile(
@@ -66,6 +94,151 @@ def is_weak_purpose(purpose: str) -> bool:
     if WEAK_PURPOSE_PATTERNS.match(purpose.strip()):
         return True
     return False
+
+
+# Lines a file's head carries that say nothing about what the file is for.
+_BOILERPLATE = re.compile(
+    r"copyright|licen[cs]e|spdx|generated|auto-generated|do not edit|eslint|prettier"
+    r"|@ts-|jshint|^global\s|^use (client|server|strict)$|^#!|agent_header",
+    re.IGNORECASE,
+)
+_PY_DOCSTRING = re.compile(r'^(?:#[^\n]*\n|\s*\n)*\s*[rubfRUBF]{0,2}(?:\'\'\'|""")(.*?)(?:\'\'\'|""")', re.DOTALL)
+_MD_FRONTMATTER = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
+_MD_H1 = re.compile(r"^#\s+(.+?)\s*#*\s*$", re.MULTILINE)
+_YAML_DESCRIPTION = re.compile(r"^(?:description|summary|purpose):\s*['\"]?(.+?)['\"]?\s*$", re.MULTILINE)
+_YAML_TITLE = re.compile(r"^title:\s*['\"]?(.+?)['\"]?\s*$", re.MULTILINE)
+_HTML_TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_LEADING_BLOCK_COMMENT = re.compile(r"^\s*/\*+(.*?)\*/", re.DOTALL)
+_SLASH_COMMENT_EXTS = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".rs",
+                       ".java", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".kt",
+                       ".swift", ".css", ".scss"}
+
+
+def _clean(text: str) -> str:
+    """One line: markup, decoration and surrounding quotes stripped."""
+    import html
+
+    text = html.unescape(text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"[*_`]+", "", text)
+    text = re.sub(r"^[\s=\-#*/>:|~]+|[\s=\-#*/>:|~]+$", "", text)
+    return " ".join(text.split()).strip("\"'")
+
+
+def _usable(text: Optional[str]) -> bool:
+    """A derived line is a purpose only if it would also pass as an LLM one,
+    says at least a few words, and is not licence/tooling boilerplate."""
+    if not text or is_weak_purpose(text):
+        return False
+    if len(text.split()) < 3:
+        return False
+    return not _BOILERPLATE.search(text)
+
+
+def _leading_comment(content: str) -> Optional[str]:
+    """First prose line of a file's leading comment block (/* */ or //)."""
+    m = _LEADING_BLOCK_COMMENT.match(content)
+    if m:
+        lines = [_clean(l) for l in m.group(1).splitlines()]
+    else:
+        lines = []
+        for raw in content.splitlines():
+            s = raw.strip()
+            if not s:
+                if lines:
+                    break
+                continue
+            if not s.startswith("//"):
+                break
+            lines.append(_clean(s.lstrip("/")))
+    for line in lines:
+        if line and not line.startswith("@") and not _BOILERPLATE.search(line):
+            return line
+    return None
+
+
+def derive_purpose(
+    file_path: Path,
+    content: str,
+    parsed_purpose: Optional[str] = None,
+    declared: Optional[str] = None,
+) -> Optional[str]:
+    """The purpose a file states about itself, or None when it states none.
+
+    The ONE derivation rule, shared by the scanner (what it writes into the
+    sidecar), the enricher (which asks this before paying for a model call)
+    and the vector index (its fallback for a file with no sidecar entry).
+    Sources, in order: the purpose an inline AGENT_HEADER declares
+    (``declared``), the parser's own purpose (python docstring, role.md
+    **Purpose:**), the python module docstring, markdown frontmatter
+    description/title and the H1, a YAML description, an HTML <title>, the
+    leading comment of a C-family file. A candidate that is weak by
+    :func:`is_weak_purpose`, shorter than three words, or boilerplate is
+    skipped; the result is at most 100 characters, like a generated one.
+    """
+    suffix = file_path.suffix.lower()
+    head = content[:20000]
+    candidates: list[Optional[str]] = [declared, parsed_purpose]
+
+    if suffix == ".py":
+        m = _PY_DOCSTRING.match(head)
+        if m:
+            candidates.append(m.group(1).strip().split("\n")[0])
+    elif suffix in (".md", ".markdown", ".mdx"):
+        fm = _MD_FRONTMATTER.match(head)
+        body = head
+        if fm:
+            for rx in (_YAML_DESCRIPTION, _YAML_TITLE):
+                m = rx.search(fm.group(1))
+                if m:
+                    candidates.append(m.group(1))
+            body = head[fm.end():]
+        m = _MD_H1.search(body)
+        if m:
+            candidates.append(m.group(1))
+    elif suffix in (".yaml", ".yml"):
+        m = _YAML_DESCRIPTION.search(head)
+        if m:
+            candidates.append(m.group(1))
+    elif suffix in (".html", ".htm"):
+        m = _HTML_TITLE.search(head)
+        if m:
+            candidates.append(m.group(1))
+    elif suffix in _SLASH_COMMENT_EXTS:
+        candidates.append(_leading_comment(head))
+
+    for cand in candidates:
+        if not cand:
+            continue
+        text = _clean(cand)
+        if _usable(text):
+            return text[:100]
+    return None
+
+
+# A purpose describes what a file is FOR. That changes when its structure does
+# (what it defines, its sections), not when a line inside a function does. An
+# existing good purpose is regenerated only when fewer than this share of its
+# symbols survive (Jaccard over the sidecar's index list).
+STRUCTURE_JACCARD_FLOOR = 0.5
+
+
+def structure_changed(old_index: list[str], new_index: list[str]) -> bool:
+    """Has the file's structure changed enough that its purpose may be stale?
+
+    Compares the symbol/section lists the scanner records per file. Adding one
+    function to a module of ten is an edit; replacing most of what it defines
+    is a different file. A file the parser cannot structure (index
+    ``["content"]``) never trips this — its purpose stays until the file is
+    renamed or its stated purpose (H1, docstring, title) changes, which
+    :func:`derive_purpose` picks up for free.
+    """
+    a, b = set(old_index or []), set(new_index or [])
+    if a == b:
+        return False
+    if not a or not b:
+        return True
+    return len(a & b) / len(a | b) < STRUCTURE_JACCARD_FLOOR
 
 
 def _build_prompt(file_path: Path, content: str, symbols: list[str]) -> str:
@@ -204,12 +377,15 @@ def recent_failure_count(
 def generate_purposes(
     files: list[tuple[Path, str, list[str], str]],
     max_files: int = MAX_PER_CYCLE,
+    deadline: Optional[float] = None,
 ) -> list[dict]:
     """Generate LLM purposes for a batch of files.
 
     Args:
         files: list of (file_path, content, symbols, old_purpose) tuples
         max_files: cap per cycle
+        deadline: time.monotonic() value after which no further call starts;
+            the files not reached are simply left for the next tick
 
     Returns:
         list of {file_path, purpose, provider, model, success} dicts
@@ -220,6 +396,8 @@ def generate_purposes(
     batch = files[:max_files]
 
     for file_path, content, symbols, old_purpose in batch:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         prompt = _build_prompt(file_path, content, symbols)
 
         try:
@@ -234,7 +412,14 @@ def generate_purposes(
                 "model": "",
                 "success": False,
             })
-            continue
+            # A provider that failed (quota, auth, timeout) is not asked again
+            # this tick: the remaining files wait for the next one.
+            break
+
+        if response.get("budget_refused"):
+            # The bridge's spend guard refused: not this file's failure.
+            log.info("purpose enrichment stops this tick: %s", response.get("error"))
+            break
 
         if not response.get("success"):
             log.debug(
@@ -254,7 +439,7 @@ def generate_purposes(
                 "model": response.get("model", ""),
                 "success": False,
             })
-            continue
+            break  # see above: a failing provider is not asked again this tick
 
         purpose = _parse_response(response["output"])
         if not purpose or is_weak_purpose(purpose):
@@ -288,14 +473,23 @@ def generate_purposes(
     return results
 
 
-def enrich_sidecar(directory: Path, root: Optional[Path] = None) -> dict:
+def enrich_sidecar(
+    directory: Path,
+    root: Optional[Path] = None,
+    deadline: Optional[float] = None,
+) -> dict:
     """Enrich weak-purpose entries in a directory's sidecar.
 
     Scans the sidecar for entries with weak purposes, generates better ones
-    via LLM, and updates the sidecar in place.
+    via LLM, and updates the sidecar in place. With ``deadline`` (a
+    time.monotonic() value) it stops starting calls once it passes and saves
+    what it has, so a large directory makes progress across ticks.
+
+    A weak entry whose file states its own purpose (:func:`derive_purpose`)
+    takes that line with no model call (counted as ``derived``).
 
     Returns:
-        {enriched: int, skipped: int, failed: int, no_bridge: bool}
+        {enriched: int, derived: int, skipped: int, failed: int, no_bridge: bool}
     """
     entries = sidecar_mod.load(directory)
     if not entries:
@@ -306,24 +500,41 @@ def enrich_sidecar(directory: Path, root: Optional[Path] = None) -> dict:
     # every cron tick. Budget resets after FAILURE_RETRY_WINDOW_DAYS.
     to_enrich: list[tuple[Path, str, list[str], str]] = []
     over_budget = 0
+    derived = 0
     for filename, entry in entries.items():
         if not is_weak_purpose(entry.purpose):
             continue
         file_path = directory / filename
         if not file_path.exists():
             continue
-        if recent_failure_count(file_path) >= FAILURE_RETRY_BUDGET:
-            over_budget += 1
-            continue
         try:
             content = file_path.read_text()
         except (OSError, UnicodeDecodeError) as e:
             log_failure(file_path, "read", str(e))
             continue
+        # What the file says about itself first — free, and the author's own
+        # words. Covers sidecars written before the scanner derived purposes.
+        stated = derive_purpose(file_path, content)
+        if stated:
+            entry.purpose = stated
+            entry.generated_by = "derived"
+            derived += 1
+            continue
+        if recent_failure_count(file_path) >= FAILURE_RETRY_BUDGET:
+            over_budget += 1
+            continue
         to_enrich.append((file_path, content, entry.index, entry.purpose))
 
+    if derived:
+        try:
+            sidecar_mod.save(directory, entries)
+        except OSError as e:
+            log_failure(directory, "write", str(e))
+            derived = 0
+
     if not to_enrich:
-        return {"enriched": 0, "skipped": len(entries), "failed": 0, "no_bridge": False}
+        return {"enriched": 0, "derived": derived, "skipped": len(entries),
+                "failed": 0, "no_bridge": False, "over_budget": over_budget}
 
     # Check bridge availability before batch
     try:
@@ -336,12 +547,13 @@ def enrich_sidecar(directory: Path, root: Optional[Path] = None) -> dict:
         )
         return {
             "enriched": 0,
+            "derived": derived,
             "skipped": len(to_enrich),
             "failed": 0,
             "no_bridge": True,
         }
 
-    results = generate_purposes(to_enrich)
+    results = generate_purposes(to_enrich, deadline=deadline)
 
     enriched = 0
     failed = 0
@@ -366,8 +578,79 @@ def enrich_sidecar(directory: Path, root: Optional[Path] = None) -> dict:
 
     return {
         "enriched": enriched,
+        "derived": derived,
         "skipped": len(entries) - len(to_enrich),
         "failed": failed,
         "over_budget": over_budget,
         "no_bridge": False,
+        # Weak entries the deadline (or the per-cycle cap) left unattempted —
+        # the stat index keeps this sidecar pending until they are reached.
+        "remaining": max(0, len(to_enrich) - len(results)),
     }
+
+
+# ---------------------------------------------------------------------------
+# Convergence guard — surfaced on the health bar, not only in the journal
+# ---------------------------------------------------------------------------
+
+# More model calls than this for ONE file inside the window means the purpose
+# is being reset between ticks again — the July clobber loop (126 calls a day
+# for one file) and the edit-triggered paraphrasing (deck_template2.html: 181
+# calls, 101 of them under ten minutes apart) both sit far above it. Under the
+# structure rule a file earns a second call only by being largely rewritten.
+CHURN_CALLS_PER_FILE = 3
+CHURN_WINDOW_S = 24 * 3600
+_CHURN_TAIL_BYTES = 4_000_000
+
+
+def _recent_enrichments(window_s: float, now: Optional[float] = None) -> list[dict]:
+    """Rows of ENRICHMENT_LOG inside the window, read from the file's tail."""
+    if not ENRICHMENT_LOG.is_file():
+        return []
+    now = time.time() if now is None else now
+    cutoff = now - window_s
+    rows: list[dict] = []
+    with open(ENRICHMENT_LOG, "rb") as f:
+        size = ENRICHMENT_LOG.stat().st_size
+        if size > _CHURN_TAIL_BYTES:
+            f.seek(size - _CHURN_TAIL_BYTES)
+            f.readline()
+        for raw in f:
+            try:
+                rec = json.loads(raw)
+                ts = datetime.strptime(rec["timestamp"], "%Y-%m-%dT%H:%M:%SZ")
+            except (ValueError, KeyError, TypeError):
+                continue
+            if ts.replace(tzinfo=timezone.utc).timestamp() >= cutoff:
+                rows.append(rec)
+    return rows
+
+
+def churn_alerts(now: Optional[float] = None) -> list:
+    """Health causes: files whose purpose was generated too often.
+
+    One cause for all of them (they share one mechanism), listing the worst.
+    Healthy is []: a converging enricher calls a model about each file once.
+    """
+    from collections import Counter
+
+    from okuro.system.health_alerts import Alert
+
+    rows = _recent_enrichments(CHURN_WINDOW_S, now)
+    per_file = Counter(r.get("file", "") for r in rows)
+    churning = [(f, n) for f, n in per_file.most_common() if n > CHURN_CALLS_PER_FILE]
+    if not churning:
+        return []
+    calls = sum(n for _, n in churning)
+    return [Alert(
+        key="cortex-purpose-churn",
+        severity="warning",
+        title=f"cortex re-generated the purpose of {len(churning)} file(s) "
+              f"more than {CHURN_CALLS_PER_FILE}× in 24 h",
+        fix="Something resets these purposes between cortex ticks — compare old_purpose "
+            "in ~/.okuro/cortex/enrichment.jsonl with the file's sidecar "
+            "(.okuro-index.yaml) and its edits",
+        detail=f"{calls} model calls for {len(churning)} file(s) in 24 h",
+        count=len(churning),
+        items=[f"{n}× {f}" for f, n in churning[:10]],
+    )]

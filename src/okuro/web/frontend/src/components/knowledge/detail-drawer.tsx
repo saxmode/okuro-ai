@@ -20,8 +20,10 @@
  */
 
 import { useCallback, useMemo, useRef, useState } from "react";
+import { ProvenanceBadge, provenanceLabel } from "@/components/provenance/provenance-badge";
 import { X, ArrowUp, ArrowDown, ArrowRight, Loader2 } from "lucide-react";
 import { useNodeDetail } from "@/hooks/use-knowledge";
+import { FrameOverlay } from "@/shell/components/PageTitle";
 import type {
   KnowledgeNode,
   KnowledgeNodeType,
@@ -103,16 +105,22 @@ export function DetailDrawer({ nodeId, onClose, onSelect }: DetailDrawerProps) {
      *   drawer right             1186.8 -> 1150  (pane right 1150)
      *   bleed past the pane        36.8 -> 0
      *
-     * `inset-y-0` takes the height from the containing block instead of from
-     * the viewport, and `--sh-s-32` is the ring the container already reserves,
-     * so the drawer's right edge lands exactly on the pane's.
+     * THAT CONTAINING BLOCK WAS THE TRAP. `.content` is the leaf scroller and
+     * its bar-slide transform made it the drawer's containing block, so the
+     * drawer scrolled with the page: opened after scrolling to the bottom at
+     * 1366x900 its top sat at y=-4325. It now renders in the frame's overlay
+     * layer (`FrameOverlay`) and takes the same box from the frame's published
+     * edges instead: from the plate (`--sh-overlay-top`) to the corner actions
+     * (`--sh-overlay-bottom`), its right edge `--sh-s-32` inside the open
+     * leaf's column (`--sh-overlay-right`) — where `.content`'s ring put it.
      *
      * `shadow-lg` instead of `shadow-[-4px_0_12px_rgba(0,0,0,0.3)]`: the kit
      * names its elevations (`--shadow-lg`), and a raw rgba cannot follow the
      * appearance (D1).
      */
+    <FrameOverlay>
     <aside
-      className="fixed inset-y-0 right-[var(--sh-s-32)] z-30 flex flex-col border-l border-border-subtle bg-surface shadow-lg"
+      className="fixed top-[var(--sh-overlay-top,0px)] bottom-[var(--sh-overlay-bottom,0px)] right-[calc(var(--sh-overlay-right,0px)+var(--sh-s-32))] z-30 flex max-w-[calc(100vw-2*var(--sh-s-32))] flex-col border-l border-border-subtle bg-surface shadow-lg"
       style={{ width }}
       role="dialog"
       aria-label="Node detail"
@@ -141,6 +149,7 @@ export function DetailDrawer({ nodeId, onClose, onSelect }: DetailDrawerProps) {
         </div>
       )}
     </aside>
+    </FrameOverlay>
   );
 }
 
@@ -228,6 +237,7 @@ function Header({
           <div className="truncate text-sm font-medium text-fg">
             {node ? (node.topic ? `[${node.topic}] ${node.label}` : node.label) : "—"}
           </div>
+          <ProvenanceBadge authority={node?.authority} ownerQuote={node?.owner_quote} quoteStatus={node?.quote_status} />
           {node?.project && (
             <div className="font-mono text-2xs case-label tracking-wider text-tertiary">
               {node.project}
@@ -343,6 +353,13 @@ function Provenance({
     { k: "confidence", v: node.confidence != null ? node.confidence.toFixed(2) : "—" },
     { k: "status", v: node.status },
     { k: "kind", v: node.kind },
+    // Whether the owner endorsed it (okuro.sense.provenance), his words beside it.
+    {
+      k: "whose word",
+      v: node.authority
+        ? provenanceLabel(node.authority, node.quote_status) + (node.owner_quote ? ` — ${node.owner_quote}` : "")
+        : null,
+    },
   ];
   for (const [k, v] of Object.entries(extras)) {
     if (v == null) continue;
@@ -354,7 +371,14 @@ function Provenance({
   return (
     <div className="border-b border-border-subtle px-4 py-3">
       <div className="text-2xs case-label tracking-wider text-tertiary">Provenance</div>
-      <dl className="mt-2 grid grid-cols-[6rem_1fr] gap-y-1 font-mono text-xs">
+      {/* THE LABEL TRACK SIZES TO ITS LABELS. It was `grid-cols-[6rem_1fr]`
+          with no column gap: written for a 16px rem, but the shell's root is
+          50%, so 6rem is 48px — and the keys come from the node's extras
+          (`last_accessed`, `source_agent`), so no fixed width is right anyway.
+          Measured at 1366x900: `last_accessed` ran 56px into its value. Now
+          the track is as wide as the longest label, capped at half the drawer
+          (a longer key wraps inside it), with the engine's small gap. */}
+      <dl className="mt-2 grid grid-cols-[fit-content(50%)_minmax(0,1fr)] gap-x-[var(--spacing-sm)] gap-y-1 font-mono text-xs">
         {visible.map((it) => (
           <Row key={it.k} k={it.k} v={String(it.v)} />
         ))}
@@ -366,7 +390,7 @@ function Provenance({
 function Row({ k, v }: { k: string; v: string }) {
   return (
     <>
-      <dt className="text-tertiary">{k}</dt>
+      <dt className="text-tertiary [overflow-wrap:anywhere]">{k}</dt>
       <dd className="break-all text-fg-muted">{v}</dd>
     </>
   );
@@ -383,7 +407,7 @@ function Body({ body }: { body: string | null | undefined }) {
     );
   }
   return (
-    <div className="px-4 py-3">
+    <div className="px-4 py-3" data-read-container="Artifact content">
       <div className="text-2xs case-label tracking-wider text-tertiary">Content</div>
       <div className="mt-2">
         <MarkdownContent variant="compact">{body}</MarkdownContent>

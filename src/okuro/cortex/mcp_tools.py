@@ -2,7 +2,7 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: Cortex module tools — codebase navigation, search, routing.
-# index: imports | def _py_grep | def _text | def _resolve_path | def get_tools | def handle_tool | def _dispatch
+# index: imports | def _text | def _resolve_path | def get_tools | def handle_tool | def _dispatch
 # AGENT_HEADER_END -->
 """Cortex module tools — codebase navigation, search, routing.
 
@@ -21,7 +21,6 @@ import json
 import logging
 import os
 import re as _re
-import shutil
 from pathlib import Path
 from typing import Optional
 
@@ -29,56 +28,9 @@ from mcp.types import Tool, TextContent
 
 logger = logging.getLogger(__name__)
 
-# Detect ripgrep at import time.
-_HAS_RG = shutil.which("rg") is not None
-
-_FALLBACK_SKIP_DIRS = {
-    ".git", "node_modules", "__pycache__", ".venv", "venv",
-    "dist", ".next", ".turbo", ".pnpm", "build",
-}
-_FALLBACK_MAX_FILE_BYTES = 1_000_000
-
-
-def _py_grep(query: str, root: Path, max_matches: int) -> list[dict]:
-    """Python fallback for `rg --json`."""
-    try:
-        pattern = _re.compile(query)
-    except _re.error:
-        pattern = _re.compile(_re.escape(query))
-
-    matches: list[dict] = []
-
-    def _iter_files(base: Path):
-        if base.is_file():
-            yield base
-            return
-        for p in base.rglob("*"):
-            if any(part in _FALLBACK_SKIP_DIRS for part in p.parts):
-                continue
-            if p.is_file():
-                yield p
-
-    for fp in _iter_files(root):
-        if len(matches) >= max_matches:
-            break
-        try:
-            if fp.stat().st_size > _FALLBACK_MAX_FILE_BYTES:
-                continue
-            with open(fp, "r", errors="ignore") as f:
-                for i, line in enumerate(f, 1):
-                    if pattern.search(line):
-                        matches.append({
-                            "path": str(fp),
-                            "line": i,
-                            "text": line.rstrip("\n"),
-                        })
-                        if len(matches) >= max_matches:
-                            break
-        except (OSError, UnicodeDecodeError):
-            continue
-
-    return matches
-
+# Literal search lives in cortex/literal.py (one exclusion rule for every
+# retrieval path); re-exported here for the backend label.
+from .literal import HAS_RG as _HAS_RG  # noqa: E402
 
 def _text(data) -> list[TextContent]:
     if isinstance(data, str):
@@ -469,9 +421,10 @@ def _prepare_scope(project: Optional[str]) -> Optional[str]:
     Detection is EXPLICIT, never inferred from the process CWD. Measured
     2026-08-04 across five live okuro MCP servers: not one had a CWD inside a
     worktree — three sat in the workspace repo and two in
-    /usr/lib/claude-desktop, because an MCP server is a child of its client.
-    A CWD heuristic would have fired zero times for the case it was meant to
-    serve. Agents learn the slug from the worktree disclosure block that every
+    /usr/lib/claude-desktop, because an in-process MCP server is a child of
+    its client (under the relay the code runs in okuro-daemon, whose CWD is the
+    service's own). A CWD heuristic would have fired zero times for the case it
+    was meant to serve. Agents learn the slug from the worktree disclosure block that every
     cortex path answer carries, and from cortex_scope.
 
     Failure is silent and non-fatal: a search scoped to an overlay that could
@@ -549,6 +502,7 @@ async def _dispatch(name: str, arguments: dict) -> list[TextContent]:
                     "path": str(r.file_path),
                     "project": r.project or project_for_path(r.file_path),
                     "score": r.relevance,
+                    "score_scale": r.score_scale,
                     "snippet": r.snippet,
                     "matched_section": r.matched_section,
                     "keyword_score": r.keyword_score,
@@ -582,6 +536,7 @@ async def _dispatch(name: str, arguments: dict) -> list[TextContent]:
                     "path": str(r.file_path),
                     "project": r.project or project_for_path(r.file_path),
                     "score": r.relevance,
+                    "score_scale": r.score_scale,
                     "snippet": r.snippet,
                     "matched_section": r.matched_section,
                     "keyword_score": r.keyword_score,
@@ -727,6 +682,12 @@ async def _dispatch(name: str, arguments: dict) -> list[TextContent]:
         else:
             scopes = [(r.path, r.project) for r in registered_roots()]
 
+        # The tree each scope's exclusions are anchored at: the root or
+        # worktree itself; for an explicit path, whichever root owns it.
+        anchors: list[Optional[Path]] = [
+            None if arguments.get("path") else base for base, _ in scopes
+        ]
+
         backend = "rg" if _HAS_RG else "python"
 
         # Budget allocation across roots. The previous loop spent `n` strictly
@@ -753,52 +714,23 @@ async def _dispatch(name: str, arguments: dict) -> list[TextContent]:
         found: dict[int, list[dict]] = {}
         searched: list[str] = []
 
-        def _collect(base: Path, project_slug: Optional[str], want: int) -> list[dict]:
-            got: list[dict] = []
-            if want <= 0:
-                return got
-            if _HAS_RG:
-                import subprocess
-                # NOTE: rg's -m/--max-count is PER FILE, not a total, so it can
-                # never bound the result set on its own — the caller must count.
-                # The old code passed the whole remaining budget here and relied
-                # on it as if it were a total.
-                cmd = ["rg", "--json", "-m", str(want), query, str(base)]
-                try:
-                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-                except Exception:  # noqa: BLE001 — one bad root must not kill the search
-                    return got
-                for line in proc.stdout.splitlines():
-                    if len(got) >= want:
-                        break
-                    try:
-                        obj = json.loads(line)
-                        if obj.get("type") == "match":
-                            d = obj["data"]
-                            _p = d["path"]["text"]
-                            got.append({
-                                "path": _p,
-                                "project": project_slug,
-                                "line": d["line_number"],
-                                "text": d["lines"]["text"].strip(),
-                                "kind": _classify_match_path(_p),
-                            })
-                    except (json.JSONDecodeError, KeyError):
-                        pass
-            else:
-                for m in _py_grep(query, base, want):
-                    if len(got) >= want:
-                        break
-                    got.append({
-                        **m,
-                        "project": project_slug,
-                        "kind": _classify_match_path(m["path"]),
-                    })
-            return got
+        def _collect(base: Path, project_slug: Optional[str], want: int,
+                     anchor: Optional[Path]) -> list[dict]:
+            from .literal import search as _literal_search
+
+            try:
+                hits = _literal_search(query, base, want, anchor=anchor)
+            except Exception:  # noqa: BLE001 — one bad root must not kill the search
+                return []
+            return [
+                {**h, "text": h["text"].strip(), "project": project_slug,
+                 "kind": _classify_match_path(h["path"])}
+                for h in hits
+            ]
 
         # One pass — every root searched, each offering its best candidates.
         for i, (base, project_slug) in enumerate(scopes):
-            found[i] = _collect(base, project_slug, collect_per_root)
+            found[i] = _collect(base, project_slug, collect_per_root, anchors[i])
             searched.append(project_slug or str(base))
 
         # Dedupe across NESTED roots. 19 of the 36 registered roots live inside

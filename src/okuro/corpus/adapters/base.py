@@ -3,8 +3,10 @@
 # role: code
 # purpose: Corpus adapter contract — the two-phase interface (enumerate → fetch)
 #   every source implements, plus the ItemRef/CorpusItem records passed between
-#   the phases and the lifecycle.
-# index: class ItemRef | class CorpusItem | class CorpusAdapter | def frontmatter
+#   the phases and the lifecycle, and the optional attachments hook
+#   (AttachmentRef) through which an item's files reach the files pipeline.
+# index: class ItemRef | class CorpusItem | class AttachmentRef | class CorpusAdapter
+#        | def attachments | def frontmatter
 # AGENT_HEADER_END -->
 """What a corpus source must provide.
 
@@ -21,12 +23,26 @@ space is ONE http request and zero page fetches.
 The token is opaque to okuro — Confluence hands back a monotonic version
 number, a folder hands back ``mtime:size``. The only contract is that it
 changes when the content changes.
+
+ATTACHMENTS are optional and belong to the corpus layer, not to one source:
+an item may carry files (a page's spec.pdf, the deck next to a note) that the
+files pipeline turns into knowledge (:mod:`okuro.corpus.attachments`).
+
+    attachments(ref)        -> list[AttachmentRef]   materializing adapters:
+                               the files of ONE item, asked only for an item
+                               this sync fetches (an unchanged item costs zero)
+    enumerate_attachments() -> list[AttachmentRef]   non-materializing adapters:
+                               every attachment in the tree, keyed to the
+                               item that carries it (``item_key``)
+
+Both default to "none", so an adapter that knows nothing about attachments
+stays valid.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Iterable, Protocol
+from typing import Callable, Iterable, Optional, Protocol
 
 
 @dataclass(frozen=True)
@@ -59,6 +75,37 @@ class CorpusItem:
     metadata: dict = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class AttachmentRef:
+    """A file an item carries, as seen from a cheap listing — no bytes yet.
+
+    Attributes:
+        key:        stable source-side identity (Confluence attachment id, a
+                    path relative to a folder). Keys the corpus ↔ file link.
+        filename:   name with extension; the files pipeline picks its reader
+                    from it.
+        version:    opaque change token. Different string ⇒ the bytes are
+                    ingested as a NEW VERSION of the previous file.
+        media_type: MIME type when the source reports one.
+        size:       bytes, when the listing reports it (estimate only).
+        url:        where a human opens it (citation / file_sources.url).
+        item_key:   the item carrying it, when the listing is not per-item
+                    (``enumerate_attachments``). Per-item listings leave it
+                    empty — the caller knows the item.
+        download:   zero-arg callable returning the bytes. Called only when
+                    the attachment is actually ingested.
+    """
+
+    key: str
+    filename: str
+    version: str = "0"
+    media_type: Optional[str] = None
+    size: Optional[int] = None
+    url: Optional[str] = None
+    item_key: str = ""
+    download: Optional[Callable[[], bytes]] = field(default=None, compare=False, repr=False)
+
+
 class CorpusAdapter(Protocol):
     """Contract for a corpus source.
 
@@ -86,6 +133,11 @@ class CorpusAdapter(Protocol):
     def fetch(self, ref: ItemRef) -> CorpusItem:
         """Retrieve one item's content as markdown."""
         ...
+
+    def attachments(self, ref: ItemRef) -> list[AttachmentRef]:
+        """The files ``ref`` carries. Default: none. Called by the lifecycle
+        only for items this sync fetches, after ``fetch``."""
+        return []
 
 
 def frontmatter(item: CorpusItem) -> str:

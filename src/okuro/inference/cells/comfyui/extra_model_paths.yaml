@@ -1,0 +1,4 @@
+# okuro: ComfyUI also loads custom nodes from the model layer workdir.
+okuro_layer:
+  base_path: /opt/okuro/layer
+  custom_nodes: custom_nodes

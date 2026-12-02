@@ -5,7 +5,8 @@
 #   seeded into the orchestrator's workflow store, compiled by the generic
 #   flow_compiler like any other. Prism is the FIRST INSTANCE of manually
 #   arranged workflows, never a parallel implementation of them.
-# index: PRISM_WORKFLOW_ID | prism_workflow_graph | seed_prism_workflow
+# index: PRISM_WORKFLOW_ID | PARAMS | OPEN_CALL | prism_workflow_graph |
+#   seed_prism_workflow
 # AGENT_HEADER_END -->
 """The prism deck workflow, expressed as a workflow document.
 
@@ -49,8 +50,16 @@ ROLE_TOPIC = "prism-depth-writer"
 ROLE_ASSEMBLE = "prism-deck-author"
 ROLE_VERIFY = "reviewer"
 
-# Parameters a run supplies via Task.workflow_params.
-PARAMS = ("artifact", "who")
+# Parameters a run supplies via Task.workflow_params. ``who`` is the reader in
+# prose; ``recipients`` is the same readers as the JSON list prism_deck_open
+# takes; ``brand`` styles the run; ``kit`` paints the saved deck.
+PARAMS = ("artifact", "who", "recipients", "brand", "kit")
+
+# Every node that opens the run spells this call out VERBATIM. prism_deck_open
+# hashes artifact, recipients and brand into the run_id, so a node that re-types
+# any of them differently ("recipients for {who}") opens a different, EMPTY run
+# and the deck is built from nothing it can see. The literal is the binding.
+OPEN_CALL = "prism_deck_open(artifact_id='{artifact}', recipients={recipients}, brand='{brand}')"
 
 # The note used to open with "Read ~/.okuro/TOOL-PROTOCOL.md first." Every
 # node bootstraps, and the packet carries the protocol in full, so the file
@@ -103,8 +112,8 @@ def prism_workflow_graph() -> dict[str, Any]:
             prompt=(
                 "Comprehend okuro artifact '{artifact}' as a WHOLE before any deck "
                 "exists.\n\n"
-                "1. Call prism_deck_open(artifact_id='{artifact}', recipients for "
-                "{who}) and keep the run_id.\n"
+                "1. Call prism_deck_open(artifact_id='{artifact}', "
+                "recipients={recipients}, brand='{brand}') and keep the run_id.\n"
                 "2. Call prism_deck_understand(run_id). It reads the FULL document "
                 "(chunked, never truncated) and returns the section map, thesis, "
                 "through-lines and open questions.\n"
@@ -126,8 +135,9 @@ def prism_workflow_graph() -> dict[str, Any]:
             ],
             prompt=(
                 "Work out what {who} needs from this document.\n\n"
-                "1. Re-open the run: prism_deck_open with the SAME artifact_id and "
-                "recipients returns the same run_id and resumes.\n"
+                "1. Re-open the run: prism_deck_open(artifact_id='{artifact}', "
+                "recipients={recipients}, brand='{brand}') returns the same run_id "
+                "and resumes.\n"
                 "2. Call prism_deck_recipient(run_id). It resolves the reader from "
                 "the okuro people graph (role, brand, cognitive lens through the PII "
                 "firewall) and reasons what they need here.\n"
@@ -149,17 +159,20 @@ def prism_workflow_graph() -> dict[str, Any]:
             ],
             prompt=(
                 "Decide the topics {who} needs, and the arc joining them.\n\n"
-                "1. Call prism_deck_topics(run_id).\n"
-                "2. Judge the result as an editor, not a rubber stamp: does every "
+                "1. prism_deck_open(artifact_id='{artifact}', "
+                "recipients={recipients}, brand='{brand}') -> run_id (resumes the "
+                "run).\n"
+                "2. Call prism_deck_topics(run_id).\n"
+                "3. Judge the result as an editor, not a rubber stamp: does every "
                 "topic answer a question THIS reader actually has? Is the arc the "
                 "right order for them? Is anything they need missing?\n"
-                "3. There is NO target topic count. A rich source yields many, a memo "
+                "4. There is NO target topic count. A rich source yields many, a memo "
                 "few. Do not compress distinct themes to reach a tidy number.\n"
-                "4. Topics may share sections — one fact can serve several questions. "
+                "5. Topics may share sections — one fact can serve several questions. "
                 "That overlap is correct; do not try to partition it away.\n"
-                "5. Report the topic list with, for each, the question it answers and "
+                "6. Report the topic list with, for each, the question it answers and "
                 "why it earns this reader's attention.\n"
-                "6. WRITE artifacts/topic-map.json — exactly "
+                "7. WRITE artifacts/topic-map.json — exactly "
                 '{\"topics\": [{\"id\": \"t1\", \"title\": \"…\"}, …]} in the order '
                 "you decided. This file is not documentation: the orchestrator reads "
                 "it to create ONE SUBTASK PER TOPIC. No file, no topic slides — the "
@@ -178,25 +191,29 @@ def prism_workflow_graph() -> dict[str, Any]:
                      "items_key": "topics"},
             artifact_name="topic-{item.id}", outputs=["topic-{item.id}.md"],
             acceptance_criteria=[
-                "All four levels L1-L4 exist for topic {item.id}",
+                "L1 and L4 exist for topic {item.id}, and every deeper level present "
+                "keeps every fact the level above it cites",
                 "Each level names its chosen components with a reader-grounded reason",
                 "prism_library was consulted before components were chosen",
             ],
             prompt=(
                 "Build the topic '{item.title}' (id {item.id}) end to end. Carry it "
                 "the whole way yourself — do not hand off between steps.\n\n"
-                "1. prism_deck_open(artifact_id='{artifact}', recipients for {who}) "
-                "-> run_id (resumes the existing run).\n"
+                "1. prism_deck_open(artifact_id='{artifact}', "
+                "recipients={recipients}, brand='{brand}') -> run_id (resumes the "
+                "existing run).\n"
                 "2. prism_deck_gather(run_id, topic_id='{item.id}') — the material "
                 "this topic needs, with real per-item content and verbatim evidence.\n"
-                "3. prism_deck_author(run_id, topic_id='{item.id}') — the four "
+                "3. prism_deck_author(run_id, topic_id='{item.id}') — the "
                 "levels, each written to its JOB:\n"
                 "   L1 what the topic IS + its 3-5 key elements, hero-short.\n"
                 "   L2 explains those elements. Still short.\n"
                 "   L3 adds every relevant factor, still a readable slide.\n"
                 "   L4 full prose, a navigable book-entry.\n"
-                "   All four always exist. Thin material means SHORT levels, never "
-                "missing ones.\n"
+                "   L1 and L4 always exist. L2 and L3 exist only when they show more "
+                "of the source than the level above — a thin topic shows fewer "
+                "levels, never padded ones — and each keeps every fact the level "
+                "above cites (a level that breaks this comes back re-authored).\n"
                 "4. NOW choose how each level is carried. Call prism_library() for "
                 "the overview and its decision guides, then REASON: which components "
                 "carry this content for THIS reader, archetype or free composition, "
@@ -228,15 +245,17 @@ def prism_workflow_graph() -> dict[str, Any]:
             ],
             prompt=(
                 "Every topic is built. Now SAVE the deck — there is exactly one way.\n\n"
-                "1. prism_deck_open with the SAME artifact_id and recipients — the "
-                "run resumes with all authored topics cached.\n"
+                "1. prism_deck_open(artifact_id='{artifact}', "
+                "recipients={recipients}, brand='{brand}') — the run resumes with all "
+                "authored topics cached.\n"
                 "2. Decide the deck TITLE and one-line SUBTEXT for this reader — "
                 "their entry point, not a filename.\n"
                 "3. For every topic and every level L1-L3, choose ONE component per "
                 "authored block by reasoning over prism_library() — which component "
                 "carries this block's shape and content for THIS reader.\n"
-                "4. Call prism_deck_assemble(run_id, title, subtext, components) with "
-                "your full choices. It validates against the solver boundary, runs "
+                "4. Call prism_deck_assemble(run_id, title, subtext, components, "
+                "kit='{kit}') with your full choices (an empty kit means the default "
+                "okuro-ds). It validates against the solver boundary, runs "
                 "the ladder gate + accuracy accounting, composes the 37-component "
                 "kit, and lands the deck at /prism/deck.\n"
                 "5. If it returns defects: fix exactly what each defect names and "
@@ -282,16 +301,27 @@ def prism_workflow_graph() -> dict[str, Any]:
         {"id": "e-topic-assemble", "source": "topic", "target": "assemble"},
         {"id": "e-assemble-verify", "source": "assemble", "target": "verify"},
     ]
-    return {"nodes": nodes, "edges": edges}
+    # F5 — the run's autonomy is the workflow's RUN POLICY, read by
+    # run_options.workflow_run_policy at state.create_task for every start
+    # path. It used to be the launcher's hard-coded ``yes=True`` (engine
+    # --yes: MED steps auto-approved). Same grant, declared where every start
+    # of this workflow — launcher, designer Run, REST, MCP — sees it. HIGH
+    # (verify) still needs a human.
+    return {"run_policy": {"auto_approve_risk": "medium"},
+            "nodes": nodes, "edges": edges}
 
 
-def seed_prism_workflow(*, overwrite: bool = False):
+def seed_prism_workflow(*, overwrite: bool = False, reason: str = ""):
     """Ensure the prism workflow exists in the orchestrator's workflow store.
 
     Idempotent. By default an EXISTING document is left alone: once it is in the
     store a human may have edited it in the designer, and silently replacing
     their work on the next import would make the designer a lie. Pass
     ``overwrite=True`` to force the seed back to this definition.
+
+    ``reason`` is recorded as the save's origin — on the history snapshot of
+    the graph it replaces and on the change event — so an overwrite is never
+    silent and the replaced revision stays restorable from history.
     """
     from okuro.orchestrator.workflow_store import get_workflow, save_workflow
 
@@ -311,7 +341,7 @@ def seed_prism_workflow(*, overwrite: bool = False):
             "the hero and index matrix and check the whole thing for drift."
         ),
         graph=prism_workflow_graph(),
-        origin="prism-seed",
+        origin=f"prism-seed: {reason}" if reason else "prism-seed",
         allow_empty=False,
     )
     logger.info("prism workflow seeded as %r (rev %d)", doc.id, doc.rev)

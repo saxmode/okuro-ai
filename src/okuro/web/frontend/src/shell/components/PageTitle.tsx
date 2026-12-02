@@ -56,10 +56,15 @@ import {
   useState,
   type Dispatch,
   type ReactNode,
+  type Ref,
   type SetStateAction,
 } from "react";
 import { createPortal } from "react-dom";
+import { SlidersHorizontal } from "lucide-react";
 import { SectionTitle, DetailTitle } from "./TitleBar";
+import { useFrameStamp } from "@/lib/ground-portal";
+import { useIsPaneActive } from "@/lib/pane-active";
+import { coTargetRef } from "../chat/copresence";
 
 /**
  * THE ID OF ONE TOPIC'S SLOT IN THE PLATE'S TRACK.
@@ -115,9 +120,32 @@ interface Published<T> {
   owner: LeafOwner;
 }
 
+/**
+ * A LEAF'S CONFIGURATION, OPENED FROM ONE PLACE — the owner, 2026-09-26:
+ * "a general config opener. all pages need to be able to use this … a config
+ * icon circle that floats on the bottom right. respecting the menu display. if
+ * scrolled, it goes down and stays bottom right. minimalistic."
+ *
+ * The leaf owns the panel and its open state; the FRAME owns the button, its
+ * place and its manners (above the phone footer, down when the footer hides,
+ * above the desktop corner actions). Publishing `null` means "no panel to open
+ * right now", e.g. while the leaf is wide enough to show its panel inline.
+ */
+export interface ConfigSlot {
+  /** Names the panel for assistive tech: "Open <label>". */
+  label: string;
+  open: boolean;
+  onToggle(): void;
+  /** The opener's element — a leaf that lets okuro's guide open its panel registers it
+   *  (`useCopresenceTarget(...).ref`), because the panel's own controls only exist once it is open. */
+  buttonRef?: Ref<HTMLButtonElement>;
+}
+
 interface PageTitleApi {
   section: Published<SectionSlot> | null;
   detail: Published<DetailSlot> | null;
+  config: Published<ConfigSlot> | null;
+  setConfig: Dispatch<SetStateAction<Published<ConfigSlot> | null>>;
   /** The bar's CURRENT leaf. A published slot from any other leaf is stale. */
   owner: LeafOwner;
   setSection: Dispatch<SetStateAction<Published<SectionSlot> | null>>;
@@ -127,6 +155,8 @@ interface PageTitleApi {
 const NOOP: PageTitleApi = {
   section: null,
   detail: null,
+  config: null,
+  setConfig: () => {},
   owner: "",
   setSection: () => {},
   setDetail: () => {},
@@ -144,9 +174,10 @@ export function PageTitleProvider({
 }) {
   const [section, setSection] = useState<Published<SectionSlot> | null>(null);
   const [detail, setDetail] = useState<Published<DetailSlot> | null>(null);
+  const [config, setConfig] = useState<Published<ConfigSlot> | null>(null);
   const value = useMemo<PageTitleApi>(
-    () => ({ section, detail, owner, setSection, setDetail }),
-    [section, detail, owner],
+    () => ({ section, detail, config, owner, setSection, setDetail, setConfig }),
+    [section, detail, config, owner],
   );
   return <PageTitleContext.Provider value={value}>{children}</PageTitleContext.Provider>;
 }
@@ -222,8 +253,194 @@ export function useDetailTitle(slot: DetailSlot | null): void {
  * cannot know, which is what the owner's *"YOUR RECENT WORK"* is next to the
  * shell's own *"Tasks"*.
  */
-export function PlateTitle({ fallback, topic }: { fallback: ReactNode; topic: string }) {
+/** Publish this leaf's config opener; `null` withdraws it. Memoise the slot. */
+export function useConfigOpener(slot: ConfigSlot | null): void {
+  const { setConfig, owner } = useContext(PageTitleContext);
+  // Same mount-captured owner and identity clear as `useSectionTitle`.
+  const mine = useRef(owner);
+  useEffect(() => {
+    /* NULL PUBLISHES NOTHING, it never clears. A leaf can hold several
+       publishers — the design page's own rail and a `SidePanel` specimen in its
+       showcase — and a "nothing from me" must not erase another's slot. A
+       publisher withdraws its OWN slot through the cleanup below. */
+    if (!slot) return;
+    setConfig({ slot, owner: mine.current });
+    return () => setConfig((cur) => (cur && cur.slot === slot ? null : cur));
+  }, [slot, setConfig]);
+}
+
+/** Where the frame draws the opener. One per frame; see `ConfigFab`. */
+export const CONFIG_FAB_MOUNT = "sh-fab";
+
+/**
+ * THE FRAME'S OVERLAY LAYER — where a leaf's own `position: fixed` surface (a
+ * drawer the opener toggles) portals. One per frame, `display: contents`.
+ *
+ * WHY NOT `document.body`, where Radix portals by default: the frame's overlay
+ * edges (`--sh-overlay-top`, `--sh-overlay-bottom`, `--sh-fab-clear`) are
+ * declared on `.app` / `.ph`, and `<body>` is outside both — a drawer there
+ * reads its fallbacks. WHY NOT IN THE LEAF: the leaf scroller `.bar > .content`
+ * carries the bar-slide `transform` (shell.css), and any transform but `none`
+ * makes it the containing block of every fixed descendant — measured 2026-10-06
+ * on /system/design at 1366x900, scrollTop 3000: the drawer's top at −2864;
+ * with that transform set to `none`, 136. Inside the frame, outside `.plane`:
+ * the same spot as the opener's mount, for the same two reasons.
+ */
+export const FRAME_OVERLAY_MOUNT = "sh-overlay";
+
+/** The frame's overlay layer, once mounted; `null` outside a frame.
+ *  Read on the first render when it already exists (every overlay opened by a
+ *  user action), so the overlay never renders one frame inside the leaf and
+ *  then remounts in the layer; the effect covers a leaf that renders in the
+ *  same commit as the frame. */
+export function useFrameOverlayMount(): HTMLElement | null {
+  const [mount, setMount] = useState<HTMLElement | null>(() =>
+    typeof document === "undefined" ? null : document.getElementById(FRAME_OVERLAY_MOUNT),
+  );
+  useEffect(() => setMount(document.getElementById(FRAME_OVERLAY_MOUNT)), []);
+  return mount;
+}
+
+const FOCUSABLE =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+/**
+ * A LEAF'S `position: fixed` SURFACE, RENDERED IN THE FRAME'S OVERLAY LAYER —
+ * the one way a leaf draws a modal, lightbox, fullscreen view or drawer.
+ *
+ * Rendered in place, a fixed element inside a leaf is fixed to the leaf
+ * scroller (its bar-slide `transform` makes `.bar > .content` the containing
+ * block), so it scrolls away with the page. In the layer it is fixed to the
+ * window and inherits the frame's overlay edges (`--sh-overlay-top/-right/
+ * -bottom/-left`, `--sh-fab-clear`). Gate: `__tests__/correctness/
+ * overlay-portals.test.ts`.
+ *
+ * WHAT CROSSES THE PORTAL: the engine's ground and rung (`useFrameStamp`, on a
+ * `display: contents` wrapper, so the child's own box is untouched). What does
+ * NOT: a page-scoped CSS variable or a `[data-page] X` descendant rule — give
+ * the overlay its own hook into those (see `[data-dsc-drawer]`).
+ *
+ * FOCUS. In the layer the overlay sits BEFORE the leaf in document order, so
+ * Tab from its trigger would never reach it. `takeFocus` (default on) moves
+ * focus to its first control on open and hands it back to whatever held it on
+ * close. Escape stays each overlay's own — React events still bubble through
+ * the React tree, document listeners are unaffected.
+ *
+ * PANE LIFETIME. In the leaf, an overlay of a pane the user left was hidden with
+ * its pane; in the layer nothing hides it, and it would hang over the next leaf
+ * (the defect `usePaneModalOpen` closes for Radix modals). So while its pane is
+ * not the addressed one it stays mounted — state kept — but `display: none`.
+ *
+ * Outside a frame (a unit test, a route without the shell) it renders in place.
+ */
+export function FrameOverlay({
+  children,
+  takeFocus = true,
+}: {
+  children: ReactNode;
+  takeFocus?: boolean;
+}) {
+  const mount = useFrameOverlayMount();
+  const active = useIsPaneActive();
+  const { probe, frameProps } = useFrameStamp();
+  const box = useRef<HTMLDivElement | null>(null);
+  // WHAT HELD FOCUS BEFORE THE OVERLAY, read on the FIRST RENDER and not in the
+  // effect: a child with `autoFocus` (the feedback panel's textarea) is focused
+  // during commit, before this component's layout effect runs, so reading it
+  // there returned the child — and on close focus went to <body> instead of
+  // the trigger.
+  const [before] = useState(() =>
+    typeof document === "undefined" ? null : (document.activeElement as HTMLElement | null),
+  );
+
+  useLayoutEffect(() => {
+    const node = box.current;
+    if (!takeFocus || !mount || !node) return;
+    const first = node.querySelector<HTMLElement>(FOCUSABLE);
+    if (first && !node.contains(document.activeElement)) first.focus({ preventScroll: true });
+    return () => {
+      // ONLY ON A REAL CLOSE. A cleanup also runs when the effect merely re-runs
+      // (StrictMode's mount -> unmount -> mount in dev, a deps change), and the
+      // layer is still on screen then: handing focus back there pulled it off
+      // the feedback textarea onto the trigger, and the re-run then sent it to
+      // the panel's first button (measured, focusin order in dev). Decided
+      // after the commit, when a closed overlay's node has left the document.
+      queueMicrotask(() => {
+        if (node.isConnected) return;
+        const now = document.activeElement;
+        const lost = !now || now === document.body || !now.isConnected || node.contains(now);
+        if (lost && before?.isConnected) before.focus({ preventScroll: true });
+      });
+    };
+  }, [takeFocus, mount, before]);
+
+  if (!mount) return <>{children}</>;
+  return (
+    <>
+      <span {...probe} />
+      {createPortal(
+        <div ref={box} style={{ display: active ? "contents" : "none" }} data-frame-overlay="" {...frameProps}>
+          {children}
+        </div>,
+        mount,
+      )}
+    </>
+  );
+}
+
+/**
+ * THE BUTTON, drawn by the frame for its VISIBLE leaf only.
+ *
+ * It portals into the frame's mount rather than rendering in the pane: a pane
+ * is a size container (and slides with a transform), which makes it the
+ * containing block of every `position: fixed` inside it — that is exactly why
+ * the design page's own trigger ended up under the phone footer.
+ */
+export function ConfigFab({ active }: { active: boolean }) {
+  const { config, owner } = useContext(PageTitleContext);
+  const [mount, setMount] = useState<HTMLElement | null>(null);
+  useEffect(() => setMount(document.getElementById(CONFIG_FAB_MOUNT)), []);
+  if (!active || !mount || !config || config.owner !== owner) return null;
+  const { label, open, onToggle } = config.slot;
+  return createPortal(
+    <button
+      ref={config.slot.buttonRef}
+      type="button"
+      className="sh-fab"
+      aria-label={open ? `Close ${label}` : `Open ${label}`}
+      aria-expanded={open}
+      {...(open ? { "data-open": "" } : {})}
+      onClick={onToggle}
+    >
+      <SlidersHorizontal aria-hidden="true" />
+    </button>,
+    mount,
+  );
+}
+
+export function PlateTitle({
+  fallback,
+  topic,
+  targets,
+}: {
+  fallback: ReactNode;
+  topic: string;
+  /** The `page:` targets this heading answers to (shell/chat/manual.ts
+   *  pageKeys): okuro lands here when it shows the user a page. */
+  targets?: readonly string[];
+}) {
   const { section, detail, owner } = useContext(PageTitleContext);
+  // One callback ref registering the heading under every key; by value, so a
+  // fresh array with the same keys keeps the same ref.
+  const keys = (targets ?? []).join(" ");
+  const headingRef = useMemo(() => {
+    if (!keys) return undefined;
+    const refs = keys.split(" ").map((k) => coTargetRef(k));
+    return (el: HTMLHeadingElement | null) => {
+      const offs = refs.map((r) => r(el));
+      return () => offs.forEach((off) => off());
+    };
+  }, [keys]);
 
   /* ===================================================================
      IT RENDERS INTO THE PLATE, AND THAT IS A STACKING FACT RATHER THAN
@@ -297,6 +514,7 @@ export function PlateTitle({ fallback, topic }: { fallback: ReactNode; topic: st
     <SectionTitle
       title={liveSection?.title ?? fallback}
       actions={liveSection?.actions}
+      headingRef={headingRef}
       /* THE GATE'S HANDLE, AND IT IS TWO VALUES ON PURPOSE. The heading carries
          the bar's CURRENT leaf; the row carries the leaf that PUBLISHED it,
          read straight off `section` rather than off `owner`. One value on both

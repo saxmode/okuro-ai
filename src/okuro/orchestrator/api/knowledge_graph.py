@@ -54,13 +54,19 @@ class GraphNode(BaseModel):
     topic: Optional[str] = None
     project: Optional[str] = None
     confidence: Optional[float] = None
-    status: Optional[str] = None  # thoughts, progress
+    status: Optional[str] = None  # thoughts, progress, artifacts (partial|final)
     kind: Optional[str] = None  # artifacts: report|evidence|plan
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
     is_supersedes_head: bool = False  # latest in a supersession chain
     body_preview: Optional[str] = None  # first ~140 chars for hover/card
     layer: Optional[str] = None  # architectural layer for kg_entity code_refs (in_layer triple)
+    # Whether the owner endorsed it (okuro.sense.provenance; memories,
+    # thoughts, artifacts): owner_decision / agent_proposal / evidence /
+    # unverified, and his words when endorsed. None for other node types.
+    authority: Optional[str] = None
+    owner_quote: Optional[str] = None
+    quote_status: Optional[str] = None  # found / not_found / unchecked (migration 291)
 
 
 class GraphEdge(BaseModel):
@@ -231,7 +237,7 @@ def _load_memory_nodes(db, filters: dict, per_type_cap: int) -> list[GraphNode]:
         where.append(dt)
     sql = f"""
         SELECT id, topic, content, project, confidence, supersedes,
-               created_at, last_accessed
+               created_at, last_accessed, authority, owner_quote, quote_status
           FROM agent_memory
           {_combine_where(where)}
          ORDER BY created_at DESC
@@ -250,6 +256,7 @@ def _load_memory_nodes(db, filters: dict, per_type_cap: int) -> list[GraphNode]:
             GraphNode(
                 id=f"mem:{r['id']}",
                 type="memory",
+                authority=r["authority"], owner_quote=r["owner_quote"], quote_status=r["quote_status"],
                 label=(r["topic"] or "memory"),
                 topic=r["topic"],
                 project=r["project"],
@@ -276,7 +283,7 @@ def _load_thought_nodes(db, filters: dict, per_type_cap: int) -> list[GraphNode]
     if dt:
         where.append(dt)
     sql = f"""
-        SELECT id, content, status, project, metadata, created_at, updated_at
+        SELECT id, content, status, project, metadata, created_at, updated_at, authority, owner_quote, quote_status
           FROM thoughts
           {_combine_where(where)}
          ORDER BY created_at DESC
@@ -296,6 +303,7 @@ def _load_thought_nodes(db, filters: dict, per_type_cap: int) -> list[GraphNode]
             GraphNode(
                 id=f"thg:{r['id']}",
                 type="thought",
+                authority=r["authority"], owner_quote=r["owner_quote"], quote_status=r["quote_status"],
                 label=meta.get("category") or "thought",
                 topic=meta.get("category"),
                 project=r["project"],
@@ -314,6 +322,12 @@ def _load_artifact_nodes(db, filters: dict, per_type_cap: int) -> list[GraphNode
     if filters.get("project"):
         where.append("project = ?")
         params.append(filters["project"])
+    # An artifact carries a status (partial | final) since the artifact_status
+    # migration, so the status facet counts it — and the filter that facet
+    # sets must therefore narrow artifacts too, as it does thoughts/progress.
+    if filters.get("status"):
+        where.append("status = ?")
+        params.append(filters["status"])
     cf = _confidence_clause("confidence", filters.get("confidence_min"), filters.get("confidence_max"), params)
     if cf:
         where.append(cf)
@@ -321,8 +335,8 @@ def _load_artifact_nodes(db, filters: dict, per_type_cap: int) -> list[GraphNode
     if dt:
         where.append(dt)
     sql = f"""
-        SELECT id, kind, title, summary, project, confidence,
-               supersedes, created_at, updated_at
+        SELECT id, kind, title, summary, project, confidence, status,
+               supersedes, created_at, updated_at, authority, owner_quote, quote_status
           FROM artifacts
           {_combine_where(where)}
          ORDER BY created_at DESC
@@ -337,10 +351,12 @@ def _load_artifact_nodes(db, filters: dict, per_type_cap: int) -> list[GraphNode
             GraphNode(
                 id=f"art:{r['id']}",
                 type="artifact",
+                authority=r["authority"], owner_quote=r["owner_quote"], quote_status=r["quote_status"],
                 label=r["title"] or "artifact",
                 project=r["project"],
                 confidence=r["confidence"],
                 kind=r["kind"],
+                status=r["status"],
                 created_at=r["created_at"],
                 updated_at=r["updated_at"],
                 is_supersedes_head=(r["id"] not in superseded_ids),
@@ -772,21 +788,21 @@ def _load_one_node(db, nid: str) -> Optional[GraphNode]:
     if prefix == "mem":
         r = db.fetchone(
             """SELECT id, topic, content, project, confidence, supersedes,
-                      created_at, last_accessed
+                      created_at, last_accessed, authority, owner_quote, quote_status
                  FROM agent_memory WHERE id = ?""",
             (real,),
         )
         if not r:
             return None
         return GraphNode(
-            id=nid, type="memory", label=r["topic"] or "memory",
+            id=nid, type="memory", authority=r["authority"], owner_quote=r["owner_quote"], quote_status=r["quote_status"], label=r["topic"] or "memory",
             topic=r["topic"], project=r["project"], confidence=r["confidence"],
             created_at=r["created_at"], updated_at=r["last_accessed"] or r["created_at"],
             body_preview=_preview(r["content"]),
         )
     if prefix == "thg":
         r = db.fetchone(
-            """SELECT id, content, status, project, metadata, created_at, updated_at
+            """SELECT id, content, status, project, metadata, created_at, updated_at, authority, owner_quote, quote_status
                  FROM thoughts WHERE id = ?""",
             (real,),
         )
@@ -798,23 +814,24 @@ def _load_one_node(db, nid: str) -> Optional[GraphNode]:
         except (json.JSONDecodeError, TypeError):
             pass
         return GraphNode(
-            id=nid, type="thought", label=meta.get("category") or "thought",
+            id=nid, type="thought", authority=r["authority"], owner_quote=r["owner_quote"], quote_status=r["quote_status"], label=meta.get("category") or "thought",
             topic=meta.get("category"), project=r["project"], status=r["status"],
             created_at=r["created_at"], updated_at=r["updated_at"],
             body_preview=_preview(r["content"]),
         )
     if prefix == "art":
         r = db.fetchone(
-            """SELECT id, kind, title, summary, project, confidence,
-                      created_at, updated_at
+            """SELECT id, kind, title, summary, project, confidence, status,
+                      created_at, updated_at, authority, owner_quote, quote_status
                  FROM artifacts WHERE id = ?""",
             (real,),
         )
         if not r:
             return None
         return GraphNode(
-            id=nid, type="artifact", label=r["title"] or "artifact",
+            id=nid, type="artifact", authority=r["authority"], owner_quote=r["owner_quote"], quote_status=r["quote_status"], label=r["title"] or "artifact",
             project=r["project"], confidence=r["confidence"], kind=r["kind"],
+            status=r["status"],
             created_at=r["created_at"], updated_at=r["updated_at"],
             body_preview=_preview(r["summary"]),
         )

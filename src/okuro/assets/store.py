@@ -12,10 +12,15 @@
 #   dir) — this table is the INDEX, not a blob store. The licensed 35k-icon
 #   library.db is untouched; icons keep their own read-only provider.
 # index:
-#   assets_root / studio_dir
+#   assets_root / studio_dir / readable_stores (a read by id: the store that holds it)
 #   register_asset / register_studio_output / sync_studio_dir
 #   list_assets / get_asset / resolve_file / kinds_summary
-#   add_tags / remove_tag / set_title / delete_asset / list_tags
+#   add_tags / remove_tag / set_title / update_meta / delete_asset / list_tags
+#   refuse_if_normal (inside an isolation a write naming normal okuro's row —
+#   read through, never written — is refused: isolation.ReadOnlyNormal)
+#   DERIVED_TAG / deriving / carry (a pool thread's work) / mark_derived (a result
+#   okuro made for its OWN use — a reading's transcript or frame: marked AT
+#   CREATION, never the user's work; deleted with its source)
 # AGENT_HEADER_END -->
 """Unified media-bucket storage for okuro.assets.
 
@@ -35,19 +40,31 @@ Design
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import json
 import logging
 import os
 import uuid
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Iterator, Optional
 
-from okuro.db import get_db
+from okuro.db import get_db as _okuro_db
 from okuro.db.engine import okuro_home
 
 logger = logging.getLogger(__name__)
 
-KINDS = ("image", "video", "audio", "icon", "illustration")
+# ``text`` and ``3d`` joined in p3 (Make + Made): Write results are text files,
+# Shape results are 3D objects, and Made is one library for every kind.
+KINDS = ("image", "video", "audio", "icon", "illustration", "text", "3d")
+#: The tag of a result okuro made for its OWN use (D10 = B, owner 2026-11-08:
+#: a reading's transcript or frame) — kept and reused, never shown as the
+#: user's work (media/made leaves it out). ``meta.derived`` says what for:
+#: ``{for, from, way}`` (the source item, the way it was made).
+DERIVED_TAG = "derived"
+#: What every result registered in this context is derived for (:func:`deriving`).
+_DERIVED: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar(
+    "okuro_store_derived", default=None)
 SOURCES = ("studio", "upload", "import", "delivery")
 STUDIO_FOLDER = "studio-generations"
 DELIVERY_FOLDER = "deliveries"
@@ -58,6 +75,11 @@ _EXT_BY_MIME = {
     "image/gif": ".gif", "image/svg+xml": ".svg",
     "video/mp4": ".mp4", "video/webm": ".webm",
     "audio/mpeg": ".mp3", "audio/wav": ".wav", "audio/ogg": ".ogg",
+    "text/markdown": ".md", "text/plain": ".txt",
+    "model/gltf-binary": ".glb",
+    # files people drop on Make (p7: Listen writes down sound and video)
+    "audio/mp4": ".m4a", "audio/x-m4a": ".m4a", "audio/flac": ".flac",
+    "audio/x-wav": ".wav", "audio/webm": ".webm", "video/quicktime": ".mov",
 }
 # extension -> (kind, mime) for scanning loose files (studio dir sync).
 _KIND_BY_EXT = {
@@ -67,6 +89,9 @@ _KIND_BY_EXT = {
     ".mp4": ("video", "video/mp4"), ".webm": ("video", "video/webm"),
     ".mp3": ("audio", "audio/mpeg"), ".wav": ("audio", "audio/wav"),
     ".ogg": ("audio", "audio/ogg"),
+    ".glb": ("3d", "model/gltf-binary"),
+    ".m4a": ("audio", "audio/mp4"), ".flac": ("audio", "audio/flac"),
+    ".mov": ("video", "video/quicktime"),
 }
 
 
@@ -74,11 +99,60 @@ _KIND_BY_EXT = {
 # Locations
 # --------------------------------------------------------------------------
 
+def get_db():
+    """The store's database: okuro.db — or, inside an isolated scope
+    (okuro.extensions.isolation), that isolation's own store, so its results
+    never enter okuro.db and no reader of it can see them. The same for a
+    process whose outputs land in an isolation (isolation.output_scope); a
+    store that cannot be opened raises — never falls back to okuro.db."""
+    from okuro.extensions.isolation import output_scope
+
+    iso = output_scope()
+    return iso.db() if iso is not None else _okuro_db()
+
+
 def assets_root() -> Path:
     """Root dir for bucket-owned bytes (uploads/imports). Studio files are
-    referenced in place and do NOT have to live here."""
+    referenced in place and do NOT have to live here. Inside an isolated
+    scope — or where outputs land in one (isolation.output_scope): that
+    isolation's own folder."""
+    from okuro.extensions.isolation import output_scope
+
+    iso = output_scope()
+    if iso is not None:
+        return iso.files_dir()
+    return _okuro_root()
+
+
+def _okuro_root() -> Path:
     return Path(os.environ.get(
         "OKURO_ASSETS_DIR", str(okuro_home() / "assets")))
+
+
+def readable_stores() -> list[tuple[Any, Path]]:
+    """The stores a read BY ID may look in, ``(db, files root)``, the running
+    scope's own first. Inside an isolated scope — or where outputs land in one —
+    that isolation's store, then okuro.db: normal content may be read there (the
+    test pictures of a Try made inside it, a normal picture used inside it), an
+    isolation's results are never read from outside it. Elsewhere okuro.db alone.
+
+    The store is a property of the data, not of the caller (class fix,
+    2026-11-02: the test job of a Try made inside an isolation read its normal
+    start and end pictures in the isolation's store — "the image to start from
+    is not a image from Made", 7 of 7).
+    Writes and listings stay on :func:`get_db`."""
+    from okuro.extensions.isolation import output_scope
+
+    iso = output_scope()
+    okuro = (_okuro_db(), _okuro_root())
+    return [(iso.db(), iso.files_dir()), okuro] if iso is not None else [okuro]
+
+
+def _holder(asset_id: str) -> Optional[tuple[Any, Path]]:
+    for db, root in readable_stores():
+        if db.fetchone("SELECT 1 FROM assets WHERE id = ?", (str(asset_id),)):
+            return db, root
+    return None
 
 
 def studio_dir() -> Path:
@@ -121,6 +195,48 @@ def _row_to_dict(row: dict) -> dict:
 # --------------------------------------------------------------------------
 # Register
 # --------------------------------------------------------------------------
+
+@contextlib.contextmanager
+def deriving(marker: Optional[dict]) -> Iterator[None]:
+    """Every asset registered in this block is DERIVED (``marker`` = ``{for,
+    from, way}``): it carries :data:`DERIVED_TAG` and ``meta.derived`` from
+    the moment it is inserted — atomically, so no listing ever sees it as the
+    user's work. ``None`` = NOT derived, explicitly: a block for the user's
+    own work never inherits a marker (a thread that copied its starter's
+    context — free-threaded Python does — starts the block clean)."""
+    token = _DERIVED.set(dict(marker) if marker else None)
+    try:
+        yield
+    finally:
+        _DERIVED.reset(token)
+
+
+def carry(fn):
+    """``fn`` to run in ANOTHER thread with this thread's derived marker — a
+    pool thread starts with an empty context, so what it stores would not be
+    marked at insert. A runner that stores from a pool submits ``carry(fn)``
+    (``pool.submit(store.carry(fn), …)``). Outside a derived block: ``fn``."""
+    import functools
+
+    marker = _DERIVED.get()
+    if not marker:
+        return fn
+
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        with deriving(marker):
+            return fn(*args, **kwargs)
+
+    return run
+
+
+def mark_derived(asset_id: str, marker: dict, *, db: Any = None) -> Optional[dict]:
+    """Mark an existing asset derived (the same tag and ``meta.derived``) — for
+    a result a path registered outside :func:`deriving` (idempotent)."""
+    db = db or get_db()
+    add_tags(asset_id, [DERIVED_TAG], db=db)
+    return update_meta(asset_id, {"derived": dict(marker)}, db=db)
+
 
 def register_asset(
     *,
@@ -183,6 +299,19 @@ def register_asset(
                 out = get_asset(out["id"], db=db) or out
             return out
 
+    if kind in ("image", "illustration"):
+        # a picture's pixel facts are read ONCE, here (assets/picture_facts) —
+        # a listing never opens the file for them
+        from okuro.assets import picture_facts
+
+        stored = dest if data is not None else Path(abs_path)
+        meta = {**(meta or {}), picture_facts.KEY: picture_facts.read(stored)}
+    derived = _DERIVED.get()
+    if derived:
+        # a NEW result okuro made for its own use: marked as it is inserted (an
+        # existing file registered again above keeps what it is)
+        meta = {**(meta or {}), "derived": derived}
+        tags = _norm_tags([*tags, DERIVED_TAG])
     meta_json = json.dumps(meta, default=str) if meta else None
     with db.write():
         db.execute(
@@ -243,9 +372,14 @@ def register_studio_output(paths: Iterable[str | Path], result: dict, *, db: Any
         "engine": engine,
     }
     for p in paths:
+        # Kind from the file itself: a video family writes CLIPS into the same
+        # output dir, and indexing them as pictures hid them from every
+        # kind filter (p3 M6).
+        kind_mime = _KIND_BY_EXT.get(Path(str(p)).suffix.lower())
+        kind = kind_mime[0] if kind_mime and kind_mime[0] in ("image", "video") else "image"
         try:
             out.append(register_asset(
-                kind="image", source="studio", folder=STUDIO_FOLDER,
+                kind=kind, source="studio", folder=STUDIO_FOLDER,
                 path=p, mime=_mime_for(p), title=(result.get("prompt_used") or None),
                 meta=meta, tags=tags, db=db))
         except Exception as exc:  # never break generation on an index failure
@@ -256,7 +390,12 @@ def register_studio_output(paths: Iterable[str | Path], result: dict, *, db: Any
 def sync_studio_dir(*, db: Any = None) -> int:
     """Register any file in the studio generations dir not yet indexed. Returns
     the number newly registered. Auto-heals pre-existing generations so the
-    Studio read path shows the full flat set. Cheap: dedupe is a unique index."""
+    Studio read path shows the full flat set. Cheap: dedupe is a unique index.
+    Never inside an isolated scope: it would copy okuro's folder into it."""
+    from okuro.extensions.isolation import outputs_elsewhere
+
+    if outputs_elsewhere():
+        return 0
     db = db or get_db()
     d = studio_dir()
     if not d.exists():
@@ -305,10 +444,29 @@ def register_delivery_file(path: str | Path, *, db: Any = None) -> Optional[dict
         path=p, mime=mime, title=p.stem, tags=[label, "delivery"], db=db)
 
 
+def unregister_delivery_file(path: str | Path, *, db: Any = None) -> int:
+    """Drop the bucket row(s) :func:`register_delivery_file` made for ``path``.
+
+    The file itself is the caller's to remove. For a delivery refused AFTER its
+    channel wrote and indexed the file (peer/delivery/pipeline Stage 4c): the
+    row would otherwise point the media bucket at audio nobody was sent.
+    Returns the number of rows removed.
+    """
+    db = db or get_db()
+    abs_path = str(Path(path).expanduser().resolve())
+    rows = db.fetchall("SELECT id FROM assets WHERE abs_path = ?", (abs_path,)) or []
+    return sum(1 for r in rows if delete_asset(r["id"], db=db))
+
+
 def sync_deliveries_dir(*, db: Any = None) -> int:
     """Register any audio (or video) file in the delivery storage dir not yet
     indexed — so generated podcasts / summaries / morning-briefs show up in the
-    media bucket just like Studio images. Returns the number newly registered."""
+    media bucket just like Studio images. Returns the number newly registered.
+    Never inside an isolated scope (see :func:`sync_studio_dir`)."""
+    from okuro.extensions.isolation import outputs_elsewhere
+
+    if outputs_elsewhere():
+        return 0
     db = db or get_db()
     d = deliveries_dir()
     if not d.exists():
@@ -402,8 +560,13 @@ def _attach_tags(rows: list[dict], db: Any) -> None:
 
 
 def get_asset(asset_id: str, *, db: Any = None) -> Optional[dict]:
-    db = db or get_db()
-    row = db.fetchone("SELECT * FROM assets WHERE id = ?", (asset_id,))
+    """One row by id: from ``db`` when given, else from the store that holds
+    it among :func:`readable_stores`."""
+    row = None
+    for db in ([db] if db is not None else [s for s, _ in readable_stores()]):
+        row = db.fetchone("SELECT * FROM assets WHERE id = ?", (asset_id,))
+        if row:
+            break
     if not row:
         return None
     d = _row_to_dict(row)
@@ -411,13 +574,24 @@ def get_asset(asset_id: str, *, db: Any = None) -> Optional[dict]:
     return d
 
 
+def files_root_of(asset_id: str) -> Path:
+    """The files root of the store that holds ``asset_id`` — where anything
+    kept for it (a preview, assets/thumbs) belongs: the running scope's own
+    folder unless another readable store holds the row."""
+    held = _holder(asset_id) if asset_id and len(readable_stores()) > 1 else None
+    return held[1] if held is not None else assets_root()
+
+
 def resolve_file(asset: dict) -> Optional[Path]:
-    """Absolute path to an asset's bytes on disk, or None if it can't be located."""
+    """Absolute path to an asset's bytes on disk, or None if it can't be located.
+    A ``rel_path`` lies under the folder of the store that holds the row."""
     if asset.get("abs_path"):
         p = Path(asset["abs_path"])
         return p if p.exists() else None
     if asset.get("rel_path"):
-        p = assets_root() / asset["rel_path"]
+        stores = readable_stores()
+        held = _holder(asset["id"]) if len(stores) > 1 and asset.get("id") else None
+        p = (held[1] if held is not None else assets_root()) / asset["rel_path"]
         return p if p.exists() else None
     return None
 
@@ -448,8 +622,35 @@ def list_tags(*, kind: Optional[str] = None, limit: int = 200, db: Any = None) -
 # Mutate
 # --------------------------------------------------------------------------
 
+def refuse_if_normal(asset_ids: Iterable[str], db: Any) -> None:
+    """Before a write on ``db``: when ``db`` is an isolation's store and a row
+    it names is NOT in it but IS in okuro.db — normal okuro's result, read
+    through inside the isolation (:func:`readable_stores`) — the write is
+    refused (isolation.ReadOnlyNormal), naming those rows. Without this the
+    write would hit no row of the isolation's store and say nothing (class:
+    a row resolved across the readable stores, written to :func:`get_db` —
+    a rating of a normal result "saved" nothing, 2026-11-18). Elsewhere a
+    no-op: normal okuro writes only itself."""
+    from okuro.extensions.isolation import ReadOnlyNormal, normal_store
+
+    normal = normal_store(db)
+    ids = [str(a) for a in dict.fromkeys(asset_ids or []) if a]
+    if normal is None or not ids:
+        return
+    mine = {r["id"] for r in db.fetchall(
+        "SELECT id FROM assets WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(ids),))}
+    rest = [a for a in ids if a not in mine]
+    if not rest:
+        return
+    held = {r["id"] for r in normal.fetchall(
+        "SELECT id FROM assets WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(rest),))}
+    if held:
+        raise ReadOnlyNormal([a for a in rest if a in held])     # in the order the caller named them
+
+
 def add_tags(asset_id: str, tags: Iterable[str], *, db: Any = None) -> list[str]:
     db = db or get_db()
+    refuse_if_normal([asset_id], db)
     norm = _norm_tags(tags)
     if norm:
         with db.write():
@@ -462,6 +663,7 @@ def add_tags(asset_id: str, tags: Iterable[str], *, db: Any = None) -> list[str]
 
 def remove_tag(asset_id: str, tag: str, *, db: Any = None) -> list[str]:
     db = db or get_db()
+    refuse_if_normal([asset_id], db)
     with db.write():
         db.execute("DELETE FROM asset_tags WHERE asset_id = ? AND tag = ?",
                    (asset_id, tag.strip().lower()))
@@ -469,21 +671,55 @@ def remove_tag(asset_id: str, tag: str, *, db: Any = None) -> list[str]:
     return a["tags"] if a else []
 
 
+def update_meta(asset_id: str, patch: dict, *, db: Any = None) -> Optional[dict]:
+    """Merge ``patch`` into an asset's ``meta`` (top-level keys replace).
+
+    How Make attaches a result's RECIPE (words, ability, engine, seed,
+    settings, wall time) to a row a generation path already registered.
+    """
+    db = db or get_db()
+    a = get_asset(asset_id, db=db)
+    if not a:
+        refuse_if_normal([asset_id], db)
+        return None
+    meta = {**(a.get("meta") or {}), **(patch or {})}
+    with db.write():
+        db.execute("UPDATE assets SET meta = ? WHERE id = ?",
+                   (json.dumps(meta, default=str), asset_id))
+    return get_asset(asset_id, db=db)
+
+
 def set_title(asset_id: str, title: Optional[str], *, db: Any = None) -> Optional[dict]:
     db = db or get_db()
+    refuse_if_normal([asset_id], db)
     with db.write():
         db.execute("UPDATE assets SET title = ? WHERE id = ?", (title, asset_id))
     return get_asset(asset_id, db=db)
 
 
-def delete_asset(asset_id: str, *, remove_bytes: bool = False, db: Any = None) -> bool:
+def delete_asset(asset_id: str, *, remove_bytes: bool = False, db: Any = None,
+                 _seen: Optional[set] = None) -> bool:
     """Delete an asset row (+ tags). Only removes bytes when ``remove_bytes`` and
     the file is bucket-owned (rel_path) — referenced-in-place files are left on
-    disk (they may be shared, e.g. the studio generations dir)."""
+    disk (they may be shared, e.g. the studio generations dir). What okuro
+    DERIVED from it for its own use (``meta.derived.from`` — a reading's
+    transcript or frame) goes with it, the same way: it was kept only to read
+    this item, and nothing else shows it. Each item once: a cycle of derived
+    results (a from b, b from a) or one derived from itself ends, never loops."""
     db = db or get_db()
+    seen = set() if _seen is None else _seen
+    if str(asset_id) in seen:
+        return False
+    seen.add(str(asset_id))
     a = get_asset(asset_id, db=db)
     if not a:
+        refuse_if_normal([asset_id], db)
         return False
+    for r in db.fetchall(
+            "SELECT id FROM assets WHERE id IN (SELECT asset_id FROM asset_tags WHERE tag = ?) "
+            "AND json_extract(meta, '$.derived.from') = ?",
+            (DERIVED_TAG, str(asset_id))):
+        delete_asset(dict(r)["id"], remove_bytes=remove_bytes, db=db, _seen=seen)
     with db.write():
         db.execute("DELETE FROM asset_tags WHERE asset_id = ?", (asset_id,))
         db.execute("DELETE FROM assets WHERE id = ?", (asset_id,))

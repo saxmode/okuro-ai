@@ -5,9 +5,12 @@
 # index:
 #   imports
 #   def vec_delete_ids
-#   def tombstone_and_purge
+#   def tombstone_and_purge / def tombstone_and_purge_batched
 #   def purge_orphan_vectors
 #   def reconcile_excluded
+#   def configured_root_paths / def find_unregistered_live_docs / def reconcile_unregistered
+#   def split_by_root_reachability
+#   def rekey_file / def rekey_legacy_ids / def measure_doc_ids
 #   def reclaim
 # AGENT_HEADER_END -->
 """Cortex index-hygiene primitives (Blueprint Phase 0 — F1/F2/F3/F4).
@@ -120,6 +123,26 @@ def tombstone_and_purge(db, file_paths: Iterable[str]) -> dict:
             tombstoned += len(ids)
             vectors_deleted += vec_delete_ids(db, ids)
     return {"tombstoned": tombstoned, "vectors_deleted": vectors_deleted}
+
+
+def tombstone_and_purge_batched(db, file_paths: Iterable[str], *, batch: int = 200) -> dict:
+    """:func:`tombstone_and_purge` committed in batches of ``batch`` files.
+
+    For the sweeps whose size is set by the data, not the caller. A deleted
+    vector costs ~15 ms in a partitioned vec0 table (measured 2026-10-06: 158
+    in ~2 s), so retracting a 12,574-doc root takes minutes. Run as one
+    transaction, a kill by the daemon's task timeout rolls ALL of it back and
+    the next run starts from zero — a sweep larger than its budget would never
+    finish. Per-batch commits make every completed batch stick, so each run
+    advances. Same ``{tombstoned, vectors_deleted}`` totals.
+    """
+    paths = [p for p in file_paths if p]
+    total = {"tombstoned": 0, "vectors_deleted": 0}
+    for i in range(0, len(paths), batch):
+        part = tombstone_and_purge(db, paths[i : i + batch])
+        total["tombstoned"] += part["tombstoned"]
+        total["vectors_deleted"] += part["vectors_deleted"]
+    return total
 
 
 # ---------------------------------------------------------------------------
@@ -416,7 +439,367 @@ def reconcile_excluded(db, roots: Optional[list[_RootSpec]] = None) -> dict:
     paths = find_excluded_live_docs(db, roots=roots)
     if not paths:
         return {"tombstoned": 0, "vectors_deleted": 0}
-    return tombstone_and_purge(db, paths)
+    return tombstone_and_purge_batched(db, paths)
+
+
+# ---------------------------------------------------------------------------
+# Reconcile-on-deregister — docs no configured root covers any more
+# ---------------------------------------------------------------------------
+
+def configured_root_paths(db) -> Optional[list[Path]]:
+    """Every root the CONFIGURATION says cortex indexes — reachable or not.
+
+    Deliberately NOT :func:`roots.registered_roots`: that drops a root whose
+    path does not exist right now, so a NAS that is offline would look
+    deregistered and its whole index would be swept. Here a root counts while
+    its project row says ``indexed = 1``, whatever the disk says — an
+    unreachable root is skipped, never treated as gone. A declared
+    OKURO_ROOT is honoured the same way ``registered_roots`` honours it.
+
+    Each path is returned as stored AND as resolved, so a root registered
+    through a symlink still covers docs stored under the resolved path.
+    Returns None when the projects table cannot be read — callers must then
+    sweep nothing.
+    """
+    import os
+
+    try:
+        rows = db.fetchall(
+            "SELECT path FROM projects WHERE indexed = 1 AND path IS NOT NULL"
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("reclaim: could not read configured roots (%s)", exc)
+        return None
+
+    raw = [r["path"] for r in rows if r["path"]]
+    declared = os.environ.get("OKURO_ROOT")
+    if declared:
+        raw.append(declared)
+
+    out: list[Path] = []
+    seen: set[str] = set()
+    for p in raw:
+        candidates = [os.path.normpath(p)]
+        try:
+            candidates.append(str(Path(p).resolve(strict=False)))
+        except (OSError, ValueError, RuntimeError):
+            pass
+        for c in candidates:
+            if c not in seen:
+                seen.add(c)
+                out.append(Path(c))
+    return out
+
+
+def _root_reachable(path: str) -> bool:
+    """A configured root whose files can be judged right now.
+
+    Missing, not a directory, or EMPTY all count as unreachable: an
+    unmounted mountpoint is an empty directory, and judging its docs then
+    would read "the NAS is down" as "every file was deleted".
+    """
+    import os
+
+    try:
+        with os.scandir(path) as it:
+            return next(it, None) is not None
+    except OSError:
+        return False
+
+
+def split_by_root_reachability(
+    db, file_paths: list[str]
+) -> tuple[list[str], dict[str, int]]:
+    """Split ``file_paths`` into those whose owning root is reachable and a
+    per-root count of those whose root is not.
+
+    The owning root is the longest configured root (``indexed = 1``) that
+    covers the path. A path no configured root covers stays in the first
+    list — :func:`reconcile_unregistered` owns those. Returns
+    ``(judgeable_paths, {unreachable_root: n_paths})``.
+    """
+    import os
+
+    try:
+        rows = db.fetchall(
+            "SELECT path FROM projects WHERE indexed = 1 AND path IS NOT NULL"
+        )
+    except Exception:  # noqa: BLE001 — no config: judge nothing by root
+        rows = []
+    declared = os.environ.get("OKURO_ROOT")
+    raw = [r["path"] for r in rows if r["path"]] + ([declared] if declared else [])
+
+    # (prefix form, root as configured), longest first so nested roots win.
+    forms: list[tuple[str, str]] = []
+    for p in raw:
+        variants = {os.path.normpath(p)}
+        try:
+            variants.add(str(Path(p).resolve(strict=False)))
+        except (OSError, ValueError, RuntimeError):
+            pass
+        forms.extend((v.rstrip(os.sep), p) for v in variants)
+    forms.sort(key=lambda f: len(f[0]), reverse=True)
+
+    reachable: dict[str, bool] = {}
+    judgeable: list[str] = []
+    skipped: dict[str, int] = {}
+    for fp in file_paths:
+        owner = next(
+            (root for prefix, root in forms
+             if fp == prefix or fp.startswith(prefix + os.sep)),
+            None,
+        )
+        if owner is None:
+            judgeable.append(fp)
+            continue
+        if owner not in reachable:
+            reachable[owner] = _root_reachable(owner)
+        if reachable[owner]:
+            judgeable.append(fp)
+        else:
+            skipped[owner] = skipped.get(owner, 0) + 1
+    return judgeable, skipped
+
+
+def find_unregistered_live_docs(
+    db,
+    root_paths: Optional[list[Path]] = None,
+    *,
+    project: Optional[str] = None,
+) -> list[str]:
+    """Distinct live ``file_path``s that no configured root covers.
+
+    These are what deregistering a root leaves behind: ``deactivate_root``
+    stops future scans but never retracts what is indexed, so the docs keep
+    answering searches under a project nobody indexes. ``project`` narrows
+    the sweep to one project's docs (the retire path).
+
+    Sweeps NOTHING when no configured root is known — an unreadable or empty
+    projects table must never read as "every doc is orphaned".
+    """
+    if root_paths is None:
+        root_paths = configured_root_paths(db)
+    if not root_paths:
+        return []
+
+    if project is None:
+        rows = db.fetchall(
+            "SELECT DISTINCT file_path FROM cortex_docs WHERE deleted_at IS NULL"
+        )
+    else:
+        rows = db.fetchall(
+            "SELECT DISTINCT file_path FROM cortex_docs "
+            "WHERE deleted_at IS NULL AND project = ?",
+            (project,),
+        )
+
+    # String prefixes, not Path.is_relative_to: ~27k paths x ~100 root forms
+    # per daemon pass, and the prefix test is the same question on
+    # normalised absolute paths.
+    import os
+
+    roots = [str(r) for r in root_paths]
+    prefixes = tuple(r.rstrip(os.sep) + os.sep for r in roots)
+    exact = set(roots)
+    out: list[str] = []
+    for row in rows:
+        fp = row["file_path"]
+        if not fp:
+            continue
+        if fp in exact or fp.startswith(prefixes):
+            continue
+        out.append(fp)
+    return out
+
+
+def count_live_docs(db, file_paths: list[str]) -> int:
+    """Live ``cortex_docs`` rows for ``file_paths`` — what a tombstone would hit."""
+    if not file_paths:
+        return 0
+    import json
+
+    row = db.fetchone(
+        "SELECT COUNT(*) AS c FROM cortex_docs WHERE deleted_at IS NULL "
+        "AND file_path IN (SELECT value FROM json_each(?))",
+        (json.dumps(file_paths),),
+    )
+    return row["c"] if row else 0
+
+
+def reconcile_unregistered(
+    db,
+    root_paths: Optional[list[Path]] = None,
+    *,
+    project: Optional[str] = None,
+) -> dict:
+    """Tombstone + vec-delete live docs no configured root covers.
+
+    Makes deregistration retroactive the way :func:`reconcile_excluded` makes
+    deny-rule changes retroactive. Returns ``{tombstoned, vectors_deleted}``.
+    """
+    paths = find_unregistered_live_docs(db, root_paths, project=project)
+    if not paths:
+        return {"tombstoned": 0, "vectors_deleted": 0}
+    return tombstone_and_purge_batched(db, paths)
+
+
+# ---------------------------------------------------------------------------
+# Doc-id re-key: 32-bit legacy ids -> full-digest ids, vectors reused
+# ---------------------------------------------------------------------------
+
+_REKEY_CURSOR_KEY = "doc_id_rekey_cursor"
+# Set once a full pass found nothing left to move. Every writer mints full ids,
+# so no legacy row can appear afterwards; the daemon stops paying for the pass.
+_REKEY_DONE_KEY = "doc_id_scheme"
+_REKEY_DONE_VALUE = "md5-full"
+
+
+def rekey_complete(db) -> bool:
+    from .vectorstore import cortex_meta_get
+
+    return cortex_meta_get(db, _REKEY_DONE_KEY) == _REKEY_DONE_VALUE
+
+
+def rekey_file(db, file_path: str) -> int:
+    """Move every legacy-id row of ``file_path`` to its full-digest id.
+
+    The row's own ``file_path`` is the authority for its new id: a row and its
+    vector are only ever written together, for one file, with a plain INSERT
+    that FAILS on a taken id — so a legacy collision never overwrote anybody,
+    it kept the second file out. The vector moves with its row (read, delete,
+    re-insert under the new id, same partition); nothing is re-embedded.
+    Returns the rows moved.
+    """
+    from .vectorstore import NO_PROJECT_PARTITION, doc_id, is_legacy_doc_id
+
+    rows = [
+        r["id"] for r in db.fetchall(
+            "SELECT id FROM cortex_docs WHERE file_path = ?", (file_path,))
+        if is_legacy_doc_id(r["id"])
+    ]
+    if not rows:
+        return 0
+    has_vec = _vec_table_exists(db)
+    partitioned = has_vec and _vec_has_partition_key(db)
+    moved = 0
+    with db.write():
+        for old in rows:
+            suffix = old.split("_", 1)[1] if "_" in old else ""
+            new = doc_id(file_path, suffix)
+            vec = None
+            if has_vec:
+                vec = db.fetchone(
+                    ("SELECT project, embedding" if partitioned else "SELECT embedding")
+                    + " FROM vec_cortex WHERE id = ?", (old,))
+                db.execute("DELETE FROM vec_cortex WHERE id = ?", (old,))
+            if db.fetchone("SELECT 1 AS x FROM cortex_docs WHERE id = ?", (new,)):
+                # The file was re-indexed under the new scheme meanwhile: the
+                # legacy row is a leftover, not data.
+                db.execute("DELETE FROM cortex_docs WHERE id = ?", (old,))
+                continue
+            db.execute("UPDATE cortex_docs SET id = ? WHERE id = ?", (new, old))
+            if vec is not None:
+                if partitioned:
+                    db.execute(
+                        "INSERT INTO vec_cortex (id, project, embedding) VALUES (?, ?, ?)",
+                        (new, vec["project"] if vec["project"] is not None
+                         else NO_PROJECT_PARTITION, vec["embedding"]))
+                else:
+                    db.execute(
+                        "INSERT INTO vec_cortex (id, embedding) VALUES (?, ?)",
+                        (new, vec["embedding"]))
+            moved += 1
+    return moved
+
+
+def rekey_legacy_ids(db, *, deadline: Optional[float] = None,
+                     page: int = 200) -> dict:
+    """Re-key legacy ids file by file until done or ``deadline`` (monotonic).
+
+    Walks distinct file paths in order over the file_path index with a cursor
+    kept in cortex_meta, so a tick that runs out of time resumes where it
+    stopped instead of rescanning. Returns ``{files, rows, done}``; ``done``
+    means a full pass completed (the cursor is cleared).
+    """
+    import time
+
+    from .vectorstore import cortex_meta_get, cortex_meta_upsert, is_legacy_doc_id
+
+    cursor = cortex_meta_get(db, _REKEY_CURSOR_KEY) or ""
+    files = rows = 0
+    while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            cortex_meta_upsert(db, _REKEY_CURSOR_KEY, cursor)
+            return {"files": files, "rows": rows, "done": False}
+        batch = db.fetchall(
+            "SELECT file_path, MIN(id) AS id FROM cortex_docs "
+            "WHERE file_path > ? GROUP BY file_path ORDER BY file_path LIMIT ?",
+            (cursor, page),
+        )
+        if not batch:
+            db.execute("DELETE FROM cortex_meta WHERE key = ?", (_REKEY_CURSOR_KEY,))
+            cortex_meta_upsert(db, _REKEY_DONE_KEY, _REKEY_DONE_VALUE)
+            return {"files": files, "rows": rows, "done": True}
+        for r in batch:
+            cursor = r["file_path"]
+            if not is_legacy_doc_id(r["id"]):
+                # MIN(id) is one row; a file with mixed ids is re-keyed too.
+                if not any(is_legacy_doc_id(x["id"]) for x in db.fetchall(
+                        "SELECT id FROM cortex_docs WHERE file_path = ?", (cursor,))):
+                    continue
+            n = rekey_file(db, cursor)
+            if n:
+                files += 1
+                rows += n
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+
+
+def measure_doc_ids(db) -> dict:
+    """Doc-id health, read-only.
+
+    * ``legacy_rows`` / ``current_rows`` — rows per id scheme.
+    * ``shared_prefixes`` — legacy 32-bit prefixes held by rows of MORE than
+      one file (both files partly indexed).
+    * ``mismatched`` — rows whose id does not derive from their own file_path
+      (must be 0; a non-zero value means a row is filed under another file).
+    """
+    import hashlib
+
+    from .vectorstore import DOC_ID_HEX, LEGACY_DOC_ID_HEX
+
+    legacy = current = mismatched = 0
+    owners: dict[str, set] = {}
+    for r in db.fetchall("SELECT id, file_path FROM cortex_docs"):
+        head = r["id"].split("_", 1)[0]
+        digest = hashlib.md5(str(r["file_path"]).encode()).hexdigest()
+        if len(head) == LEGACY_DOC_ID_HEX:
+            legacy += 1
+            owners.setdefault(head, set()).add(r["file_path"])
+            if head != digest[:LEGACY_DOC_ID_HEX]:
+                mismatched += 1
+        else:
+            current += 1
+            if len(head) != DOC_ID_HEX or head != digest:
+                mismatched += 1
+    shared = {h: sorted(p) for h, p in owners.items() if len(p) > 1}
+    return {"legacy_rows": legacy, "current_rows": current,
+            "mismatched": mismatched, "shared_prefixes": len(shared),
+            "shared_examples": dict(list(shared.items())[:5])}
+
+
+def legacy_id_victims(db, file_paths) -> list[tuple[str, str]]:
+    """Files whose legacy header id is held by ANOTHER file's row: under the
+    32-bit scheme they could never be indexed. Returns (victim, holder)."""
+    import hashlib
+
+    out = []
+    for fp in file_paths:
+        legacy = hashlib.md5(str(fp).encode()).hexdigest()[:8] + "_header"
+        row = db.fetchone("SELECT file_path FROM cortex_docs WHERE id = ?", (legacy,))
+        if row and row["file_path"] != str(fp):
+            out.append((str(fp), row["file_path"]))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -499,6 +882,8 @@ class ReclaimReport:
     orphans_purged: int = 0
     excluded_tombstoned: int = 0
     excluded_vectors_deleted: int = 0
+    unregistered_tombstoned: int = 0
+    unregistered_vectors_deleted: int = 0
     tombstones_purged: int = 0
     vectors_after: int = 0
     docs_live_after: int = 0
@@ -531,6 +916,8 @@ class ReclaimReport:
             "orphans_purged": self.orphans_purged,
             "excluded_tombstoned": self.excluded_tombstoned,
             "excluded_vectors_deleted": self.excluded_vectors_deleted,
+            "unregistered_tombstoned": self.unregistered_tombstoned,
+            "unregistered_vectors_deleted": self.unregistered_vectors_deleted,
             "tombstones_purged": self.tombstones_purged,
             "vectors_reclaimed": self.vectors_reclaimed,
             "chunks_before": self.chunks_before,
@@ -569,6 +956,7 @@ def reclaim(
     purge_tombstones: bool = False,
     tombstone_retention_days: int = 0,
     roots: Optional[list[_RootSpec]] = None,
+    root_paths: Optional[list[Path]] = None,
 ) -> ReclaimReport:
     """Self-heal the cortex index against the install's own DB.
 
@@ -576,6 +964,9 @@ def reclaim(
       1. Reconcile-on-exclude — tombstone + vec-delete live docs whose path
          now matches the deny rules (worktrees, data-JSON). Optional via
          ``reconcile`` (the periodic daemon variant runs it conservatively).
+         Same switch: reconcile-on-deregister — tombstone + vec-delete live
+         docs no configured root covers any more (a deactivated or retired
+         root). Keyed off configuration, never off disk reachability.
       2. Purge orphan vectors — delete vec rows whose doc is missing or
          tombstoned (the 64.5%-dead-index fix). This also sweeps up the
          vectors freed by step 1.
@@ -619,6 +1010,10 @@ def reclaim(
             find_excluded_live_docs(db, roots=roots) if reconcile else []
         )
         rep.excluded_tombstoned = len(excluded)
+        if reconcile:
+            rep.unregistered_tombstoned = count_live_docs(
+                db, find_unregistered_live_docs(db, root_paths)
+            )
         # Orphans-now + the vectors those excluded docs would free ≈ purge size.
         rep.orphans_purged = rep.orphans_before
         rep.vectors_after = rep.vectors_before  # nothing written
@@ -627,7 +1022,8 @@ def reclaim(
         rep.chunks_after = rep.chunks_before
         would_repack = repack and needs_repack(db)
         rep.notes.append(
-            f"dry-run: would tombstone {len(excluded)} excluded live doc(s) "
+            f"dry-run: would tombstone {len(excluded)} excluded live doc(s), "
+            f"{rep.unregistered_tombstoned} doc(s) no configured root covers, "
             f"and purge {rep.orphans_before} orphan vector(s)"
             + (f"; would repack vec_cortex (bloat ratio "
                f"{rep.bloat_ratio_before}x, {rep.chunks_before} chunks)"
@@ -646,6 +1042,9 @@ def reclaim(
         rec = reconcile_excluded(db, roots=roots)
         rep.excluded_tombstoned = rec["tombstoned"]
         rep.excluded_vectors_deleted = rec["vectors_deleted"]
+        unreg = reconcile_unregistered(db, root_paths)
+        rep.unregistered_tombstoned = unreg["tombstoned"]
+        rep.unregistered_vectors_deleted = unreg["vectors_deleted"]
 
     rep.orphans_purged = purge_orphan_vectors(db)
 

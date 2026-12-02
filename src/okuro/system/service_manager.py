@@ -55,6 +55,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Optional
@@ -136,6 +137,11 @@ class ServiceSpec:
     # dashboard has nobody to talk to when the user is logged out).
     # No-op on Linux (systemd has its own session model).
     requires_gui_session: bool = False
+    #: Extra exit codes systemd counts as success (``SuccessExitStatus=``).
+    #: A oneshot that may skip its work exits 75 (okuro.system.job_status.
+    #: EXIT_SKIPPED); declaring it here keeps a skip from reading as a
+    #: failure, and health raises timer-skipped:<unit> for it instead.
+    success_exit_status: tuple[int, ...] = ()
 
     # ------------------------------------------------------------------
 
@@ -169,6 +175,9 @@ class ServiceSpec:
         lines.append(f"ExecStart={_shell_join(self.exec_start)}")
         if self.working_directory:
             lines.append(f"WorkingDirectory={self.working_directory}")
+        if self.success_exit_status:
+            lines.append("SuccessExitStatus="
+                         + " ".join(str(c) for c in self.success_exit_status))
         # Restart policy only applies to long-running services. A oneshot
         # that fails should surface the failure, not loop.
         if self.restart and not is_oneshot:
@@ -347,9 +356,12 @@ class ServiceSpec:
         - otherwise (long-running, no GUI need) → ``BootTrigger`` + ``S4U``,
           so it survives logout/reboot without a stored password.
 
-        Task Scheduler has no per-task environment block, so when the spec
-        carries env vars the action is wrapped in ``cmd.exe /c "set …"`` —
-        the only way to inject them through a single Exec action.
+        Task Scheduler has no per-task environment block, so the action is
+        wrapped in ``cmd.exe /c "set …"`` — the only way to inject env vars
+        through a single Exec action. Every task carries at least
+        ``PYTHONUTF8=1`` (``okuro.system.utf8_mode.windows_environment``):
+        UTF-8 mode for the service and the Python children it starts, so a
+        bare ``open()`` reads UTF-8 instead of cp1252.
 
         Hand-rolled (not via ``xml.dom``) to match the stable, diffable
         style of ``to_systemd_unit`` / ``to_launchd_plist``; the output is
@@ -358,9 +370,12 @@ class ServiceSpec:
         is_oneshot = self.service_type == "oneshot" or self.timer is not None
 
         # --- Action: command + arguments (+ optional env wrapper) ------
+        from okuro.system.utf8_mode import windows_environment
+
         interp, rest = self.exec_start[0], self.exec_start[1:]
-        if self.environment:
-            set_parts = [f'set "{k}={v}"' for k, v in sorted(self.environment.items())]
+        environment = windows_environment(self.environment)
+        if environment:
+            set_parts = [f'set "{k}={v}"' for k, v in sorted(environment.items())]
             inner = " && ".join(set_parts + [_win_arg_join([interp, *rest])])
             command, arguments = "cmd.exe", f'/c "{inner}"'
         else:
@@ -542,7 +557,9 @@ def _user_path_dirs(home: Optional[Path] = None) -> list[str]:
         try:
             home = Path.home()
         except (OSError, RuntimeError):
-            home = Path("/tmp")
+            import tempfile
+
+            home = Path(tempfile.gettempdir())
 
     dirs: list[str] = []
 
@@ -751,8 +768,52 @@ def _win_arg_join(argv: list[str]) -> str:
 # --- ServiceManager API ------------------------------------------------
 
 
+class ServiceError(RuntimeError):
+    """A service verb failed. Carries the platform tool's own words.
+
+    EXISTS BECAUSE A MISSING UNIT USED TO PRINT A TRACEBACK — measured
+    2026-09-19 on a Linux upgrade: `okuro service start okuro-embed` against
+    an install whose units had never been written raised a bare
+    `CalledProcessError` and put twenty-five lines of Python in front of a
+    user whose actual problem was one sentence long. `update.sh` treated the
+    failure correctly (its service starts are non-fatal and `okuro doctor`
+    names what is down), so nothing broke — the person just could not tell
+    that from a crash.
+
+    The traceback also threw away the only useful thing in the exchange:
+    systemd said "Unit okuro-embed.service not found", and that line never
+    reached the terminal because `subprocess.run(check=True)` does not
+    capture it. This error carries it.
+    """
+
+    def __init__(self, action: str, name: str, detail: str = "") -> None:
+        self.action, self.name, self.detail = action, name, detail.strip()
+        msg = f"could not {action} {name}"
+        super().__init__(f"{msg} — {self.detail}" if self.detail else msg)
+
+
 class ServiceManager:
     """Platform-agnostic interface. Use ``get_service_manager()`` to pick."""
+
+    def _verb(self, argv: list[str], action: str, name: str) -> None:
+        """Run a platform service command, or raise :class:`ServiceError`.
+
+        ONE helper on the BASE class, used by every backend, because the
+        defect was never Linux-specific: systemd, launchctl and schtasks all
+        reached the user the same way, as a `CalledProcessError`. Fixing the
+        one backend that was observed would have left three identical traps.
+
+        stderr is captured so the tool's own sentence survives into the
+        error; a tool that says nothing yields the bare "could not start X",
+        which is still a sentence rather than a stack.
+        """
+        try:
+            subprocess.run(argv, check=True, capture_output=True, text=True)
+        except FileNotFoundError as exc:  # the platform tool itself is absent
+            raise ServiceError(action, name, f"{argv[0]} is not installed") from exc
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or exc.stdout or "").strip().splitlines()
+            raise ServiceError(action, name, detail[-1] if detail else "") from exc
 
     def install(self, spec: ServiceSpec) -> Path:
         raise NotImplementedError
@@ -790,6 +851,35 @@ class ServiceManager:
 
     def status(self, name: str) -> dict:
         raise NotImplementedError
+
+    # --- the three questions the app launcher asks (2026-11-18) ---------
+    #
+    # The app window used to decide "is there a service?" by asking whether
+    # something answered on the service's PORT. During a restart nothing
+    # does, so it served the app in-process on that port and the service
+    # could not bind when it came back (measured 2026-11-18: okuro-orchestrator
+    # FAILED 01:56 → 08:54). The answer has to come from the service manager,
+    # per platform — never from the port, never from a hardcoded unit path.
+
+    def is_installed(self, name: str) -> bool:
+        """True when this machine has the service registered.
+
+        Default: the ``status`` convention every caller already reads —
+        ``state == "not-found"`` means never installed. Backends whose status
+        cannot say "not-found" override this.
+        """
+        return self.status(name).get("state") not in ("not-found", None)
+
+    def main_pid(self, name: str) -> Optional[int]:
+        """PID of the service's main process, or None when not running or
+        not knowable on this backend. Used to tell the service apart from any
+        other process holding its port."""
+        return None
+
+    def log_hint(self, name: str) -> str:
+        """Where a person reads why ``name`` did not come up — one command
+        or path, in this backend's own terms."""
+        return "okuro doctor"
 
 
 class LinuxServiceManager(ServiceManager):
@@ -904,14 +994,14 @@ class LinuxServiceManager(ServiceManager):
 
     def start(self, name: str) -> None:
         self._reset_failed(name)
-        subprocess.run(["systemctl", "--user", "start", self._target(name)], check=True)
+        self._verb(["systemctl", "--user", "start", self._target(name)], "start", name)
 
     def stop(self, name: str) -> None:
-        subprocess.run(["systemctl", "--user", "stop", self._target(name)], check=True)
+        self._verb(["systemctl", "--user", "stop", self._target(name)], "stop", name)
 
     def restart(self, name: str) -> None:
         self._reset_failed(name)
-        subprocess.run(["systemctl", "--user", "restart", self._target(name)], check=True)
+        self._verb(["systemctl", "--user", "restart", self._target(name)], "restart", name)
 
     def reload(self, name: str) -> None:
         # SIGHUP the main PID only (--kill-whom=main), never worker threads,
@@ -923,15 +1013,21 @@ class LinuxServiceManager(ServiceManager):
         )
 
     def enable(self, name: str) -> None:
-        subprocess.run(["systemctl", "--user", "enable", self._target(name)], check=True)
+        self._verb(["systemctl", "--user", "enable", self._target(name)], "enable", name)
 
     def disable(self, name: str) -> None:
-        subprocess.run(["systemctl", "--user", "disable", self._target(name)], check=True)
+        self._verb(["systemctl", "--user", "disable", self._target(name)], "disable", name)
 
     def run_now(self, name: str) -> None:
-        subprocess.run(["systemctl", "--user", "start", f"{name}.service"], check=True)
+        self._verb(["systemctl", "--user", "start", f"{name}.service"], "run", name)
 
     def status(self, name: str) -> dict:
+        # Unit-file existence first, like DarwinServiceManager: `is-active`
+        # answers "inactive" for a unit that was never installed, so without
+        # this a missing service reads as a stopped one.
+        if not self._service_path(name).exists() and not self._timer_path(name).exists():
+            return {"active": False, "state": "not-found", "backend": "systemd",
+                    "target": f"{name}.service"}
         target = self._target(name)
         r = subprocess.run(
             ["systemctl", "--user", "is-active", target],
@@ -945,6 +1041,20 @@ class LinuxServiceManager(ServiceManager):
             "backend": "systemd",
             "target": target,
         }
+
+    def main_pid(self, name: str) -> Optional[int]:
+        r = subprocess.run(
+            ["systemctl", "--user", "show", "-p", "MainPID", "--value", f"{name}.service"],
+            capture_output=True, text=True, check=False,
+        )
+        try:
+            pid = int((r.stdout or "").strip())
+        except ValueError:
+            return None
+        return pid or None  # systemd says 0 when nothing runs
+
+    def log_hint(self, name: str) -> str:
+        return f"journalctl --user -u {name} -n 50"
 
 
 class DarwinServiceManager(ServiceManager):
@@ -1088,6 +1198,8 @@ class DarwinServiceManager(ServiceManager):
                 if rc.returncode == 0 or already_loaded:
                     type(self)._DOMAIN_CACHE = domain
                     logger.info("launchctl bootstrap %s succeeded for %s", domain, plist_path.name)
+                    if rc.returncode == 0:
+                        self._clear_reload(plist_path.stem)
                     return
 
         # Legacy fallback — `load -w` doesn't take a domain string and works
@@ -1102,6 +1214,7 @@ class DarwinServiceManager(ServiceManager):
             # No domain to cache — start/stop will probe state via `launchctl list <label>`.
             type(self)._DOMAIN_CACHE = None
             logger.info("launchctl load -w succeeded for %s (legacy path)", plist_path.name)
+            self._clear_reload(plist_path.stem)
             return
 
         # All paths exhausted — raise with the actual launchctl errors.
@@ -1145,7 +1258,42 @@ class DarwinServiceManager(ServiceManager):
             capture_output=True, text=True,
         )
 
+    # --- a plist rewritten while launchd holds the old one -----------------
+    #
+    # launchd reads a plist when it LOADS the job (bootstrap, login) and keeps
+    # that definition until a bootout: `kickstart -k` relaunches the loaded
+    # one. systemd's equivalent is a unit edited without daemon-reload, and
+    # LinuxServiceManager.install always reloads, so its next restart runs the
+    # new unit. Here `install(load=False)` — the only way to write a plist
+    # without starting the job (RunAtLoad) — marks a job launchd still holds,
+    # and the next restart / start loads the plist on disk. The mark lives
+    # under okuro's home, not in LaunchAgents, which launchd reads at login.
+
+    def _reload_mark(self, label: str) -> Path:
+        return okuro_home() / "launchd" / f"{label}.reload"
+
+    def _reload_pending(self, name: str) -> bool:
+        return self._reload_mark(self._label(name)).exists()
+
+    def _held_by_launchd(self, name: str) -> bool:
+        try:
+            return bool(self._registered_targets(name))
+        except OSError:  # no launchctl to ask: nothing can hold it
+            return False
+
+    def _clear_reload(self, label: str) -> None:
+        try:
+            self._reload_mark(label).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:  # a stale mark costs one extra bootout, nothing more
+            logger.warning("could not clear the reload mark of %s: %s", label, exc)
+
     def install(self, spec: ServiceSpec, load: bool = True) -> Path:
+        """Write the plist; with ``load`` (default) also bootstrap it, which
+        STARTS the job (RunAtLoad). ``load=False`` writes the definition only —
+        what an update and a serving switch need, since nothing may start
+        before `okuro migrate` (report 775e4264, finding L)."""
         self.AGENTS_DIR.mkdir(parents=True, exist_ok=True)
         # Logs dir must exist before launchctl bootstraps the plist —
         # launchd will refuse to write StandardOutPath / StandardErrorPath
@@ -1154,8 +1302,21 @@ class DarwinServiceManager(ServiceManager):
         # _darwin_logs_dir), so we mkdir it here.
         _darwin_logs_dir().mkdir(parents=True, exist_ok=True)
         plist_path = self._plist_path(spec.name)
-        plist_path.write_text(spec.to_launchd_plist())
+        rendered = spec.to_launchd_plist()
+        try:
+            before: Optional[str] = plist_path.read_text()
+        except OSError:
+            before = None
+        plist_path.write_text(rendered)
         if not load:
+            # A first install has no older definition launchd could hold.
+            if before is not None and rendered != before and self._held_by_launchd(spec.name):
+                mark = self._reload_mark(self._label(spec.name))
+                try:
+                    mark.parent.mkdir(parents=True, exist_ok=True)
+                    mark.write_text(str(plist_path))
+                except OSError as exc:
+                    logger.warning("could not mark %s for reload: %s", spec.name, exc)
             return plist_path
         # If the plist is already loaded from a previous install, unload
         # first so the new definition takes effect. Non-fatal.
@@ -1168,6 +1329,7 @@ class DarwinServiceManager(ServiceManager):
         if plist_path.exists():
             self._unload(plist_path)
             plist_path.unlink()
+        self._clear_reload(self._label(name))
 
     def start(self, name: str) -> None:
         """Start the service.
@@ -1182,7 +1344,7 @@ class DarwinServiceManager(ServiceManager):
         report a spurious "start failed" otherwise.
         """
         if not self._use_bootstrap():
-            subprocess.run(["launchctl", "start", self._label(name)], check=True)
+            self._verb(["launchctl", "start", self._label(name)], "start", name)
             return
 
         label = self._label(name)
@@ -1207,6 +1369,12 @@ class DarwinServiceManager(ServiceManager):
             type(self)._DOMAIN_CACHE = domain
             if "state = running" in (print_rc.stdout or ""):
                 return  # already running (RunAtLoad=true auto-started it)
+            if self._reload_pending(name):
+                # kickstart would run the definition launchd loaded, not the
+                # plist rewritten since: load that one (see _reload_mark).
+                self.stop(name)
+                self._load(self._plist_path(name))
+                return
             ks_rc = subprocess.run(
                 ["launchctl", "kickstart", target],
                 capture_output=True, text=True,
@@ -1214,31 +1382,84 @@ class DarwinServiceManager(ServiceManager):
             if ks_rc.returncode == 0:
                 return
             last_err = (ks_rc.stderr or ks_rc.stdout or "").strip()
+        # INSTALLED BUT REGISTERED NOWHERE. `status()` reports this state as
+        # "inactive" (plist on disk, `launchctl list` finds no job) — and it
+        # is exactly the state in which the app launcher asks for a start
+        # (2026-11-18). Kickstart cannot reach a job launchd does not know, so
+        # load the plist: RunAtLoad=true starts it, as at login.
+        plist_path = self._plist_path(name)
+        if not last_err and plist_path.exists():
+            self._load(plist_path)
+            return
         raise RuntimeError(
             f"launchctl could not start {label}: "
             + (last_err or f"service not found in any of {domains_to_try}")
         )
 
+    #: How long ``stop`` waits for launchd to drop a booted-out job. bootout
+    #: SIGTERMs the process, launchd SIGKILLs it after the job's ExitTimeOut
+    #: (20 s unless the plist says otherwise), and launchctl may return before
+    #: that with 36 "Operation now in progress".
+    STOP_TIMEOUT_S = 30.0
+    _STOP_POLL_S = 0.25
+
+    def _registered_targets(self, name: str) -> list[str]:
+        """Every ``<domain>/<label>`` launchd lists this job under right now
+        (cached domain first, then ``user/<uid>``, then ``gui/<uid>``)."""
+        label = self._label(name)
+        domains: list[str] = []
+        for d in [type(self)._DOMAIN_CACHE, *self._candidate_domains()]:
+            if d and d not in domains:
+                domains.append(d)
+        found: list[str] = []
+        for domain in domains:
+            target = f"{domain}/{label}"
+            rc = subprocess.run(["launchctl", "print", target],
+                                capture_output=True, text=True)
+            if rc.returncode == 0:
+                found.append(target)
+        return found
+
     def stop(self, name: str) -> None:
-        if self._use_bootstrap():
-            # Resolve the actual domain via `launchctl print` — services
-            # pinned to LimitLoadToSessionType=Aqua only register under
-            # gui/<uid>, so the cached/default user/<uid> would 113.
-            target = self._resolve_target(name)
-            if target is None:
-                raise RuntimeError(
-                    f"launchctl could not find {self._label(name)} in any of "
-                    f"{self._candidate_domains()}"
-                )
-            # `kill -TERM <target>` is the modern stop verb; the legacy
-            # `launchctl stop` still works on 11+ but the modern one makes
-            # it clear we're signalling and not asking KeepAlive to restart.
-            subprocess.run(
-                ["launchctl", "kill", "TERM", target],
-                check=True,
-            )
-        else:
-            subprocess.run(["launchctl", "stop", self._label(name)], check=True)
+        """Stop the job so that nothing starts it again: ``launchctl bootout``.
+
+        THE CLASS (measured 2026-11-30, report 9da9754e finding H). This was
+        ``launchctl kill TERM <target>``. Under launchd a signal is not a stop:
+        the orchestrator's plist has ``KeepAlive {SuccessfulExit=false}``, so
+        launchd relaunched it about 2 s after update.sh "stopped" it — on the
+        new code, against the not-yet-migrated DB, reading the Keychain: 11
+        dialogs in one 3.1.1 → 3.3.0 update. systemd's ``stop`` keeps a unit
+        down until ``start``; the launchd verb that means that is bootout. The
+        job leaves the domain, nothing can relaunch it, and :meth:`start`
+        loads the plist again (RunAtLoad), as a login does.
+
+        Returns once launchd no longer lists the job in any domain. A job that
+        is installed but loaded nowhere is already stopped. Raises
+        :class:`ServiceError` when it is not installed, or still listed
+        :attr:`STOP_TIMEOUT_S` after the bootout.
+        """
+        if not self._use_bootstrap():
+            self._verb(["launchctl", "stop", self._label(name)], "stop", name)
+            return
+        targets = self._registered_targets(name)
+        if not targets:
+            if self._plist_path(name).exists():
+                return
+            raise ServiceError("stop", name, f"launchd knows no {self._label(name)} "
+                               f"in any of {self._candidate_domains()}")
+        # Every domain it is listed in: an Aqua-pinned plist bootstrapped via
+        # user/<uid> registers under gui/<uid>, and either copy could relaunch.
+        for target in targets:
+            subprocess.run(["launchctl", "bootout", target], capture_output=True, text=True)
+        deadline = time.monotonic() + self.STOP_TIMEOUT_S
+        while True:
+            left = self._registered_targets(name)
+            if not left:
+                return
+            if time.monotonic() >= deadline:
+                raise ServiceError("stop", name, f"launchd still lists {', '.join(left)} "
+                                   f"{self.STOP_TIMEOUT_S:.0f} s after launchctl bootout")
+            time.sleep(self._STOP_POLL_S)
 
     def reload(self, name: str) -> None:
         """SIGHUP the service via ``launchctl kill HUP <target>`` (no restart)."""
@@ -1260,6 +1481,11 @@ class DarwinServiceManager(ServiceManager):
         resolved target — no race window between stop and start, and no
         chance of stop hitting one domain and start probing another.
         Falls back to stop+start on the legacy (``load -w``) path.
+
+        A job whose plist was rewritten without loading (a serving switch,
+        ``service install`` without ``--start``) is booted out and loaded from
+        the plist instead: ``kickstart -k`` relaunches the definition launchd
+        holds, so it would restart the job on its OLD tree.
         """
         if self._use_bootstrap():
             target = self._resolve_target(name)
@@ -1268,6 +1494,10 @@ class DarwinServiceManager(ServiceManager):
                 # to start() to walk the candidates and surface a useful
                 # error if it isn't installed at all.
                 self.start(name)
+                return
+            if self._reload_pending(name):
+                self.stop(name)
+                self._load(self._plist_path(name))
                 return
             rc = subprocess.run(
                 ["launchctl", "kickstart", "-k", target],
@@ -1338,6 +1568,23 @@ class DarwinServiceManager(ServiceManager):
             "state": "active" if has_pid else ("loaded" if loaded else "inactive"),
             "backend": "launchd",
         }
+
+    def main_pid(self, name: str) -> Optional[int]:
+        # Same probe as status(): `launchctl list <label>` prints a
+        # plist-shaped dict with `"PID" = 1234;` while the job runs.
+        import re
+
+        r = subprocess.run(
+            ["launchctl", "list", self._label(name)], capture_output=True, text=True
+        )
+        if r.returncode != 0:
+            return None
+        m = re.search(r'"PID"\s*=\s*(\d+)', r.stdout or "")
+        return int(m.group(1)) if m else None
+
+    def log_hint(self, name: str) -> str:
+        # to_launchd_plist writes StandardErrorPath = <logs>/<name>.err
+        return str(_darwin_logs_dir() / f"{name}.err")
 
 
 # --- ForegroundManager (audit Sprint 3E #28) ---------------------------
@@ -1455,12 +1702,10 @@ class ForegroundManager(ServiceManager):
 
     @staticmethod
     def _is_alive(pid: int) -> bool:
-        """Return True if signal 0 succeeds (process exists, signal-able)."""
-        try:
-            os.kill(pid, 0)
-        except (ProcessLookupError, PermissionError, OSError):
-            return False
-        return True
+        """True while ``pid`` exists — ``pid_exists``, never signal 0 (it kills on Windows)."""
+        from okuro.system.pid import pid_exists
+
+        return pid_exists(pid)
 
     def _read_pid(self, name: str) -> Optional[int]:
         path = self._pid_path(name)
@@ -1485,8 +1730,11 @@ class ForegroundManager(ServiceManager):
         recipe = _recipe_for_spec(
             spec, log_path=self._log_path(spec.name), pid_path=self._pid_path(spec.name)
         )
-        recipe_path.write_text(recipe)
-        recipe_path.chmod(0o755)
+        # Swapped in whole, never rewritten in place: the recipe may be the very
+        # script a running service was started from (todo 0cefb277).
+        from okuro.sense.providers._profile_compliance import atomic_write_text
+
+        atomic_write_text(str(recipe_path), recipe, mode=0o755)
         # Echo to stdout so the user sees what got written without having
         # to hunt through ~/.okuro. Quiet on tests via stdout-capture.
         print(
@@ -1610,6 +1858,22 @@ class ForegroundManager(ServiceManager):
             "recipe": str(self._recipe_path(name)),
         }
 
+    def is_installed(self, name: str) -> bool:
+        # status() never says "not-found" here (a never-started name reads
+        # "inactive"), so ask the install record itself: install() writes the
+        # recipe, start() writes the pid file.
+        if self._recipe_path(name).exists():
+            return True
+        pid = self._read_pid(name)
+        return pid is not None and self._is_alive(pid)
+
+    def main_pid(self, name: str) -> Optional[int]:
+        pid = self._read_pid(name)
+        return pid if pid is not None and self._is_alive(pid) else None
+
+    def log_hint(self, name: str) -> str:
+        return str(self._log_path(name))
+
     # --- helpers -------------------------------------------------------
 
     @staticmethod
@@ -1622,7 +1886,15 @@ class ForegroundManager(ServiceManager):
         try:
             from okuro.system.install import get_service_registry
 
-            return get_service_registry().get(name)
+            spec = get_service_registry().get(name)
+        except Exception:
+            spec = None
+        if spec is not None:
+            return spec
+        try:  # on-demand units (bundled SearXNG) are not in the install-all set
+            from okuro.system.install import get_optional_service_registry
+
+            return get_optional_service_registry().get(name)
         except Exception:
             return None
 
@@ -1683,10 +1955,10 @@ class WindowsServiceManager(ServiceManager):
             xml_path.unlink()
 
     def start(self, name: str) -> None:
-        subprocess.run(["schtasks", "/Run", "/TN", self._task_name(name)], check=True)
+        self._verb(["schtasks", "/Run", "/TN", self._task_name(name)], "start", name)
 
     def stop(self, name: str) -> None:
-        subprocess.run(["schtasks", "/End", "/TN", self._task_name(name)], check=True)
+        self._verb(["schtasks", "/End", "/TN", self._task_name(name)], "stop", name)
 
     def restart(self, name: str) -> None:
         tn = self._task_name(name)
@@ -1704,7 +1976,7 @@ class WindowsServiceManager(ServiceManager):
         )
 
     def run_now(self, name: str) -> None:
-        subprocess.run(["schtasks", "/Run", "/TN", self._task_name(name)], check=True)
+        self._verb(["schtasks", "/Run", "/TN", self._task_name(name)], "start", name)
 
     def status(self, name: str) -> dict:
         tn = self._task_name(name)
@@ -1725,6 +1997,26 @@ class WindowsServiceManager(ServiceManager):
             "backend": "taskscheduler",
             "target": tn,
         }
+
+    def is_installed(self, name: str) -> bool:
+        # status() reads "unknown" for a task that does not exist, which the
+        # not-found convention would count as installed. install() writes the
+        # XML and registers the task; either one is the install record.
+        if self._xml_path(name).exists():
+            return True
+        r = subprocess.run(
+            ["schtasks", "/Query", "/TN", self._task_name(name)],
+            capture_output=True, text=True, check=False,
+        )
+        return r.returncode == 0
+
+    # main_pid stays None: Task Scheduler does not report the PID of a
+    # running task. Callers then fall back to status() (see service_port).
+
+    def log_hint(self, name: str) -> str:
+        # No stdout redirection in the task XML; the task's Last Result is
+        # the one record Windows keeps.
+        return f'schtasks /Query /TN "{self._task_name(name)}" /V /FO LIST'
 
 
 # --- dispatch ----------------------------------------------------------
@@ -1799,9 +2091,12 @@ def _self_test() -> dict:
     inspection. Does not touch the filesystem, does not shell out.
     """
     import sys
+    import tempfile
 
-    # Case A: long-running orchestrator
-    _test_dir = Path("/tmp/okuro-selftest")
+    # Case A: long-running orchestrator. Paths are only written into the
+    # generated units, never touched — native ones, so a unit names a real place.
+    _tmp = Path(tempfile.gettempdir())
+    _test_dir = _tmp / "okuro-selftest"
     long_spec = ServiceSpec(
         name="okuro-orchestrator",
         description="okuro-orchestrator — merged API + SPA",
@@ -1851,7 +2146,7 @@ def _self_test() -> dict:
             "-c",
             "from okuro.sense.providers import generate_all; generate_all()",
         ],
-        working_directory=Path("/tmp/okuro-root"),
+        working_directory=_tmp / "okuro-root",
         timer=TimerSpec(interval_seconds=300, on_boot_sec=60),
     )
 

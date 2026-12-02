@@ -1,0 +1,45 @@
+{
+  "_about": "The judge sheet's criteria per Made kind (ai_models/judge_sheet.py reads this file; the page shows what it says). A criterion: id (lower-case letters and _), name (the sheet's words), hint (what to look at). Add a kind or a criterion here, not in code. 'scale' is the three steps every criterion takes, best first.",
+  "scale": [
+    {"id": "good", "name": "good"},
+    {"id": "ok", "name": "ok"},
+    {"id": "poor", "name": "poor"}
+  ],
+  "kind_names": {"picture": "Pictures", "clip": "Clips", "voice": "Voice", "music": "Music",
+                 "text": "Text", "3d": "3D"},
+  "kinds": {
+    "picture": [
+      {"id": "words", "name": "Follows the words", "hint": "Everything you asked for is there, nothing you did not."},
+      {"id": "anatomy", "name": "Anatomy and hands", "hint": "Bodies, limbs, fingers: the right number, in the right place."},
+      {"id": "faces", "name": "Faces", "hint": "Eyes, teeth, expression; no melted or doubled features."},
+      {"id": "style", "name": "Realism / style", "hint": "Looks like the photo or the style you asked for."},
+      {"id": "composition", "name": "Composition", "hint": "Framing, balance, what is in focus."},
+      {"id": "artifacts", "name": "Artifacts", "hint": "Noise, smears, broken text, seams. Good = none."}
+    ],
+    "clip": [
+      {"id": "words", "name": "Follows the words", "hint": "Everything you asked for is there, nothing you did not."},
+      {"id": "anatomy", "name": "Anatomy and hands", "hint": "Bodies, limbs, fingers: the right number, in the right place."},
+      {"id": "faces", "name": "Faces", "hint": "Eyes, teeth, expression; no melted or doubled features."},
+      {"id": "style", "name": "Realism / style", "hint": "Looks like the footage or the style you asked for."},
+      {"id": "composition", "name": "Composition", "hint": "Framing, balance, what is in focus."},
+      {"id": "artifacts", "name": "Artifacts", "hint": "Noise, smears, flicker, broken text. Good = none."},
+      {"id": "motion", "name": "Motion", "hint": "Moves the way it was asked, natural speed and weight."},
+      {"id": "consistency", "name": "Consistency across frames", "hint": "People, objects and places stay the same from frame to frame."}
+    ],
+    "voice": [
+      {"id": "words", "name": "Says the words", "hint": "Every word as written: nothing skipped, added or garbled."},
+      {"id": "clarity", "name": "Clarity", "hint": "Easy to understand; pronunciation and names right."},
+      {"id": "natural", "name": "Sounds natural", "hint": "A person speaking, not a machine reading."},
+      {"id": "expression", "name": "Expression", "hint": "Emphasis, pace and feeling fit the words."},
+      {"id": "artifacts", "name": "Artifacts", "hint": "Clicks, hiss, robotic warble, cut-offs. Good = none."}
+    ],
+    "music": [
+      {"id": "words", "name": "Follows the words", "hint": "The genre, mood and instruments you asked for."},
+      {"id": "melody", "name": "Melody", "hint": "Memorable, in tune, goes somewhere."},
+      {"id": "sound", "name": "Sound quality", "hint": "A clean mix, every instrument heard."},
+      {"id": "structure", "name": "Structure", "hint": "Builds, repeats and ends like a piece of music."},
+      {"id": "vocals", "name": "Vocals", "hint": "Singing in tune, lyrics clear (skip when there are none)."},
+      {"id": "artifacts", "name": "Artifacts", "hint": "Glitches, warble, sudden cuts. Good = none."}
+    ]
+  }
+}

@@ -11,6 +11,10 @@ interface ActivityFeedProps {
    * chips still work within that slice.
    */
   selectedSubtaskId?: string;
+  /** B6 feed names per part id (lib/projection partNamesOf): chips, group
+   *  headers and rows say "Prism depth writer", never "2.5 · prism-depth-
+   *  writer". Absent on older backends — the ids stay then. */
+  partNames?: Record<string, string>;
   /**
    * Phase 4 — how many older events the merge dropped to bound the list.
    * Surfaced as an explicit "N older hidden" banner so a long stream never
@@ -75,14 +79,25 @@ function reviewerPhaseId(subtaskId: string | undefined | null): number | null {
   return m ? parseInt(m[1]!, 10) : null;
 }
 
+/**
+ * Operator accounting, not owner activity (U3 r2): a `result` row with no
+ * words — the token counts / cost of one message, one session or one
+ * reviewer call. MEASURED task-20261012-104210: 452 of 985 rows, each an
+ * empty "result" element. Its totals live at operator level (spawn_usage);
+ * the row stays on disk, the owner's feed never shows it.
+ */
+export function isAccountingRow(ev: ActivityEvent): boolean {
+  return ev.type === "result" && !(ev.text || ev.preview || ev.name || ev.message);
+}
+
 function groupTestId(key: string): string {
   if (key === "untagged") return "activity-group-untagged";
   return `activity-group-subtask-${key}`;
 }
 
-function groupLabel(key: string): string {
+function groupLabel(key: string, names?: Record<string, string>): string {
   if (key === "untagged") return "Activity";
-  return key;
+  return names?.[key] ?? key;
 }
 
 // -- Verdict → design-system tone -------------------------------------------
@@ -148,6 +163,39 @@ function verdictTone(v: string | undefined | null): VerdictTone {
   return (v && VERDICT_TONE[v]) || UNKNOWN_TONE;
 }
 
+/** U3 r2 — a round's tone follows what it came to for the owner: passed
+ *  (CONDITIONAL is a pass with notes), the AI fixing it (in flight, not a
+ *  failure), needs you, or did not pass. Rows from before 2026-10-12 carry
+ *  no outcome: derived from the verdict. */
+function roundTone(ev: ActivityEvent | undefined): VerdictTone {
+  const outcome = ev?.outcome ?? legacyOutcome(ev?.verdict);
+  if (outcome === "passed") return VERDICT_TONE.PASS!;
+  if (outcome === "fixing") return VERDICT_TONE.CONDITIONAL!;
+  if (outcome === "needs_you") return VERDICT_TONE.NEEDS_USER!;
+  if (outcome === "not_passed" || outcome === "accepted") return VERDICT_TONE.FAIL!;
+  return UNKNOWN_TONE;
+}
+
+function legacyOutcome(verdict: string | undefined): ActivityEvent["outcome"] | undefined {
+  if (!verdict) return undefined;
+  if (verdict === "PASS" || verdict === "CONDITIONAL") return "passed";
+  if (verdict === "NEEDS_USER" || verdict === "CAP") return "needs_you";
+  return "not_passed";
+}
+
+/** The words of a quality-check marker: the row's own (the feed's words,
+ *  written by the backend with its round and outcome), else — an older row —
+ *  the same words without the round. Never the raw verdict. */
+export function roundWords(ev: ActivityEvent | undefined): string {
+  if (!ev) return "Quality check";
+  if (ev.outcome && ev.message) return ev.message;
+  if (ev.type === "review_starting") return "Quality check running";
+  const outcome = legacyOutcome(ev.verdict);
+  if (outcome === "passed") return "Quality check passed";
+  if (outcome === "needs_you") return "Quality check: needs you";
+  return "Quality check did not pass";
+}
+
 // A review round bundles one reviewer pass over a subtask: the
 // `review_starting` marker, every streamed critic/scorer detail row for that
 // phase, and the closing `review_complete` marker (which carries the verdict).
@@ -157,6 +205,9 @@ interface ReviewRound {
   kind: "round";
   ts: string;
   verdict?: string;
+  /** The marker that names the round: its review_complete once terminal,
+   *  else its review_starting. */
+  marker?: ActivityEvent;
   terminal: boolean;
   loadBearing?: number;
   // Parent phase of this round — used to look up the durable verdict + findings
@@ -200,6 +251,7 @@ function buildRows(
         kind: "round",
         ts: ev.ts,
         terminal: false,
+        marker: ev,
         phaseId: ev.phase_id ?? parentPhaseId(ev.subtask_id) ?? undefined,
         detail: [ev],
       };
@@ -215,6 +267,7 @@ function buildRows(
       }
       open.detail.push(ev);
       open.verdict = ev.verdict;
+      open.marker = ev;
       open.loadBearing = ev.load_bearing_findings;
       if (open.phaseId == null)
         open.phaseId = ev.phase_id ?? parentPhaseId(ev.subtask_id) ?? undefined;
@@ -242,15 +295,17 @@ function buildRows(
 }
 
 export const ActivityFeed = memo(function ActivityFeed({
-  events,
+  events: allEvents,
   selectedSubtaskId,
   hiddenOlder = 0,
   reviewVerdicts,
+  partNames,
 }: ActivityFeedProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [autoScroll, setAutoScroll] = useState(true);
   // Filter is INSTANCE-level (timeline bucket = subtask_id), NOT role.
   const [instanceFilter, setInstanceFilter] = useState<string | null>(null);
+  const events = allEvents.filter((e) => !isAccountingRow(e));
 
   // Subtask scope comes first — a clicked agent should never see another
   // agent's lines, even if they share a role. Graceful fallback: tasks that
@@ -284,7 +339,7 @@ export const ActivityFeed = memo(function ActivityFeed({
     if (key === "untagged" || key === "reviewer-stream" || seenInstance.has(key))
       continue;
     seenInstance.add(key);
-    const label = e.role ? `${key} · ${e.role}` : key;
+    const label = partNames?.[key] ?? (e.role ? `${key} · ${e.role}` : key);
     instances.push({ key, label });
   }
 
@@ -366,14 +421,21 @@ export const ActivityFeed = memo(function ActivityFeed({
   return (
     <div className="flex h-full flex-col">
       {/* Header with instance filter */}
-      <div className="flex h-row-dense flex-wrap items-center gap-1 border-b border-border px-3">
-        <span className="mr-2 text-2xs case-label tracking-wider text-tertiary">
-          Activity{selectedSubtaskId ? ` · ${selectedSubtaskId}` : ""}
+      {/* One row that scrolls sideways: the header has a fixed height, and
+          wrapped chips (7+ parts) spilled over the list below (MEASURED
+          2026-10-11). */}
+      <div
+        className="flex h-row-dense flex-nowrap items-center gap-1 overflow-x-auto border-b border-border px-3"
+        data-testid="activity-chips"
+      >
+        <span className="mr-2 shrink-0 text-2xs case-label tracking-wider text-tertiary">
+          Activity
+          {selectedSubtaskId ? ` · ${partNames?.[selectedSubtaskId] ?? selectedSubtaskId}` : ""}
         </span>
         <button
           onClick={() => setInstanceFilter(null)}
           className={cn(
-            "rounded px-1.5 py-0.5 text-3xs",
+            "shrink-0 rounded px-1.5 py-0.5 text-3xs",
             !instanceFilter
               ? "bg-accent text-inverse"
               : "text-tertiary hover:text-fg-muted",
@@ -389,7 +451,7 @@ export const ActivityFeed = memo(function ActivityFeed({
             }
             title={inst.label}
             className={cn(
-              "rounded px-1.5 py-0.5 text-3xs",
+              "shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-3xs",
               instanceFilter === inst.key
                 ? "bg-accent text-inverse"
                 : "text-tertiary hover:text-fg-muted",
@@ -398,7 +460,7 @@ export const ActivityFeed = memo(function ActivityFeed({
             {inst.label}
           </button>
         ))}
-        <span className="ml-auto text-3xs text-tertiary">
+        <span className="ml-auto shrink-0 pl-2 text-3xs text-tertiary">
           {filtered.length} events
         </span>
       </div>
@@ -430,7 +492,7 @@ export const ActivityFeed = memo(function ActivityFeed({
               className="mb-3 last:mb-0"
             >
               <h3 className="mb-1 text-3xs font-medium case-label tracking-wider text-tertiary">
-                {groupLabel(g.key)}
+                {groupLabel(g.key, partNames)}
               </h3>
               <ol className="ml-1">
                 {g.rows.map((row, i) =>
@@ -446,6 +508,7 @@ export const ActivityFeed = memo(function ActivityFeed({
                       key={i}
                       event={row.event}
                       isLast={i === g.rows.length - 1}
+                      named={!!partNames?.[g.key]}
                     />
                   ),
                 )}
@@ -475,7 +538,8 @@ const ReviewRoundItem = memo(function ReviewRoundItem({
   reviewVerdicts?: ReviewVerdictEvent[];
   isLast: boolean;
 }) {
-  const tone = verdictTone(round.verdict);
+  const tone = roundTone(round.marker ?? ({ verdict: round.verdict } as ActivityEvent));
+  const words = roundWords(round.marker);
   // Live rounds start expanded; terminal rounds start collapsed.
   const [expanded, setExpanded] = useState(!round.terminal);
 
@@ -503,6 +567,7 @@ const ReviewRoundItem = memo(function ReviewRoundItem({
     <li
       data-testid="review-round"
       data-verdict={round.verdict ?? (round.terminal ? "UNKNOWN" : "LIVE")}
+      data-outcome={round.marker?.outcome ?? ""}
       className={cn("relative pl-5", !isLast && "pb-3")}
     >
       {!isLast && (
@@ -527,7 +592,7 @@ const ReviewRoundItem = memo(function ReviewRoundItem({
         onClick={round.terminal ? () => setExpanded((v) => !v) : undefined}
         disabled={!round.terminal}
         className={cn(
-          "inline-flex items-center gap-1.5 rounded border px-1.5 py-0.5 text-3xs font-bold case-label tracking-wider",
+          "inline-flex max-w-full items-center gap-1.5 rounded border px-1.5 py-0.5 text-left text-3xs font-semibold",
           round.terminal
             ? tone.chip
             : "border-warning/60 bg-warning-subtle/60 text-warning",
@@ -535,25 +600,14 @@ const ReviewRoundItem = memo(function ReviewRoundItem({
         )}
         title={
           round.terminal
-            ? `Review ${tone.label}${
-                round.loadBearing != null
-                  ? ` · ${round.loadBearing} load-bearing`
-                  : ""
-              } — ${showDetail ? "hide" : "show"} detail`
-            : "Reviewer is judging this round"
+            ? `${words} — ${showDetail ? "hide" : "show"} detail`
+            : words
         }
       >
         <span aria-hidden="true">
           {round.terminal ? tone.icon : "•"}
         </span>
-        <span>
-          {round.terminal ? `review ${tone.label}` : "reviewing…"}
-        </span>
-        {round.terminal && round.loadBearing != null && (
-          <span className="font-normal normal-case opacity-80">
-            {round.loadBearing} load-bearing
-          </span>
-        )}
+        <span className="min-w-0 break-words">{words}</span>
         {round.terminal && (
           <span aria-hidden="true" className="font-normal opacity-70">
             {showDetail ? "▾" : "▸"}
@@ -641,9 +695,12 @@ function formatToolName(raw: string): { display: string; isOkuro: boolean } {
 const TimelineItem = memo(function TimelineItem({
   event,
   isLast,
+  named = false,
 }: {
   event: ActivityEvent;
   isLast: boolean;
+  /** The group header already names the part (feed) — no role id per row. */
+  named?: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
 
@@ -668,6 +725,9 @@ const TimelineItem = memo(function TimelineItem({
   const isFinding = event.type === "critic_finding";
   const isLoadBearing =
     isFinding && (event.severity ?? "").toLowerCase() === "load_bearing";
+  // A durable job step's state / progress / log heartbeat (job_step.py);
+  // job_progress: a steady job's throttled progress (a pull's GB).
+  const isJob = event.type === "job_state" || event.type === "job_progress";
 
   // Build the body text for the structured rows. Soft, explanatory tone —
   // these are "here's what the system decided and why" rows.
@@ -708,7 +768,7 @@ const TimelineItem = memo(function TimelineItem({
   // only use preview/text for that type. Markers carry their copy in
   // `message`.
   const text = isMarker
-    ? event.message ?? ""
+    ? roundWords(event)
     : structuredText != null
       ? structuredText
       : event.type === "tool_use"
@@ -729,7 +789,7 @@ const TimelineItem = memo(function TimelineItem({
       bulletColor = "bg-warning";
       labelColor = "text-warning";
     } else {
-      const tone = verdictTone(event.verdict);
+      const tone = roundTone(event);
       bulletColor = tone.bullet;
       labelColor = tone.chip.split(" ").find((c) => c.startsWith("text-")) ??
         "text-warning";
@@ -757,6 +817,11 @@ const TimelineItem = memo(function TimelineItem({
     // load-bearing (must-fix) → error red; cosmetic → muted amber.
     bulletColor = isLoadBearing ? "bg-error" : "bg-warning";
     labelColor = isLoadBearing ? "text-error" : "text-warning";
+  } else if (isJob) {
+    // The machine working (accent); a failed / cancelled job reads as error.
+    const bad = event.state === "failed" || event.state === "cancelled";
+    bulletColor = bad ? "bg-error" : event.state === "done" ? "bg-success" : "bg-accent";
+    labelColor = bad ? "text-error" : event.state === "done" ? "text-success" : "text-accent";
   } else if (isResult) {
     bulletColor = event.success ? "bg-success" : "bg-error";
     labelColor = event.success ? "text-success" : "text-error";
@@ -772,9 +837,7 @@ const TimelineItem = memo(function TimelineItem({
   }
 
   const label = isMarker
-    ? event.type === "review_starting"
-      ? "review starting"
-      : `review ${event.verdict ?? "complete"}`.toLowerCase()
+    ? "quality check"
     : isSmartGate
       ? "deliberation"
       : isRetry
@@ -789,7 +852,9 @@ const TimelineItem = memo(function TimelineItem({
                 : "finding"
               : event.type === "tool_use"
                 ? toolInfo?.display ?? "tool"
-                : event.type;
+                : isJob
+                  ? `${event.kind ?? ""} job`.trim()
+                  : event.type;
 
   return (
     <li
@@ -832,18 +897,12 @@ const TimelineItem = memo(function TimelineItem({
         <span className={cn("font-bold case-label tracking-wider", labelColor)}>
           {label}
         </span>
-        {event.role && (
+        {event.role && !named && (
           <span className="text-tertiary">{event.role}</span>
         )}
         {event.duration_ms != null && (
           <span className="text-tertiary">{event.duration_ms}ms</span>
         )}
-        {event.type === "review_complete" &&
-          event.load_bearing_findings != null && (
-            <span className="text-tertiary">
-              {event.load_bearing_findings} load-bearing
-            </span>
-          )}
         <span className="ml-auto font-mono text-tertiary">
           {formatTime(event.ts)}
         </span>

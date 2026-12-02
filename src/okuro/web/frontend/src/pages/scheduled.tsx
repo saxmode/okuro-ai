@@ -1,6 +1,6 @@
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { Plus, Trash2 } from "lucide-react";
+import { Pause, Pencil, Play, Plus, Trash2 } from "lucide-react";
 import {
   recurringApi,
   timersApi,
@@ -15,17 +15,15 @@ import { LoadingSkeleton } from "@/components/ui/loading-skeleton";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { Switch } from "@/components/ui/switch";
 import { Button } from "@/components/ui/button";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { FieldLabel } from "@/components/ui/form-primitives";
 import { toast } from "@/components/ui/toast";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+import { toastError } from "@/lib/error-toast";
+import { Dock, DOCK_GRID, dockRow, useDockToast, type DockItem, type DockSelection } from "@/components/ui/dock";
+import { DOCK_SURFACE, DockSurfaceProvider, InSurface, useDockSurfaceRoot, useListSelection } from "@/components/ui/dock-surface";
+import { ResponsiveTable } from "@/components/ui/responsive-table";
 import {
   Select,
   SelectContent,
@@ -58,8 +56,12 @@ import {
 //   Daemon jobs     — okuro-daemon builtin cron tasks (shared panel)
 //   System timers   — systemd --user .timer units (enable/disable)
 export function ScheduledPage() {
+  // ONE selection for every list on the page (components/ui/dock-surface: two hooks on one surface fight)
+  const dockRoot = useDockSurfaceRoot();
   return (
-    <div className="page-shell space-y-8">
+    // the Dock surface of both lists (recurring runs, daemon jobs): one pick per page (components/ui/dock-surface)
+    <DockSurfaceProvider value={dockRoot.value}>
+    <div ref={dockRoot.ref} className="page-shell relative space-y-8" {...DOCK_SURFACE}>
       {/* R1 (86b8f1f0) — THE LEAF TITLE IS THE SHELL'S. `TopicBar` renders
           `<h1 class="c-title">Scheduled</h1>` above this pane, so the page's
           own PageHeader h1 is gone.
@@ -84,6 +86,7 @@ export function ScheduledPage() {
       </div>
       <TimersPanel />
     </div>
+    </DockSurfaceProvider>
   );
 }
 
@@ -93,33 +96,13 @@ export function ScheduledPage() {
 
 function RecurringPanel() {
   const [creating, setCreating] = useState(false);
-  /**
-   * THE DELETE CONFIRM LIVES HERE, NOT IN THE ROW, AND THE CONSOLE IS WHY.
-   *
-   * `DialogContent` renders an IN-TREE `<span {...probe} />` marker before it
-   * portals (`ui/dialog.tsx:116`) — it carries the ground the dialog was
-   * declared on, so the scrim gets the right alpha. A row renders inside
-   * `<tbody>`, and a `<span>` there is invalid HTML: React logged
-   * "<tbody> cannot contain a nested <span>" and "In HTML, <span> cannot be a
-   * child of <tbody>. This will cause a hydration error." twice per page in
-   * all 12 contract states, while the modal itself looked and behaved
-   * perfectly. So the panel owns one dialog and the rows ask for it, which is
-   * also the shape `components/models/vram-reclaim-modal.tsx` already uses.
-   */
-  const [pendingDelete, setPendingDelete] = useState<RecurringDef | null>(null);
-  const qcPanel = useQueryClient();
-  const deleteMutation = useMutation({
-    mutationFn: (id: string) => recurringApi.remove(id),
-    onSuccess: (_r, id) => {
-      toast.success("Deleted", { description: pendingDelete?.title ?? id });
-      setPendingDelete(null);
-      qcPanel.invalidateQueries({ queryKey: ["recurring"] });
-    },
-    onError: (err: unknown) =>
-      toast.error("Failed to delete", {
-        description: err instanceof Error ? err.message : String(err),
-      }),
-  });
+  // CO-PRESENCE: New scheduled run is a step of okuro's guide (the form's own controls are too).
+  const { ref: coNewRef } = useCopresenceTarget("ui:scheduled.new", "New scheduled run");
+  const { ref: coRunActions } = useCopresenceTarget("ui:scheduled.run-actions", "Recurring run functions");
+  const qc = useQueryClient();
+  const refresh = () => qc.invalidateQueries({ queryKey: ["recurring"] });
+  const failed = (label: string) => (err: unknown) =>
+    toast.error(label, { description: err instanceof Error ? err.message : String(err) });
   const { data, isLoading, error } = useQuery({
     queryKey: ["recurring"],
     queryFn: () => recurringApi.list(),
@@ -132,15 +115,82 @@ function RecurringPanel() {
     refetchInterval: usePaneInterval(60_000),
   });
 
-  const defs = data?.definitions ?? [];
+  /* ELEMENT MODE (owner 2026-11-27): a run's row carries no buttons; a click (or right-click / a
+     long-press) picks it and the Dock comes to it with Pause or Resume · Edit · Delete. DELETE IS
+     HELD BACK, NOT CONFIRMED: `DELETE /api/recurring/{id}` unlinks the definition file and nothing
+     can put it back, so nothing is sent while the toast's Undo is offered — the row leaves at once,
+     and the request goes when the toast ends (useDockToast onGone). Before, a modal asked (R5). */
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [gone, setGone] = useState<ReadonlySet<string>>(new Set());
+  const hide = useCallback((id: string, on: boolean) => setGone((g) => {
+    const next = new Set(g);
+    if (on) next.add(id); else next.delete(id);
+    return next;
+  }), []);
+  const pauseMutation = useMutation({
+    mutationFn: (v: { def_: RecurringDef; paused: boolean }) => recurringApi.patch(v.def_.id, { paused: v.paused }),
+    onSuccess: (_r, v) => {
+      toast.success(v.paused ? "Paused" : "Resumed", { description: v.def_.title });
+      refresh();
+    },
+    onError: failed("Failed to toggle"),
+  });
+  const cronMutation = useMutation({
+    mutationFn: (v: { def_: RecurringDef; cron: string }) => recurringApi.patch(v.def_.id, { schedule: v.cron }),
+    onSuccess: (_r, v) => {
+      toast.success("Schedule updated", { description: v.def_.title });
+      refresh();
+      setEditingId(null);
+    },
+    onError: failed("Failed to update schedule"),
+  });
+  const deleteMutation = useMutation({
+    mutationFn: (def_: RecurringDef) => recurringApi.remove(def_.id),
+    onSuccess: () => refresh(),
+    onError: (err: unknown, def_) => {
+      hide(def_.id, false);
+      toastError("Failed to delete", err);
+    },
+  });
+  const dockToast = useDockToast();
+
+  const defs = (data?.definitions ?? []).filter((d) => !gone.has(d.id));
   const active = defs.filter((d) => d.status === "scheduled").length;
   const paused = defs.length - active;
 
+  const ownRef = useRef<HTMLElement | null>(null);
+  const { surface, sel } = useListSelection(ownRef);
+  const pickedId = sel.selected?.key.startsWith("recurring:") ? sel.selected.key.slice("recurring:".length) : null;
+  const picked = pickedId ? defs.find((d) => d.id === pickedId) : undefined;
+  const isPaused = picked ? picked.status !== "scheduled" : false;
+  const items: DockItem[] = picked ? [
+    { id: "el:pause", icon: isPaused ? Play : Pause, active: isPaused, busy: pauseMutation.isPending,
+      label: isPaused ? "Resume — it fires on its schedule again" : "Pause — it stops firing until you resume",
+      member: "ui:scheduled.run-actions",
+      onSelect: () => pauseMutation.mutate({ def_: picked, paused: !isPaused }) },
+    { id: "el:edit", icon: Pencil, label: "Edit the schedule", member: "ui:scheduled.run-actions",
+      onSelect: () => { sel.clear("Edit"); setEditingId(picked.id); } },
+    { id: "el:delete", icon: Trash2, label: "Delete — Undo in the toast", member: "ui:scheduled.run-actions",
+      onSelect: () => {
+        sel.clear("Delete");
+        if (editingId === picked.id) setEditingId(null);
+        hide(picked.id, true);
+        dockToast(`Deleted “${picked.title}”`, {
+          action: { label: "Undo", onClick: () => hide(picked.id, false) },
+          onGone: (how) => { if (how === "ended") deleteMutation.mutate(picked); },
+        });
+      } },
+  ] : [];
+  const dockSelection: DockSelection | null = sel.selected && picked
+    ? { key: sel.selected.key, element: sel.selected.element, items, onClear: (how) => sel.clear(how) }
+    : null;
+
   return (
-    <section className="space-y-3">
+    <section ref={ownRef} className="space-y-3">
       <div className="flex items-center justify-between">
         <SectionLabel>Recurring runs</SectionLabel>
         <Button
+          ref={coNewRef}
           size="sm"
           variant="outline"
           className="h-7 px-2 text-2xs"
@@ -173,17 +223,15 @@ function RecurringPanel() {
             <MetricCard label="Total" value={defs.length} />
           </div>
           <div className="overflow-x-auto rounded-md border border-border">
-            <table className="w-full text-xs">
+            <ResponsiveTable {...DOCK_GRID("Recurring runs")} className="w-full text-xs">
               <thead className="border-b border-border bg-surface">
                 <tr className={THEAD_ROW}>
-                  <th className={TH}>On</th>
                   <th className={TH}>Run</th>
                   <th className={TH}>Kind</th>
                   <th className={TH}>Tier</th>
                   <th className={TH}>Role(s)</th>
                   <th className={TH}>Schedule</th>
                   <th className={TH}>Next run</th>
-                  <th className={`${TH} w-px`} aria-label="actions" />
                 </tr>
               </thead>
               <tbody>
@@ -191,135 +239,46 @@ function RecurringPanel() {
                   <RecurringRow
                     key={d.id}
                     def_={d}
-                    onRequestDelete={() => setPendingDelete(d)}
-                    deleting={
-                      deleteMutation.isPending && pendingDelete?.id === d.id
-                    }
+                    editing={editingId === d.id}
+                    saving={cronMutation.isPending}
+                    onSave={(cron) => cronMutation.mutate({ def_: d, cron })}
+                    onCloseEditor={() => setEditingId(null)}
                   />
                 ))}
               </tbody>
-            </table>
+            </ResponsiveTable>
           </div>
         </>
       )}
 
-      {/* R5 (372ccdb2), PERMANENT BRANCH — A MODAL, NOT AN ARM.
-          The p3 spec (542bd096 §2) records "no confirm found — 0 `confirm(`,
-          no Dialog, no two-step arm". That is wrong and was already wrong at
-          its own measurement HEAD 276fc2a80: a `confirmDelete` arm had been in
-          this file the whole time. So this was not a missing confirm, it was
-          the WRONG KIND of one. `DELETE /api/recurring/{id}` runs
-          `def_path.unlink()` (orchestrator/api/main.py:3516) — no soft delete,
-          no archive, nothing to undo — and R5 reserves the arm for reversible
-          acts.
-
-          `ui/dialog` steers `open` through `usePaneModalOpen`, so this cannot
-          survive a topic change and leave the app unclickable (the class fix
-          from commit 164647757). */}
-      <Dialog
-        open={!!pendingDelete}
-        onOpenChange={(o) => !o && setPendingDelete(null)}
-      >
-        <DialogContent className="max-w-md">
-          {pendingDelete && (
-            <>
-              <DialogHeader>
-                <DialogTitle>Delete “{pendingDelete.title}”?</DialogTitle>
-                <DialogDescription>
-                  {/* THE PATH WAS MEASURED, NOT GUESSED. `OKURO_ROOT` defaults
-                      to `okuro_home() / "orchestrator"` (main.py:122), so the
-                      file is under `~/.okuro/orchestrator/recurring/`, not
-                      `~/.okuro/recurring/` — which is what this sentence said
-                      until `ls` disagreed with it. */}
-                  This removes the definition file{" "}
-                  <span className="font-mono">
-                    ~/.okuro/orchestrator/recurring/{pendingDelete.id}.yaml
-                  </span>{" "}
-                  and the run stops firing. Its past outcomes stay in the run
-                  history, but the schedule, prompt and role are gone and okuro
-                  cannot put them back — you would write the definition again.
-                  <br />
-                  To stop it without losing it, switch it{" "}
-                  <span className="text-fg">off</span> instead.
-                </DialogDescription>
-              </DialogHeader>
-              <div className="flex justify-end gap-2">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setPendingDelete(null)}
-                >
-                  Cancel
-                </Button>
-                <Button
-                  variant="destructive"
-                  size="sm"
-                  disabled={deleteMutation.isPending}
-                  onClick={() => deleteMutation.mutate(pendingDelete.id)}
-                >
-                  Delete definition
-                </Button>
-              </div>
-            </>
-          )}
-        </DialogContent>
-      </Dialog>
+      <InSurface surface={surface}>
+          <Dock id="scheduled-runs" label="Recurring run functions" containerRef={surface} groups={[]}
+            selection={dockSelection} rootRef={coRunActions} />
+        </InSurface>
     </section>
   );
 }
 
+/** One recurring run: a Dock element (`recurring:<id>`) — its functions are the Dock's, never the row's. */
 function RecurringRow({
   def_,
-  onRequestDelete,
-  deleting,
+  editing,
+  saving,
+  onSave,
+  onCloseEditor,
 }: {
   def_: RecurringDef;
-  onRequestDelete: () => void;
-  deleting: boolean;
+  editing: boolean;
+  saving: boolean;
+  onSave: (cron: string) => void;
+  onCloseEditor: () => void;
 }) {
-  const qc = useQueryClient();
-  const [editing, setEditing] = useState(false);
   const isActive = def_.status === "scheduled";
-
-  const failed = (label: string) => (err: unknown) =>
-    toast.error(label, {
-      description: err instanceof Error ? err.message : String(err),
-    });
-  const refresh = () => qc.invalidateQueries({ queryKey: ["recurring"] });
-
-  const pauseMutation = useMutation({
-    mutationFn: (paused: boolean) => recurringApi.patch(def_.id, { paused }),
-    onSuccess: (_r, paused) => {
-      toast.success(paused ? "Paused" : "Resumed", { description: def_.title });
-      refresh();
-    },
-    onError: failed("Failed to toggle"),
-  });
-
-  const cronMutation = useMutation({
-    mutationFn: (cron: string) => recurringApi.patch(def_.id, { schedule: cron }),
-    onSuccess: () => {
-      toast.success("Schedule updated", { description: def_.title });
-      refresh();
-      setEditing(false);
-    },
-    onError: failed("Failed to update schedule"),
-  });
-
   const roles = def_.roles?.length ? def_.roles : def_.role ? [def_.role] : [];
 
   return (
     <>
-      <tr className="border-t border-border-subtle">
-        <td className="w-px px-3 py-2 align-top">
-          <Switch
-            size="sm"
-            checked={isActive}
-            onCheckedChange={(v) => pauseMutation.mutate(!v)}
-            disabled={pauseMutation.isPending}
-            aria-label={isActive ? "Pause run" : "Resume run"}
-          />
-        </td>
+      <tr {...dockRow(`recurring:${def_.id}`, { shape: "row" })} className="border-t border-border-subtle cursor-pointer">
         {/* Title reads as prose, the def id underneath is the identifier. */}
         <IdentityCell id={def_.title} sub={def_.id} mono={false} />
         <td className="px-3 py-2 align-top">
@@ -339,41 +298,15 @@ function RecurringRow({
               ? `in ${formatDuration(def_.next_run_seconds)}`
               : "—"}
         </td>
-        <td className="w-px px-3 py-2 text-right align-top">
-          <div className="flex items-center justify-end gap-1">
-            <Button
-              size="sm"
-              variant="outline"
-              className="h-6 px-2 text-2xs"
-              onClick={() => setEditing((v) => !v)}
-            >
-              {editing ? "Cancel" : "Edit"}
-            </Button>
-            {/* R5's permanent branch is a MODAL, and the panel owns it —
-                see `RecurringPanel`'s `pendingDelete` for why it cannot live
-                in this row. */}
-            <Button
-              size="sm"
-              variant="outline"
-              className="h-6 px-2 text-2xs text-error"
-              onClick={onRequestDelete}
-              disabled={deleting}
-              title="Delete this scheduled run"
-              aria-label={`Delete ${def_.title}`}
-            >
-              <Trash2 className="h-3 w-3" />
-            </Button>
-          </div>
-        </td>
       </tr>
       {editing && (
         <tr className="border-t border-border-subtle bg-surface">
-          <td colSpan={8} className="px-3 py-2">
+          <td colSpan={6} className="px-3 py-2">
             <ScheduleEditor
               value={def_.schedule}
-              onSave={(cron) => cronMutation.mutate(cron)}
-              onClose={() => setEditing(false)}
-              saving={cronMutation.isPending}
+              onSave={onSave}
+              onClose={onCloseEditor}
+              saving={saving}
             />
           </td>
         </tr>
@@ -385,6 +318,13 @@ function RecurringRow({
 // Create form — a recurring orchestrator run = title + role + prompt + cron.
 function CreateScheduledRun({ onDone }: { onDone: () => void }) {
   const qc = useQueryClient();
+  // CO-PRESENCE: the form's fields and its Create — okuro's guide points at each; Create is the user's
+  // (from then on a role runs the prompt on that clock, with models).
+  const { ref: coTitleRef } = useCopresenceTarget("ui:scheduled.title", "Title");
+  const { ref: coRoleRef } = useCopresenceTarget("ui:scheduled.role", "Role");
+  const { ref: coPromptRef } = useCopresenceTarget("ui:scheduled.prompt", "Prompt");
+  const { ref: coCronRef } = useCopresenceTarget("ui:scheduled.cron", "Schedule (cron)");
+  const { ref: coCreateRef } = useCopresenceTarget("ui:scheduled.create", "Create");
   const [title, setTitle] = useState("");
   const [role, setRole] = useState("");
   const [prompt, setPrompt] = useState("");
@@ -418,9 +358,7 @@ function CreateScheduledRun({ onDone }: { onDone: () => void }) {
       onDone();
     },
     onError: (err: unknown) =>
-      toast.error("Failed to create", {
-        description: err instanceof Error ? err.message : String(err),
-      }),
+      toastError("Failed to create", err),
   });
 
   return (
@@ -429,6 +367,7 @@ function CreateScheduledRun({ onDone }: { onDone: () => void }) {
         <div>
           <FieldLabel>Title</FieldLabel>
           <Input
+            ref={coTitleRef}
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             placeholder="Weekly repo audit"
@@ -437,7 +376,7 @@ function CreateScheduledRun({ onDone }: { onDone: () => void }) {
         <div>
           <FieldLabel>Role</FieldLabel>
           <Select value={role} onValueChange={setRole}>
-            <SelectTrigger>
+            <SelectTrigger ref={coRoleRef}>
               <SelectValue placeholder="Pick a role…" />
             </SelectTrigger>
             <SelectContent>
@@ -455,6 +394,7 @@ function CreateScheduledRun({ onDone }: { onDone: () => void }) {
       <div>
         <FieldLabel>Prompt</FieldLabel>
         <Textarea
+          ref={coPromptRef}
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}
           placeholder="What should the run do each time it fires?"
@@ -465,6 +405,7 @@ function CreateScheduledRun({ onDone }: { onDone: () => void }) {
       <div>
         <FieldLabel>Schedule (cron)</FieldLabel>
         <Input
+          ref={coCronRef}
           value={cron}
           onChange={(e) => setCron(e.target.value)}
           placeholder="0 6 * * *"
@@ -494,6 +435,7 @@ function CreateScheduledRun({ onDone }: { onDone: () => void }) {
 
       <div className="flex items-center gap-2 pt-1">
         <Button
+          ref={coCreateRef}
           size="sm"
           className="h-7 text-2xs"
           disabled={!canSubmit || createMutation.isPending}
@@ -520,6 +462,8 @@ function CreateScheduledRun({ onDone }: { onDone: () => void }) {
 // ---------------------------------------------------------------------------
 
 function TimersPanel() {
+  // CO-PRESENCE: the system timers are the part of the page okuro's guide reads out ("the daemon's own timers").
+  const { ref: coTimersRef } = useCopresenceTarget("ui:scheduled.timers", "System timers");
   const { data, isLoading, error } = useQuery({
     queryKey: ["timers"],
     queryFn: () => timersApi.list(),
@@ -529,7 +473,7 @@ function TimersPanel() {
   const timers = data?.timers ?? [];
 
   return (
-    <section className="space-y-3">
+    <section ref={coTimersRef} className="space-y-3">
       <SectionLabel>System timers</SectionLabel>
       {isLoading ? (
         <LoadingSkeleton lines={3} />
@@ -543,7 +487,7 @@ function TimersPanel() {
       ) : (
         <>
           <div className="overflow-x-auto rounded-md border border-border">
-            <table className="w-full text-xs">
+            <ResponsiveTable className="w-full text-xs">
               <thead className="border-b border-border bg-surface">
                 <tr className={THEAD_ROW}>
                   <th className={TH}>On</th>
@@ -558,7 +502,7 @@ function TimersPanel() {
                   <TimerRow key={t.unit} timer={t} />
                 ))}
               </tbody>
-            </table>
+            </ResponsiveTable>
           </div>
           <p className="text-2xs text-tertiary">
             Timing (OnCalendar) lives in the unit file — read-only here. Toggle
@@ -581,9 +525,7 @@ function TimerRow({ timer }: { timer: SystemTimer }) {
       qc.invalidateQueries({ queryKey: ["timers"] });
     },
     onError: (err: unknown) =>
-      toast.error("Failed to toggle timer", {
-        description: err instanceof Error ? err.message : String(err),
-      }),
+      toastError("Failed to toggle timer", err),
   });
 
   return (

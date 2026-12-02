@@ -370,10 +370,15 @@ def todo_update(
     fields: list[str] = []
     params: list = []
 
-    # A terminal transition records its disposition into context, merged with
-    # whatever context the caller also passed so neither clobbers the other.
+    # A context write is a PATCH: the caller's keys merge INTO what the todo already carries and replace
+    # only the keys they name (measured 2026-11-28: closing ~100 todos with an evidence context wiped the
+    # main-red watch keys and ingress provenance they carried — tests/sense/test_todo_context_merge.py).
+    if context is not None:
+        context = {**_existing_context(todo_id), **context}
+
+    # A terminal transition records its disposition into that same merged context.
     if status in ("dropped", "done"):
-        _disp = dict(context) if context else _existing_context(todo_id)
+        _disp = dict(context) if context is not None else _existing_context(todo_id)
         _disp["disposition"] = {
             "status": status,
             "reason": (reason or "").strip() or None,
@@ -470,9 +475,9 @@ def todos_needing_review(older_than_days: int = 30, limit: int = 5,
     return [_row_to_dict(r) for r in rows]
 
 
-def todo_done(todo_id: str) -> dict:
-    """Mark a todo done. Equivalent to todo_update(id, status='done')."""
-    return todo_update(todo_id, status="done")
+def todo_done(todo_id: str, reason: Optional[str] = None) -> dict:
+    """Mark a todo done. Equivalent to todo_update(id, status='done', reason=reason)."""
+    return todo_update(todo_id, status="done", reason=reason)
 
 
 def todo_delete(todo_id: str) -> dict:

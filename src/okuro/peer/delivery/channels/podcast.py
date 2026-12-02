@@ -3,7 +3,7 @@
 # role: code
 # purpose: peer.delivery.channels.podcast — two-host audio podcast (P3).
 #   Outline -> 2-host dialogue (LLM) -> choreographed timing track
-#   (over-blend / ducking / holds) -> per-line Kokoro synth -> numpy mix
+#   (breaths / holds, strictly one voice at a time) -> per-line synth -> numpy mix
 #   -> WAV on disk (body_path). The choreography is okuro-owned IP and is
 #   backend-agnostic (renders identically on any tts backend).
 # index: imports | dataclass DialogueLine | def render | def _generate_dialogue |
@@ -25,8 +25,8 @@ Pipeline (all local, no GPU, no key):
   2. _voices_for          — host→voice from brand voice_preset (or defaults).
   3. tts.synth (per line) — Kokoro fp32 CPU floor; one short clip per turn.
   4. _choreograph         — the timing track: gaps, holds after a landing
-                            beat, latched fast exchanges, and the over-blend
-                            (a backchannel ducked under the speaker's tail).
+                            beat, latched fast exchanges. One voice at a time:
+                            no clip starts before the previous one ends.
   5. _mix / _normalize    — sum clips on the timeline, RMS-normalise.
   6. WAV → ~/.okuro/deliveries, recorded in body_path (HR-C4, >1 MB).
 
@@ -45,18 +45,20 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
+# No overlap intents (owner, 2026-06-15: two neutral experts, "no
+# interruptions"). A script that still says "challenge" or "backchannel" is
+# read as "assert" like any other unknown intent, so no path can lay two
+# voices on the timeline at once.
 _VALID_INTENTS = {
-    "assert", "affirm", "question", "tangent", "land", "backchannel",
-    "challenge", "reveal",
+    "assert", "affirm", "question", "tangent", "land", "reveal",
 }
-_BACKCHANNELS = ("Right.", "Exactly.", "Mm-hm.", "Yeah.", "That's the thing.")
 
 
 @dataclass
 class DialogueLine:
     host: str            # "A" | "B"
     text: str
-    intent: str = "assert"  # assert|affirm|question|tangent|land|backchannel
+    intent: str = "assert"  # assert|affirm|question|tangent|land|reveal
 
 
 # ----------------------------------------------------------------------
@@ -126,10 +128,10 @@ def render(outline, theme) -> "ChannelOutput":  # noqa: F821
 
         if mix is None:
             # Per-turn clips — the choreography needs each line as its own array
-            # to over-blend, duck and hold, so this cannot be one long render.
+            # to place its breath or hold, so this cannot be one long render.
             # synth_many hands the whole list to the engine and lets IT decide how
             # to batch: Qwen amortises its one model load across every line (it
-            # used to pay that load per line), Kokoro/Orpheus just loop.
+            # used to pay that load per line), Kokoro just loops.
             progress.report("render conversation", 0.35)
             items = [
                 {
@@ -141,10 +143,11 @@ def render(outline, theme) -> "ChannelOutput":  # noqa: F821
                 for line in lines
             ]
             rendered = tts.synth_many(items, engine=engine)
-            clips: list[tuple[DialogueLine, "np.ndarray"]] = []
-            for line, (samples, line_sr) in zip(lines, rendered):
+            clips: list[tuple[DialogueLine, "np.ndarray", int]] = []
+            for line, clip in zip(lines, rendered):
+                samples, line_sr = clip
                 if len(samples):
-                    clips.append((line, samples))
+                    clips.append((line, samples, tts.speech_end(clip)))
                     sr = line_sr
             progress.report("render conversation", 0.90)
             if not clips:
@@ -179,8 +182,7 @@ def render(outline, theme) -> "ChannelOutput":  # noqa: F821
             media_type="audio/mpeg",
             duration_ms=duration_ms,
             provider="local",
-            model={"moss": "moss-ttsd-v1.0", "orpheus": "orpheus-3b-q8"}.get(
-                engine, "kokoro-v1.0-fp32"),
+            model={"moss": "moss-ttsd-v1.0"}.get(engine, "kokoro-v1.0-fp32"),
             extras={
                 "audio_seconds": audio_seconds,
                 "turns": len(lines),
@@ -252,8 +254,8 @@ def _generate_dialogue(outline, theme) -> list[DialogueLine]:
         "takeaway. Return ONLY the JSON array."
     )
     try:
-        from okuro.bridge.invoke import invoke
-        result = invoke(prompt, capability="translate", system_prompt=_SYSTEM, timeout=120)
+        from okuro.bridge.isolated import invoke_isolated
+        result = invoke_isolated(prompt, capability="translate", system_prompt=_SYSTEM, timeout=120)
     except Exception as exc:
         log.info("podcast: bridge invoke failed (%s); using fallback script", exc)
         return _fallback_dialogue(outline)
@@ -293,8 +295,8 @@ def _review_dialogue(lines: list[DialogueLine]) -> list[DialogueLine] | None:
         ensure_ascii=False,
     )
     try:
-        from okuro.bridge.invoke import invoke
-        result = invoke(
+        from okuro.bridge.isolated import invoke_isolated
+        result = invoke_isolated(
             f"Improve this podcast script:\n\n{draft}",
             capability="translate", system_prompt=_REVIEW_SYSTEM, timeout=120,
         )
@@ -325,15 +327,13 @@ def _fallback_dialogue(outline) -> list[DialogueLine]:
     """Deterministic 2-host script straight from the Outline — no LLM.
 
     Guarantees a podcast even offline: hosts alternate through the TL;DR and
-    section bullets, with the partner dropping a backchannel after each
-    section's landing point.
+    section bullets.
     """
     lines: list[DialogueLine] = []
     title = outline.title or "today's topic"
     lines.append(DialogueLine("A", f"Welcome in. Today we're getting into {title}.", "assert"))
     if outline.tldr:
         lines.append(DialogueLine("B", f"The short version: {outline.tldr}", "land"))
-        lines.append(DialogueLine("A", "Right.", "backchannel"))
 
     host = "A"
     for section in outline.sections:
@@ -344,8 +344,6 @@ def _fallback_dialogue(outline) -> list[DialogueLine]:
             intent = "land" if j == len(points) - 1 else "assert"
             lines.append(DialogueLine(host, point, intent))
             host = "B" if host == "A" else "A"
-        if points:
-            lines.append(DialogueLine(host, _BACKCHANNELS[len(lines) % len(_BACKCHANNELS)], "backchannel"))
     lines.append(DialogueLine(host, "That's a good place to leave it. Thanks for listening.", "assert"))
     return lines
 
@@ -379,22 +377,17 @@ def _outline_text(outline) -> str:
 
 
 def _voices_for(theme) -> tuple[str, str, float]:
-    """Resolve (host_a_voice, host_b_voice, speed), engine-aware.
+    """Resolve (host_a_voice, host_b_voice, speed).
 
-    Defaults follow the ACTIVE tts engine: Orpheus host ids (leo/jess) when the
-    expressive backend is live, else Kokoro warm blends (its one timbre lever).
-    A brand voice_preset overrides with engine-native ids.
+    Defaults are Kokoro warm blends (its one timbre lever). A brand
+    voice_preset overrides with engine-native ids.
     """
-    from okuro.peer.delivery import tts
     preset = {}
     try:
         preset = (theme.channel_specific or {}).get("voice_preset") or {}
     except Exception:
         preset = {}
-    if tts.active_engine() == "orpheus":
-        def_a, def_b = tts.host_voices("orpheus")
-    else:
-        def_a, def_b = "af_heart:70,af_bella:30", "am_michael:70,am_fenrir:30"
+    def_a, def_b = "af_heart:70,af_bella:30", "am_michael:70,am_fenrir:30"
     voice_a = str(preset.get("host_a") or preset.get("voice") or def_a)
     voice_b = str(preset.get("host_b") or def_b)
     try:
@@ -410,10 +403,6 @@ def _voices_for(theme) -> tuple[str, str, float]:
 # ----------------------------------------------------------------------
 
 
-def _db(gain_db: float) -> float:
-    return float(10.0 ** (gain_db / 20.0))
-
-
 # Per-intent speaking-rate factor: slow down to land a point, speed up for
 # quick reactions. Kokoro has no prosody tags, so rate + punctuation are the
 # in-model expressiveness levers (the rest is choreography).
@@ -423,9 +412,7 @@ _SPEED_FACTOR = {
     "question": 0.98,
     "assert": 1.0,
     "tangent": 1.03,
-    "challenge": 1.04,    # pushback — a touch faster, assertive
     "affirm": 1.05,
-    "backchannel": 1.08,  # quick reaction
 }
 
 
@@ -450,50 +437,38 @@ def _moss_script(lines: list[DialogueLine]) -> str:
 def _choreograph(clips, sr: int, np):
     """Place each clip on a global timeline. Returns [(start_sample, samples, gain)].
 
+    ``clips`` is ``[(line, samples, speech_end), ...]``: ``speech_end`` (from
+    the synth seam, ``tts.speech_end``) is where the VOICE ends; the samples
+    after it are the house-fx tail. Gaps and holds are measured from the
+    speech end, and the tail rings on under the gap — so a pause stays the
+    length the rule says, and a voice is never cut.
+
+    ONE VOICE AT A TIME, by construction: every clip starts at or after the
+    previous clip's speech end, so two voices never sound together (owner,
+    2026-06-15: two neutral experts, no interruptions — the old challenge
+    cut-in and the ducked backchannel over-blend are gone with it).
+
     Rules:
       - default     : 220 ms breath between turns
       - land        : 600 ms hold after a landing beat (emphasis)
+      - reveal      : a 450 ms beat before it, a 600 ms hold after
       - latch       : short assert/affirm turns butt up with no gap
-      - backchannel : ducked (-10 dB) and slid UNDER the previous speaker's
-                      tail — the "over-blend" that reads as spontaneous but is
-                      fully pre-computed. Does not advance the main timeline.
     """
     placed: list[tuple[int, "np.ndarray", float]] = []
     cursor = 0
-    prev_main_start = 0
-    prev_main_len = 0
 
-    for line, samples in clips:
-        n = len(samples)
-        if line.intent == "backchannel" and prev_main_len > 0:
-            overlap = min(int(0.8 * sr), int(0.45 * prev_main_len))
-            start = max(0, prev_main_start + prev_main_len - overlap)
-            placed.append((start, samples, _db(-10.0)))
-            continue  # backchannel never pushes the main cursor
-
-        if line.intent == "challenge" and prev_main_len > 0:
-            # interrupt: cut in ~250 ms before the previous turn ends, at FULL
-            # volume (a real turn, not a ducked backchannel). This is what
-            # breaks the rigid A/B/A/B feel acoustically.
-            overlap = min(int(0.25 * sr), int(0.30 * prev_main_len))
-            start = max(0, prev_main_start + prev_main_len - overlap)
-            placed.append((start, samples, 1.0))
-            prev_main_start, prev_main_len = start, n
-            cursor = start + n + int(0.18 * sr)
-            continue
-
-        # normal main turn — 'reveal' gets a suspense beat before it lands.
+    for line, samples, voiced in clips:
+        voiced = min(int(voiced), len(samples))
         lead = int(0.45 * sr) if line.intent == "reveal" else 0
         start = cursor + lead
         placed.append((start, samples, 1.0))
-        prev_main_start, prev_main_len = start, n
 
         gap = 0.22
         if line.intent in ("land", "reveal"):
             gap = 0.60
-        elif n < int(1.2 * sr) and line.intent in ("assert", "affirm"):
+        elif voiced < int(1.2 * sr) and line.intent in ("assert", "affirm"):
             gap = 0.0
-        cursor = start + n + int(gap * sr)
+        cursor = start + voiced + int(gap * sr)
 
     return placed
 
@@ -533,8 +508,6 @@ def _transcript(outline, lines: list[DialogueLine]) -> str:
     if outline.subtitle:
         parts += [f"_{outline.subtitle}_", ""]
     for line in lines:
-        if line.intent == "backchannel":
-            continue
         parts.append(f"**{line.host}:** {line.text}")
         parts.append("")
     return "\n".join(parts).rstrip() + "\n"

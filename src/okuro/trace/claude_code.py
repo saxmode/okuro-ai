@@ -2,7 +2,7 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: Claude Code transcript ingester — walks ~/.claude/projects/**/*.jsonl.
-# index: imports | KEEP_TYPES | _flatten_content | _session_stats | _upsert_session | _upsert_events | ingest_file | ingest
+# index: imports | KEEP_TYPES | _flatten_content | session_title | inherited_uuids | _session_stats | _upsert_session | _upsert_events | ingest_file | ingest
 # AGENT_HEADER_END -->
 """Ingest Claude Code transcripts into ``agent_sessions`` / ``agent_events``.
 
@@ -21,6 +21,12 @@ Kept types → ``agent_events.type``:
 
 Idempotent: keyed by event ``uuid``. Re-running on an unchanged file is
 cheap (mtime is compared and the file is skipped).
+
+A uuid is ONE row, owned by the session whose file wrote it first. A FORK
+subagent's transcript opens with a verbatim copy of its parent's conversation
+(same uuids); that copy is the parent's, so it is never ingested from the fork
+(:func:`inherited_uuids`), and a file never rewrites a row another session
+owns (the ``WHERE`` on the upsert).
 """
 
 from __future__ import annotations
@@ -87,6 +93,27 @@ def _flatten_content(content: Any) -> tuple[str, str | None]:
     return text[:_TEXT_TRUNCATE], tool_name
 
 
+def session_title(path: Path) -> str | None:
+    """The name the user gave a session (``/rename`` writes a
+    ``{"type": "custom-title", "customTitle": …}`` record; the last one counts),
+    or None. One read and a search from the end: a long transcript is ~20 MB."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    i = data.rfind(b'"type":"custom-title"')
+    if i < 0:
+        return None
+    start = data.rfind(b"\n", 0, i) + 1
+    end = data.find(b"\n", i)
+    try:
+        rec = json.loads(data[start:end if end >= 0 else len(data)])
+    except (ValueError, UnicodeDecodeError):
+        return None
+    title = str(rec.get("customTitle") or "").strip() if isinstance(rec, dict) else ""
+    return title or None
+
+
 def _iter_events(path: Path) -> Iterable[dict]:
     with path.open("r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
@@ -97,6 +124,50 @@ def _iter_events(path: Path) -> Iterable[dict]:
                 yield json.loads(line)
             except json.JSONDecodeError as e:
                 logger.debug("skip malformed line in %s: %s", path, e)
+
+
+def inherited_uuids(path: Path) -> frozenset[str]:
+    """Event uuids a FORK transcript copied from its parent; empty for any other file.
+
+    Claude Code writes ``agent-<id>.meta.json`` beside a subagent transcript.
+    For a fork it says ``isFork: true`` and ``toolUseId`` — the parent's
+    tool_use that spawned it. The fork's file starts with a verbatim copy of
+    the parent's conversation up to that turn: the SAME event uuids, only
+    ``agentId`` rewritten. The copy ends at the assistant line that holds the
+    spawning tool_use; the fork re-issues that turn under a fresh uuid, and
+    that line and everything after it are the fork's own. Measured 2026-11-30
+    over all 28 fork transcripts on disk: 4041 of 4041 user/assistant uuids
+    before that line are in the parent's file, 0 of 4001 after it.
+
+    The copy is the PARENT's events. Ingested from the fork, a uuid already
+    stored kept its owner but took the fork's ``ord``, and a uuid the parent's
+    file had not been ingested with yet went to the fork for good: the parent
+    lost those turns (agent-atier-small2-383bed044c53113c: 7 of 377, 16 rows).
+
+    No sidecar, not a fork, or no line holding the tool_use: the empty set —
+    the whole file is the session's own, as before.
+    """
+    try:
+        meta = json.loads(path.with_suffix(".meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return frozenset()
+    tool_use_id = meta.get("toolUseId") if isinstance(meta, dict) and meta.get("isFork") is True else None
+    if not isinstance(tool_use_id, str) or not tool_use_id:
+        return frozenset()
+    copied: set[str] = set()
+    for raw in _iter_events(path):
+        if not isinstance(raw, dict):
+            continue
+        msg = raw.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if raw.get("type") == "assistant" and isinstance(content, list) and any(
+            isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id") == tool_use_id
+            for b in content
+        ):
+            return frozenset(copied)
+        if raw.get("uuid"):
+            copied.add(raw["uuid"])
+    return frozenset()  # the spawning turn is not in the file: claim nothing
 
 
 def _event_to_row(raw: dict, session_id: str, ord_: int) -> dict | None:
@@ -234,11 +305,14 @@ def ingest_file(path: Path, *, force: bool = False) -> dict:
     from okuro.sense.interaction.turns import session_kind as _kind_of
     session_kind: str | None = _kind_of(session_id)
 
+    # A fork's copy of its parent's turns is the parent's — see inherited_uuids.
+    inherited = inherited_uuids(path)
+
     for ord_, raw in enumerate(_iter_events(path)):
         project_path = project_path or raw.get("cwd")
         git_branch = git_branch or raw.get("gitBranch")
         row = _event_to_row(raw, session_id, ord_)
-        if row is None:
+        if row is None or row["uuid"] in inherited:
             continue
         ts = row["timestamp"]
         if ts:
@@ -302,7 +376,10 @@ def ingest_file(path: Path, *, force: bool = False) -> dict:
             (str(path), session_id, mtime),
         )
         # Upsert events; FTS triggers keep the index synced. Named binds map
-        # directly to the dict rows we built above.
+        # directly to the dict rows we built above. The WHERE keeps a row with
+        # the session that owns it: `ord` is a position in the OWNER's file,
+        # and another file holding the same uuid (a fork's copy, a resumed
+        # session's copied prefix) must not renumber it into its own sequence.
         armed_executemany(
             conn,
             """
@@ -325,6 +402,7 @@ def ingest_file(path: Path, *, force: bool = False) -> dict:
                 tool_name=excluded.tool_name,
                 tokens_in=excluded.tokens_in,
                 tokens_out=excluded.tokens_out
+            WHERE agent_events.session_id = excluded.session_id
             """,
             rows,
         )

@@ -14,8 +14,11 @@ export interface IconResult {
   sets: string[];
   favorite: boolean;
   colorability: string | null;
+  /** fused RRF score — a rank, it orders the list */
   score: number;
+  /** UNIT cosine score (1 + cos)/2 in [0, 1], 0.5 = orthogonal — not a cosine */
   vec_score: number | null;
+  /** raw FTS5 bm25() — negative, lower is better */
   fts_score: number | null;
   svg?: string | null;
 }

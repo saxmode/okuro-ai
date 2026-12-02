@@ -113,6 +113,13 @@ async def handle_tool(name: str, arguments: dict) -> list[TextContent]:
         "withheld_tools": sorted(reg.WITHHELD_TOOL_NAMES),
         "empty_modules": sorted(reg.EMPTY_MODULE_NAMES),
         "withheld_daemon_tasks": _withheld_daemon_tasks(),
+        # Tool handlers run on a worker pool so one long call cannot hold the
+        # serving loop (see okuro.mcp._offload). "Everything got slow at once"
+        # has exactly one cause here — a saturated pool — and this is the only
+        # place that can say so. Jobs are the same question for work that
+        # outlives a request.
+        "tool_workers": _tool_workers(),
+        "jobs": _jobs_snapshot(),
     }
     return [TextContent(type="text", text=json.dumps(payload, indent=2))]
 
@@ -131,3 +138,24 @@ def _withheld_daemon_tasks() -> list[str]:
         return sorted(withheld_daemon_tasks())
     except Exception:  # noqa: BLE001 — health must never fail on a sub-read
         return []
+
+
+def _tool_workers() -> dict:
+    """Worker-pool state. Never raises — a diagnostic cannot break health."""
+    try:
+        from okuro.mcp._offload import pool_stats
+
+        return pool_stats()
+    except Exception as exc:  # noqa: BLE001
+        return {"error": repr(exc)}
+
+
+def _jobs_snapshot() -> dict:
+    """Background jobs in flight, and the most recent few."""
+    try:
+        from okuro.mcp.jobs import get_store
+
+        store = get_store()
+        return {"running": store.running_count(), "recent": store.recent(5)}
+    except Exception as exc:  # noqa: BLE001
+        return {"error": repr(exc)}

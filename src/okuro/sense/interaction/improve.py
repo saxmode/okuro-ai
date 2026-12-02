@@ -2,7 +2,7 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: Route interaction markers to the okuro surface that can fix them; propose concrete changes into the signals queue.
-# index: imports | SURFACES | MARKER_ROUTES | harvest_role_adoptions | index_session_roles | _baseline | _gather | _PROMPT | propose_improvements | verify_improvements | improvement_report
+# index: imports | SURFACES | MARKER_ROUTES | harvest_role_adoptions | index_session_roles | _baseline | _gather | _PROMPT | propose_improvements | _detector_version | rebaseline | verify_improvements | improvement_report
 # AGENT_HEADER_END -->
 """Improvement router — findings become proposals against a changeable surface.
 
@@ -444,6 +444,8 @@ def _marker_rate(markers: list[str], window_days: int,
         """
         SELECT COUNT(*) AS n FROM interaction_scanned
         WHERE scanned_at >= date('now', ?)
+          -- a non-work session has no task, so it is no session of this rate
+          AND non_work IS NULL
         """,
         (f"-{int(window_days)} days",),
     ) or {}
@@ -636,7 +638,14 @@ def propose_improvements(
     Propose-only by construction: nothing is mutated here. Each proposal is
     registered as an open signal for explicit promotion, and stamped with the
     marker rate at proposal time so its effect can be judged later.
+
+    A surface with too few markers is a no-op (``skipped``); a surface whose
+    model call or parse failed is not — it is also listed in ``llm_failed``,
+    and :func:`run_improvements` ends the run partial / skipped on it
+    (okuro.system.job_status). One the bridge spend guard refused, or that
+    comes after such a refusal, is ``llm_deferred``: the next run's.
     """
+    from okuro.bridge import spend_guard
     from okuro.bridge.invoke import invoke
     from okuro.sense.signals import signal_add
 
@@ -647,6 +656,10 @@ def propose_improvements(
     emitted: list[dict] = []
     rejected: list[dict] = []
     skipped: dict[str, str] = {}
+    #: eligible surfaces whose LLM step failed, and those that went through
+    llm_failed: list[str] = []
+    llm_deferred: list[str] = []
+    proposed = 0
 
     for surface_id in targets:
         surface = _SURFACE_BY_ID.get(surface_id)
@@ -659,6 +672,11 @@ def propose_improvements(
                 f"{len(bucket['hits']) if bucket else 0} markers; "
                 f"need >= {MIN_MARKERS_PER_SURFACE}"
             )
+            continue
+
+        if spend_guard.exhausted():
+            skipped[surface_id] = "deferred: the spend bound of this run was reached"
+            llm_deferred.append(surface_id)
             continue
 
         sample = bucket["hits"][:10]
@@ -687,15 +705,22 @@ def propose_improvements(
                 "Output only valid JSON matching the requested schema."
             ),
         )
+        if spend_guard.refused(result):
+            skipped[surface_id] = f"deferred: {result.get('error')}"
+            llm_deferred.append(surface_id)
+            continue
         if not result.get("success"):
             skipped[surface_id] = f"invoke failed: {result.get('error')}"
+            llm_failed.append(f"{surface_id}: {skipped[surface_id]}")
             continue
 
         try:
             parsed = _parse(result.get("output") or "")
         except Exception as exc:
             skipped[surface_id] = f"parse failed: {exc}"
+            llm_failed.append(f"{surface_id}: {skipped[surface_id]}")
             continue
+        proposed += 1
 
         markers = sorted(bucket["markers"])
         baseline = _marker_rate(markers, window_days)
@@ -734,6 +759,9 @@ def propose_improvements(
         "rejected": rejected,
         "surfaces_considered": len(targets),
         "skipped": skipped,
+        "surfaces_proposed": proposed,
+        "llm_failed": llm_failed,
+        "llm_deferred": llm_deferred,
     }
 
 
@@ -780,14 +808,14 @@ def _register(*, batch_id, surface, proposal, markers, baseline, window_days,
             INSERT INTO interaction_improvements
                 (id, batch_id, signal_id, surface, target_ref, title, proposal,
                  rationale, markers, baseline_value, baseline_window,
-                 verify_after, status, model)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                 baseline_detector_version, verify_after, status, model)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                     date('now', ?), 'proposed', ?)
             """,
             (
                 imp_id, batch_id, signal_id, surface.id, target_ref, title, body,
                 rationale, json.dumps(markers), baseline, f"{window_days}d",
-                f"+{VERIFY_AFTER_DAYS} days", model,
+                _detector_version(), f"+{VERIFY_AFTER_DAYS} days", model,
             ),
         )
 
@@ -800,6 +828,26 @@ def _register(*, batch_id, surface, proposal, markers, baseline, window_days,
         "proposal": body,
         "baseline_rate": baseline,
     }
+
+
+def _detector_version() -> int:
+    from okuro.sense.interaction.detect import DETECTOR_VERSION
+
+    return DETECTOR_VERSION
+
+
+def rebaseline(db, improvement_id: str, rate: float, version: int) -> None:
+    """A new baseline for one proposal under detector ``version``; its verification clock starts again."""
+    with db.write():
+        db.execute(
+            """
+            UPDATE interaction_improvements
+            SET baseline_value = ?, baseline_detector_version = ?, baseline_at = datetime('now'),
+                verify_after = date('now', ?)
+            WHERE id = ?
+            """,
+            (rate, version, f"+{VERIFY_AFTER_DAYS} days", improvement_id),
+        )
 
 
 def verify_improvements(window_days: int = BASELINE_WINDOW_DAYS) -> dict:
@@ -824,7 +872,8 @@ def verify_improvements(window_days: int = BASELINE_WINDOW_DAYS) -> dict:
         """
     )
 
-    judged = {"confirmed": 0, "ineffective": 0, "inconclusive": 0, "not_promoted": 0}
+    judged = {"confirmed": 0, "ineffective": 0, "inconclusive": 0, "not_promoted": 0, "rebaselined": 0}
+    version = _detector_version()
     # A judged proposal is no longer a live suggestion. Until this existed the
     # verifier read the signal to decide the outcome and then left it open
     # forever — okuro measured its own advice and kept nagging about it either
@@ -838,6 +887,12 @@ def verify_improvements(window_days: int = BASELINE_WINDOW_DAYS) -> dict:
         baseline = row["baseline_value"]
         signal_status = row["signal_status"]
 
+        if signal_status not in ("discarded", "ignored") and row.get("baseline_detector_version") != version:
+            # A rate measured under another rule set is no baseline for this one (todo 17ec8659, migration 293):
+            # measure again under the current detectors and restart the clock instead of judging.
+            rebaseline(db, row["id"], _marker_rate(markers, window_days), version)
+            judged["rebaselined"] += 1
+            continue
         if signal_status in ("discarded", "ignored"):
             outcome, current = "not_promoted", None
         else:
@@ -888,10 +943,20 @@ def verify_improvements(window_days: int = BASELINE_WINDOW_DAYS) -> dict:
 
 
 def run_improvements() -> dict:
-    """Daemon entry point: index roles, propose, then verify what is due."""
+    """Daemon entry point: index roles, propose, then verify what is due.
+
+    Verification runs whatever the proposer did; THEN a proposer whose model
+    step failed on an eligible surface ends the run partial (some surfaces got
+    through) or skipped (none did) — okuro.system.job_status.
+    """
+    from okuro.system.job_status import finish
+
     roles = index_session_roles()
     proposed = propose_improvements()
     verified = verify_improvements()
+    failed = proposed.get("llm_failed") or []
+    finish(proposed.get("surfaces_proposed", 0), len(failed), "surface proposals",
+           why="; ".join(failed)[:300], deferred=len(proposed.get("llm_deferred") or []))
     return {"roles": roles, "proposed": proposed, "verified": verified}
 
 

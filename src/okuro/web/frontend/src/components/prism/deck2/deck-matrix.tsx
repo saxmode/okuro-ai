@@ -11,6 +11,7 @@ import { Fragment, useEffect, useRef } from "react";
 import type { DeckDoc, DeckLevel, GridCoord } from "./deck-types";
 import { DECK_LEVELS, DECK_LEVEL_LABELS, hasCell, resolveSlide } from "./deck-types";
 import { SlideView } from "./archetypes";
+import { ComposedCell } from "./composed-cell";
 
 const CANVAS_W = 1600;
 
@@ -61,9 +62,11 @@ function L3Preview({ l3 }: { l3: NonNullable<DeckDoc["topics"][number]["l3"]> })
   return (
     <div className="slide" data-archetype="doc">
       <div className="slide-inner">
-        <div className="slide-eyebrow">
-          <span className="slide-num">L3</span> full document
-        </div>
+        {/* P3.4: the numbered chip said "L3" — the deck2 STORE key for this
+            column, which the reader knows as L4. An internal name in the one
+            place it is read as a label. It carries no information the column
+            header does not, so it is gone rather than renamed. */}
+        <div className="slide-eyebrow">full document</div>
         <h1 className="slide-title">{l3.title}</h1>
         <ul className="bullet-list">
           {headings.map((s, i) => (
@@ -97,7 +100,7 @@ function Thumb({
   return (
     <div
       className="thumb"
-      style={active ? { borderColor: "var(--accent)" } : undefined}
+      style={active ? { borderColor: "var(--color-accent)" } : undefined}
       role="button"
       tabIndex={0}
       onClick={onClick}
@@ -116,14 +119,17 @@ function Thumb({
   );
 }
 
-function EmptyCell() {
+/** A level this topic does not have. A thin topic ships fewer levels rather than
+ *  padded ones (K3), so the cell says why it is empty instead of looking broken. */
+function EmptyCell({ label }: { label: string }) {
   return (
     <div
       className="thumb"
-      aria-hidden
-      style={{ cursor: "default", opacity: 0.35, display: "flex", alignItems: "center", justifyContent: "center" }}
+      data-testid="matrix-no-level"
+      title={`${label} — nothing new at this depth`}
+      style={{ cursor: "default", opacity: 0.5, display: "flex", alignItems: "center", justifyContent: "center", textAlign: "center", padding: 8 }}
     >
-      <span className="tiny muted">—</span>
+      <span className="tiny muted">No {label} — nothing new at this depth</span>
     </div>
   );
 }
@@ -137,9 +143,12 @@ export function DeckMatrix({ deck, current, onNavigate, showHero = false }: Deck
 
   const levelThumb = (t: DeckDoc["topics"][number], col: number, level: DeckLevel) => {
     const key = `${level}-${t.id}`;
-    if (!hasCell(t, level)) return <EmptyCell key={key} />;
+    if (!hasCell(t, level)) return <EmptyCell key={key} label={DECK_LEVEL_LABELS[level]} />;
     const active = current?.row === level && current?.col === col;
-    const label = `${t.title} · ${DECK_LEVEL_LABELS[level]}`;
+    // P3.4: the caption used to repeat the level ("… · L1") under every cell,
+    // in a grid whose columns are already labelled L1–L4 and whose rows are
+    // already labelled with the topic. Two coordinates the reader already has.
+    const label = t.title;
     if (level === "L3") {
       const fig = t.l3?.sections.find((s) => s.figure)?.figure;
       return (
@@ -151,7 +160,14 @@ export function DeckMatrix({ deck, current, onNavigate, showHero = false }: Deck
     const cell = t.levels[level]!;
     return (
       <Thumb key={key} label={label} active={active} onClick={() => onNavigate({ row: level, col })}>
-        <SlideView slide={resolveSlide(cell)} />
+        {/* P3.4: the index must show the SLIDES. It drew the 12-archetype
+            DOWNCAST for every cell while the deck itself renders the solver's
+            composed kit fragment (deck-app prefers cell.composed), so the
+            index was a picture of a deck that is not this one. Same component
+            the stage mounts, same fragment, scaled by `.thumb`. */}
+        {cell.composed
+          ? <ComposedCell composed={cell.composed} variant={(cell.pick ?? 0) > 0 ? 1 : 0} />
+          : <SlideView slide={resolveSlide(cell)} />}
       </Thumb>
     );
   };

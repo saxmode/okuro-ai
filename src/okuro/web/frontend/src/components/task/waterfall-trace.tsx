@@ -6,6 +6,7 @@ import { cn } from "@/lib/utils";
 import { EmptyState } from "@/components/ui/empty-state";
 import { SectionLabel } from "@/components/ui/section-label";
 import { parseApiDate } from "@/lib/format";
+import { partIsLive } from "@/lib/process";
 
 interface WaterfallTraceProps {
   phases: PhaseSummary[];
@@ -20,6 +21,8 @@ interface Span {
   startMs: number;
   endMs: number;
   status: SubtaskStatus | string;
+  /** partIsLive — a running agent or a running job step's job. */
+  live: boolean;
   durationMs: number;
 }
 
@@ -123,7 +126,7 @@ function SpanRow({
       ? "bg-success/60"
       : span.status === "failed"
         ? "bg-error/60"
-        : span.status === "running"
+        : span.live
           ? "bg-accent/60 motion-safe:animate-pulse"
           : "bg-fg-muted/30";
 
@@ -175,7 +178,7 @@ function buildSpans(phases: PhaseSummary[]): Span[] {
       const durationSec =
         typeof st.duration === "number" && st.duration > 0
           ? st.duration
-          : st.status === "running"
+          : partIsLive(st)
             ? (Date.now() - startMs) / 1000
             : 0;
       const durationMs = durationSec * 1000;
@@ -187,6 +190,7 @@ function buildSpans(phases: PhaseSummary[]): Span[] {
         endMs: startMs + durationMs,
         durationMs,
         status: st.status,
+        live: partIsLive(st),
       });
     }
   }

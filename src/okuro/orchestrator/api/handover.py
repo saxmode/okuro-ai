@@ -53,10 +53,15 @@ def handover_targets(body: TargetsBody) -> dict:
 @router.post("/send")
 def handover_send(body: SendBody) -> dict:
     from okuro.handover import ContentIR, HandoverError, handover
+    from okuro.prism.config import PrismStrictError
 
     try:
         ir = ContentIR.from_dict(body.content)
         return handover(ir, body.target, body.inputs or {})
+    except PrismStrictError as exc:
+        # A prism.strict refusal (the prism target is sealed, P1.6) is an
+        # answer naming the workflow path, not a server fault.
+        raise HTTPException(409, str(exc))
     except HandoverError as exc:
         raise HTTPException(422, str(exc))
     except ValueError as exc:

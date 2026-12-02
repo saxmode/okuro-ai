@@ -5,6 +5,7 @@
 # index:
 #   def get_profile
 #   def owner_display_name
+#   VALIDATED_KEYS | def normalise_profile (the one owner-save step)
 #   def update_profile
 #   def _schedule_regen
 #   def _run_regen
@@ -122,6 +123,44 @@ def owner_display_name(fallback: str = "your user") -> str:
         return fallback
 
 
+def _owner_presentation(value):
+    from okuro.peer.profile_v2.store import validate_presentation
+
+    # ONE schema for the owner and every person. The owner IS the person:
+    # their own value is what they said.
+    return validate_presentation(value, source="stated")
+
+
+#: Owner-profile keys with a validator. ONE map, read by BOTH owner saves —
+#: update_profile (MCP) and PATCH /api/onboarding/profile (Settings) — so a
+#: key can never be validated on one write path and stored raw through the
+#: other (W0 review fbdb307a M3).
+VALIDATED_KEYS = {"presentation": _owner_presentation}
+
+
+def normalise_profile(profile: dict, keys) -> dict:
+    """Normalise, in place, the validated keys among ``keys`` — the top-level
+    keys this write touches — and return ``profile``.
+
+    null / {} clears the key (absence is not neutrality: unset renders
+    nothing). An invalid value raises ``ValueError("Invalid <key>: <why>")``
+    and the caller stores nothing. Only the keys a write names are checked: a
+    stored bad value of another key never blocks an unrelated save (every
+    reader already treats it as unset)."""
+    for key in keys:
+        check = VALIDATED_KEYS.get(key)
+        if check is None or key not in profile:
+            continue
+        if profile[key] in (None, {}):
+            profile.pop(key)
+            continue
+        try:
+            profile[key] = check(profile[key])
+        except ValueError as exc:
+            raise ValueError(f"Invalid {key}: {exc}") from None
+    return profile
+
+
 def update_profile(
     section: str,
     path: str,
@@ -204,6 +243,12 @@ def update_profile(
                 return f"Value not found in list at {section}.{path}"
         else:
             return f"Unknown action: {action}. Use 'set', 'append', or 'remove'."
+
+    # The one normalise step every owner save runs (the Settings PATCH too).
+    try:
+        normalise_profile(profile, [section])
+    except ValueError as exc:
+        return str(exc)
 
     db.execute(
         "UPDATE user_profile SET profile = ?, updated_at = datetime('now') WHERE id = 1",

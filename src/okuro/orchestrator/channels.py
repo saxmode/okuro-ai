@@ -94,6 +94,16 @@ def format_notification(event_type: str, task_id: str, description: str = "",
     if event_type == "task_complete":
         return ("Okuro: Task Complete",
                 f"Task '{description}' completed successfully.", "success")
+    elif event_type == "task_completed_partial":
+        # B4 — a run with gaps is never announced as a success.
+        return ("Okuro: Task Partly Done",
+                f"Task '{description}' finished, but not every step succeeded.", "warning")
+    elif event_type == "task_stopped":
+        # B4 — an owner stop is its own end (D6 / W1 = A), never "complete".
+        option = (extra or {}).get("option", "")
+        return ("Okuro: Task Stopped",
+                f"Task '{description}' was stopped by your answer"
+                + (f" ({option})" if option else "") + ".", "info")
     elif event_type == "task_failed":
         return ("Okuro: Task Failed",
                 f"Task '{description}' failed: {error}", "failure")

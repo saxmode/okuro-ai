@@ -274,9 +274,11 @@ def _voice_preset(brand_id: str | None) -> dict[str, Any]:
         return {}
     try:
         from okuro.db import get_db
+        from okuro.stack.registry import find_brand_id
         db = get_db()
         row = db.fetchone(
-            "SELECT voice_preset FROM brands WHERE id = ?", (brand_id,)
+            "SELECT voice_preset FROM brands WHERE id = ?",
+            (find_brand_id(brand_id) or brand_id,),
         )
     except Exception:
         return {}

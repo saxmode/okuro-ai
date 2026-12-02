@@ -29,7 +29,13 @@ def get_tools() -> list[Tool]:
     return [
         Tool(
             name="keyring_get",
-            description="Retrieve a secret value by name from the encrypted keyring.",
+            description=(
+                "Check a secret by NAME: returns {name, exists, updated_at, usage} — "
+                "NEVER the value, in any session. To USE a secret, pass its name to the "
+                "tool that needs it (token_key / secret_key / password_key / secret) or "
+                "run a shell command under `okuro secret run VAR=<name> -- <command>`; "
+                "okuro resolves the value server-side."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -69,6 +75,25 @@ def get_tools() -> list[Tool]:
     ]
 
 
+async def handle_metadata(name: str, arguments: dict) -> list[TextContent]:
+    """``keyring_get`` for EVERY session: ``{name, exists, updated_at, usage}``.
+
+    No value, prefix, length or hash — the model never sees the secret, so no
+    transcript can hold it (owner rule 98357b4c, secrets by name 2e01d825).
+    Server-side code that needs the value calls ``okuro.keyring.refs.resolve``.
+    """
+    from okuro.keyring import refs
+
+    try:
+        storage = _get_storage()
+    except Exception as e:  # noqa: BLE001
+        result = {"name": str(arguments.get("name") or ""), "error": type(e).__name__,
+                  "usage": refs.USAGE}
+    else:
+        result = refs.metadata(str(arguments.get("name") or ""), storage)
+    return [TextContent(type="text", text=json.dumps(result, indent=2))]
+
+
 async def handle_tool(name: str, arguments: dict) -> list[TextContent]:
     try:
         storage = _get_storage()
@@ -77,11 +102,8 @@ async def handle_tool(name: str, arguments: dict) -> list[TextContent]:
 
     try:
         if name == "keyring_get":
-            value = storage.get_key(arguments["name"])
-            if value is None:
-                result = {"error": f"Key '{arguments['name']}' not found"}
-            else:
-                result = {"name": arguments["name"], "value": value}
+            # Metadata only, for every session type — see handle_metadata.
+            return await handle_metadata(name, arguments)
         elif name == "keyring_set":
             storage.add_key(arguments["name"], arguments["value"])
             result = {"success": True, "name": arguments["name"]}

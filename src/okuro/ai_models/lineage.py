@@ -44,6 +44,7 @@ consequential decision in this file.
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -102,8 +103,13 @@ _SPECIALISATIONS = {
 }
 
 #: Specialisations that change what KIND of model this is, not just which line
-#: of it. Only these two: an embedder and a reranker produce vectors and
-#: scores, never tokens, and P4 scans `embedding` as its own wanted category.
+#: of it — and only for a family whose own rule declares NO kind (a text
+#: family): `Wan2.1-Image-to-Video` is still video. An embedder and a reranker
+#: produce vectors and scores, never tokens, and P4 scans `embedding` as its
+#: own wanted category. An `image` line of a text family (Qwen-Image beside
+#: Qwen3) MAKES pictures: before it was listed here `qwen-image` fell back to
+#: the `qwen` rule and was sized as a chat model (measured 2026-10-20, three
+#: onboarding runs).
 #:
 #: `vl` is deliberately NOT here. A vision-language model reads images and is
 #: still a text LLM for every purpose this codebase has — its placement is KV
@@ -112,10 +118,11 @@ _SPECIALISATIONS = {
 _SPECIALISATION_MODALITY = {
     "embedding": "embedding",
     "reranker": "reranker",
+    "image": "image",
 }
 
 #: Tokens that describe a BUILD of a model, not a different model. Per ruling 3
-#: (abliterated / uncensored / nsfw are tags, never filters) the safety-variant
+#: (identity variants are tags, never filters) the safety-variant
 #: tokens live here, which is what makes ``variant-of`` possible at all.
 _VARIANT_TAGS = {
     # safety / alignment variants — ruling 3: tag, never filter
@@ -123,6 +130,11 @@ _VARIANT_TAGS = {
     "abliterate": "abliterated",
     "ablit": "abliterated",
     "abl": "abliterated",
+    # Heretic is an abliteration tool (its builds say so in the name), and
+    # "obliterated" is the same build under another spelling — MEASURED
+    # 2026-10-15: Qwen3.8-27B-OBLITERATED was read as identical to stock.
+    "heretic": "abliterated",
+    "obliterated": "abliterated",
     "uncensored": "uncensored",
     "uncen": "uncensored",
     "unaligned": "uncensored",
@@ -297,6 +309,10 @@ _FAMILY_RULES: tuple[_FamilyRule, ...] = (
           compact=True, modality="video"),
     _rule("hunyuanvideo", r"\bhunyuan[-_.]?video", modality="video"),
     _rule("longcat", r"\blongcat", modality="video"),
+    # MiniMax's video-with-sound line ("MiniMax-H3", the Cobijada merge
+    # "cobijada-minimax-h3-…", "minimax-h3-fused-turbo-…"); the "h" keeps the
+    # music line ("minimax-music3") out
+    _rule("minimax-h", r"\bminimax[-_.]?h[-_.]?{V}", modality="video"),
     _rule("mochi", r"\bmochi[-_.]?{V}", modality="video"),
     _rule("mochi", r"\bmochi", modality="video"),
     # --- image ---
@@ -330,6 +346,9 @@ _FAMILY_RULES: tuple[_FamilyRule, ...] = (
     _rule("neutts", r"\bneutts", modality="audio"),
     _rule("moss-ttsd", r"\bmoss[-_.]?ttsd", modality="audio"),
     # --- vision / 3d ---
+    # Tencent's image-to-3D line ("Hunyuan3D-2", "hunyuan3d-dit-v2-0"); before
+    # the video rules could ever see a bare "hunyuan".
+    _rule("hunyuan3d", r"\bhunyuan[-_.]?3d", modality="3d"),
     _rule("dinov", r"\bdinov{V}", modality="vision"),
     _rule("vitmatte", r"\bvitmatte", modality="vision"),
     _rule("trellis", r"\btrellis[-_.]?{V}", modality="3d"),
@@ -661,8 +680,14 @@ _NO_DASH_FAMILIES = frozenset({"qwen", "sd", "wan", "dolphin",
 _DOT_FAMILIES = frozenset({"flux"})
 
 
+@functools.lru_cache(maxsize=1 << 15)
 def parse(name: str) -> Parsed:
     """Parse one model NAME into its lineage facts.
+
+    A pure function of the name (the grammar tables are module constants and
+    ``Parsed`` is frozen), so the result is memoised: the discovery list parses
+    each of its ~1,600 names several times per read (11,900 parses for 1,606
+    rows on the discovery page).
 
     Accepts anything that names a model: a filename with or without extension,
     a directory, ``Org/Name``, ``Org--Name``, ``models--Org--Name``, or a
@@ -740,7 +765,7 @@ def parse(name: str) -> Parsed:
     # text LLM — which is how the embedding category read "nothing installed"
     # while okuro's own embedder was running on this box. See
     # :data:`_SPECIALISATION_MODALITY` for why only these two are listed.
-    if family:
+    if family and not modality:
         for spec in family.split("-"):
             if spec in _SPECIALISATION_MODALITY:
                 modality = _SPECIALISATION_MODALITY[spec]
@@ -832,16 +857,56 @@ def _same_size(a: Optional[float], b: Optional[float]) -> Optional[bool]:
     return abs(a - b) / max(a, b) <= SIZE_TOLERANCE
 
 
+#: Kinds that are one kind for the relation question. A vision-language model
+#: is still a text LLM (see :data:`_SPECIALISATION_MODALITY`), so a discovery
+#: filed in the ``vision`` bucket relates to text units of its line.
+_KIND_ALIAS = {"vision-language": "text", "vlm": "text", "llm": "text"}
+
+
+def kind_of(parsed: "Parsed", declared: Optional[str] = None) -> Optional[str]:
+    """What KIND of model a parsed name is: text, image, video, audio, 3d,
+    vision, embedding, reranker — or None when nothing says.
+
+    ``declared`` is evidence from outside the name (a discovery's category, a
+    unit's pipeline manifest). A family whose rule DECLARES a modality wins over
+    it (a Wan release in the text bucket is still video); a family that declares
+    none (every text family) yields to the declared kind — that is how
+    LLaMA-Mesh, a 3D model on a Llama base, stops relating to a Llama chat model.
+    """
+    explicit = parsed.modality
+    if explicit:
+        return _KIND_ALIAS.get(explicit, explicit)
+    if declared:
+        d = str(declared).lower()
+        if d == "vision" and parsed.family and modality_for_family(parsed.family) == "text":
+            return "text"
+        return _KIND_ALIAS.get(d, d)
+    if parsed.family:
+        m = modality_for_family(parsed.family) or "text"
+        return _KIND_ALIAS.get(m, m)
+    return None
+
+
 def relate(candidate: Any, installed: Any, *,
            target_unit_id: Optional[str] = None,
            candidate_date: Optional[str] = None,
-           installed_date: Optional[str] = None) -> Relation:
+           installed_date: Optional[str] = None,
+           candidate_kind: Optional[str] = None,
+           installed_kind: Optional[str] = None) -> Relation:
     """How does ``candidate`` stand to ``installed``?
 
     Both arguments may be a name or an already-:func:`parse`\\ d value. The
     decision order below is the whole contract, and each step exists because
     the step after it would otherwise give a confidently wrong answer:
 
+    0. **Kind must match.** A text model is never a version of a picture
+       model, whatever its family slug says. Measured 2026-09-29: the weekly
+       scan offered ``Qwen3.8-27B`` as "same-family-newer" of an installed
+       Qwen image-EDIT pipeline (a diffusers directory named ``qwen-2511``),
+       and ``LLaMA-Mesh`` (3D) as a variant of a Llama chat model — both
+       because the slug ``qwen`` / ``llama`` names a publisher's line, not a
+       kind. ``candidate_kind`` / ``installed_kind`` carry evidence from outside
+       the name (category, pipeline manifest); see :func:`kind_of`.
     1. **Family must match.** Without it nothing but ``unrelated`` is possible.
        ``Qwen3-Next`` against ``Qwen3`` stops here — Next is a different
        architecture line, not a newer Qwen3.
@@ -865,6 +930,15 @@ def relate(candidate: Any, installed: Any, *,
             REL_UNRELATED, None, 0.0,
             f"family unknown for {missing} — no relation can be claimed from "
             f"the name alone",
+            candidate=c, installed=i)
+
+    ck_kind = kind_of(c, candidate_kind)
+    ik_kind = kind_of(i, installed_kind)
+    if ck_kind and ik_kind and ck_kind != ik_kind:
+        return Relation(
+            REL_UNRELATED, None, 0.9,
+            f"different kind of model: {ck_kind} vs {ik_kind} — never a "
+            f"version of one another",
             candidate=c, installed=i)
 
     if c.family != i.family:
@@ -970,6 +1044,19 @@ def relate(candidate: Any, installed: Any, *,
         same_family=True, candidate=c, installed=i)
 
 
+#: Audio families that make MUSIC, not speech. The audio modality holds both,
+#: and a music model filed or adopted as a voice was offered to Speak (the
+#: p2 class fix covered pulls through the catalog's pipeline task; this covers
+#: a model okuro knows only from its files).
+MUSIC_FAMILIES = frozenset({"musicgen", "ace-step", "stable-audio", "yue"})
+
+
+def task_for_family(family: Optional[str]) -> Optional[str]:
+    """The catalog task a family implies when its modality holds several kinds
+    (audio: ``music`` vs speech), else None."""
+    return "music" if family in MUSIC_FAMILIES else None
+
+
 def modality_for_family(family: Optional[str]) -> Optional[str]:
     """The modality a family slug implies, or None when the family is unknown.
 
@@ -984,14 +1071,16 @@ def modality_for_family(family: Optional[str]) -> Optional[str]:
     # no modality, so `qwen-embedding` resolved to "text" and an installed
     # embedder was invisible to the embedding category. Same table the parser
     # uses, so a persisted family and a freshly parsed name cannot disagree.
-    for spec in family.split("-"):
-        if spec in _SPECIALISATION_MODALITY:
-            return _SPECIALISATION_MODALITY[spec]
+    # A kind the base rule declares wins (`wan-image` is still video); a
+    # specialisation decides only for a family that declares none.
     base = family.split("-")[0]
     for rule in _FAMILY_RULES:
         if rule.slug == family or rule.slug.split("-")[0] == base:
             if rule.modality:
                 return rule.modality
+    for spec in family.split("-"):
+        if spec in _SPECIALISATION_MODALITY:
+            return _SPECIALISATION_MODALITY[spec]
     return "text"
 
 
@@ -1231,17 +1320,28 @@ def find_unit(ident: str) -> tuple[Optional[dict], Optional[str]]:
                   "`okuro models inventory` lists the exact rel_path")
 
 
-def installed_units(family: Optional[str] = None) -> list[dict]:
-    """Units from the cached table, optionally one family only."""
+def installed_units(family: Optional[str] = None, *,
+                    present_only: bool = False) -> list[dict]:
+    """Units from the cached table, optionally one family only.
+
+    ``present_only`` drops ``status='missing'`` rows. A release related to a
+    unit that is no longer on disk is a stale claim — measured: Qwen-Image-2.1
+    read "identical" to an nvme unit whose files were gone.
+    """
     from okuro.db import get_db
 
     sql = ("SELECT unit_id, name, store, rel_path, size_bytes, format, status, "
            "family, version, params_total_b, params_active_b, quant, "
            "variant_tags, author FROM model_units")
+    clauses: list[str] = []
     params: tuple = ()
     if family:
-        sql += " WHERE family = ?"
+        clauses.append("family = ?")
         params = (family,)
+    if present_only:
+        clauses.append("status != 'missing'")
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
     sql += " ORDER BY size_bytes DESC"
     out = []
     for r in get_db().fetchall(sql, params):
@@ -1283,15 +1383,83 @@ def _parsed_from_row(row: dict) -> Parsed:
     )
 
 
+#: A diffusers pipeline class naming one of these makes clips, not pictures.
+_VIDEO_PIPELINE = re.compile(r"video|wan|ltx|hunyuan|mochi|cogvideo|i2v|t2v|animat", re.I)
+_PIPELINE_KIND_CACHE: dict[str, Optional[str]] = {}
+
+
+def _pipeline_kind(unit: dict) -> Optional[str]:
+    """``image`` / ``video`` when the unit is a diffusers pipeline directory.
+
+    The manifest (``model_index.json``, a few hundred bytes) states the
+    pipeline class — the one piece of evidence that says a directory named
+    ``qwen-2511`` is Qwen's picture EDITOR (``QwenImageEditPlusPipeline``) and
+    not a Qwen text model. Never opens a weights file. None when the unit is
+    not a pipeline directory or its store is not mounted.
+    """
+    key = str(unit.get("unit_id") or f"{unit.get('store')}:{unit.get('rel_path')}")
+    if key in _PIPELINE_KIND_CACHE:
+        return _PIPELINE_KIND_CACHE[key]
+    kind: Optional[str] = None
+    try:
+        from okuro.ai_models import store_scan
+
+        store = store_scan.resolve_store(str(unit.get("store") or ""))
+        if store is not None and unit.get("rel_path"):
+            manifest = store.path / str(unit["rel_path"]) / "model_index.json"
+            if manifest.is_file() and manifest.stat().st_size < 1_000_000:
+                cls = str(json.loads(manifest.read_text()).get("_class_name") or "")
+                if cls:
+                    kind = "video" if _VIDEO_PIPELINE.search(cls) else "image"
+    except Exception:  # noqa: BLE001 — unreadable manifest: no evidence
+        kind = None
+    _PIPELINE_KIND_CACHE[key] = kind
+    return kind
+
+
+def unit_kind(unit: dict, parsed: Optional[Parsed] = None) -> Optional[str]:
+    """What KIND of model an installed unit is, from the strongest evidence.
+
+    1. a pipeline manifest (diffusers ``model_index.json``) — what it IS;
+    2. a COMPONENT (LoRA, VAE, …) belongs to the pipeline its folder serves, so
+       its store directory (``image/loras/…``) decides;
+    3. otherwise the family, as :func:`kind_of` reads it (text families yield
+       to the directory only when they declare nothing — never the reverse:
+       a text LLM filed under ``image/`` stays text, see fitting._modality_for).
+    """
+    p = parsed or _parsed_from_row(unit)
+    pipe = _pipeline_kind(unit)
+    if pipe:
+        return pipe
+    dir_kind = None
+    try:
+        from okuro.ai_models.fitting import modality_dirs
+
+        table = modality_dirs()
+        for part in [x.lower() for x in str(unit.get("rel_path") or "").split("/") if x]:
+            if part in table:
+                dir_kind = table[part]
+                break
+    except Exception:  # noqa: BLE001
+        dir_kind = None
+    if dir_kind and set(p.variant_tags) & _COMPONENT_TAGS:
+        return _KIND_ALIAS.get(dir_kind, dir_kind)
+    return kind_of(p, None if p.family else dir_kind)
+
+
 def relate_release(candidate: Any, *, db: Any = None,
                    candidate_date: Optional[str] = None,
-                   include_unrelated: bool = False) -> dict:
+                   include_unrelated: bool = False,
+                   kind: Optional[str] = None) -> dict:
     """A release against every installed unit of its family.
 
     This is P4's entry point: ``suggest.py`` hands it a candidate name (an HF
     id is fine) and gets back the relation to each installed unit, best first.
     ``db`` is accepted and ignored for call-site symmetry with the rest of
     ai_models, which all reach the handle through ``okuro.db.get_db``.
+    ``kind`` is the candidate's kind from outside its name (the discovery
+    category's modality); each unit's kind comes from :func:`unit_kind`, and a
+    unit of another kind is never related (step 0 of :func:`relate`).
     """
     c = candidate if isinstance(candidate, Parsed) else parse(str(candidate))
     out: dict[str, Any] = {"candidate": c.to_dict(), "relations": []}
@@ -1300,18 +1468,23 @@ def relate_release(candidate: Any, *, db: Any = None,
                          "this name")
         return out
 
-    rows = installed_units(family=c.family)
+    # Present units only: a relation is a claim about what is on disk NOW.
+    rows = installed_units(family=c.family, present_only=True)
     if not rows and include_unrelated:
-        rows = installed_units()
+        rows = installed_units(present_only=True)
 
     rels = []
     for row in rows:
         i = _parsed_from_row(row)
         r = relate(c, i, target_unit_id=row["unit_id"],
-                   candidate_date=candidate_date)
+                   candidate_date=candidate_date,
+                   candidate_kind=kind, installed_kind=unit_kind(row, i))
         if r.relation == REL_UNRELATED and not include_unrelated:
             continue
         d = r.to_dict()
+        # A part of a pipeline (LoRA, VAE, …) on exactly one side: listed for
+        # the lineage view, but never a version the user could switch to.
+        d["component"] = bool((c.identity_tags ^ i.identity_tags) & _COMPONENT_TAGS)
         d["unit"] = {
             "unit_id": row["unit_id"], "store": row["store"],
             "rel_path": row["rel_path"], "name": row["name"],
@@ -1367,6 +1540,7 @@ def unit_lineage(unit_id: str) -> dict:
 
 __all__ = [
     "BITS_PER_WEIGHT",
+    "MUSIC_FAMILIES",
     "IDENTITY_VARIANT_TAGS",
     "Parsed",
     "Relation",
@@ -1377,6 +1551,7 @@ __all__ = [
     "enrich_unit",
     "find_unit",
     "modality_for_family",
+    "task_for_family",
     "installed_units",
     "name_candidates",
     "parse",

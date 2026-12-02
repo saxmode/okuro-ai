@@ -78,7 +78,8 @@ export function formatMissing(missing) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const frontendRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
   const sourceRoot = path.join(frontendRoot, "src");
-  const cssRoot = path.join(frontendRoot, "..", "dist", "assets");
+  // Same outDir rule as vite.config.ts: a staged deploy build checks the CSS it just wrote.
+  const cssRoot = path.join(process.env.OKURO_DIST_OUT || path.join(frontendRoot, "..", "dist"), "assets");
   const missing = findMissingUtilities(sourceRoot, cssRoot);
   if (missing.size) {
     console.error(`Tailwind silently dropped ${missing.size} semantic utilities:\n${formatMissing(missing)}`);

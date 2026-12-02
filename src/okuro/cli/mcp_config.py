@@ -19,18 +19,22 @@
 #   def write_codex_config
 #   def write_claude_desktop_config
 #   def write_chatgpt_desktop_config
+#   def unregister_all_configs
+#   def _provider_files
 #   def write_all_configs
 # AGENT_HEADER_END -->
 """Generate MCP server configs for AI providers.
 
 Supports writing configs into:
-- the real user home (so the user's own CLI sessions see the servers), and
+- the client home, :func:`client_home` (so the user's own CLI sessions see the
+  servers), and
 - an optional scoped agent home (e.g. ``~/.okuro-agent-home/``) so subagents
   spawned by the orchestrator have an isolated tool surface.
 
 Every writer accepts ``base_home: Path | None``; when omitted it defaults to
-the real user home. Callers pass the scoped home path to populate agent-only
-configs without touching the user's real CLI settings.
+:func:`client_home` — the ``$HOME`` a client reads its config from, never the
+passwd entry and never ``$OKURO_HOME``. Callers pass the scoped home path to
+populate agent-only configs without touching the user's real CLI settings.
 """
 
 import copy
@@ -42,7 +46,21 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-from okuro.keyring import real_user_home
+
+
+def client_home() -> Path:
+    """The home a client reads its MCP config from: its own ``$HOME``
+    (``%USERPROFILE%`` on Windows), i.e. :meth:`Path.home`.
+
+    Not the passwd home (``keyring.real_user_home``): that was right for the
+    per-UID keyring vault and wrong here — a client started with a scoped HOME
+    reads the config under THAT home, so a writer resolving passwd rewrote a
+    config no such client reads (found in the relay P6 journey: a throwaway
+    install's ``canon deploy`` would rewrite the real ``~/.claude.json``). Not
+    ``$OKURO_HOME`` either: no client reads its config from okuro's home.
+    For a real user the three agree, so nothing changes there.
+    """
+    return Path.home()
 
 
 # ---------------------------------------------------------------------------
@@ -134,9 +152,18 @@ def _load_servers() -> dict:
             tid = tool.get("tool_id", tool.get("id"))
             cfg = tool.get("config", {})
             entry = {"module": cfg["args"][-1]} if cfg.get("args") else {}
-            env_keys = list((cfg.get("env") or {}).keys())
-            if env_keys:
-                entry["env_keys"] = env_keys
+            env = dict(cfg.get("env") or {})
+            if env:
+                entry["env_keys"] = list(env.keys())
+                # Only a declared `secret:<name>` REFERENCE is kept — it marks
+                # a credential to inject by NAME (okuro secret run). Any other
+                # declared value is dropped, as before: values come from the
+                # writer's environment, never from the registry.
+                from okuro.keyring.refs import parse_ref
+
+                refs = {k: v for k, v in env.items() if parse_ref(v)}
+                if refs:
+                    entry["env_spec"] = refs
             servers[tid] = entry
         if servers:
             return servers
@@ -249,10 +276,15 @@ def _build_server_entry(
     module: str,
     env: dict | None = None,
     provider_id: str | None = None,
+    secret_env: dict | None = None,
 ) -> dict:
     """Stdio MCP entry. When ``provider_id`` is set, inject ``OKURO_PROVIDER``
     into env so the spawned subprocess can self-identify in telemetry without
     relying on /tmp marker freshness across concurrent agent CLIs.
+
+    ``secret_env`` ({VAR: keyring-name}) launches the server through
+    ``okuro secret run`` so the written config holds NAMES only (secret
+    hygiene rule 1); no value is ever written into a client config.
     """
     merged_env: dict = dict(env) if env else {}
     if provider_id:
@@ -271,6 +303,10 @@ def _build_server_entry(
         del entry["type"]
     if merged_env:
         entry["env"] = merged_env
+    if secret_env:
+        from okuro.keyring.mcp_wrap import wrap_stdio
+
+        entry = wrap_stdio(entry, dict(secret_env))
     return entry
 
 
@@ -289,16 +325,77 @@ def _build_http_server_entry() -> dict:
 
 
 def _resolve_env(server_def: dict) -> dict | None:
-    """Resolve env vars for a server from current environment."""
+    """Plain (non-secret) env vars for a server, from the current environment.
+
+    A var whose value is a secret is NOT returned — see :func:`_secret_env`.
+    Copying ``os.environ`` straight into the config wrote whatever credential
+    the writing process happened to carry into a plaintext client file.
+    """
     env_keys = server_def.get("env_keys", [])
     if not env_keys:
         return None
+    secret = _secret_env(server_def)
     env = {}
     for key in env_keys:
+        if key in secret:
+            continue
         val = os.environ.get(key)
-        if val:
+        if val and not _looks_secret(key, val):
             env[key] = val
     return env if env else None
+
+
+def _looks_secret(key: str, value: str) -> bool:
+    """A value that must never be written: a keyring value or a credential."""
+    from okuro.keyring.leak_scan import secret_named_literal, shape_kinds
+
+    if _vault_name_of(value):
+        return True
+    return bool(shape_kinds(value)) or secret_named_literal(key, value)
+
+
+def _vault_name_of(value: str) -> str | None:
+    """The keyring NAME whose value is exactly ``value`` (the redaction
+    seam's cached, mtime-checked value set — one vault read per process)."""
+    try:
+        from okuro.keyring.redact import _SECRETS
+
+        _pattern, names = _SECRETS.current()
+        return names.get(value)
+    except Exception:  # noqa: BLE001 — a locked vault: no name known
+        return None
+
+
+def _secret_env(server_def: dict) -> dict:
+    """``{VAR: keyring-name}`` for a server's credential env vars.
+
+    Declared (canon ``env: {VAR: "secret:<name>"}``) or discovered (the
+    writer's environment holds a current keyring value for VAR). A
+    credential-shaped value that is NOT in the keyring is left out entirely
+    and logged — it is never written as a value.
+    """
+    from okuro.keyring.refs import parse_ref
+
+    out: dict = {}
+    spec = server_def.get("env_spec") or {}
+    for key in server_def.get("env_keys", []):
+        name = parse_ref(spec.get(key))
+        if name:
+            out[key] = name
+            continue
+        val = os.environ.get(key)
+        if not val:
+            continue
+        name = _vault_name_of(val)
+        if name:
+            out[key] = name
+        elif _looks_secret(key, val):
+            log.warning(
+                "mcp_config: %s looks like a credential that is not in the keyring; "
+                "not written. Store it (okuro keys set <name>) and declare "
+                "env %s: secret:<name> in the canon entry.", key, key,
+            )
+    return out
 
 
 def generate_mcp_entries(
@@ -338,7 +435,8 @@ def generate_mcp_entries(
     for name, server_def in SERVERS.items():
         env = _resolve_env(server_def)
         entries[name] = _build_server_entry(
-            server_def["module"], env, provider_id=provider_id
+            server_def["module"], env, provider_id=provider_id,
+            secret_env=_secret_env(server_def),
         )
     return entries
 
@@ -450,7 +548,7 @@ def write_claude_config(
     disconnect, and (for the real home) cleans Claude Code's
     ``settings.local.json`` enabledMcpjsonServers list.
     """
-    base = base_home or real_user_home()
+    base = base_home or client_home()
     config_path = _provider_paths(base)["claude"]
     config = _read_json(config_path)
 
@@ -495,7 +593,7 @@ def write_cursor_config(
     base_home: Path | None = None, transport: str | None = None
 ) -> tuple[int, int]:
     """Write okuro MCP servers to Cursor config."""
-    base = base_home or real_user_home()
+    base = base_home or client_home()
     config_path = _provider_paths(base)["cursor"]
     config = _read_json(config_path)
 
@@ -536,7 +634,7 @@ def write_antigravity_config(
     it LOADS the entry is not possible headless, so a failure there is logged,
     not raised, and never blocks the CLI registration.
     """
-    base = base_home or real_user_home()
+    base = base_home or client_home()
 
     resolved = _resolve_transport(transport)
     if resolved == "http":
@@ -577,7 +675,7 @@ def write_codex_config(
     """
     import tomlkit
 
-    base = base_home or real_user_home()
+    base = base_home or client_home()
     config_path = base / ".codex" / "config.toml"
     resolved_transport = _resolve_transport(transport)
 
@@ -651,13 +749,13 @@ def write_claude_desktop_config(
     """Write okuro MCP servers to Claude Desktop's config file.
 
     No-ops (returns ``(0, 0)``) when:
-    - called with a scoped agent home — desktop apps live under the real home;
+    - called with a scoped agent home — desktop apps live under the client home;
     - the OS has no canonical Claude Desktop location (Linux);
     - the Claude Desktop config directory doesn't exist (app not installed).
     """
     if base_home is not None:
         return (0, 0)
-    base = real_user_home()
+    base = client_home()
     config_path = _claude_desktop_path(base)
     if config_path is None or not config_path.parent.exists():
         return (0, 0)
@@ -680,7 +778,7 @@ def write_chatgpt_desktop_config(
     """
     if base_home is not None:
         return (0, 0)
-    base = real_user_home()
+    base = client_home()
     config_path = _chatgpt_desktop_path(base)
     if config_path is None or not config_path.parent.exists():
         return (0, 0)
@@ -813,7 +911,7 @@ def registration_status(
     file canon will never update — reporting it beats pretending canon owns it.
     """
     resolved = _resolve_transport(transport)
-    base = base_home or real_user_home()
+    base = base_home or client_home()
     paths = _provider_paths(base)
 
     providers: dict[str, dict] = {}
@@ -932,27 +1030,38 @@ def _unmanaged_registrations(base: Path) -> list[dict]:
 
 def unregister_all_configs(base_home: Path | None = None) -> dict[str, int]:
     """Reverse of :func:`write_all_configs` — removes okuro's entries from every
-    provider's MCP config file. Returns ``{provider: removed_count}``.
+    provider's MCP config file (:func:`_provider_files`; Antigravity counts its
+    CLI and IDE files together). Returns ``{provider: removed_count}``.
 
     Safe on any machine: if a provider config doesn't exist or was already
     clean, that provider reports 0 removed. Non-okuro mcpServers entries are
     preserved. The config file itself stays; only okuro keys are stripped.
     """
-    base = base_home or real_user_home()
-    paths = _provider_paths(base)
+    base = base_home or client_home()
     out: dict[str, int] = {}
-    for name, path in paths.items():
-        if path is None or not path.parent.exists():
-            out[name] = 0
-            continue
-        try:
-            if name == "codex":
-                out[name] = _remove_okuro_from_codex_toml(path)
-            else:
-                out[name] = _remove_okuro_from_json_config(path)
-        except Exception as exc:  # noqa: BLE001
-            out[name] = -1  # signal error; caller can warn
-            out[f"_{name}_error"] = str(exc)  # type: ignore[assignment]
+    for name, files in _provider_files(base).items():
+        out[name] = 0
+        for path in files:
+            if not path.parent.exists():
+                continue
+            try:
+                if name == "codex":
+                    out[name] += _remove_okuro_from_codex_toml(path)
+                else:
+                    out[name] += _remove_okuro_from_json_config(path)
+            except Exception as exc:  # noqa: BLE001
+                out[name] = -1  # signal error; caller can warn
+                out[f"_{name}_error"] = str(exc)  # type: ignore[assignment]
+                break
+    return out
+
+
+def _provider_files(base: Path) -> dict[str, list[Path]]:
+    """Every MCP config file okuro writes, per provider: the canon consumer path (``_provider_paths``), plus the
+    Antigravity IDE's own file, which ``write_antigravity_config`` writes beside the CLI's. The provider
+    footprint (``okuro.sense.providers._footprint.mcp_entries``) names the same files."""
+    out = {name: [path] if path else [] for name, path in _provider_paths(base).items()}
+    out.setdefault("antigravity", []).append(_antigravity_ide_path(base))
     return out
 
 

@@ -92,8 +92,18 @@ import sys
 from pathlib import Path
 from typing import Any, Optional
 
-# Repo root: src/okuro/sense/memory_staleness.py -> up 3
-_REPO = Path(__file__).resolve().parents[3]
+# The okuro checkout (git history, the files memories cite) — also from a
+# serving-tree process, which has no .git (okuro.system.serving).
+def _checkout() -> Path:
+    try:
+        from okuro.system.serving import source_checkout
+
+        return source_checkout(Path(__file__).resolve().parents[3])
+    except Exception:  # noqa: BLE001
+        return Path(__file__).resolve().parents[3]
+
+
+_REPO = _checkout()
 
 # A path that looks like okuro source. Matched on the src/okuro/... tail so a
 # prose-embedded absolute path ("~/okuro/src/okuro/sense/x.py")
@@ -468,6 +478,23 @@ def _file_line_count(rel: str) -> Optional[int]:
         return None
 
 
+def _symbol_shaped(content: str, m: "re.Match") -> bool:
+    """Is this mention written like a code symbol rather than a word?
+
+    ``def x`` / ``class X``, a name with an underscore, a call ``x(``, a
+    dotted ``mod.x``, or CamelCase. The path inside the anchor itself
+    (``src/okuro/prism/critic.py``) is none of these.
+    """
+    name = m.group(1)
+    if m.group(0) != name:          # carried a def/class prefix
+        return True
+    after = content[m.end():m.end() + 1]
+    before = content[m.start() - 1:m.start()] if m.start() else ""
+    return ("_" in name.strip("_") or after == "(" or before == "."
+            or (name[0].isupper() and any(c.isupper() for c in name[1:])
+                and any(c.islower() for c in name)))
+
+
 def _drifted_anchors(content: str) -> list[tuple[str, int, str, int]]:
     """(path, cited_line, symbol, actual_line) for every stale line anchor.
 
@@ -493,8 +520,10 @@ def _drifted_anchors(content: str) -> list[tuple[str, int, str, int]]:
         return out
 
     # Candidate identifiers WITH their position, so the anchor can be matched
-    # to the symbol the memory actually associates with it.
-    mentions = [(m.start(), m.group(1)) for m in _SYMBOL_MENTION_RE.finditer(content)]
+    # to the symbol the memory actually associates with it. Each also carries
+    # whether it is WRITTEN like a code symbol (see _symbol_shaped).
+    mentions = [(m.start(), m.group(1), _symbol_shaped(content, m))
+                for m in _SYMBOL_MENTION_RE.finditer(content)]
     if not mentions:
         return out
 
@@ -512,14 +541,29 @@ def _drifted_anchors(content: str) -> list[tuple[str, int, str, int]]:
         # module's own root cause: a code fact attributed to a claim the
         # memory never made. A deleted symbol is not this generator's finding,
         # and picking a neighbour to stand in for it is worse than silence.
+        #
+        # "Nearest" is decided BEFORE asking whether the name resolves: the
+        # nearest symbol-shaped mention IS the anchor's subject, and if it no
+        # longer resolves the answer is silence. Skipping it and taking the
+        # nearest name that DOES resolve was exactly that substitution — it
+        # only stayed hidden while `critique_ladder` still existed near its
+        # cited line. Plain words ("bootstrap") carry no such claim, so a
+        # memory with no symbol-shaped mention keeps the old rule.
+        shaped = [(pos, name) for pos, name, ok in mentions if ok]
         best: Optional[tuple[int, str, int]] = None
-        for pos, name in mentions:
+        if shaped:
+            pos, name = min(shaped, key=lambda pm: abs(pm[0] - am.start()))
             actual = _symbol_line(rel, name)
-            if actual is None:
-                continue
-            distance = abs(pos - am.start())
-            if best is None or distance < best[0]:
-                best = (distance, name, actual)
+            if actual is not None:
+                best = (abs(pos - am.start()), name, actual)
+        else:
+            for pos, name, _ok in mentions:
+                actual = _symbol_line(rel, name)
+                if actual is None:
+                    continue
+                distance = abs(pos - am.start())
+                if best is None or distance < best[0]:
+                    best = (distance, name, actual)
         if best is None:
             continue
         _, symbol, actual = best

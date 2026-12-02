@@ -1,0 +1,8 @@
+# The shared custom-node packs of the ComfyUI arch base: name repo commit.
+# From the live install's lock (~/.okuro/comfyui-v038/okuro-install.json, 2026-10-02).
+# A pack used by >= 2 live model layers moves here at the next base (drift job, P1d).
+ComfyUI-WanVideoWrapper https://github.com/kijai/ComfyUI-WanVideoWrapper 088128b224242e110d3906c6750e9a3a348a659b
+ComfyUI-KJNodes https://github.com/kijai/ComfyUI-KJNodes d3cfe21625e5170126ce06fbfcfe1d88108688c3
+ComfyUI-VideoHelperSuite https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite 4d907bee61e92c2e65af3bd6383a4e4d356126d1
+ComfyUI_IPAdapter_plus https://github.com/cubiq/ComfyUI_IPAdapter_plus a0f451a5113cf9becb0847b92884cb10cbdec0ef
+comfyui_controlnet_aux https://github.com/Fannovel16/comfyui_controlnet_aux 0cd290477128d42cdc3e76a826a402d866e8c684

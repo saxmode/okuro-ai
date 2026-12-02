@@ -97,6 +97,12 @@ def _get_model(size: str, device: str = "cpu", compute_type: str = "int8"):
     device family ("cuda"/"cpu") plus device_index, so a "cuda:N" string is split
     into device="cuda", device_index=N.
     """
+    if device.startswith("cuda:"):
+        # One broker lease while loaded, released on idle (voice.stt_gpu) —
+        # shared with batch dictation and Listen's file transcription.
+        from okuro.voice.stt_gpu import RECOGNISERS
+
+        return RECOGNISERS.load(size, device, compute_type)
     key = f"{size}@{device}/{compute_type}"
     m = _models.get(key)
     if m is None:
@@ -207,11 +213,9 @@ class StreamingTranscriber:
         self._compute = backend.compute_type
         self.floor = _floor_for(language)
         if backend.use_broker:
-            # pro/GPU: VRAM is reserved through the shared inference broker in a
-            # follow-up; today we select the GPU via capability.recommended_device
-            # (the same authority the broker uses, and the one that refuses the
-            # display GPU). Logged so the seam is visible.
-            logger.info("STT tier=pro on %s (broker lease: pending integration)", backend.device)
+            # best/GPU: the model is loaded under ONE okuro broker lease and
+            # dropped after the idle limit (voice.stt_gpu), like every engine.
+            logger.info("STT level=best on %s (broker-leased, idle-unloaded)", backend.device)
         # honour an explicit env override literally: if the user pinned a model,
         # don't second-guess it with the real-time auto-downgrade.
         self._allow_downgrade = os.environ.get("OKURO_STT_STREAM_MODEL") is None
@@ -246,6 +250,9 @@ class StreamingTranscriber:
         compression-ratio / hallucination-silence thresholds suppress the rest.
         Language locks after the first decode so it can't flip mid-stream.
         """
+        # Re-fetched per decode: a cache hit counts as a use (keeps the lease),
+        # and a model dropped after the idle limit is loaded and leased again.
+        self.model = _get_model(self.model_size, self._device, self._compute)
         segments, info = self.model.transcribe(
             audio,
             language=self._decode_lang,

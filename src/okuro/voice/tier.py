@@ -1,39 +1,45 @@
 # SPDX-License-Identifier: Apache-2.0
 # <!-- AGENT_HEADER
 # role: code
-# purpose: STT tier authority — the single seam that maps an okuro subscription
-#   tier (air / plus / pro) to a concrete Whisper backend (model size, device,
-#   compute type) for both streaming and batch dictation. Owns the human-facing
-#   tier catalogue served to Settings, the entitlement hook where okuro-pro
-#   billing will plug in, and the hardware clamp so we never promise a GPU model
-#   on a CPU-only box.
+# purpose: STT level catalogue + backend resolver — maps a dictation level
+#   (light / standard / best) to a concrete Whisper backend (model size, device,
+#   compute type) for both streaming and batch dictation. WHICH level a host
+#   runs is not decided here: ai_models.model_for(DICTATION) derives it from the
+#   edition. Owns the Settings catalogue, the OKURO_ENTITLEMENT stub and the
+#   legacy air/plus/pro aliases.
 # index:
 #   Tier / STTBackend / TierSpec types
-#   TIERS catalogue (labels + characteristics + best_for)
-#   entitled_tier / hardware_tier / _detection
+#   TIERS catalogue (labels + characteristics + best_for) / LEGACY_NAMES
+#   entitled_tier / edition_tier / _detection
 #   selected_tier / resolve_tier / resolve_stt
 #   config load / write (~/.okuro/stt-config.yaml)
 # AGENT_HEADER_END -->
-"""STT tier resolution — one authority for "which Whisper, on what device".
+"""STT level resolution — "which Whisper, on what device".
 
-Three subscription tiers, ascending quality/cost:
+Three dictation levels, ascending quality/cost:
 
-    air   — CPU-only, small models. Runs anywhere, private, fast, modest accuracy.
-    plus  — bigger models, opportunistic GPU. Better multilingual accuracy.
-    pro   — large-v3 on a dedicated GPU. Best possible accuracy, needs a GPU.
+    light     — CPU-only, small models. Runs anywhere, private, fast.
+    standard  — bigger models, opportunistic GPU. Better multilingual accuracy.
+    best      — large-v3 on a dedicated GPU. Best accuracy, needs a GPU.
 
-The *effective* tier is resolved by precedence (highest first):
+These are levels of ONE capability, not tiers: okuro's only tier is the edition
+(air / advanced / pro), and ``ai_models.model_for(DICTATION)`` turns it into the
+level this host may run (:func:`edition_tier`). The level names replaced the old
+air/plus/pro ladder (2026-10-05); those values are still read from the env vars
+and from stt-config.yaml through ``LEGACY_NAMES``.
+
+The *effective* level is resolved by precedence (highest first):
 
     1. OKURO_STT_TIER env          — raw testing override, bypasses the clamp so
-                                     you can exercise air/plus/pro on one box.
-                                     Forcing above your hardware may be slow/fail.
-    2. ~/.okuro/stt-config.yaml     — the user's choice from Settings (clamped to
-                                     what the subscription entitles).
-    3. min(entitled, hardware)      — automatic default.
+                                     you can exercise every level on one box.
+                                     Forcing above the edition may be slow/fail.
+    2. ~/.okuro/stt-config.yaml     — the user's choice from Settings, clamped to
+                                     the edition's level and the entitlement stub.
+    3. min(entitled, edition)       — automatic default.
 
-GPU selection ALWAYS goes through ``capability.recommended_device`` — the shared
-hardware authority that already refuses to auto-pick the *display* GPU (the rule
-that ended the Chrome GPU-process freezes). This module never scans GPUs itself.
+GPU selection goes through ``model_for`` → ``capability.recommended_device`` —
+the shared hardware authority that refuses to auto-pick the *display* GPU (the
+rule that ended the Chrome GPU-process freezes). This module never scans GPUs.
 
 Explicit per-engine model pins (``OKURO_STT_STREAM_MODEL`` for streaming,
 ``OKURO_WHISPER_MODEL`` for batch) still win over the tier's model size — a power
@@ -52,11 +58,22 @@ from typing import Any, Literal, Optional
 
 logger = logging.getLogger("okuro.voice.tier")
 
-Tier = Literal["air", "plus", "pro"]
+Tier = Literal["light", "standard", "best"]
 ChosenBy = Literal["onboarding", "web", "cli", "auto"]
 
 # ascending order — index is the comparison key for clamping.
-TIER_ORDER: tuple[Tier, ...] = ("air", "plus", "pro")
+TIER_ORDER: tuple[Tier, ...] = ("light", "standard", "best")
+
+# The pre-2026-10-05 names, which clashed with the edition's air/advanced/pro.
+# Still accepted wherever a level is read (env vars, stt-config.yaml, the API).
+LEGACY_NAMES: dict[str, Tier] = {"air": "light", "plus": "standard", "pro": "best"}
+
+
+def canonical(value: Optional[str]) -> Optional[Tier]:
+    """A level id from a current or legacy name; None when it is neither."""
+    v = (value or "").strip().lower()
+    v = LEGACY_NAMES.get(v, v)
+    return v if v in TIER_ORDER else None  # type: ignore[return-value]
 
 
 def _rank(t: Tier) -> int:
@@ -78,8 +95,8 @@ class TierSpec:
     # streaming (real-time dictation) + batch (upload) model sizes.
     stream_model: str
     batch_model: str
-    # "cpu" forces CPU; "auto" means capability.recommended_device (GPU if a
-    # non-display >=8GB GPU exists, else CPU).
+    # "cpu" forces CPU; "auto" means model_for's device (a non-display GPU on
+    # an advanced/pro edition, else CPU).
     device_policy: Literal["cpu", "auto"]
     needs_gpu: bool
     characteristics: str
@@ -89,9 +106,9 @@ class TierSpec:
 # Adding a tier is one entry here — the API, Settings UI and resolver all read
 # from this map, so descriptions stay in exactly one place.
 TIERS: dict[Tier, TierSpec] = {
-    "air": TierSpec(
-        tier="air",
-        label="Air",
+    "light": TierSpec(
+        tier="light",
+        label="Light",
         stream_model="base",
         batch_model="small",
         device_policy="cpu",
@@ -103,9 +120,9 @@ TIERS: dict[Tier, TierSpec] = {
         ),
         best_for="Laptops and GPU-less servers. Anyone who wants dictation that just works everywhere.",
     ),
-    "plus": TierSpec(
-        tier="plus",
-        label="Plus",
+    "standard": TierSpec(
+        tier="standard",
+        label="Standard",
         stream_model="small",
         batch_model="medium",
         device_policy="auto",
@@ -113,13 +130,13 @@ TIERS: dict[Tier, TierSpec] = {
         characteristics=(
             "Larger models with opportunistic GPU acceleration (falls back to "
             "CPU if none). Noticeably better multilingual and punctuation "
-            "accuracy than Air, still comfortably local."
+            "accuracy than Light, still comfortably local."
         ),
         best_for="Mixed-language users and mid-range boxes. The everyday sweet spot when you have some GPU headroom.",
     ),
-    "pro": TierSpec(
-        tier="pro",
-        label="Pro",
+    "best": TierSpec(
+        tier="best",
+        label="Best",
         stream_model="large-v3",
         batch_model="large-v3",
         device_policy="auto",
@@ -127,14 +144,14 @@ TIERS: dict[Tier, TierSpec] = {
         characteristics=(
             "Whisper large-v3 on a dedicated non-display GPU (float16). Best "
             "accuracy available — strongest on accents, code-switching and "
-            "domain terms. Requires a ≥8 GB GPU; on CPU it is too slow for "
-            "real-time and will be refused unless forced."
+            "domain terms. Offered on the Advanced and Pro editions when a "
+            "non-display GPU can host it; on CPU it is too slow for real-time."
         ),
         best_for="Workstations with a spare GPU. Users who want the highest-quality transcription okuro can produce.",
     ),
 }
 
-DEFAULT_TIER: Tier = "air"
+DEFAULT_TIER: Tier = "light"
 
 
 # ── resolved backend ────────────────────────────────────────────────────
@@ -146,7 +163,7 @@ class STTBackend:
     model_size: str
     device: str  # "cpu" | "cuda:N" | "mps"
     compute_type: str  # "int8" | "int8_float16" | "float16"
-    use_broker: bool  # pro/GPU → reserve VRAM via the inference broker (hook)
+    use_broker: bool  # best/GPU → reserve VRAM via the inference broker (hook)
 
     def describe(self) -> str:
         return f"{self.tier}:{self.model_size} on {self.device} ({self.compute_type})"
@@ -154,16 +171,15 @@ class STTBackend:
 
 # ── entitlement + hardware ──────────────────────────────────────────────
 def entitled_tier() -> Tier:
-    """Highest tier the user's *subscription* allows.
+    """Highest dictation level the user is *entitled* to.
 
-    STUB / integration seam: okuro-pro billing plugs in HERE. Until then the
-    self-hosted install is unlimited (``pro``), overridable with
-    ``OKURO_ENTITLEMENT`` for testing the entitlement clamp itself.
+    STUB — no billing exists (owner ruling 2026-10-05). It is NOT an edition
+    clamp and caps dictation only. Without ``OKURO_ENTITLEMENT`` every level is
+    allowed (``best``); the env var (a level, or a legacy air/plus/pro name)
+    exists to test the clamp itself. A real subscription check would plug in
+    here.
     """
-    env = os.environ.get("OKURO_ENTITLEMENT", "").strip().lower()
-    if env in TIERS:
-        return env  # type: ignore[return-value]
-    return "pro"
+    return canonical(os.environ.get("OKURO_ENTITLEMENT")) or "best"
 
 
 def _detection() -> dict[str, Any]:
@@ -172,28 +188,20 @@ def _detection() -> dict[str, Any]:
     return capabilities()
 
 
-def hardware_tier(detection: Optional[dict[str, Any]] = None) -> Tier:
-    """Highest tier this *hardware* can actually run.
-
-    A non-display GPU with ≥8 GB VRAM unlocks ``pro``; otherwise the CPU ceiling
-    is ``plus`` (``medium`` batch is slow but works; ``air`` stays real-time).
-    """
-    from okuro.capability import recommended_device
+def edition_tier(detection: Optional[dict[str, Any]] = None) -> Tier:
+    """The level this host's edition gives dictation (``ai_models.model_for``)."""
+    from okuro.ai_models.model_for import DICTATION, model_for
 
     det = detection if detection is not None else _detection()
-    device = recommended_device(det)
-    if device.startswith("cuda:") or device == "mps":
-        return "pro"
-    return "plus"
+    return model_for(DICTATION, det).level  # type: ignore[return-value]
 
 
 def _resolve_device(policy: str, detection: dict[str, Any]) -> str:
     if policy == "cpu":
         return "cpu"
-    from okuro.capability import recommended_device
+    from okuro.ai_models.model_for import DICTATION, model_for
 
-    dev = recommended_device(detection)  # never the display GPU
-    return dev if dev != "auto" else "cpu"
+    return model_for(DICTATION, detection).device  # never the display GPU
 
 
 def _compute_for(device: str) -> str:
@@ -212,27 +220,27 @@ def selected_tier() -> Optional[Tier]:
 
 
 def resolve_tier(detection: Optional[dict[str, Any]] = None) -> tuple[Tier, str]:
-    """Return (effective_tier, reason). See module docstring for precedence."""
+    """Return (effective_level, reason). See module docstring for precedence."""
     det = detection if detection is not None else _detection()
-    hw = hardware_tier(det)
+    top = edition_tier(det)
     ent = entitled_tier()
 
-    env = os.environ.get("OKURO_STT_TIER", "").strip().lower()
-    if env in TIERS:
-        if _rank(env) > _rank(hw):  # type: ignore[arg-type]
+    env = canonical(os.environ.get("OKURO_STT_TIER"))
+    if env is not None:
+        if _rank(env) > _rank(top):
             logger.warning(
-                "OKURO_STT_TIER=%s forces a tier above this hardware (%s) — "
+                "OKURO_STT_TIER=%s forces a level above this edition (%s) — "
                 "may be slow or fail; honouring it for testing.",
                 env,
-                hw,
+                top,
             )
-        return env, "env-override"  # type: ignore[return-value]
+        return env, "env-override"
 
     chosen = selected_tier()
     if chosen is not None:
-        return _min_tier(chosen, ent), "settings"
+        return _min_tier(_min_tier(chosen, ent), top), "settings"
 
-    return _min_tier(ent, hw), "auto"
+    return _min_tier(ent, top), "auto"
 
 
 def resolve_stt(mode: Literal["stream", "batch"], language: str | None = None) -> STTBackend:
@@ -285,9 +293,10 @@ def config_path() -> Path:
 
 
 def _validate(raw: dict[str, Any]) -> STTConfigFile:
-    tier_in = str(raw.get("tier", DEFAULT_TIER)).lower()
-    if tier_in not in TIERS:
-        raise ValueError(f"invalid tier {tier_in!r} — must be one of {list(TIERS)}")
+    raw_tier = str(raw.get("tier", DEFAULT_TIER))
+    tier_in = canonical(raw_tier)  # a pre-2026-10-05 file says air/plus/pro
+    if tier_in is None:
+        raise ValueError(f"invalid tier {raw_tier!r} — must be one of {list(TIERS)}")
     chosen_by = str(raw.get("chosen_by", "auto")).lower()
     if chosen_by not in {"onboarding", "web", "cli", "auto"}:
         raise ValueError(f"invalid chosen_by {chosen_by!r} — onboarding|web|cli|auto")

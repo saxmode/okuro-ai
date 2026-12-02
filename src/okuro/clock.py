@@ -2,7 +2,7 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: One clock. Every timestamp okuro writes or compares comes from here.
-# index: imports | now | sql | parse
+# index: imports | now | sql | parse | to_sql_utc
 # AGENT_HEADER_END -->
 """The single source of time for okuro.
 
@@ -64,6 +64,9 @@ __all__ = [
     "utc_now_naive",
     "utc_iso",
     "parse_to_utc",
+    "to_sql_utc",
+    "to_sql_bound",
+    "sql_instant",
     "age_seconds",
     "SQL_UTC_ISO",
     "SQL_UTC_NAIVE",
@@ -140,6 +143,81 @@ def parse_to_utc(value: str, assume: str = "utc") -> datetime:
         else:
             dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def to_sql_utc(value: str | datetime | None) -> str | None:
+    """Any okuro timestamp as ``'YYYY-MM-DD HH:MM:SS'`` UTC, or None.
+
+    THE CANONICAL FORM FOR COMPARING TWO STORED STAMPS. okuro writes at least
+    three shapes into its tables — SQLite ``datetime('now')`` (space,
+    naive UTC), ``_iso_now()`` (``T`` and ``Z``) and Python ``isoformat()``
+    (``T``, maybe fractional, maybe ``+00:00``). As strings they do not
+    order: ``' ' < 'T'``, so on the same date every space-stamped value sorts
+    BEFORE every T-stamped one whatever the clock says. That made the
+    closeout-sentinel cursor in orchestrator/dispatcher_streaming.py inert and
+    fired 35% of reviews early (measured 2026-10-08).
+
+    This returns exactly what SQLite's ``datetime(x)`` returns for the same
+    input — whole seconds, fraction truncated, offset applied — so a value
+    normalised here and a column normalised in SQL with ``datetime(col)``
+    compare as instants. In SQL, wrap the COLUMN: ``datetime(col) > ?`` with
+    the parameter from this function.
+
+    None for an empty or unparseable value: a caller advancing a cursor must
+    be able to LEAVE it alone rather than move it to a guess.
+    """
+    if value is None or value == "":
+        return None
+    try:
+        dt = value if isinstance(value, datetime) else parse_to_utc(str(value))
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def to_sql_bound(value: str | datetime, *, name: str = "bound") -> str:
+    """A CALLER-SUPPLIED window bound in the canonical form, or ValueError.
+
+    The filter-side twin of :func:`to_sql_utc`. A tool that compares a date
+    bound as a raw string against a stored stamp drops every row of the
+    bound's own date when the shapes differ: ``'2026-08-11 13:41:50' <
+    '2026-08-11T13:00:00'`` (measured 2026-08-11 on ``artifact_list``, which
+    answered "no rows" over four). Unlike a cursor, a filter cannot quietly
+    leave itself out — an answer without it reads as "nothing matched" — so
+    an unreadable bound is refused. In SQL, wrap the column as well:
+    ``datetime(col) >= ?``.
+    """
+    out = to_sql_utc(value)
+    if out is None:
+        raise ValueError(f"{name}={value!r} is not an ISO date or datetime")
+    return out
+
+
+# A stored stamp's instant in to_sql_utc's canonical form, whatever its shape.
+# Epoch values below this are seconds, at or above it milliseconds: 1e11 s is
+# the year 5138, 1e11 ms is 1973-03-03 — no okuro stamp is on the wrong side.
+_EPOCH_MS_FLOOR = 100_000_000_000
+
+
+def sql_instant(col: str) -> str:
+    """SQLite expression: the instant a column names, whatever its stored shape.
+
+    The column side of :func:`to_sql_bound` for a column whose shape is not
+    known in advance — ``project_envelope`` picks its date column per table
+    (``created_at``, ``started_at``, ``ts``, ``first_ts``, ...). ``datetime(col)``
+    is right for TEXT stamps (space or ``T`` form, fraction, ``Z`` or offset)
+    but reads a numeric epoch as a Julian day number; ``datetime(col,
+    'unixepoch')`` is right only for epoch seconds. ``typeof()`` decides per
+    ROW, so a table whose writers disagree still compares as instants.
+    ``col`` is inserted verbatim: pass a quoted identifier, never caller input.
+    """
+    return (
+        f"(CASE WHEN typeof({col}) IN ('integer', 'real') THEN datetime("
+        f"CASE WHEN abs({col}) >= {_EPOCH_MS_FLOOR} THEN {col} / 1000.0 "
+        f"ELSE {col} END, 'unixepoch') ELSE datetime({col}) END)"
+    )
 
 
 def age_seconds(value: str | datetime, assume: str = "utc") -> float:

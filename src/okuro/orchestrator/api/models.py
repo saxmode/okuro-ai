@@ -70,7 +70,7 @@ class SubtaskSummary(BaseModel):
     blocking_gate_id: str = ""
     blocking_gate_phase: int = 0
     # Step 2 — BE-supplied rendering metadata. FE switches on color_class
-    # (closed enum: neutral|info|warning|error|success); label is rendered
+    # (closed enum: neutral|accent|info|warning|error|success); label is rendered
     # raw. Adding a new BE status = one row in state_reader maps, zero FE
     # code change. See docs/audit-2026-05-26/02-frontend-state-audit.md §6.
     color_class: str = ""
@@ -127,6 +127,13 @@ class TaskSummary(BaseModel):
     # snapshot endpoint (`_LIFECYCLE_COLOR` + `_LIFECYCLE_LABEL`).
     color_class: str = ""
     label: str = ""
+    # B6 — the owner state from the SAME table the task page's projection
+    # uses (RQ20: a list row says what the page says), and since when the
+    # task waits on its owner (RQ1: the global "needs you" signal). Additive.
+    state_key: str = ""
+    state_word: str = ""
+    state_tone: str = ""
+    needs_you_since: str = ""
 
 
 class TaskDetail(BaseModel):
@@ -161,6 +168,9 @@ class Intervention(BaseModel):
     before_phase_id: int
     # "initial" | "user_typed" | "suggestion_accepted" | "unknown"
     source: str = "user_typed"
+    # kind "replan" only — the re-plan signal's record (status, phase_id,
+    # from_subtask, request, outcome fields).
+    replan: Dict = {}
 
 
 class ArtifactInfo(BaseModel):
@@ -203,6 +213,17 @@ class ArtifactInfo(BaseModel):
     # defaults to "user" and offers a toggle for the rest. None for disk.
     audience: Optional[str] = None
     created_by: Optional[str] = None
+    # Brain artifacts: "partial" (saved in parts, more sections to come) or
+    # "final" (artifacts.status, migration *_artifact_status.sql). The list
+    # marks a partial one so an unfinished deliverable never reads as done.
+    # None for disk files, which have no such state.
+    status: Optional[str] = None
+    # Whether the owner endorsed it (okuro.sense.provenance): owner_decision /
+    # agent_proposal / evidence / unverified, and his words when endorsed.
+    # None for disk artifacts.
+    authority: Optional[str] = None
+    owner_quote: Optional[str] = None
+    quote_status: Optional[str] = None  # found / not_found / unchecked (migration 291)
 
 
 class TaskState(BaseModel):
@@ -222,6 +243,10 @@ class TaskState(BaseModel):
     continuation_suggestions: List[Dict] = []  # structured: [{id, suggestion_text, category, effort, ...}]
     interventions: List[Intervention] = []
     intelligence: str = ""
+    # R13 — the run policy the task was created with (fast_track, gates,
+    # review trigger, autopilot, auto-approve). Rendered so a mode the engine
+    # dropped is visible instead of indistinguishable from one never asked for.
+    run_policy: Dict = {}
     project_path: str = ""
     # Resolved project slug (projects.id) for project_path, or "" if the path
     # maps to no registered project. Additive — lets the FE scope a

@@ -283,6 +283,14 @@ def authored_inputs(brand: Brand) -> list[Input]:
         )
     for role, value in brand.signals.by_role().items():
         out.append(colour_input(f"signals.{role}", f"signal {role}", value, "signals"))
+    # The standard category set is authored input too (defaults every kit
+    # inherits), so it enters the model the same way the signals do.
+    for row in brand.category_colours():
+        out.append(
+            colour_input(f"categories.{row['label']}", f"category {row['label']}", row["value"], "categories")
+        )
+    for row in brand.media_colours():
+        out.append(colour_input(f"media.{row['label']}", f"media {row['label']}", row["value"], "media"))
     out.append(
         Input(
             "threshold",
@@ -303,6 +311,21 @@ def authored_inputs(brand: Brand) -> list[Input]:
                 None,
             )
         )
+    if brand.font_second is not None:
+        second = brand.font_second
+        out.append(
+            Input("font_second.family", "second font family", second.family, "type", None)
+        )
+        for slot in (1, 2, 3, 4):
+            out.append(
+                Input(
+                    f"font_second.slot_{slot}",
+                    f"second family weight slot {slot}",
+                    second.descriptor(slot),
+                    "type",
+                    None,
+                )
+            )
     # The base is a CONSTANT, not an authored slot -- the same category the
     # polarity threshold is in, and for the same reason: "Brands do not change
     # their base. Base is always the same." It is listed so a reader can see

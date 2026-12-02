@@ -99,7 +99,14 @@ export function RoleBrowser({
   };
 
   return (
-    <div className="space-y-6">
+    /* A TABLE THAT SCROLLS SIDEWAYS WHEN THE PANE IS NARROWER THAN ITS COLUMNS.
+       The fixed columns (tier 140, model 110, counts, fit) need ~480px; at a
+       390px phone they pushed 217 elements off the screen (measured
+       2026-09-29), with the tier and model selectors out of reach. Like every
+       other wide table in the phone frame, it scrolls inside its own box
+       instead; `min-w` keeps the columns aligned while it does. */
+    <div className="overflow-x-auto overscroll-x-contain">
+    <div className="min-w-[480px] space-y-6">
       <LegendRow />
       {domains.map((domain) => (
         <div key={domain}>
@@ -123,6 +130,7 @@ export function RoleBrowser({
           </div>
         </div>
       ))}
+    </div>
     </div>
   );
 }

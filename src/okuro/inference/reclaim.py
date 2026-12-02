@@ -26,7 +26,6 @@ injectable so nothing is killed in a test.
 from __future__ import annotations
 
 import json
-import os
 import signal
 import subprocess
 import sys
@@ -53,7 +52,9 @@ def plan_reclaim(gpu_index: int, needed_gb: float, *, broker=None, providers=Non
     holders = []
     for ext in gpu.get("external", []):
         prov = by_name.get(ext.get("tenant"))
-        endpoint = prov.endpoint if prov else None
+        # A governed tenant (gpu_holders) carries its configured endpoint even
+        # when the port probe did not find it (Docker ComfyUI on :13003).
+        endpoint = (prov.endpoint if prov else None) or ext.get("endpoint")
         holders.append({
             "tenant": ext.get("tenant"),
             "pid": ext.get("pid"),
@@ -179,7 +180,13 @@ def _stop_process(pid: int, killer: Optional[Callable] = None) -> dict:
             subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
                            check=True, capture_output=True)
         else:
-            os.kill(pid, signal.SIGTERM)
+            from okuro.inference import proc_signal
+            from okuro.inference.broker import proc_start_ticks
+
+            # through the one signal seam: the process at that pid now, pinned
+            if not proc_signal.signal_process(int(pid), signal.SIGTERM,
+                                              ticks=proc_start_ticks(int(pid))):
+                return {"ok": False, "reason": f"pid {pid}: not running (or not signalable)"}
         return {"ok": True, "action": "process_stop", "pid": pid}
     except Exception as exc:
         return {"ok": False, "reason": str(exc)}

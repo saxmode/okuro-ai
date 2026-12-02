@@ -213,7 +213,8 @@ class PrismCompiler:
     def compile_authored_deck_doc(self, *, from_stage: Optional[str] = None,
                                   rewrite: bool = False,
                                   lenses: Optional[list[str]] = None,
-                                  illustrate_fn=None) -> dict[str, Any]:
+                                  illustrate_fn=None,
+                                  mention_audience_members: bool = False) -> dict[str, Any]:
         """PRISM v4 W5: compile a deck2 DeckDoc through the W3 AUTHORING engine
         (resolution-ladder authoring + blocking ladder gate + accuracy accounting)
         instead of the legacy plan/compose tail. Reuses compiler stages 1-5 (mine,
@@ -230,7 +231,16 @@ class PrismCompiler:
         rewritten ladder, and an invented fact raises ``EntailmentBlocked`` (never
         ships). Default off: brand switch is visuals-only and must never rewrite text.
 
-        This is the ``prism_build_from_artifact`` / ``/deck2/compile`` product path.
+        ``mention_audience_members`` is D-P1's per-deck toggle, default OFF, with
+        the same meaning as on the workflow's ``assemble_deck``: persona chips and
+        lens tabs carry "Reader A/B/C" and the anonymized lens unless the deck's
+        owner has judged naming the reader safe. With it off, the no-attribution
+        lint walks the finished DeckDoc and refuses under ``prism.strict``.
+
+        RETIRED (ruling R4, P1.6 = B): the prism-deck workflow is the one build
+        path. Under ``prism.strict`` this refuses before any stage runs, whoever
+        calls it; its five product doors (``prism.config.COMPILER_DOORS``) refuse
+        first, before they create a job or a source artifact.
         """
         from okuro.prism.authoring.accuracy import account
         from okuro.prism.authoring.audience import rewrite_ladder
@@ -238,9 +248,15 @@ class PrismCompiler:
         from okuro.prism.authoring.gate import check_ladder
         from okuro.prism.authoring.ladder import author_ladder
         from okuro.prism.authoring.lenses import attach_lens_overlays, resolve_brand_logo
-        from okuro.prism.authoring.recipient_slots import hero_meta, personas_from_audience
+        from okuro.prism.authoring.recipient_slots import (
+            find_attribution,
+            personas_from_audience,
+            recipient_names,
+        )
         from okuro.prism.authoring.to_deckdoc import build_deck_doc
+        from okuro.prism.config import COMPILER_BUILD_ENTRY, seal_compiler_build, warn_or_fail
 
+        seal_compiler_build(COMPILER_BUILD_ENTRY)
         if from_stage:
             self.cache.invalidate_from(from_stage)
         mine_out = self.stage_mine()
@@ -269,24 +285,32 @@ class PrismCompiler:
             ladders.append(ladder)
             accuracies.append(account(ladder, gate))
 
-        # The compiler path predates D-P1 and is not the workflow the overhaul
-        # targets, so its naming behaviour is unchanged (mention_names=True).
-        # Both engines now build these slots from ONE module — the workflow can
-        # wire the same chips without importing the compiler.
-        personas = personas_from_audience(audience, mention_names=True)
-        meta = hero_meta(ladders[0].family if ladders else "", audience, self.brand)
+        # D-P1 binds this path exactly as it binds the workflow: the chips name
+        # nobody unless the owner opted in. Both engines build these slots from
+        # ONE module, so the toggle has one meaning.
+        personas = personas_from_audience(audience, mention_names=mention_audience_members)
         artifact_id = mine_out.get("source_artifact_id") or self.artifact_id
         doc = build_deck_doc(
             ladders, accuracies,
             deck_id=artifact_id,
             title=mine_out.get("source_title") or "Briefing",
             brand=self.brand, tagline=outline.arc or "",
-            personas=personas, meta=meta,
+            personas=personas,
             sources=sources, artifact_id=artifact_id,
             artifact_title=mine_out.get("source_title") or "",
             illustrate_fn=illustrate_fn,
             brand_logo=resolve_brand_logo(self.brand),
         )
+        # Where this audience ENTERS the deck (P5.1), L1-L4 display vocabulary —
+        # the same contract engine A's entry_rung has always had. The viewer
+        # reads it translated by okuro.prism.depth, never raw.
+        if audience.entry_rung:
+            doc["entry_rung"] = audience.entry_rung
+        # Which profile shaped this deck — the readers' stamps, combined by the
+        # profile stage. Absent on a profile cached before the stamp existed.
+        if audience.profile_hash:
+            doc["profile_version"] = audience.profile_version
+            doc["profile_hash"] = audience.profile_hash
 
         # MULTI-PERSPECTIVE (Phase D): one deck, three lens tabs. Each persona's
         # ladders are re-authored (deterministic engine) then rewritten for that
@@ -301,9 +325,25 @@ class PrismCompiler:
                         author_ladder(ts), lens_aud,
                         provider=self.provider, invoke_fn=self.invoke_fn)
                     lens_ladders.append(lad)
-                lens_variants.append((_lens_descriptor(name, lens_aud, len(lens_variants)),
+                lens_variants.append((_lens_descriptor(name, lens_aud, len(lens_variants),
+                                                       mention_names=mention_audience_members),
                                       lens_ladders))
             attach_lens_overlays(doc, lens_variants)
+
+        # THE LINT, after the last thing that can put a name in the deck (the
+        # lens tabs). It walks the whole DeckDoc — a name the source or the
+        # rewrite put in a title counts as much as a chip. Same code and the same
+        # strict switch as the workflow's assemble_deck.
+        if not mention_audience_members:
+            hits = find_attribution(doc, recipient_names(audience))
+            if hits:
+                warn_or_fail(
+                    "audience_attribution",
+                    f"deck names {len({h['name'] for h in hits})} audience member(s) in "
+                    f"{len(hits)} place(s) with mention_audience_members OFF — "
+                    f"first: {hits[0]['where']} → {hits[0]['excerpt']!r}",
+                    hits=hits[:10],
+                )
         return doc
 
     def retailor(self, recipients: Optional[list[str]] = None,
@@ -334,9 +374,21 @@ def _lens_slug(name: str) -> str:
     return s or "lens"
 
 
-def _lens_descriptor(name: str, audience: AudienceProfile, idx: int) -> dict[str, Any]:
-    """A DeckLens tab descriptor for one persona from its resolved profile."""
+def _lens_descriptor(name: str, audience: AudienceProfile, idx: int,
+                     *, mention_names: bool = False) -> dict[str, Any]:
+    """A DeckLens tab descriptor for one persona from its resolved profile.
+
+    A lens tab is a persona chip with a label, so it obeys the same D-P1 split
+    as ``personas_from_audience``: without ``mention_names`` the tab says
+    "Reader A" over the anonymized lens, and its id is positional — a slug of
+    the name would carry the name into the saved deck.
+    """
     r = audience.recipients[0] if audience.recipients else None
+    if not mention_names:
+        mark = _PERSONA_MARKS[idx % 3]
+        return {"id": f"reader-{mark}",
+                "persona": {"mark": mark, "name": f"Reader {chr(ord('A') + idx % 26)}",
+                            "lens": ((r.lens or "")[:40] if r else "") or "audience"}}
     disp = (r.name if r and r.name else name) or f"Reader {idx + 1}"
     lens = ""
     if r:

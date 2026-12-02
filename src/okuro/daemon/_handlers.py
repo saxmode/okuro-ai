@@ -7,6 +7,7 @@
 #   def _okuro_root
 #   def refresh_context
 #   def refresh_cortex
+#   def _refresh_cortex_legacy
 #   def session_hygiene
 #   def memory_hygiene
 #   def thoughts_aging
@@ -17,6 +18,7 @@
 #   def proactive_advise
 #   def inbox_reduce
 #   def inbox_heartbeat
+#   def human_queue_refresh
 #   def commitment_infer
 #   def reconcile_orphaned_engines
 # AGENT_HEADER_END -->
@@ -25,9 +27,10 @@
 A2 — daemon owns DB hygiene.
 
   session_hygiene   every 5m   close orphaned sessions + aggregate compliance
+                               + remove relay session rows idle > 30 days
   memory_hygiene    hourly     decay + prune superseded/stale + delete doc-dumps
   thoughts_aging    daily 02   dismiss stale opens, downgrade stuck ones
-  db_vacuum         Sun 03     VACUUM + wal_checkpoint(TRUNCATE)
+  db_vacuum         Sun 03     gated VACUUM (okuro.system.db_vacuum)
   telemetry_rotate  daily 03   rotate usage.jsonl past 10MB + prune old archives
 """
 
@@ -35,6 +38,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from okuro.db.engine import okuro_home
@@ -78,6 +82,59 @@ _ENRICH_HISTORY_LEN = 3
 # steady count is worth flagging.
 _ENRICH_LOOP_FLOOR = 3
 _reindex_debug_armed_for: str | None = None
+# The root a tick stopped at when it hit its wall budget — the next tick starts
+# there, so a backlog in an early root cannot starve the roots after it.
+_resume_root: str | None = None
+
+
+# The detectors compare ticks, and since 2026-10-05 every tick is its own
+# process (the scheduler runs handlers in a child so it can kill an overrun).
+# Their memory lives in this file between ticks — in-process globals alone
+# would start empty each tick and never see three cycles.
+def _convergence_path() -> Path:
+    return okuro_home() / "cortex" / "convergence.json"
+
+
+def _load_convergence() -> None:
+    global _reindex_debug_armed_for
+    import json
+
+    try:
+        data = json.loads(_convergence_path().read_text())
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    for key, target in (("reindex", _REINDEX_HISTORY), ("enrich", _ENRICH_HISTORY)):
+        hist = data.get(key)
+        if isinstance(hist, dict):
+            target.clear()
+            target.update({k: list(v) for k, v in hist.items() if isinstance(v, list)})
+    global _resume_root
+    resume = data.get("resume_root")
+    _resume_root = resume if isinstance(resume, str) and resume else None
+    armed = data.get("reindex_debug_armed_for")
+    if isinstance(armed, str) and armed:
+        _reindex_debug_armed_for = armed
+        os.environ[_REINDEX_DEBUG_ENV] = "1"
+
+
+def _save_convergence() -> None:
+    import json
+
+    path = _convergence_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({
+            "reindex": _REINDEX_HISTORY,
+            "enrich": _ENRICH_HISTORY,
+            "reindex_debug_armed_for": _reindex_debug_armed_for,
+            "resume_root": _resume_root,
+        }))
+        os.replace(tmp, path)
+    except OSError as exc:
+        log.warning("cortex convergence state not saved: %s", exc)
 
 
 def _check_enrich_convergence(project: str, enriched: int) -> None:
@@ -159,19 +216,78 @@ def _okuro_root() -> str:
         return os.getcwd()
 
 
-def refresh_context() -> list[str]:
-    """Regenerate agent context files to canonical paths (~/.claude/, ~/.okuro/, etc.)."""
+# One wall-clock budget per cortex tick, shared by scan, enrich and index, as a
+# fraction of the task's kill timeout. Enrichment had its own budget but
+# indexing had none: on 2026-10-05 22:45 a burst (merged files + purpose
+# re-embeds + a concurrent reclaim) held the okuro root for 8.7 min and the
+# kill at 600 s threw away the rest of the tick. Past the budget a tick stops
+# STARTING files and roots; what it did not reach is deferred to the next tick.
+TICK_BUDGET_FRACTION = 0.6
+_CORTEX_TIMEOUT_FALLBACK_S = 600
+
+
+def _cortex_tick_budget_s() -> float:
+    """TICK_BUDGET_FRACTION of the cortex task's timeout (user overrides
+    included), so raising the timeout raises the budget with it."""
+    timeout = _CORTEX_TIMEOUT_FALLBACK_S
+    try:
+        from okuro.daemon.registry import get_all_tasks
+
+        for task in get_all_tasks():
+            if task.id == "cortex":
+                timeout = task.timeout_seconds or timeout
+                break
+    except Exception:  # noqa: BLE001 — the budget must never stop a tick
+        pass
+    return timeout * TICK_BUDGET_FRACTION
+
+
+def _rotate_to(roots: list, project: str | None) -> list:
+    """``roots`` starting at the one whose project is ``project``."""
+    for i, r in enumerate(roots):
+        if project and (r.project or r.path.name) == project:
+            return roots[i:] + roots[:i]
+    return roots
+
+
+# Files re-embedded per cortex tick because their indexed header changed with
+# the file untouched (VectorStore.header_reindex_budget). A purpose-rule change
+# can move thousands at once (3,319 sources-library purposes on 2026-10-05);
+# the cap drains that over ticks so it cannot stretch one run.
+HEADER_REINDEX_PER_TICK = 500
+
+# Seconds per tick for re-keying legacy 32-bit doc ids (reclaim.rekey_legacy_ids)
+# until a full pass completes. Files the index walk reaches re-key themselves
+# (VectorStore._rekey_legacy); this drains the rest (tombstones, rows of paths
+# no walk visits). Resumable via a cursor, so the slice can be small.
+REKEY_BUDGET_S = 60
+
+
+def refresh_context() -> list[str] | dict:
+    """Regenerate agent context files to canonical paths (~/.claude/, ~/.okuro/, etc.).
+
+    Only after the user's consent (``_deployment.deploy_consented``). The
+    wizard's /complete starts this daemon and the task runs on startup, so
+    without the gate a user who skipped the consent step had every detected
+    AI tool's instructions, hooks and skills written seconds later.
+
+    No consent is a noop, not a JobSkipped: nothing is missing — the user
+    chose — and repeated skips raise the daemon-task-skipping health alert.
+    """
     from okuro.sense.providers import generate_all
+    from okuro.sense.providers._deployment import deploy_consented
+    from okuro.system.job_status import noop
+
+    if not deploy_consented():
+        return noop("no consent to write AI-tool configs yet (onboarding step canon_deploy)")
     return generate_all()
 
 
-def refresh_cortex() -> dict:
-    """Scan for new/changed files, update headers/sidecars, enrich purposes, rebuild index.
-
-    Runs incrementally via git markers — only touches files changed since last scan.
-    Walks every registered root (OKURO_ROOT + every active project with a path),
-    so cortex covers multi-repo workspaces, not only one root.
-    """
+def _refresh_cortex_legacy() -> dict:
+    """The pre-2026-11 pass (``OKURO_CORTEX_CHANGE_DETECTION=legacy``): git
+    markers for the scanner, every sidecar re-loaded by the enrich walk, every
+    eligible file opened and hashed by the index walk."""
+    from okuro.cortex.purpose import ENRICH_BUDGET_S
     from okuro.cortex.roots import registered_roots
 
     result = {
@@ -179,11 +295,44 @@ def refresh_cortex() -> dict:
         "scanned": 0,
         "indexed": 0,
         "enriched": 0,
+        "derived": 0,
+        "enrich_budget_exhausted": False,
         "roots": [],
     }
+    global _resume_root
+    tick_deadline = time.monotonic() + _cortex_tick_budget_s()
+    enrich_deadline = min(time.monotonic() + ENRICH_BUDGET_S, tick_deadline)
+    header_reindex_left = HEADER_REINDEX_PER_TICK
+    result["header_reindex_deferred"] = 0
+    result["deferred_roots"] = []
+    result["deferred_files"] = 0
+    _load_convergence()
 
-    for root_rec in registered_roots():
+    try:
+        from okuro.cortex.reclaim import rekey_complete, rekey_legacy_ids
+        from okuro.db import get_db
+
+        _db = get_db()
+        if not rekey_complete(_db):
+            rk = rekey_legacy_ids(
+                _db, deadline=min(time.monotonic() + REKEY_BUDGET_S, tick_deadline))
+            result["rekeyed_rows"] = rk["rows"]
+            result["rekey_pending"] = not rk["done"]
+    except Exception as e:  # noqa: BLE001 — the index pass must still run
+        log.warning("cortex doc-id re-key failed: %s", e)
+        result["rekey_error"] = str(e)
+        result["rekey_pending"] = True
+
+    roots = _rotate_to(list(registered_roots()), _resume_root)
+    _resume_root = None
+    for root_rec in roots:
         root = root_rec.path
+        label = root_rec.project or root.name
+        if time.monotonic() >= tick_deadline:
+            result["deferred_roots"].append(label)
+            if _resume_root is None:
+                _resume_root = label
+            continue
         result["roots"].append(
             {"path": str(root), "project": root_rec.project}
         )
@@ -205,24 +354,51 @@ def refresh_cortex() -> dict:
                 "cortex header scan failed for %s: %s", root, e
             )
 
-        # 2. Enrich weak-purpose sidecar entries via LLM
+        # 2. Enrich weak-purpose sidecar entries via LLM — inside the tick's
+        #    shared time budget, so a backlog cannot starve the index step.
         try:
+            from okuro.cortex.exclusions import build_matcher
             from okuro.cortex.purpose import enrich_sidecar
-            import os
 
             enriched_total = 0
-            for dirpath, _dirnames, _filenames in os.walk(root):
-                enrich_result = enrich_sidecar(Path(dirpath), root=root)
+            derived_total = 0
+            # The same exclusion rule as the scan and the index: a sidecar left
+            # inside an excluded tree was still enriched (409 model calls on
+            # 2026-09-17), so the enrich walk prunes like the index walk.
+            from okuro.bridge import spend_guard
+
+            matcher = build_matcher(root)
+            spend_stopped = False
+            for dirpath, dirnames, _filenames in os.walk(root):
+                dirnames[:] = matcher.prune_dirs(dirpath, dirnames)
+                if time.monotonic() >= enrich_deadline:
+                    result["enrich_budget_exhausted"] = True
+                    break
+                if spend_guard.exhausted():
+                    # The spend guard refused a call: every directory after
+                    # this one would make one more refused call. Next tick.
+                    spend_stopped = True
+                    break
+                enrich_result = enrich_sidecar(
+                    Path(dirpath), root=root, deadline=enrich_deadline
+                )
                 enriched_total += enrich_result["enriched"]
+                derived_total += enrich_result.get("derived", 0)
                 if enrich_result.get("no_bridge"):
                     break  # No point walking more directories
             result["enriched"] += enriched_total
-            _check_enrich_convergence(root_rec.project or root.name, enriched_total)
-            if enriched_total:
+            result["derived"] += derived_total
+            # A count the budget cut short is a backlog draining at a fixed
+            # rate, not a revert loop — a steady 10 per tick is expected then.
+            if (not result["enrich_budget_exhausted"] and not spend_stopped
+                    and time.monotonic() < enrich_deadline):
+                _check_enrich_convergence(root_rec.project or root.name, enriched_total)
+            if enriched_total or derived_total:
                 log.info(
-                    "cortex enrich [%s]: %d purposes improved",
+                    "cortex enrich [%s]: %d purposes generated, %d derived from the file",
                     root_rec.project or root.name,
                     enriched_total,
+                    derived_total,
                 )
         except Exception as e:
             log.warning(
@@ -233,13 +409,23 @@ def refresh_cortex() -> dict:
         try:
             from okuro.cortex.vectorstore import VectorStore
             vs = VectorStore()
+            vs.header_reindex_budget = header_reindex_left
             # index_directory returns (total_seen, indexed) — NOT
             # (indexed, skipped). The old unpacking printed the file count as
             # "indexed" and the re-embed count as "skipped", i.e. exactly
             # backwards.
             scanned, indexed = vs.index_directory(
-                root, project=root_rec.project
+                root, project=root_rec.project, deadline=tick_deadline
             )
+            if vs.deadline_deferred:
+                result["deferred_files"] += vs.deadline_deferred
+                if _resume_root is None:
+                    _resume_root = label
+                log.info(
+                    "cortex index [%s]: tick budget reached — %d files left for "
+                    "the next tick",
+                    label, vs.deadline_deferred,
+                )
             result["scanned"] += scanned
             result["indexed"] += indexed
             log.info(
@@ -248,9 +434,46 @@ def refresh_cortex() -> dict:
                 scanned,
                 indexed,
             )
-            _check_reindex_convergence(root_rec.project or root.name, indexed)
+            header_reindex_left = vs.header_reindex_budget
+            result["header_reindex_deferred"] += vs.header_reindex_deferred
+            # A backlog drained at the per-tick cap is a constant count by
+            # design, not a cache-miss loop.
+            if vs.header_reindex_deferred:
+                log.info(
+                    "cortex index [%s]: %d files with a changed purpose wait for "
+                    "the next tick (%d per tick)",
+                    root_rec.project or root.name,
+                    vs.header_reindex_deferred,
+                    HEADER_REINDEX_PER_TICK,
+                )
+            elif not vs.deadline_deferred:  # a cut-short count is not a loop
+                _check_reindex_convergence(root_rec.project or root.name, indexed)
         except Exception as e:
             log.warning("cortex index failed for %s: %s", root, e)
+
+    _save_convergence()
+
+    if result["deferred_roots"] or result["deferred_files"]:
+        log.info(
+            "cortex: tick budget %.0fs reached — deferred %d roots, %d files; "
+            "the next tick resumes at %s",
+            _cortex_tick_budget_s(), len(result["deferred_roots"]),
+            result["deferred_files"], _resume_root,
+        )
+    # What the run record keeps (okuro.daemon.run_task → state.yaml).
+    result["deferred"] = {
+        "roots": len(result["deferred_roots"]),
+        "files": result["deferred_files"],
+        "header_reindex": result["header_reindex_deferred"],
+        "doc_id_rekey": int(bool(result.get("rekey_pending"))),
+    }
+
+    if result["enrich_budget_exhausted"]:
+        log.info(
+            "cortex enrich: %.0fs budget spent — the remaining weak purposes "
+            "are left for the next ticks",
+            ENRICH_BUDGET_S,
+        )
 
     # 4. Reap worktree overlays that no longer earn their space.
     #
@@ -279,12 +502,353 @@ def refresh_cortex() -> dict:
     return result
 
 
+# The daily safety net: a pass that re-lists every directory and rebuilds the
+# exclusion matcher (still through the stat index, so unchanged files are not
+# opened) and re-checks every recorded document and vector. Everything else is
+# found by the watcher's dirty queue or by the cached stat walk.
+FULL_RESCAN_ENV = "OKURO_CORTEX_FULL_RESCAN_S"
+FULL_RESCAN_DEFAULT_S = 86400
+
+
+def _full_rescan_interval_s() -> float:
+    try:
+        return float(os.environ.get(FULL_RESCAN_ENV, FULL_RESCAN_DEFAULT_S))
+    except ValueError:
+        return float(FULL_RESCAN_DEFAULT_S)
+
+
+def _lower_priority() -> None:
+    """Idle CPU + idle I/O for the rest of THIS process — a run_task child.
+    Never called in-process (it would slow the daemon itself)."""
+    if hasattr(os, "nice"):
+        try:
+            os.nice(max(0, 19 - os.nice(0)))
+        except OSError:
+            pass
+    else:  # Windows: no nice(2); the idle priority class is the same ask
+        try:
+            import psutil
+
+            psutil.Process().nice(psutil.IDLE_PRIORITY_CLASS)
+        except Exception:  # noqa: BLE001 — priority is best-effort
+            pass
+    try:  # ioprio_set(IOPRIO_WHO_PROCESS, self, IOPRIO_CLASS_IDLE)
+        import ctypes
+        import platform
+
+        nr = {"x86_64": 251, "aarch64": 30}.get(platform.machine())
+        if nr is not None:
+            ctypes.CDLL(None, use_errno=True).syscall(nr, 1, 0, 3 << 13)
+    except Exception:  # noqa: BLE001 — priority is best-effort
+        pass
+
+
+#: A sidecar whose weak purposes could not be resolved (no bridge, a failed
+#: call) is retried after this long instead of on every pass.
+ENRICH_RETRY_S = 900
+
+
+def _enrich_changes(root: Path, ch, *, deadline: float, full: bool) -> dict:
+    """Enrich the sidecars this pass saw change (or left pending), not every
+    sidecar under the root: the enrich consumer of the stat index."""
+    from okuro.bridge import spend_guard
+    from okuro.cortex import changes as chm
+    from okuro.cortex.purpose import enrich_sidecar
+
+    out = {"enriched": 0, "derived": 0, "budget_exhausted": False,
+           "spend_stopped": False, "no_bridge": False, "dirs": 0}
+    idx = chm.StatIndex(chm.CONSUMER_ENRICH)
+    root_s = str(root)
+    now = time.time()
+    if ch.complete:
+        rows = idx.rows_for_root(root_s)
+    else:
+        rows = idx.rows_for_paths(os.path.join(d, chm.SIDECAR_NAME) for d in ch.sidecars)
+        rows.update(idx.pending_for_root(root_s, now))
+    todo: dict[str, object] = {}
+    for d, sst in ch.sidecars.items():
+        sp = os.path.join(d, chm.SIDECAR_NAME)
+        if sst is None:
+            idx.forget([sp])
+            continue
+        if full or chm.stale(rows.get(sp), sst, now=now):
+            todo[d] = sst
+    for sp, r in rows.items():
+        d = os.path.dirname(sp)
+        if d in todo:
+            continue
+        if r.recheck_after and r.recheck_after <= now:
+            sst = chm.FileStat.at(sp)
+            if sst is None:
+                idx.forget([sp])
+            else:
+                todo[d] = sst
+    if ch.complete:
+        seen = {os.path.join(d, chm.SIDECAR_NAME) for d in ch.sidecars}
+        idx.forget([sp for sp in rows if sp not in seen])
+
+    for d in sorted(todo):
+        if time.monotonic() >= deadline:
+            out["budget_exhausted"] = True
+            break
+        if spend_guard.exhausted():
+            out["spend_stopped"] = True
+            break
+        res = enrich_sidecar(Path(d), root=root, deadline=deadline)
+        out["dirs"] += 1
+        out["enriched"] += res.get("enriched", 0)
+        out["derived"] += res.get("derived", 0)
+        sp = os.path.join(d, chm.SIDECAR_NAME)
+        sst = chm.FileStat.at(sp)
+        if res.get("enriched") or res.get("derived"):
+            ch.touch_sidecar(d)
+        if sst is None:
+            idx.forget([sp])
+        elif time.monotonic() >= deadline:
+            # The tick's budget cut this sidecar short: next pass continues.
+            idx.record(sp, root_s, sst, state=chm.STATE_PENDING)
+        elif res.get("no_bridge") or res.get("failed"):
+            # No model or a failed call: retried, but not by every 5-minute
+            # pass (each retry costs a sidecar parse + a provider probe; the
+            # failure budget still caps model calls).
+            idx.record(sp, root_s, sst, state=chm.STATE_PENDING,
+                       recheck_after=time.time() + ENRICH_RETRY_S)
+        elif res.get("remaining"):
+            # Weak entries a BUDGET left unattempted — the run's call bound
+            # (the spend guard refused) or the per-cycle cap. Deferred work,
+            # not a failure (bridge/spend_guard.py "WHAT A JOB DOES WITH A
+            # REFUSAL"): the next run continues it, like a deadline cut.
+            # Under the failure retry it waited ENRICH_RETRY_S, so a backlog
+            # looked drained while half of it was parked, and the parked half
+            # was paid for 15 minutes later in whatever run came next — the
+            # 3.3.0 spend gate charged it to a content-only save (R2, 20 calls
+            # on folders nobody edited).
+            idx.record(sp, root_s, sst, state=chm.STATE_PENDING)
+        elif res.get("over_budget"):
+            # Files past their failure budget: retried once their window allows.
+            idx.record(sp, root_s, sst, recheck_after=time.time() + 86400)
+        else:
+            idx.record(sp, root_s, sst)
+        if res.get("no_bridge"):
+            out["no_bridge"] = True
+            break
+    idx.flush()
+    return out
+
+
+def refresh_cortex() -> dict:
+    """Bring the cortex index up to date with what changed since the last pass.
+
+    Per registered root: find what changed — the watcher's dirty queue when it
+    vouches for the root (okuro.cortex.watch.covers), else a walk over the
+    directory cache; once a day a full re-listing as the safety net — then
+    scan (sidecar headers), enrich (weak purposes, budgeted) and index exactly
+    those files. Every consumer skips a file whose stat it already recorded,
+    so an idle pass opens nothing. ``OKURO_CORTEX_CHANGE_DETECTION=legacy``
+    runs the old full re-read instead.
+    """
+    from okuro.cortex import changes as chm
+
+    if chm.legacy_mode():
+        return _refresh_cortex_legacy()
+
+    from okuro.cortex import watch as watch_mod
+    from okuro.cortex.purpose import ENRICH_BUDGET_S
+    from okuro.cortex.roots import registered_roots
+    from okuro.cortex.scanner import scan_directory
+    from okuro.cortex.vectorstore import VectorStore
+    from okuro.db import get_db
+
+    result = {
+        "headers_updated": 0,
+        "scanned": 0,
+        "indexed": 0,
+        "enriched": 0,
+        "derived": 0,
+        "enrich_budget_exhausted": False,
+        "roots": [],
+        "change_detection": {},
+    }
+    global _resume_root
+    tick_deadline = time.monotonic() + _cortex_tick_budget_s()
+    enrich_deadline = min(time.monotonic() + ENRICH_BUDGET_S, tick_deadline)
+    header_reindex_left = HEADER_REINDEX_PER_TICK
+    result["header_reindex_deferred"] = 0
+    result["deferred_roots"] = []
+    result["deferred_files"] = 0
+    _load_convergence()
+
+    db = get_db()
+    try:
+        from okuro.cortex.reclaim import rekey_complete, rekey_legacy_ids
+
+        if not rekey_complete(db):
+            rk = rekey_legacy_ids(
+                db, deadline=min(time.monotonic() + REKEY_BUDGET_S, tick_deadline))
+            result["rekeyed_rows"] = rk["rows"]
+            result["rekey_pending"] = not rk["done"]
+    except Exception as e:  # noqa: BLE001 — the index pass must still run
+        log.warning("cortex doc-id re-key failed: %s", e)
+        result["rekey_error"] = str(e)
+        result["rekey_pending"] = True
+
+    all_roots = list(registered_roots())
+    roots = _rotate_to(all_roots, _resume_root)
+    _resume_root = None
+    root_paths = [r.path for r in all_roots]
+    dirty, dirty_max = watch_mod.claim_dirty(db)
+    watched = watch_mod.watch_states(db)
+    now = time.time()
+    interval = _full_rescan_interval_s()
+    full_due = set()
+    for r in roots:
+        rs = chm.root_state(r.path, db)
+        if not rs or now - (rs.get("last_full_started") or 0) >= interval:
+            full_due.add(str(r.path))
+    if full_due and os.environ.get("OKURO_TASK_OUTCOME_FILE"):
+        _lower_priority()   # only ever in the run_task child
+    modes: dict[str, int] = {}
+    finished_roots: list[str] = []
+    vs = VectorStore()
+
+    for root_rec in roots:
+        root = root_rec.path
+        root_s = str(root)
+        label = root_rec.project or root.name
+        if time.monotonic() >= tick_deadline:
+            result["deferred_roots"].append(label)
+            if _resume_root is None:
+                _resume_root = label
+            continue
+        result["roots"].append({"path": root_s, "project": root_rec.project})
+
+        # 0. What changed under this root.
+        ch = None
+        try:
+            if root_s in full_due:
+                ch = chm.detect(root, full=True, nested=root_paths, db=db)
+            elif watch_mod.covers(watched.get(root_s), chm.root_state(root, db), now):
+                ch = chm.detect_dirty(root, dirty.get(root_s, ()), db=db, nested=root_paths)
+            if ch is None and root_s not in full_due:
+                ch = chm.detect(root, nested=root_paths, db=db)
+        except Exception as e:  # noqa: BLE001
+            log.warning("cortex change detection failed for %s: %s", root, e)
+            continue
+        if ch is None:
+            log.info("cortex [%s]: root unreachable (missing or empty) — skipped", label)
+            continue
+        modes[ch.mode] = modes.get(ch.mode, 0) + 1
+
+        # 1. Sidecar headers for the files that changed.
+        try:
+            _results, updated = scan_directory(
+                root, incremental=True, dry_run=False, changes=ch, deadline=tick_deadline)
+            result["headers_updated"] += updated
+            if updated:
+                log.info("cortex scan [%s]: %d headers/sidecars updated", label, updated)
+        except Exception as e:  # noqa: BLE001
+            log.warning("cortex header scan failed for %s: %s", root, e)
+
+        # 2. Weak purposes of the sidecars that changed — inside the tick's
+        #    shared time budget, so a backlog cannot starve the index step.
+        try:
+            er = _enrich_changes(root, ch, deadline=enrich_deadline,
+                                 full=ch.mode == "full")
+            result["enriched"] += er["enriched"]
+            result["derived"] += er["derived"]
+            if er["budget_exhausted"]:
+                result["enrich_budget_exhausted"] = True
+            if (not er["budget_exhausted"] and not er["spend_stopped"]
+                    and time.monotonic() < enrich_deadline):
+                _check_enrich_convergence(label, er["enriched"])
+            if er["enriched"] or er["derived"]:
+                log.info("cortex enrich [%s]: %d purposes generated, %d derived from the file",
+                         label, er["enriched"], er["derived"])
+        except Exception as e:  # noqa: BLE001
+            log.warning("cortex enrichment failed for %s: %s", root, e)
+
+        # 3. The vector index, for exactly those files.
+        try:
+            vs.header_reindex_budget = header_reindex_left
+            vs.header_reindex_deferred = 0
+            vs.deadline_deferred = 0
+            vs._sidecar_cache = {}
+            scanned, indexed = vs.index_directory(
+                root, project=root_rec.project, deadline=tick_deadline, changes=ch)
+            if vs.deadline_deferred:
+                result["deferred_files"] += vs.deadline_deferred
+                if _resume_root is None:
+                    _resume_root = label
+                log.info("cortex index [%s]: tick budget reached — %d files left for "
+                         "the next tick", label, vs.deadline_deferred)
+            result["scanned"] += scanned
+            result["indexed"] += indexed
+            stats = getattr(vs, "change_stats", None) or {}
+            if indexed or stats.get("dropped") or ch.mode != "delta":
+                log.info("cortex index [%s]: %s %d candidates, %d stale, %d indexed, "
+                         "%d dropped", label, ch.mode, stats.get("candidates", 0),
+                         stats.get("stale", 0), indexed, stats.get("dropped", 0))
+            header_reindex_left = vs.header_reindex_budget
+            result["header_reindex_deferred"] += vs.header_reindex_deferred
+            if vs.header_reindex_deferred:
+                log.info("cortex index [%s]: %d files with a changed purpose wait for "
+                         "the next tick (%d per tick)", label, vs.header_reindex_deferred,
+                         HEADER_REINDEX_PER_TICK)
+            elif not vs.deadline_deferred:
+                _check_reindex_convergence(label, indexed)
+                finished_roots.append(root_s)
+        except Exception as e:  # noqa: BLE001
+            log.warning("cortex index failed for %s: %s", root, e)
+
+    try:
+        watch_mod.release_dirty(dirty_max, finished_roots, db)
+        watch_mod.drop_dirty_except([str(p) for p in root_paths], dirty_max, db)
+    except Exception as e:  # noqa: BLE001
+        log.warning("cortex dirty queue not released: %s", e)
+    _save_convergence()
+    result["change_detection"] = modes
+
+    if result["deferred_roots"] or result["deferred_files"]:
+        log.info(
+            "cortex: tick budget %.0fs reached — deferred %d roots, %d files; "
+            "the next tick resumes at %s",
+            _cortex_tick_budget_s(), len(result["deferred_roots"]),
+            result["deferred_files"], _resume_root,
+        )
+    result["deferred"] = {
+        "roots": len(result["deferred_roots"]),
+        "files": result["deferred_files"],
+        "header_reindex": result["header_reindex_deferred"],
+        "doc_id_rekey": int(bool(result.get("rekey_pending"))),
+    }
+    if result["enrich_budget_exhausted"]:
+        log.info("cortex enrich: %.0fs budget spent — the remaining weak purposes "
+                 "are left for the next ticks", ENRICH_BUDGET_S)
+
+    # 4. Reap worktree overlays — once per tick, outside the per-root loop
+    #    (see the legacy pass for why nothing else can do this job).
+    try:
+        from okuro.cortex.overlay import reap
+
+        report = reap()
+        result["overlays_kept"] = len(report["kept"])
+        result["overlays_evicted"] = len(report["evicted"])
+        for entry in report["evicted"]:
+            log.info("cortex overlay evicted [%s]: %s, %d files",
+                     entry["slug"], entry["reason"], entry["files"])
+    except Exception as e:  # noqa: BLE001
+        log.warning("cortex overlay reap failed: %s", e)
+
+    return result
+
+
 # ---------------------------------------------------------------------------
 # A2 — daemon-owned hygiene handlers
 # ---------------------------------------------------------------------------
 
 def session_hygiene() -> dict:
-    """Close orphaned sessions + aggregate provider compliance.
+    """Close orphaned sessions + provisional closeouts + aggregate provider
+    compliance + relay retention.
 
     Runs every 5 min so the 72% orphan rate observed pre-fix cannot
     re-accumulate regardless of agent discipline (session_report skipped).
@@ -298,6 +862,16 @@ def session_hygiene() -> dict:
     # "session ended because its agent died" vs "session timed out idle".
     agents_closed = close_dead_agents(heartbeat_timeout_min=30)
     orphan_msg = close_orphaned_sessions(timeout_minutes=30)
+    # Lesson 676 — right after the reapers: a session they ended without a
+    # session_report gets the closeout okuro writes from its own records.
+    try:
+        from okuro.sense.closeout_reconciler import reconcile as _reconcile_closeouts
+
+        provisional = _reconcile_closeouts()
+    except Exception as exc:  # noqa: BLE001 — retried on the next 5-minute run
+        log.warning("session_hygiene: provisional closeouts not written (%s) — "
+                    "retried on the next run", exc)
+        provisional = {"written": 0, "error": str(exc)}
     compliance_msg = aggregate_provider_compliance(window_days=30)
     log.info(
         "session_hygiene: agents=%d closed | %s | %s",
@@ -311,8 +885,13 @@ def session_hygiene() -> dict:
     # only — killing an MCP server may drop a live session on another terminal,
     # so reaping stays a deliberate human/opt-in action, never a sweep effect.
     server_findings: list[dict] = []
+    markers_swept: list[str] = []
     try:
-        from okuro.system.mcp_servers import find_mcp_servers
+        from okuro.system.mcp_servers import find_mcp_servers, sweep_relay_markers
+
+        # Relay shims leave <okuro home>/run/mcp-relay/<pid>.json behind when a
+        # signal kills them; a marker no live shim backs is removed here.
+        markers_swept = sweep_relay_markers()
         servers = find_mcp_servers()
         server_findings = [s for s in servers
                            if s["classification"] in ("orphan", "stale")]
@@ -325,14 +904,58 @@ def session_hygiene() -> dict:
                     for s in server_findings
                 ),
             )
-    except Exception:  # noqa: BLE001 — a monitoring scan must never fail the sweep
-        pass
+    except Exception as exc:  # noqa: BLE001 — a monitoring scan must never fail the sweep
+        log.warning("session_hygiene: MCP server scan failed (%s) — orphan/stale "
+                    "servers not checked this run", exc)
+
+    # Relay session ROWS (mcp_relay_sessions) idle past the owner's 30 days —
+    # owner decision 2026-10-18 23:25 CEST, memory 75589e25: removed HERE, by
+    # this existing task, not by a task of their own. A failure is logged and
+    # retried on the next 5-minute run; it never fails the sweep.
+    relay_removed: list[str] = []
+    relay_kept: int | None = None
+    try:
+        from okuro.sense import relay_store
+        from okuro.sense.session_state import prune_idle_relay_rows
+
+        relay_removed = prune_idle_relay_rows()
+        relay_kept = relay_store.count()
+        if relay_removed:
+            log.info(
+                "session_hygiene: removed %d relay session row(s) idle > %d days; "
+                "%d kept", len(relay_removed), relay_store.RETENTION_DAYS, relay_kept,
+            )
+    except Exception as exc:  # noqa: BLE001 — retention must never fail the sweep
+        log.warning("session_hygiene: relay row retention failed (%s) — "
+                    "retried on the next run", exc)
+
+    # Context Relay state FILES (~/.okuro/relay/<provider>/<session>.json, one
+    # per native session the compaction hooks saw) — the same 30-day rule as
+    # the rows above. Nothing else removes them (todo a6b8d284: 196 files in
+    # the first 13 h, 3,620 after 20 days).
+    relay_files_removed: list[str] = []
+    try:
+        from okuro.relay.engine import prune_idle
+        from okuro.sense import relay_store
+
+        relay_files_removed = prune_idle(relay_store.RETENTION_DAYS)
+        if relay_files_removed:
+            log.info("session_hygiene: removed %d context-relay state file(s) idle > %d days",
+                     len(relay_files_removed), relay_store.RETENTION_DAYS)
+    except Exception as exc:  # noqa: BLE001 — retention must never fail the sweep
+        log.warning("session_hygiene: context-relay file retention failed (%s) — "
+                    "retried on the next run", exc)
 
     return {
         "agents_closed": agents_closed,
         "orphans": orphan_msg,
+        "provisional_closeouts": provisional.get("written", 0),
         "compliance": compliance_msg,
         "mcp_servers_flagged": len(server_findings),
+        "relay_markers_swept": len(markers_swept),
+        "relay_rows_removed": len(relay_removed),
+        "relay_rows_kept": relay_kept,
+        "relay_state_files_removed": len(relay_files_removed),
     }
 
 
@@ -367,9 +990,12 @@ def memory_hygiene() -> dict:
     seven_ago = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
 
     with db.write():
+        from okuro.sense.provenance import NOT_OWNER_ENDORSED
+
+        # Never what the owner endorsed: only his words retire it (okuro.sense.provenance).
         cur = db.execute(
             """UPDATE agent_memory SET confidence = MAX(confidence - 0.1, 0.0)
-               WHERE last_accessed < ? AND confidence > 0.1""",
+               WHERE last_accessed < ? AND confidence > 0.1 AND """ + NOT_OWNER_ENDORSED,
             (ninety_ago,),
         )
         decayed = cur.rowcount
@@ -379,7 +1005,8 @@ def memory_hygiene() -> dict:
         # rows. vec_memory has no cascade to agent_memory (see docstring).
         low_ids = [
             r["id"] for r in db.fetchall(
-                "SELECT id FROM agent_memory WHERE confidence <= 0.05")
+                "SELECT id FROM agent_memory WHERE confidence <= 0.05 AND "
+                + NOT_OWNER_ENDORSED)
         ]
         # SUPERSEDED = rows that ARE pointed-at (an error that was replaced),
         # demoted to <=0.1, whose replacement (the correcting row) is >7d old.
@@ -485,6 +1112,15 @@ def memory_hygiene() -> dict:
     }
 
 
+def quote_check() -> dict:
+    """Owner decision 2026-11-28 (option A): an owner_quote is proof only once
+    it is found in his own messages. Runs after the trace ingest; see
+    okuro.sense.quote_check."""
+    from okuro.sense.quote_check import run
+
+    return run()
+
+
 def thoughts_aging() -> dict:
     """Dismiss surfaced-but-unengaged opens > 30d, flag stuck opens > 14d.
 
@@ -499,11 +1135,15 @@ def thoughts_aging() -> dict:
     thirty_ago = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
     fourteen_ago = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat()
 
+    from okuro.sense.provenance import NOT_OWNER_ENDORSED
+
+    # Never what the owner endorsed: only his words retire it (okuro.sense.provenance).
     cur = db.execute(
         """UPDATE thoughts SET status = 'dismissed'
            WHERE status = 'open'
              AND last_surfaced IS NOT NULL
-             AND last_surfaced < ?""",
+             AND last_surfaced < ?
+             AND """ + NOT_OWNER_ENDORSED,
         (thirty_ago,),
     )
     dismissed = cur.rowcount
@@ -533,8 +1173,12 @@ def cortex_prune_stale() -> dict:
     stop surfacing as soon as this tick runs; the vec delete additionally
     stops them being scanned at all.
     """
-    from okuro.cortex.reclaim import tombstone_and_purge
+    from okuro.cortex.reclaim import (
+        split_by_root_reachability,
+        tombstone_and_purge_batched,
+    )
     from okuro.db import get_db
+    from okuro.system.job_status import JobPartial
 
     db = get_db()
 
@@ -542,23 +1186,33 @@ def cortex_prune_stale() -> dict:
         "SELECT DISTINCT file_path FROM cortex_docs WHERE deleted_at IS NULL"
     )
 
-    missing_paths: list[str] = []
-    for row in rows:
-        fp = row["file_path"]
-        if fp and not Path(fp).is_file():
-            missing_paths.append(fp)
+    # A file is only "gone" if its root can be judged. An unreachable root
+    # (NAS down, unmounted disk) is SKIPPED, never read as "every file was
+    # deleted" — that hard-deleted its vectors and cost a full re-embed when
+    # it came back.
+    judgeable, skipped = split_by_root_reachability(
+        db, [r["file_path"] for r in rows if r["file_path"]]
+    )
+    missing_paths = [fp for fp in judgeable if not Path(fp).is_file()]
 
-    if not missing_paths:
-        log.info("cortex_prune_stale: 0 tombstoned")
-        return {"scanned": len(rows), "tombstoned": 0, "vectors_deleted": 0}
-
-    result = tombstone_and_purge(db, missing_paths)
+    result = (
+        tombstone_and_purge_batched(db, missing_paths)
+        if missing_paths else {"tombstoned": 0, "vectors_deleted": 0}
+    )
 
     log.info(
         "cortex_prune_stale: scanned=%d tombstoned=%d vectors_deleted=%d "
-        "(soft-deleted docs, hard-deleted vectors)",
-        len(rows), result["tombstoned"], result["vectors_deleted"],
+        "skipped_roots=%d (soft-deleted docs, hard-deleted vectors)",
+        len(rows), result["tombstoned"], result["vectors_deleted"], len(skipped),
     )
+    if skipped:
+        # The pass ran for every reachable root; the skip is the news.
+        raise JobPartial(
+            "cortex root(s) unreachable, their index kept unpruned: "
+            + ", ".join(f"{root} ({n} files)" for root, n in sorted(skipped.items())),
+            done=result["tombstoned"],
+            failed=len(skipped),
+        )
     return {
         "scanned": len(rows),
         "tombstoned": result["tombstoned"],
@@ -605,9 +1259,19 @@ def wal_truncate() -> dict:
 
     conn = get_db().conn
     cur = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    result = cur.fetchone()  # (busy, log_frames, checkpointed)
+    row = cur.fetchone()  # (busy, log_frames, checkpointed)
+    # okuro's connections return rows as dicts (column name -> value), so the
+    # positional read crashed on every run; take the values in column order.
+    result = list(row.values()) if isinstance(row, dict) else list(row or ())
     log.info("wal_truncate: %s", result)
-    return {"checkpoint": list(result or ())}
+    if result and result[0] == 1:
+        # busy=1: a reader blocked it and the WAL was NOT truncated. One is a
+        # passing reader; two in a row (daemon-task-skipping) is a stuck one.
+        from okuro.system.job_status import JobSkipped
+
+        raise JobSkipped(f"checkpoint blocked by a reader — WAL not truncated "
+                         f"({result[1]} frames)")
+    return {"checkpoint": result}
 
 
 def memory_recall_gate() -> dict:
@@ -639,10 +1303,17 @@ def memory_recall_gate() -> dict:
     r = evaluate_recall(sample=120, k=10, seed=7)
 
     if r.get("ok") is None:
-        log.warning("memory_recall_gate: eval could not run (%s)", r.get("error"))
-    elif r["breaches"]:
+        # The gate did not check anything — a skip, not a pass
+        # (okuro.system.job_status).
+        from okuro.system.job_status import JobSkipped
+
+        raise JobSkipped(f"recall eval could not run: {r.get('error')}")
+    if r["breaches"]:
         log.warning("memory_recall_gate: RECALL REGRESSION — %s",
                     "; ".join(r["breaches"]))
+        # A regression is the gate's FAILURE, not a pass with a warning: the
+        # run record must say failed so health raises daemon-task-failing.
+        raise RuntimeError("recall regression — " + "; ".join(r["breaches"]))
     else:
         log.info(
             "memory_recall_gate: ok (MRR %.3f, recall@10 %.3f, junk %.3f)",
@@ -653,28 +1324,14 @@ def memory_recall_gate() -> dict:
 
 
 def db_vacuum() -> dict:
-    """Reclaim freelist + truncate WAL.
+    """THE weekly VACUUM — gated on a fresh restic dump, reclaimable space and
+    the write lock; skipped / noop / ok / failed are distinct run records.
+    The logic lives in okuro.system.db_vacuum (one place)."""
+    from okuro.system.db_vacuum import run
 
-    Observed pre-fix: 380 MB file + 376 MB WAL on 12 MB real data (96%
-    freelist). Running weekly keeps the file proportional to content.
-    """
-    from okuro.db import get_db
-
-    db = get_db()
-    conn = db.conn
-
-    # wal_checkpoint must happen before VACUUM to minimize WAL growth.
-    cur = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    checkpoint = cur.fetchone()  # (busy, log_frames, checkpointed)
-    conn.commit()
-
-    conn.execute("VACUUM")
-    conn.commit()
-
-    db_path = okuro_home() / "okuro.db"
-    size_bytes = db_path.stat().st_size if db_path.is_file() else 0
-    log.info("db_vacuum: size=%d bytes, checkpoint=%s", size_bytes, checkpoint)
-    return {"size_bytes": size_bytes, "checkpoint": list(checkpoint or ())}
+    result = run()
+    log.info("db_vacuum: %s", result)
+    return result
 
 
 def profile_enrich() -> dict:
@@ -689,17 +1346,42 @@ def profile_enrich() -> dict:
     from okuro.sense import rules
     from okuro.yu.profile import get_profile_raw
 
+    from okuro.system import attempt_backoff
+    from okuro.system.job_status import noop
+
     profile = get_profile_raw() or {}
     targets = rules._collect_enrichment_targets(profile)
     if not targets:
         log.debug("profile_enrich: nothing to do")
         return {"targets": 0, "updated": 0, "persisted": False}
 
+    # The same targets after an attempt that changed nothing get the same
+    # answer: wait (1 h / 4 h / 24 h) instead of one Sonnet call per 15-min
+    # tick. Any change to the rules is a new key and runs at once.
+    key = attempt_backoff.input_key(targets)
+    if not attempt_backoff.may_try("profile-enrich", key):
+        return noop("unchanged rules after an unproductive enrichment — backing off")
+
     result = rules.enrich(dry_run=False)
+    if result.get("refused"):
+        # The spend guard refused the call: deferred work, never a failure
+        # (bridge/spend_guard.py "WHAT A JOB DOES WITH A REFUSAL"). Not
+        # recorded as an attempt, so the next run asks again instead of
+        # waiting out the 1 h failure back-off and hiding the backlog.
+        log.info("profile_enrich: deferred by the spend guard (%s targets)", result.get("targets"))
+        return {**result, "deferred": result.get("targets") or 0}
+    attempt_backoff.record("profile-enrich", key,
+                           productive=bool(result.get("updated")) and not result.get("error"))
     log.info(
         "profile_enrich: targets=%s updated=%s persisted=%s",
         result.get("targets"), result.get("updated"), result.get("persisted"),
     )
+    if result.get("error"):
+        # Bridge down / unparseable reply: the targets stay and are retried,
+        # but this run enriched nothing (okuro.system.job_status).
+        from okuro.system.job_status import JobSkipped
+
+        raise JobSkipped(f"rule enrichment LLM unavailable: {result['error']}"[:300])
     return result
 
 
@@ -800,6 +1482,34 @@ def proactive_scan() -> dict:
     return scan_once()
 
 
+def sources_poll() -> dict:
+    """Handler for ``sources-poll`` — list due sources, record first sights."""
+    from okuro.sources.poll import poll_once
+
+    return poll_once()
+
+
+def sources_ingest() -> dict:
+    """Handler for ``sources-ingest`` — transcribe, file, extract, route."""
+    from okuro.sources.ingest import ingest_once
+
+    return ingest_once()
+
+
+def sources_briefing() -> dict:
+    """Handler for ``sources-briefing`` — send the daily email when due."""
+    from okuro.sources.briefing import tick
+
+    return tick()
+
+
+def library_watch() -> dict:
+    """Handler for ``library-watch`` — run the library watches whose cron is due."""
+    from okuro.library.discover.watch import run_due_watches
+
+    return run_due_watches()
+
+
 def notes_extract() -> dict:
     """Extract typed, tagged items from changed okuro notes.
 
@@ -842,12 +1552,29 @@ def inbox_heartbeat() -> dict:
     return surface_pass()
 
 
+def human_queue_refresh() -> dict:
+    """Re-project ONLY the human queue into the inbox, then shelve it.
+
+    Handler for the ``human-queue-refresh`` DaemonTask (every 5 min). The full
+    ``inbox-reduce`` runs every 30 min; at that cadence a run that parked could
+    sit unseen for half an hour, and one already answered could keep asking on
+    NOW. This pass reads only the queue (one task scan, ~2.4 s cold, measured
+    2026-10-29) and supersedes only queue rows.
+    """
+    from okuro.sense.inbox.reducer import QUEUE_TABLES, reduce_once, surface_queue
+
+    result = reduce_once(only=QUEUE_TABLES)
+    result["surfaced"] = surface_queue()
+    return result
+
+
 def commitment_infer() -> dict:
     """LLM-infer per-session implicit follow-ups from recent provider sessions.
 
     Handler for the ``commitment-infer`` DaemonTask (every 15m). Bounded
-    (max sessions/run + per-call timeout) and provider-failure safe — a
-    failed session is watermarked, never crashes the daemon. Folds the
+    (max sessions/run + per-call timeout). A session the provider failed on
+    is NOT watermarked — it is retried next run — and the run ends skipped
+    (none judged) or partial (some judged), never "ok". Folds the
     commitment-expiry sweep into the same pass.
     """
     from okuro.sense.commitments import infer_recent
@@ -904,11 +1631,13 @@ def telemetry_rotate() -> dict:
 # subtasks -> failed) and only when a GET happens to touch the task; pending
 # orphans it ignores entirely. This daemon job is the missing respawn path.
 
-_RECONCILE_MAX_ATTEMPTS = 3
-# Statuses that mean "an engine should be actively driving this right now".
-# Everything else (done/cancelled/failed/halted/blocked/waiting_user) is
-# either terminal or a legitimate park — left untouched.
-_RECONCILE_RESUMABLE = frozenset({"pending", "active", "planning"})
+from okuro.orchestrator.lifecycle import RESTART_BUDGET as _RECONCILE_MAX_ATTEMPTS  # noqa: E402
+# Statuses that mean "an engine should be actively driving this right now" —
+# the orchestrator's single definition (state.DRIVEN_STATUSES, R8). A task
+# halted by an ABNORMAL engine exit (halt_reason=engine_crash) is resumed too;
+# every other halt, and done/failed/blocked/waiting_user, is left untouched.
+from okuro.orchestrator.state import DRIVEN_STATUSES as _RECONCILE_RESUMABLE  # noqa: E402
+from okuro.orchestrator.state import is_resumable as _is_resumable  # noqa: E402
 
 
 def _tasks_dir() -> Path:
@@ -925,21 +1654,12 @@ def _reconcile_progress_sig(task_dir: Path, status: str) -> str:
     When this changes between cycles the task genuinely advanced, so the
     backoff counter resets and we keep helping. When it stays flat across
     _RECONCILE_MAX_ATTEMPTS respawns, the task is broken — stop respawning.
+    B8 — one definition (lifecycle.progress_sig), shared with the API's GET
+    reconciler and the feed's "try n of 3".
     """
-    import yaml
+    from okuro.orchestrator.lifecycle import progress_sig
 
-    done = 0
-    plan = task_dir / "plan.yaml"
-    if plan.is_file():
-        try:
-            pdata = yaml.safe_load(plan.read_text()) or {}
-            for phase in pdata.get("phases") or []:
-                for st in phase.get("subtasks") or []:
-                    if (st.get("status") or "").lower() == "done":
-                        done += 1
-        except Exception:
-            pass
-    return f"{status}:{done}"
+    return progress_sig(task_dir, status)
 
 
 def _read_reconcile_state(task_dir: Path) -> dict:
@@ -998,7 +1718,7 @@ def _api_bearer_token() -> str | None:
 
 
 def _post_resume(base_url: str, task_id: str) -> str:
-    """POST /api/tasks/{id}/resume. Returns 'resumed' | 'skip' | 'unreachable'.
+    """POST /api/tasks/{id}/resume. Returns 'resumed' | 'skip' | 'unreachable' | 'error: <code>'.
 
     The endpoint owns all guards: live engine -> 409, terminal -> 409,
     spawn-lock + spawn-grace prevent double-spawn. So a blind POST is
@@ -1020,7 +1740,11 @@ def _post_resume(base_url: str, task_id: str) -> str:
             return "resumed" if resp.status in (200, 202) else "skip"
     except urllib.error.HTTPError as exc:
         # 409 = live engine or terminal (not an orphan); 404 = gone. Not errors.
-        return "skip"
+        if exc.code in (404, 409):
+            return "skip"
+        # Anything else (401 auth, 5xx) means recovery did NOT happen — the
+        # 2026-06-19 401 was read as "skip" and recovery sat dead unseen.
+        return f"error: HTTP {exc.code}"
     except (urllib.error.URLError, OSError):
         # Orchestrator API down (e.g. mid-restart) — try again next cycle.
         return "unreachable"
@@ -1036,7 +1760,9 @@ def reconcile_orphaned_engines() -> dict:
     ``.reconcile.json`` backoff caps respawns per progress-signature so a
     genuinely-broken task is not respawned forever.
 
-    Silent-when-clean. Never raises — a bad task dir is skipped, not fatal.
+    Silent-when-clean. A bad task dir is skipped, not fatal. The run ends
+    skipped when the API was unreachable for every task it needed, partial
+    when some resumes were refused or unreadable (okuro.system.job_status).
     """
     import time
 
@@ -1051,6 +1777,7 @@ def reconcile_orphaned_engines() -> dict:
     base_url = f"http://127.0.0.1:{orchestrator_port()}"
     scanned = resumed = skipped = exhausted = unreachable = 0
     resumed_ids: list[str] = []
+    errors: list[str] = []
 
     for task_dir in sorted(tasks_dir.glob("task-*")):
         task_yaml = task_dir / "task.yaml"
@@ -1065,12 +1792,13 @@ def reconcile_orphaned_engines() -> dict:
                 task_yaml.read_text(),
                 Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader),
             ) or {}
-        except Exception:
+        except Exception as exc:
+            errors.append(f"{task_dir.name}: task.yaml unreadable ({exc.__class__.__name__})")
             continue
 
         status = (data.get("status") or "").lower()
         # Parked-on-user tasks legitimately have no live engine — leave them.
-        if status not in _RECONCILE_RESUMABLE or data.get("awaiting") or data.get("status") == "waiting_user":
+        if not _is_resumable(data):
             skipped += 1
             continue
 
@@ -1081,12 +1809,33 @@ def reconcile_orphaned_engines() -> dict:
             state = {"sig": sig, "attempts": 0}
         if state.get("attempts", 0) >= _RECONCILE_MAX_ATTEMPTS:
             exhausted += 1
+            # B8 — a crashed run restarted RESTART_BUDGET times at the same
+            # progress point is not restarted again: say so on the run
+            # (halted + engine_restarts_exhausted, the owner continues it)
+            # instead of leaving "okuro restarts it" up forever. Only from
+            # halted + engine_crash: that status proves no engine runs it
+            # (a live one would have set active); an `active` orphan is the
+            # GET reconciler's, which checks liveness first.
+            try:
+                from okuro.orchestrator import lifecycle
+
+                lifecycle.halt_dead_engine(
+                    task_dir.name, task_dir.parent, source="daemon",
+                    reason=lifecycle.RESTARTS_EXHAUSTED,
+                    from_statuses=("halted",), from_reason=lifecycle.CRASH,
+                    error=f"restarted {_RECONCILE_MAX_ATTEMPTS} times without progress",
+                    log_type="task_restarts_exhausted")
+            except Exception as exc:  # noqa: BLE001 — one task never stops the sweep
+                errors.append(f"{task_dir.name}: exhausted mark failed ({exc.__class__.__name__})")
             continue
 
         outcome = _post_resume(base_url, task_dir.name)
         if outcome == "unreachable":
             unreachable += 1
             continue  # don't burn an attempt when the API is mid-restart
+        if outcome.startswith("error"):
+            errors.append(f"{task_dir.name}: resume refused ({outcome[7:]})")
+            continue
         if outcome == "resumed":
             state["attempts"] = state.get("attempts", 0) + 1
             state["last_ts"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -1101,13 +1850,24 @@ def reconcile_orphaned_engines() -> dict:
             "reconcile_orphaned_engines respawned %d orphaned task(s): %s",
             resumed, ", ".join(resumed_ids),
         )
-    return {
+    out = {
         "scanned": scanned,
         "resumed": resumed,
         "skipped": skipped,
         "exhausted": exhausted,
         "unreachable": unreachable,
     }
+    if unreachable or errors:
+        from okuro.system.job_status import JobPartial, JobSkipped
+
+        failed = unreachable + len(errors)
+        why = "; ".join(([f"orchestrator API unreachable for {unreachable} task(s)"]
+                         if unreachable else []) + errors[:5])
+        log.warning("reconcile_orphaned_engines incomplete: %s", why)
+        if resumed == 0 and unreachable and not errors:
+            raise JobSkipped(why)
+        raise JobPartial(why, done=max(0, scanned - failed), failed=failed)
+    return out
 
 
 def canon_drift_alarm() -> dict:
@@ -1132,9 +1892,11 @@ def canon_drift_alarm() -> dict:
     try:
         from okuro.cli.mcp_config import registration_status
         st = registration_status()
-    except Exception as exc:  # never let a probe kill the scheduler
-        log.debug("canon_drift_alarm: probe failed (%s)", exc)
-        return {"drift": None}
+    except Exception as exc:  # the alarm could not look — a skip, not "in sync"
+        from okuro.system.job_status import JobSkipped
+
+        log.warning("canon_drift_alarm: probe failed (%s)", exc)
+        raise JobSkipped(f"MCP registration probe failed: {exc}") from exc
 
     providers = st.get("providers", {})
     stale = sorted(n for n, p in providers.items() if p.get("stale"))
@@ -1176,11 +1938,18 @@ def managed_repo_sync() -> dict:
     try:
         from okuro.repos.lifecycle import list_repos, sync_repo
     except Exception as exc:
-        log.debug("managed_repo_sync: import failed (%s)", exc)
-        return {"synced": None}
+        # A broken import is a real failure, recorded failed — never "ok".
+        raise RuntimeError(f"managed_repo_sync: import failed ({exc})") from exc
 
     skip = {"pending", "cloning", "indexing", "error"}
-    rows = [r for r in list_repos() if r.get("status") not in skip]
+    # Exception: an error repo whose clone is MISSING was never cloned (its
+    # first clone failed). sync_repo now performs that first clone, so the
+    # sweep is exactly where it heals — skipping it left three repos broken
+    # for four weeks (2026-09-03 → 09-30). Auth errors stay skipped.
+    rows = [r for r in list_repos()
+            if r.get("status") not in skip
+            or (r.get("status") == "error" and r.get("path")
+                and not Path(r["path"]).exists())]
     synced, failed = [], []
     for rec in rows:
         try:
@@ -1194,6 +1963,10 @@ def managed_repo_sync() -> dict:
             "MANAGED REPO SYNC — %d of %d repo(s) failed to sync: %s",
             len(failed), len(rows), ", ".join(f["id"] for f in failed),
         )
+        from okuro.system.job_status import finish
+
+        finish(len(synced), len(failed), "repo syncs",
+               why=f"{failed[0]['id']}: {failed[0]['detail']}"[:200])
     return {"synced": len(synced), "failed": len(failed), "skipped": len(list_repos()) - len(rows)}
 
 
@@ -1214,9 +1987,11 @@ def repo_auth_alarm() -> dict:
     try:
         from okuro.repos.lifecycle import probe_credentials
         res = probe_credentials(mark=True)
-    except Exception as exc:  # never let a probe kill the scheduler
-        log.debug("repo_auth_alarm: probe failed (%s)", exc)
-        return {"broken": None}
+    except Exception as exc:  # the alarm could not look — a skip, not "healthy"
+        from okuro.system.job_status import JobSkipped
+
+        log.warning("repo_auth_alarm: probe failed (%s)", exc)
+        raise JobSkipped(f"credential probe failed: {exc}") from exc
     if not res.get("broken"):
         return {"broken": False, "checked": res.get("checked", 0)}
     for grp in res["broken"]:
@@ -1254,9 +2029,11 @@ def code_drift_alarm() -> dict:
     try:
         from okuro.system.code_version import detect_code_drift
         drift = detect_code_drift()
-    except Exception as exc:  # never let a staleness check kill the scheduler
-        log.debug("code_drift_alarm: detection failed (%s)", exc)
-        return {"drift": None}
+    except Exception as exc:  # the alarm could not look — a skip, not "in sync"
+        from okuro.system.job_status import JobSkipped
+
+        log.warning("code_drift_alarm: detection failed (%s)", exc)
+        raise JobSkipped(f"code drift detection failed: {exc}") from exc
     if not drift:
         return {"drift": False}
     log.warning(
@@ -1308,9 +2085,11 @@ def kind_drift_alarm() -> dict:
             KIND_ORCHESTRATOR, KIND_SCRIPT, TIER_FAST, TIER_QUALITY,
             TIER_STANDARD, get_all_tasks,
         )
-    except Exception as exc:  # never let an alarm kill the scheduler
-        log.debug("kind_drift_alarm: import failed (%s)", exc)
-        return {"checked": 0}
+    except Exception as exc:  # the alarm could not look — a skip, not "clean"
+        from okuro.system.job_status import JobSkipped
+
+        log.warning("kind_drift_alarm: import failed (%s)", exc)
+        raise JobSkipped(f"kind drift alarm could not load: {exc}") from exc
 
     observed = _read_bridge_usage(_KIND_DRIFT_WINDOW_HOURS)
     if not observed:
@@ -1400,9 +2179,101 @@ def _read_bridge_usage(window_hours: int) -> dict:
                     continue
                 grouped.setdefault(caller, []).append(row)
     except OSError as exc:
-        log.debug("kind_drift_alarm: usage read failed (%s)", exc)
-        return {}
+        # Unreadable is "could not look", not "no calls" (a missing file,
+        # above, is the genuine nothing-to-do).
+        from okuro.system.job_status import JobSkipped
+
+        log.warning("kind_drift_alarm: usage read failed (%s)", exc)
+        raise JobSkipped(f"bridge usage log unreadable: {exc}") from exc
     return grouped
+
+
+#: Wall-clock budget for one nightly run. The suite measured ~57 min serial on
+#: 2026-09-24, so this is the number that decides whether a verdict exists.
+_FULL_SUITE_BUDGET_S = 3600
+
+#: The browser gates' own pass (full_suite_gate.py --browser, under xvfb-run).
+_BROWSER_GATES_BUDGET_S = 2400
+
+
+def _run_suite_gate(label: str, gate_args: list[str], budget_s: int, record: str) -> dict:
+    """Run scripts/full_suite_gate.py once; WARNING on red or on overrun."""
+    import subprocess
+    import sys
+
+    from okuro.system.proc_group import signal_group
+    from okuro.system.serving import source_checkout
+
+    # The suite runs in the CHECKOUT — its git, node_modules and untracked
+    # test inputs — never in the serving tree this daemon runs.
+    repo = source_checkout()
+    gate = repo / "scripts" / "full_suite_gate.py"
+    if not gate.is_file():
+        log.debug("%s: %s absent — not an okuro source checkout", label, gate)
+        return {"ran": False}
+
+    try:
+        # Own session, so a timeout kills the gate's pytest child too — a
+        # kill() on the gate alone left pytest running against a dead pipe.
+        with subprocess.Popen(
+            [sys.executable, str(gate), *gate_args],
+            cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, start_new_session=True,
+        ) as proc:
+            try:
+                stdout, _ = proc.communicate(timeout=budget_s)
+            except subprocess.TimeoutExpired:
+                # TERM first: the gate runs each pytest pass in that pass's
+                # OWN session (so a leaked descendant cannot hold it), which a
+                # signal to this group no longer reaches — the gate ends its
+                # pass on SIGTERM. KILL only what is still there after.
+                signal_group(proc.pid)
+                try:
+                    proc.communicate(timeout=30)
+                except subprocess.TimeoutExpired:
+                    signal_group(proc.pid, kill=True)
+                    proc.communicate()
+                # Loud: at DEBUG this read as "completed in 3600.1s" for three
+                # nights running, while no verdict was recorded at all.
+                log.warning(
+                    "%s DID NOT FINISH within %ds — no verdict was recorded; "
+                    "the last one in ~/.okuro/gates/%s is stale.",
+                    label.upper(), budget_s, record,
+                )
+                from okuro.system.job_status import JobSkipped
+
+                raise JobSkipped(f"{label} did not finish within {budget_s}s — "
+                                 f"no verdict; ~/.okuro/gates/{record} is stale")
+    except subprocess.SubprocessError as exc:
+        raise RuntimeError(f"{label}: could not run the gate ({exc})") from exc
+    except OSError as exc:
+        raise RuntimeError(f"{label}: could not launch the gate ({exc})") from exc
+
+    out = (stdout or "").strip()
+    if proc.returncode == 0:
+        return {"ran": True, "ok": True}
+    if proc.returncode == 3:
+        # The gate's INCOMPLETE (scripts/full_suite_gate.py EXIT_INCOMPLETE): a
+        # pass did not run to completion, so there is no verdict — not RED.
+        log.warning("%s INCOMPLETE — a pass did not run to completion; no verdict.\n%s",
+                    label.upper(), out[-2000:] or "(no output)")
+        from okuro.system.job_status import JobSkipped
+
+        raise JobSkipped(f"{label} INCOMPLETE — a pass did not run to completion; "
+                         f"~/.okuro/gates/{record} records why")
+
+    # The gate already prints the offending node ids and the stash procedure
+    # for proving one pre-existing; carry its own words rather than re-deriving
+    # a summary that could disagree with the record it just wrote.
+    log.warning(
+        "%s RED — failures beyond the known baseline on this checkout. "
+        "A push will be refused until this is resolved.\n%s",
+        label.upper(), out[-2000:] or "(no output)",
+    )
+    # Red is the gate's verdict, recorded as a FAILED run (health:
+    # daemon-task-failing) — not an "ok" run that logged a warning.
+    tail = out.splitlines()[-1] if out else "no output"
+    raise RuntimeError(f"{label} RED (exit {proc.returncode}): {tail[:200]}")
 
 
 def full_suite() -> dict:
@@ -1428,34 +2299,43 @@ def full_suite() -> dict:
     Idle-hours by default (04:00) so a 14-minute CPU burn never lands mid-work.
     Silent when the run is green or only the known baseline fails.
     """
-    import subprocess
-    import sys
+    return _run_suite_gate("full suite", [], _FULL_SUITE_BUDGET_S, "full-suite.json")
 
-    repo = Path(__file__).resolve().parents[3]
-    gate = repo / "scripts" / "full_suite_gate.py"
-    if not gate.is_file():
-        log.debug("full_suite: %s absent — not an okuro source checkout", gate)
-        return {"ran": False}
 
-    try:
-        proc = subprocess.run(
-            [sys.executable, str(gate)],
-            cwd=repo, capture_output=True, text=True, timeout=3600,
-        )
-    except Exception as exc:  # never let a test run kill the scheduler
-        log.debug("full_suite: run failed (%s)", exc)
-        return {"ran": False, "error": str(exc)}
+def browser_gates() -> dict:
+    """The browser gates (tests/web/*_live.py) as their own nightly pass.
 
-    out = (proc.stdout or "").strip()
-    if proc.returncode == 0:
-        return {"ran": True, "ok": True}
-
-    # The gate already prints the offending node ids and the stash procedure
-    # for proving one pre-existing; carry its own words rather than re-deriving
-    # a summary that could disagree with the record it just wrote.
-    log.warning(
-        "FULL SUITE RED — failures beyond the known baseline on this checkout. "
-        "A push will be refused until this is resolved.\n%s",
-        out[-2000:] or "(no output)",
+    Split out of ``full_suite`` 2026-09-24: 655 s of a suite that had grown to
+    its 3600 s budget, and under the daemon (no display) 67 of their WebKit
+    tests ERRORED instead of testing. Here they run under ``xvfb-run -a``.
+    """
+    return _run_suite_gate(
+        "browser gates", ["--browser"], _BROWSER_GATES_BUDGET_S, "browser-gates.json",
     )
-    return {"ran": True, "ok": False}
+
+
+def watch_after_merge() -> dict:
+    """Notice a new main head and start the watch-after-merge worker for it.
+
+    Owner ruling ccce091e (2026-10-14): after every merge into main the full
+    suite runs in the background, is diffed against the stored main-failure
+    list, and each new red gets a bell + todo. Merges are never blocked.
+
+    This tick is cheap (two git reads); the suite runs in a transient systemd
+    unit (okuro.system.main_watch.launch_worker), because every deploy
+    restarts this daemon and would kill a child mid-suite.
+    """
+    from okuro.system.serving import source_checkout
+
+    repo = source_checkout()
+    if not (repo / ".git").exists() or not (repo / "scripts" / "full_suite_gate.py").is_file():
+        log.debug("watch-after-merge: no gate script — not an okuro source checkout")
+        return {"ran": False}
+    from okuro.system.main_watch import tick
+
+    out = tick(repo)
+    launched = out.get("launched")
+    if launched and launched not in ("systemd-run", "session"):
+        # A queued head with no worker is a watch that is not happening.
+        raise RuntimeError(f"watch-after-merge: could not start the worker — {launched}")
+    return out

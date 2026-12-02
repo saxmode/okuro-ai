@@ -4,9 +4,11 @@
 # purpose: Provider configuration loader.
 # index:
 #   imports
-#   def load_config
+#   def _with_local_models
+#   def load_config / _load_config_raw
 #   def get_provider
 #   def get_routing
+#   def get_prefer_local / get_fallback_local
 #   def validate_binaries
 #   def _check_local_provider
 #   def resolve_default_provider
@@ -23,18 +25,23 @@ import os
 import shutil
 import urllib.request
 from pathlib import Path
+from okuro.relay.policy import AGY_COMPACT_AT as _RELAY_AGY_COMPACT_AT
+from okuro.relay.policy import AGY_ENV as _RELAY_AGY_ENV
 
 import yaml
 from okuro.db.engine import okuro_home
 
+from .local_only import LOCAL_ONLY_CAPABILITIES
+from .local_only import urlopen as _urlopen   # no proxy inside a local-only call
+
 CONFIG_PATH = okuro_home() / "config.yaml"
 
-# okuro-reserved local-inference endpoint. Deliberately OUTSIDE tm-inference's
-# 1320x cluster (tm-inference owns 0.0.0.0:13207) so that when the engine
-# registry has no live entry for a model, the local provider fails with
-# connection-refused rather than silently routing okuro's request into
-# tm-inference's server. In normal operation resolve_endpoint() returns the
-# registry's per-model port (each engine binds its own); this is the fallback.
+# okuro's loopback local-model gateway (okuro.inference.gateway, hosted by
+# okuro-daemon): OpenAI + Anthropic compatible, routes by `model` to the
+# engine serving that ACTIVATED bundle and starts it on demand. Deliberately
+# OUTSIDE tm-inference's 1320x cluster (tm-inference owns 0.0.0.0:13207), so a
+# daemon that is down fails with connection-refused rather than silently
+# routing okuro's request into somebody else's server.
 LOCAL_FALLBACK_ENDPOINT = "http://127.0.0.1:13337"
 
 # Canonical preference order for default provider selection. Picks the
@@ -55,6 +62,11 @@ log = logging.getLogger(__name__)
 
 _config_cache = None
 _config_mtime = 0.0
+#: config.yaml's stat signature when _config_cache was read (yu.conventions
+#: .file_signature) — any write by any process changes it, also a backup
+#: restore that puts back an OLDER mtime (shutil.copy2), which `mtime >`
+#: never saw
+_config_sig = None
 
 # Default provider config (embedded, no external file needed)
 _DEFAULT_CONFIG = {
@@ -84,7 +96,40 @@ _DEFAULT_CONFIG = {
                 "--exclude-dynamic-system-prompt-sections",
                 "--no-chrome",
             ],
+            # Structured mode (invoke(json_schema=..., allowed_tools=[...])).
+            # Always emitted in `--flag=value` form: --tools is VARIADIC and
+            # would otherwise swallow the trailing positional prompt
+            # (measured 2026-09-27, CLI 2.1.283). With --json-schema the
+            # CLI's final text IS the schema-valid JSON, and the result event
+            # carries it parsed as `structured_output`.
+            "structured_flags": {"tools": "--tools", "json_schema": "--json-schema"},
+            # How a NON-streaming call reports token usage (bridge.executor
+            # .execute). `--output-format json` prints ONE result envelope:
+            # `result` (the text callers used to get as stdout),
+            # `structured_output`, `usage` (input / output / cache_read /
+            # cache_creation tokens) and `total_cost_usd`. Probed 2026-10-08
+            # on CLI 2.1.294, sonnet. A provider without this block records
+            # null usage, never zeros.
+            "usage_output": {"flags": ["--output-format", "json"], "format": "claude-json"},
+            # invoke(read_only_tools=[...]) — an agent that may READ and
+            # nothing else (the orchestrator planner, which runs BEFORE the
+            # owner's plan gate). Verified on CLI 2.1.292 (2026-10-07):
+            # dontAsk denies every tool not in --allowedTools; the empty
+            # --setting-sources stops the user's settings allow-rules from
+            # pre-approving writers (write_memory, Bash(...)); that also drops
+            # user-scoped MCP servers, so okuro is passed back explicitly via
+            # --mcp-config (--strict-mcp-config: nothing else).
+            "read_only": {
+                "replace_flags": {"--permission-mode": "dontAsk"},
+                "flags": ["--setting-sources", "", "--strict-mcp-config"],
+                "builtin_tools": ["Read", "Grep", "Glob"],
+                "allow_flag": "--allowedTools",
+                "mcp_tool_prefix": "mcp__okuro__",
+            },
             "model_flag": "--model",
+            # invoke(thinking_tokens=N): the env var the CLI reads its extended-
+            # thinking budget from. Tool mode sets it to 0 unless a budget is given.
+            "thinking_env": "MAX_THINKING_TOKENS",
             "env_strip": ["CLAUDECODE"],
             "extra_flags": {
                 "system_prompt": "--system-prompt",
@@ -104,7 +149,16 @@ _DEFAULT_CONFIG = {
             # Measured 2026-09-06: reads a token AND a shape out of a PNG even
             # under invoke(tool=True), because Read is built in, not MCP, so
             # --strict-mcp-config does not remove it.
-            "vision": {"mechanism": "path-in-prompt", "max_images": 8},
+            # scoped_read: a tool-mode image call may read THOSE files and
+            # nothing else. dontAsk denies every tool use not pre-approved, the
+            # allow rule names each image (// = an absolute path), and the call
+            # runs in an empty cwd, because files under the cwd stay readable in
+            # dontAsk. Measured 2026-11-03 on CLI 2.1.317: the named image read,
+            # a file elsewhere DENIED; under bypassPermissions both read.
+            "vision": {"mechanism": "path-in-prompt", "max_images": 8,
+                       "scoped_read": {"replace_flags": {"--permission-mode": "dontAsk"},
+                                       "allow_flag": "--allowedTools",
+                                       "rule": "Read(/{path})"}},
         },
         # NOTE: the `gemini` provider was retired on 2026-07-18. The Gemini
         # CLI sunset for individuals on 2026-06-18 and Google's sanctioned
@@ -127,6 +181,11 @@ _DEFAULT_CONFIG = {
             "prompt_flag": "-p",
             "model_flag": "--model",
             "env_strip": [],
+            # Set on every agy spawn unless the caller's environment already
+            # has a value (setdefault, never override). Context Relay: agy's
+            # compaction point, settable only through this undocumented env
+            # var (measured 2026-11-08, unit = tokens). Owner decision D2.
+            "env_defaults": {_RELAY_AGY_ENV: str(_RELAY_AGY_COMPACT_AT)},
             "extra_flags": {},
             # Use agy's model IDs (left column of `agy models`), NOT the display
             # strings in its right column. The display names were configured on
@@ -182,6 +241,21 @@ _DEFAULT_CONFIG = {
                 "exec", "--skip-git-repo-check",
                 "--dangerously-bypass-approvals-and-sandbox",
             ],
+            # invoke(read_only_tools=[...]) — a review that may READ and
+            # nothing else (todo 53c528b6: reviews ran danger-full-access,
+            # approval never, in okuro's main tree; "read-only" was only a
+            # prompt line). The CLI's own sandbox confines its shell
+            # (`--sandbox read-only`, codex-cli 0.172.0). --ignore-user-config
+            # drops ~/.codex/config.toml, whose 17 MCP servers include writers
+            # (filesystem, git, docker, postgres) and whose hooks fire; okuro
+            # comes back as the only server with only the named tools
+            # (`enabled_tools`), and the account's model is passed back
+            # (okuro_mcp.codex_read_only_overrides).
+            "read_only": {
+                "drop_flags": ["--dangerously-bypass-approvals-and-sandbox"],
+                "flags": ["--sandbox", "read-only", "--ignore-user-config", "--ephemeral"],
+                "mcp_style": "codex-config",
+            },
             # Codex (ChatGPT subscription) tiers by REASONING EFFORT on the
             # account's model (from ~/.codex/config.toml, auto-updates on
             # upgrade), NOT by model name — those are account-gated and churn.
@@ -214,12 +288,12 @@ _DEFAULT_CONFIG = {
         "local": {
             "type": "local-http",
             "endpoint": LOCAL_FALLBACK_ENDPOINT,
-            "models": {
-                "fast": "qwen2-5-coder-7b",
-                "standard": "qwen3-6-35b-a3b-ud",
-                "quality": "glm-4-7-flash",
-                "long-ctx": "qwen3-next-80b-a3b",
-            },
+            # DERIVED, not declared: load_config() fills this from the
+            # ACTIVATED bundles (okuro.bridge.local_models.tier_map). The four
+            # static tm-inference aliases that sat here matched no bundle and
+            # pointed at a port nothing listened on. A tier named here in
+            # config.yaml still wins when it names an activated bundle id.
+            "models": {},
             "capabilities": ["text-generation", "code-generation", "long-context"],
             "default_timeout": 300,
             # VISION — OpenAI-compatible image_url content parts. NOT in
@@ -231,13 +305,29 @@ _DEFAULT_CONFIG = {
             "vision": {"mechanism": "content-parts", "max_images": 8},
         },
     },
+    # The local gateway's place in a capability's route — both directions are
+    # recorded when they fall back (tracker.log_fallback) and surface as a
+    # health cause, never silent; okuro works without local inference
+    # (decision 60427203).
+    #
+    # prefer_local: run on the LOCAL gateway first, by tier, whenever it is
+    #   healthy and serves that tier; the `routing` entry is the fallback.
+    # fallback_local: run on the `routing` entry first; the local gateway is
+    #   the fallback when that provider is not available or its call fails
+    #   (quota, auth, timeout). A capability in both lists is fallback_local.
+    #
+    # fast-draft is background work (cortex purposes, thought triage, model
+    # identification). It was prefer_local from 2026-10-05 (862dda30f) until
+    # The owner moved it back the same night: on 54 store-sampled files haiku
+    # gave ~54 specific purposes vs the local 7B's 41 specific / 11 generic /
+    # 2 wrong, and with purpose churn fixed (a4bb1ca0c) the call volume is
+    # low enough that haiku's ~11.5 s latency does not matter.
+    "prefer_local": [],
+    "fallback_local": ["fast-draft"],
     # Capability → provider routing. Model tier within a provider is
     # inferred from the capability name by resolve_provider() — 'fast-*'
     # picks the provider's "fast" model (DP01 money-efficient), 'deep-*'
     # / 'quality' picks "quality", everything else uses "standard".
-    #
-    # fast-draft routes to claude (haiku) on cost grounds; revisit once
-    # antigravity's tiers have been benchmarked against it.
     "routing": {
         "deep-research": "codex",
         "fast-draft": "claude",
@@ -370,39 +460,94 @@ def seed_inference_defaults(*, force: bool = False) -> Path | None:
     existing["inference"] = _build_dynamic_inference_defaults()
     CONFIG_PATH.write_text(yaml.safe_dump(existing, sort_keys=False))
     # Invalidate cache so next load picks up the freshly-written file.
-    global _config_cache, _config_mtime
+    global _config_cache, _config_mtime, _config_sig
     _config_cache = None
     _config_mtime = 0.0
+    _config_sig = None
     return CONFIG_PATH
 
 
+def _with_local_models(config: dict) -> dict:
+    """``config`` with every bundle-serving local-http provider's ``models``
+    derived from the activated bundles, plus the installed-but-not-yet-
+    activated ones beside them (see okuro.bridge.local_models).
+
+    A shallow copy — the cached config is never mutated. A local-http
+    provider pointed at a foreign server keeps its models verbatim. Any
+    failure (no bundle store, unreadable manifest) degrades to an empty
+    local model list: okuro works without local inference.
+    """
+    providers = config.get("providers") or {}
+    local = [n for n, p in providers.items()
+             if isinstance(p, dict) and p.get("type") == "local-http"]
+    if not local:
+        return config
+    try:
+        from .local_models import local_models, serves_bundles, tier_map
+
+        catalog = local_models()
+        activated, installed = catalog["activated"], catalog["installed"]
+    except Exception as exc:  # noqa: BLE001
+        log.debug("local models unavailable: %s", exc)
+        return config
+    out = dict(config)
+    out["providers"] = dict(providers)
+    for name in local:
+        prov = providers[name]
+        if not serves_bundles(prov):
+            continue
+        derived = dict(prov)
+        # Tiers map onto ACTIVATED models only: routing by capability must
+        # never land on a model okuro has not proved here. The installed ones
+        # are listed beside them so a picker can offer them by name and say
+        # that the first use costs an activation.
+        derived["models"] = tier_map(activated, prov.get("models") or {})
+        derived["activated_models"] = activated
+        derived["installed_models"] = installed
+        out["providers"][name] = derived
+    return out
+
+
 def load_config() -> dict:
+    """Load inference config with the local provider's models derived.
+
+    See :func:`_load_config_raw` for the file/default resolution; the
+    ``local`` provider's ``models`` are then filled from the activated
+    bundles (:func:`_with_local_models`).
+    """
+    return _with_local_models(_load_config_raw())
+
+
+def _load_config_raw() -> dict:
     """Load and cache inference config, reloading if file changed.
 
     Resolution order:
-    1. ``CONFIG_PATH`` exists with an ``inference`` section → use it
-       verbatim (user-customised configs are never overwritten).
+    1. ``CONFIG_PATH`` exists with an ``inference`` section → its top-level
+       keys win WHOLESALE over the dynamic defaults; a key it does not name
+       is inherited. So a block holding only ``background_budget`` sets the
+       budget and keeps the detected providers and routing (2026-10-13: the
+       refusal text says "raise bridge config background_budget", and doing
+       exactly that used to wipe the bridge). A full block behaves as before.
     2. ``CONFIG_PATH`` exists without an ``inference`` section → return
        in-memory dynamic defaults (claude-literal routes rewritten to
        whichever provider is detected). Not persisted — call
        ``seed_inference_defaults()`` from an install path to persist.
     3. ``CONFIG_PATH`` missing → in-memory dynamic defaults, same as #2.
     """
-    global _config_cache, _config_mtime
+    global _config_cache, _config_mtime, _config_sig
+    from okuro.yu.conventions import file_signature, settled
 
-    if not CONFIG_PATH.exists():
+    sig = file_signature(CONFIG_PATH)
+    if sig is None:
         return _build_dynamic_inference_defaults()
+    mtime = sig[3] / 1e9
 
-    try:
-        mtime = CONFIG_PATH.stat().st_mtime
-    except FileNotFoundError:
-        return _build_dynamic_inference_defaults()
-
-    if _config_cache is None or mtime > _config_mtime:
+    if _config_cache is None or sig != _config_sig:
         with open(CONFIG_PATH) as f:
             full_config = yaml.safe_load(f) or {}
         if "inference" in full_config:
-            _config_cache = full_config["inference"]
+            _config_cache = {**_build_dynamic_inference_defaults(),
+                             **(full_config["inference"] or {})}
         else:
             # File exists but the user hasn't customised inference yet —
             # synthesise dynamic defaults each load so detection changes
@@ -410,6 +555,8 @@ def load_config() -> dict:
             # next call. Cheap because detect() is shutil.which.
             _config_cache = _build_dynamic_inference_defaults()
         _config_mtime = mtime
+        # a file that changed within a timestamp tick is read again next call
+        _config_sig = sig if settled(sig) else None
 
     return _config_cache
 
@@ -422,6 +569,45 @@ def get_provider(name: str) -> dict | None:
 def get_routing() -> dict:
     """Get capability routing table."""
     return load_config().get("routing", {})
+
+
+def get_prefer_local() -> list[str]:
+    """Capabilities that try the local gateway before their routing entry.
+
+    A user config.yaml with an ``inference`` block written before this key
+    existed has none; it then inherits the shipped list rather than silently
+    keeping every background call on a paid CLI.
+
+    A ``local-only`` capability is never listed: it has no routing entry to
+    prefer local over (okuro.bridge.local_only).
+    """
+    config = load_config()
+    if "prefer_local" in config:
+        listed = list(config.get("prefer_local") or [])
+    else:
+        listed = list(_DEFAULT_CONFIG["prefer_local"])
+    fallback = set(get_fallback_local())
+    return [c for c in listed if c not in fallback and c not in LOCAL_ONLY_CAPABILITIES]
+
+
+def get_fallback_local() -> list[str]:
+    """Capabilities that run on their routing entry and fall back to the local
+    gateway when that provider is unavailable or its call fails.
+
+    Inherited from the shipped list when the user config has no such key —
+    the same rule as :func:`get_prefer_local`, so a config seeded on
+    2026-10-05 with ``prefer_local: [fast-draft]`` follows the decided
+    direction instead of pinning the old one.
+
+    A ``local-only`` capability is never listed: nothing runs before local
+    for it, so there is nothing local could be the fallback of.
+    """
+    config = load_config()
+    if "fallback_local" in config:
+        listed = list(config.get("fallback_local") or [])
+    else:
+        listed = list(_DEFAULT_CONFIG["fallback_local"])
+    return [c for c in listed if c not in LOCAL_ONLY_CAPABILITIES]
 
 
 def validate_binaries() -> dict[str, bool]:
@@ -462,7 +648,7 @@ def _check_local_provider(provider: dict) -> bool:
     endpoint = provider.get("endpoint", LOCAL_FALLBACK_ENDPOINT)
     try:
         req = urllib.request.Request(f"{endpoint}/health", method="GET")
-        with urllib.request.urlopen(req, timeout=2) as resp:
+        with _urlopen(req, timeout=2) as resp:
             return resp.status == 200
     except Exception:
         return False

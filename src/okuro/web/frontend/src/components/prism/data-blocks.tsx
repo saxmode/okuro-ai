@@ -8,8 +8,11 @@
 // index: cellGlyph | Matrix | Meter | Steps | Spec | CodeBlock | Cta | Checklist
 // AGENT_HEADER_END -->
 import { Check, Copy } from "lucide-react";
-import { useState } from "react";
+import { useId, useState } from "react";
 
+import { dockRow } from "@/components/ui/dock-row";
+import { toast } from "@/components/ui/toast";
+import { useDockFunctions } from "@/hooks/dock-functions";
 import type { Block } from "@/lib/prism-api";
 
 const STATE_COLOR: Record<string, string> = {
@@ -173,23 +176,35 @@ export function Spec({ data, accent }: { data: Extract<Block, { type: "spec" }>;
 }
 
 /** Fenced code with an optional filename header + copy-to-clipboard (reference-deck
- *  prompt console). No syntax highlighting — mono + theme surface, dep-free. */
+ *  prompt console). No syntax highlighting — mono + theme surface, dep-free.
+ *  ELEMENT MODE (owner 2026-11-27): under a page that hosts the Dock (the prism reader)
+ *  the block carries no Copy of its own — a click picks it and Copy is the Dock's line
+ *  at the block; without a host (the exported deck) it keeps its own button. */
 export function CodeBlock({ data }: { data: Extract<Block, { type: "code" }>; accent: string }) {
   const [copied, setCopied] = useState(false);
-  if (!data.code) return null;
-  const copy = () => {
+  const key = `code:${useId()}`;
+  const copy = (said?: boolean) => {
     navigator.clipboard?.writeText(data.code).then(() => {
+      // from the Dock the message says it (the bar's line is the page's, not this block's)
+      if (said) toast("Copied the code", { duration: 3200 });
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     }).catch(() => {});
   };
+  const host = useDockFunctions((k) => (k === key && data.code ? [
+    { id: "el:copy", icon: Copy, label: "Copy the code", primary: true, member: "ui:prism.block-actions", onSelect: () => copy(true) },
+  ] : null));
+  if (!data.code) return null;
   return (
-    <figure className="overflow-hidden rounded-lg border border-current/10">
+    // a named group, not a button: a code block's lines are content a button's name would flatten
+    <figure {...(host ? dockRow(key, { shape: "group", label: data.filename || data.lang || "Code" }) : {})} className="overflow-hidden rounded-lg border border-current/10">
       <div className="flex items-center gap-2 border-b border-current/10 bg-black/20 px-3 py-1.5 text-[11px]">
         <span className="opacity-60">{data.filename || data.lang || "code"}</span>
-        <button onClick={copy} className="ml-auto flex items-center gap-1 opacity-60 transition-opacity hover:opacity-100">
-          {copied ? <Check size={12} /> : <Copy size={12} />}{copied ? "Copied" : "Copy"}
-        </button>
+        {!host && (
+          <button onClick={() => copy()} className="ml-auto flex items-center gap-1 opacity-60 transition-opacity hover:opacity-100">
+            {copied ? <Check size={12} /> : <Copy size={12} />}{copied ? "Copied" : "Copy"}
+          </button>
+        )}
       </div>
       <pre className="overflow-x-auto p-3 text-xs leading-relaxed"><code>{data.code}</code></pre>
     </figure>

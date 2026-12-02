@@ -68,6 +68,8 @@ import re
 import subprocess
 from dataclasses import dataclass, field
 
+from okuro.bridge.machine_call import mark
+
 log = logging.getLogger(__name__)
 
 # Probing a `validate`-style provider costs a real (tiny) inference call per
@@ -105,10 +107,13 @@ class ProbeResult:
     raw: list[str] = field(default_factory=list)    # as reported
     error: str | None = None
     skipped_reason: str | None = None
+    #: the background spend guard refused a paid probe call — the check waits
+    #: for the next run; neither a failure nor "no drift"
+    deferred: str | None = None
 
     @property
     def usable(self) -> bool:
-        return self.error is None and self.skipped_reason is None
+        return self.error is None and self.skipped_reason is None and self.deferred is None
 
 
 def _run(cmd: list[str], timeout: int) -> tuple[int, str, str]:
@@ -136,6 +141,12 @@ def probe_antigravity() -> ProbeResult:
     every served model reported unused, on a provider that was working. Both
     columns are accepted as valid spellings, because the CLI accepts both.
     """
+    # Off (Google's terms, okuro.system.agy_terms): `agy models` calls Google's
+    # service, so the check is skipped and says why — not an error, not drift.
+    from okuro.system import agy_terms
+
+    if agy_terms.refusal(["agy", "models"]):
+        return ProbeResult("antigravity", "list", skipped_reason=agy_terms.OFF_DETAIL)
     code, out, err = _run(["agy", "models"], _LIST_TIMEOUT_S)
     if code != 0:
         return ProbeResult("antigravity", "list", error=err.strip() or f"exit {code}")
@@ -165,16 +176,29 @@ def probe_claude() -> ProbeResult:
     """No list command — probe each candidate alias and keep the accepted ones.
 
     The CLI validates the model before running inference, so a rejected alias
-    costs nothing beyond process startup.
+    costs nothing beyond process startup. An ACCEPTED alias runs the prompt —
+    a paid call — so every candidate is admitted by the background spend
+    guard first, like any bridge call a daemon task makes (outside a daemon
+    run it is admitted and not counted). A refusal defers the whole probe: a
+    partial candidate set would read as "missing" for the aliases not asked.
     """
+    from okuro.bridge import spend_guard
+
     accepted: list[str] = []
     errors: list[str] = []
     for alias in _CLAUDE_CANDIDATES:
+        refusal = spend_guard.admit("claude", local=False)
+        if refusal:
+            return ProbeResult("claude", "validate", deferred=refusal)
         code, out, err = _run(
-            ["claude", "--model", alias, "-p", _PROBE_PROMPT], _VALIDATE_TIMEOUT_S,
+            ["claude", "--model", alias, "-p", mark(_PROBE_PROMPT)], _VALIDATE_TIMEOUT_S,
         )
         blob = f"{out}\n{err}".lower()
-        if "may not exist" in blob or "issue with the selected model" in blob:
+        rejected = "may not exist" in blob or "issue with the selected model" in blob
+        # A clean rejection is the probe working; anything else non-zero (no
+        # login, "usage limit reached") counts toward the run's failure bound.
+        spend_guard.settle({"success": rejected or code == 0})
+        if rejected:
             continue                      # cleanly rejected — not served
         if code == 0:
             accepted.append(alias)
@@ -241,6 +265,11 @@ def check_model_drift(providers: list[str] | None = None) -> dict:
         if result.skipped_reason:
             report[provider] = {"status": "skipped", "reason": result.skipped_reason}
             continue
+        if result.deferred:
+            # The spend guard said no: the check waits for the next run. Not
+            # "ok" (nothing was measured) and not "probe_failed" (nothing broke).
+            report[provider] = {"status": "deferred", "reason": result.deferred}
+            continue
         if result.error:
             # An unprobeable provider is explicitly NOT reported as healthy —
             # silence here would be indistinguishable from "no drift".
@@ -275,10 +304,12 @@ def run_model_drift_alarm(providers: list[str] | None = None) -> dict:
     opportunity (``info``).
     """
     from okuro.sense.signals import signal_add
+    from okuro.system.job_status import JobSkipped, finish
 
     report = check_model_drift(providers)
     if "error" in report:
-        return report
+        # Could not check at all — not "no drift" (okuro.system.job_status).
+        raise JobSkipped(f"model drift check could not run: {report['error']}")
 
     filed: list[dict] = []
     for provider, data in report.items():
@@ -315,6 +346,13 @@ def run_model_drift_alarm(providers: list[str] | None = None) -> dict:
                 f"Consider whether a tier should adopt one.",
             ))
 
+    # A drift signal that could not be filed is a warning nobody will see:
+    # the run is partial / skipped, not ok. A provider the spend guard
+    # deferred is neither (okuro.system.job_status.finish(deferred=)).
+    errors = [f["error"] for f in filed if f.get("error")]
+    deferred = sum(1 for d in report.values() if d.get("status") == "deferred")
+    finish(len(filed) - len(errors), len(errors), "drift signals",
+           why=errors[0][:200] if errors else "", deferred=deferred)
     return {"report": report, "signals_filed": len(filed), "signals": filed}
 
 

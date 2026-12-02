@@ -5,9 +5,12 @@
 # index:
 #   class WorkIdentity
 #   def bind_work_identity
+#   RELAY_ENV_ALLOWLIST
+#   def bind_caller_env
+#   def caller_env
 #   def resolve_work_identity
 #   def resolve_subtask_role
-#   def resolve_agent_provider
+#   def resolve_agent_provider | def known_agent_provider
 #   def resolve_session_type
 #   def identity_for_session
 #   def verify_binding
@@ -68,12 +71,23 @@ boundary, after an adversarial verification found them still on os.environ:
 
 All three keep the process-environment fallback, for the same reason the ids
 do: under stdio the environment genuinely IS the caller's.
+
+ROUND 3 (2026-10-18, the thin relay) adds the CALLER'S ENVIRONMENT as a
+per-request binding. The relay endpoint (``/mcp/relay`` on okuro-daemon) serves
+sessions whose stdio shim runs in the client's environment while the gates run
+in the daemon's. The shim forwards the names in :data:`RELAY_ENV_ALLOWLIST` as
+headers; the transport binds them with :func:`bind_caller_env`; and every gate
+read of those names goes through :func:`caller_env`. Bound, the mapping is
+AUTHORITATIVE — a name it does not carry reads as unset, never as the daemon's
+value. Unbound (stdio, ``/mcp``, ``/mcp/v1``), :func:`caller_env` is exactly
+``os.environ.get``.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import re
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -127,25 +141,111 @@ def bind_work_identity(identity: Optional[WorkIdentity]):
     return current_work_identity.set(identity)
 
 
+#: Every environment variable a GATE reads for the caller, and nothing else.
+#: The relay accepts exactly these as ``X-Okuro-Env-<NAME>`` headers and refuses
+#: any other name, because a name dropped in silence reads as "unset" — which
+#: arms or disarms a gate without anyone seeing it. Who reads each one:
+#:
+#: * ``OKURO_PROVIDER`` / ``TM_PROVIDER`` — :func:`resolve_agent_provider`
+#:   (bootstrap's provider in session state, telemetry, agent heartbeat).
+#: * ``OKURO_SESSION_TYPE`` / ``TM_SESSION_TYPE`` — :func:`resolve_session_type`
+#:   and, the first one, mcp_middleware ``_NONINTERACTIVE_ENV``.
+#: * ``OKURO_AGENT_NONINTERACTIVE``, ``OKURO_PARENT_SESSION_ID`` —
+#:   mcp_middleware ``_NONINTERACTIVE_ENV`` (stale-code gate: refuse vs warn).
+#: * ``OKURO_SUBTASK_ROLE`` — ``_NONINTERACTIVE_ENV`` and
+#:   :func:`resolve_subtask_role` (the M5+ assigned-role gate, arm and lift).
+#: * ``OKURO_LEGACY_ROLE_INJECTION`` — mcp_middleware, switches the M5+ role
+#:   gate off.
+#: * ``OKURO_ALLOW_UNCONSULTED_WRITE`` — mcp_middleware, the consult-before-
+#:   claim gate's bypass.
+#: * ``OKURO_TASK_ID``, ``OKURO_SUBTASK_ID``, ``OKURO_DISPATCH_EPOCH``,
+#:   ``OKURO_AGENT_PID`` — :func:`_from_env`, i.e. :func:`resolve_work_identity`
+#:   (dispatch lease, successor reap, C12 write-epoch fence).
+#:
+#: ``OKURO_AGENT_STATE_DIR`` is read by session_state and deliberately NOT here:
+#: it chooses a path on the SERVER, which no remote caller may pick.
+#: tests/mcp/test_relay_endpoint.py pins that every :func:`caller_env` read in
+#: the gate modules names a member of this set, and that every member is read.
+RELAY_ENV_ALLOWLIST: frozenset[str] = frozenset({
+    "OKURO_PROVIDER",
+    "TM_PROVIDER",
+    "OKURO_SESSION_TYPE",
+    "TM_SESSION_TYPE",
+    "OKURO_AGENT_NONINTERACTIVE",
+    "OKURO_PARENT_SESSION_ID",
+    "OKURO_SUBTASK_ROLE",
+    "OKURO_LEGACY_ROLE_INJECTION",
+    "OKURO_ALLOW_UNCONSULTED_WRITE",
+    "OKURO_TASK_ID",
+    "OKURO_SUBTASK_ID",
+    "OKURO_DISPATCH_EPOCH",
+    "OKURO_AGENT_PID",
+    # Not a gate input: it shapes the bootstrap PACKET (pre-M5 sections, full
+    # subagent slice). Still the caller's choice, so it travels with the call
+    # (relay P6); read only through caller_env (bootstrap.sections).
+    "OKURO_LEGACY_BOOTSTRAP",
+})
+
+# Set by the relay transport once per request, from the shim's forwarded
+# headers. Default None = "no caller environment was forwarded": the process
+# environment is the caller's (stdio) or nobody's (the shared daemon's /mcp).
+current_caller_env: ContextVar[Optional[dict[str, str]]] = ContextVar(
+    "okuro_caller_env", default=None
+)
+
+
+def bind_caller_env(env: Optional[dict[str, str]]):
+    """Bind the caller's forwarded environment. Returns the token to reset with.
+
+    Only names in :data:`RELAY_ENV_ALLOWLIST` may be bound; the transport
+    refuses the request before this for any other name, so a stray key here is
+    a programming error and raises.
+    """
+    if env is not None:
+        stray = set(env) - RELAY_ENV_ALLOWLIST
+        if stray:
+            raise ValueError(f"not relay-forwardable: {sorted(stray)}")
+        env = dict(env)
+    return current_caller_env.set(env)
+
+
+def caller_env(name: str) -> Optional[str]:
+    """The CALLER's value of environment variable ``name``.
+
+    Bound (a relay request), the forwarded mapping is the whole answer: a name
+    it does not carry is unset, never the daemon's own value — the substitution
+    this module exists to stop. Unbound, this is ``os.environ.get(name)``.
+    """
+    bound = current_caller_env.get()
+    if bound is not None:
+        return bound.get(name)
+    return os.environ.get(name)
+
+
 def _from_env() -> Optional[WorkIdentity]:
-    task_id = os.environ.get("OKURO_TASK_ID") or ""
-    if not (task_id or os.environ.get("OKURO_SUBTASK_ID")
-            or os.environ.get("OKURO_DISPATCH_EPOCH")):
+    task_id = caller_env("OKURO_TASK_ID") or ""
+    if not (task_id or caller_env("OKURO_SUBTASK_ID")
+            or caller_env("OKURO_DISPATCH_EPOCH")):
         return None
-    pid_raw = os.environ.get("OKURO_AGENT_PID") or ""
+    # The pid fallback is THIS process, which is right for a stdio server (a
+    # child of the agent CLI) and wrong for the relay: there this process is
+    # the shared daemon, and the reaper SIGTERMs the pid it is handed.
+    relayed = current_caller_env.get() is not None
+    fallback_pid = None if relayed else os.getpid()
+    pid_raw = caller_env("OKURO_AGENT_PID") or ""
     try:
-        pid = int(pid_raw) if pid_raw else os.getpid()
+        pid = int(pid_raw) if pid_raw else fallback_pid
     except ValueError:
-        pid = os.getpid()
+        pid = fallback_pid
     return WorkIdentity(
         task_id=task_id,
-        subtask_id=os.environ.get("OKURO_SUBTASK_ID") or None,
-        dispatch_epoch=os.environ.get("OKURO_DISPATCH_EPOCH") or None,
+        subtask_id=caller_env("OKURO_SUBTASK_ID") or None,
+        dispatch_epoch=caller_env("OKURO_DISPATCH_EPOCH") or None,
         agent_pid=pid,
         agent_host=_hostname(),
-        subtask_role=os.environ.get("OKURO_SUBTASK_ROLE") or None,
-        agent_provider=os.environ.get("OKURO_PROVIDER") or None,
-        session_type=os.environ.get("OKURO_SESSION_TYPE") or None,
+        subtask_role=caller_env("OKURO_SUBTASK_ROLE") or None,
+        agent_provider=caller_env("OKURO_PROVIDER") or None,
+        session_type=caller_env("OKURO_SESSION_TYPE") or None,
     )
 
 
@@ -188,7 +288,7 @@ def _resolve_field(field: str, *env_names: str) -> Optional[str]:
         # exact substitution this module exists to stop.
         return None
     for name in env_names:
-        raw = os.environ.get(name)
+        raw = caller_env(name)
         if raw:
             return raw
     return None
@@ -213,6 +313,24 @@ def resolve_agent_provider() -> Optional[str]:
     long-lived stdio config does not silently lose its attribution.
     """
     return _resolve_field("agent_provider", "OKURO_PROVIDER", "TM_PROVIDER")
+
+
+# The dispatcher's providers (orchestrator.dispatcher: orch-<role>, orch-pos-<role>).
+_ORCH_PROVIDER = re.compile(r"orch-[a-z0-9][a-z0-9_.-]*")
+
+
+def known_agent_provider(provider: Optional[str]) -> bool:
+    """True for a provider label okuro knows: telemetry's set or the
+    dispatcher's ``orch-<role>``. The people writer of an agent is
+    ``<provider>:<session>``; a provider nobody minted — ``self``, ``about``,
+    ``web``, ``owner`` — would forge another writer namespace, so it names no
+    agent (review 887ded27 M-2)."""
+    from okuro.telemetry.logger import _KNOWN_PROVIDERS
+
+    p = (provider or "").strip()
+    if not p or p == "unknown":
+        return False
+    return p in _KNOWN_PROVIDERS or bool(_ORCH_PROVIDER.fullmatch(p))
 
 
 def resolve_session_type() -> Optional[str]:
@@ -313,9 +431,13 @@ def verify_binding(session_id: str, expected: WorkIdentity) -> None:
 
 
 __all__ = [
+    "RELAY_ENV_ALLOWLIST",
     "WorkIdentity",
     "WorkIdentityNotBound",
+    "bind_caller_env",
     "bind_work_identity",
+    "caller_env",
+    "current_caller_env",
     "current_work_identity",
     "from_row",
     "identity_for_session",

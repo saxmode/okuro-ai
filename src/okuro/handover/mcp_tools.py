@@ -70,7 +70,12 @@ def get_tools() -> list[Tool]:
                     },
                     "inputs": {
                         "type": "object",
-                        "description": "Resolved intake fields (title, name, recipient…).",
+                        "description": (
+                            "Resolved intake fields (title, name, recipient…). For target orchestrator, "
+                            "`intent` is the task's brief: okuro `FIELD:` lines (KIND, SCOPE, CONTEXT-ONLY, "
+                            "DELIVERABLE, DONE-WHEN, OUT-OF-SCOPE, INPUTS, PREREQUISITES), refused with the "
+                            "template when incomplete."
+                        ),
                         "additionalProperties": True,
                     },
                 },
@@ -90,7 +95,16 @@ async def handle_tool(name: str, arguments: dict) -> list[TextContent]:
 
         elif name == "handover_send":
             ir = ContentIR.from_dict(arguments["content"])
-            result = handover(ir, arguments["target"], arguments.get("inputs") or {})
+            inputs = arguments.get("inputs") or {}
+            # The orchestrator target is the one that starts agent work: its `intent` is the task's brief, and
+            # an agent handing work over must write a complete one. Checked HERE, at the MCP boundary; the UI
+            # and REST paths into handover() are a person's words and are not.
+            refused = None
+            if arguments["target"] == "orchestrator":
+                from okuro.sense.contract_seams import tool_brief_refusal
+
+                refused = tool_brief_refusal("handover_send", inputs.get("intent"))
+            result = refused or handover(ir, arguments["target"], inputs)
 
         else:
             result = {"error": f"unknown tool '{name}'"}

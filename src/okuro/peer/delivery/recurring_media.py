@@ -50,15 +50,23 @@ def _store_path() -> Path:
     return base / "recurring.json"
 
 
-def _load() -> list[dict[str, Any]]:
+def _load(*, strict: bool = False) -> list[dict[str, Any]]:
+    """The job list. Unreadable/corrupt reads as ``[]`` — unless ``strict``
+    (the daemon tick), where it raises: "could not look" is not "no jobs"."""
     p = _store_path()
     if not p.exists():
         return []
     try:
         data = json.loads(p.read_text() or "[]")
-        return data if isinstance(data, list) else []
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise ValueError(f"{p} unreadable: {exc}") from exc
         return []
+    if not isinstance(data, list):
+        if strict:
+            raise ValueError(f"{p} is not a job list")
+        return []
+    return data
 
 
 def _save(jobs: list[dict[str, Any]]) -> None:
@@ -161,14 +169,25 @@ def tick() -> dict[str, Any]:
     Sequential + jitter = no thundering herd. Runs in the daemon thread, so a
     slow synth never blocks the orchestrator HTTP API. Each job reschedules via
     its cron regardless of success so a failure doesn't re-fire every tick.
+
+    That slot's output is lost, so a failed job makes the run partial (all
+    failed: skipped); a corrupt store, or a job whose ``next_run_at`` cannot
+    be read (it would never be due again), are not "nothing due" either
+    (okuro.system.job_status).
     """
-    jobs = _load()
+    from okuro.system.job_status import JobSkipped, finish
+
+    try:
+        jobs = _load(strict=True)
+    except ValueError as exc:
+        raise JobSkipped(f"recurring media store: {exc}") from exc
     if not jobs:
         return {"due": 0, "ran": []}
 
     now = datetime.utcnow()
     ran: list[dict[str, Any]] = []
     changed = False
+    unreadable: list[str] = []
 
     for job in jobs:
         nxt = job.get("next_run_at")
@@ -178,6 +197,7 @@ def tick() -> dict[str, Any]:
             due = datetime.fromisoformat(nxt) <= now
         except (TypeError, ValueError):
             due = False
+            unreadable.append(f"{job.get('id')}: next_run_at {nxt!r} unreadable")
         if not due:
             continue
 
@@ -200,4 +220,7 @@ def tick() -> dict[str, Any]:
 
     if changed:
         _save(jobs)
+    failed = [f"{r['id']}: {r['error']}" for r in ran if not r["ok"]] + unreadable
+    finish(sum(1 for r in ran if r["ok"]), len(failed), "recurring media jobs",
+           why="; ".join(failed)[:300])
     return {"due": len(ran), "ran": ran}

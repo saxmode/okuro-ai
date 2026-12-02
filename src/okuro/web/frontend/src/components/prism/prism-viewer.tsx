@@ -9,9 +9,14 @@
 //   M3 nav: dot-rail (doubles as TOC) + keyboard (↑/↓·j/k·digits·Home/End) +
 //   active-section tracking; ?facet=<id> routes to DetailFacet (altitude 3 —
 //   one facet, all rungs, full page, drill into children).
+//   ELEMENT MODE (owner 2026-11-27): a section carries no buttons of its own — a click picks it
+//   and the deck stage's one Dock comes to it with Index · Peek · Edit (the AI edit field opens in
+//   the line) · Versions ▸ (A · B · Keep, when it has an alternative) · Open. The blocks inside
+//   (a code block, a flow embed) and a grid slide answer for their own keys under the same host;
+//   in the Peek overlay (a layer the Dock does not reach) they keep their own controls.
 // index: imports | Reveal | flattenFacets | firstText | PersonLite | DetailFacet | PrismViewer
 // AGENT_HEADER_END -->
-import { ArrowLeft, Download, Layers, Maximize2, Minimize2, Sparkles } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, BadgeCheck, Columns2, Download, Eye, Layers, ListTree, Maximize2, Minimize2, Sparkles } from "lucide-react";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 
@@ -20,6 +25,10 @@ import { BlockGrid, BlockView } from "@/components/prism/blocks";
 import { DeckIndex } from "@/components/prism/deck-index";
 import { DetailFacet, RUNG_LABEL } from "@/components/prism/detail-facet";
 import { GridDeck } from "@/components/prism/grid-deck";
+import { FrameOverlay } from "@/shell/components/PageTitle";
+import { Dock, dockRow, type DockItem } from "@/components/ui/dock";
+import { DockFunctionsProvider, useElementDock } from "@/hooks/use-element-dock";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
 import {
   brandAssetsApi,
   brandsApi,
@@ -449,12 +458,13 @@ export function PrismViewer({ docId }: { docId: string | null }) {
   const [editFacet, setEditFacet] = useState<string | null>(null);
   const [editText, setEditText] = useState("");
   const [editBusy, setEditBusy] = useState(false);
-  const submitEdit = useCallback(async () => {
-    if (!doc || !editFacet || !editText.trim() || editBusy) return;
+  const submitEdit = useCallback(async (facetId = editFacet, text = editText) => {
+    if (!doc || !facetId || !text.trim() || editBusy) return;
+    setEditFacet(facetId);
     setEditBusy(true);
     setStatus("editing slide…");
     try {
-      await prismApi.edit(doc.id, editText.trim(), editFacet);
+      await prismApi.edit(doc.id, text.trim(), facetId);
       await load(doc.id);
       setStatus("slide edited");
       setEditFacet(null);
@@ -493,6 +503,45 @@ export function PrismViewer({ docId }: { docId: string | null }) {
       setStatus(`keep failed: ${(e as Error).message}`);
     }
   }, [doc, load]);
+
+  // ELEMENT MODE — the deck stage's one Dock at the picked section (or a block / grid slide in it)
+  const { ref: coSectionActions } = useCopresenceTarget("ui:prism.section-actions", "Section functions");
+  const { ref: coBlockActions } = useCopresenceTarget("ui:prism.block-actions", "Block functions");
+  const stage = useElementDock((key): DockItem[] | null => {
+    const idx = key.startsWith("sec:") ? sections.findIndex((x) => `sec:${x.id}` === key) : -1;
+    const f = idx >= 0 ? sections[idx] : undefined;
+    if (!f) return null;
+    const mainRung: Rung = rungToBlocks(f.rungs?.L2).length ? "L2" : "L3";
+    const alts = f.rungs?.[mainRung]?.alts;
+    const altV = altView[f.id] ?? -1;
+    const m = "ui:prism.section-actions";
+    return [
+      ...(sections.length > 1 ? [{ id: "el:index", icon: ListTree, label: "Index — jump to the index page", member: m,
+        onSelect: () => { stage.sel.clear("Index"); scrollToIndex(); } }] : []),
+      { id: "el:peek", icon: Eye, label: "Peek at this section's full detail (Esc closes)", member: m,
+        onSelect: () => { stage.sel.clear("Peek"); setPeekFacet(f.id); } },
+      { id: "el:edit", icon: Sparkles, label: "Edit this slide with AI — say what to change", member: m,
+        busy: editBusy && editFacet === f.id,
+        onSelect: () => { setEditFacet(f.id); setEditText(""); },
+        open: () => ({ kind: "search", value: editText, label: "Edit this slide with AI",
+          placeholder: "e.g. tighten the glance to one line, add a risk callout…", onChange: setEditText,
+          onSubmit: (v) => void submitEdit(f.id, v) }) },
+      ...(alts && alts.length > 0 ? [{ id: "el:versions", icon: Columns2, label: `Versions — ${altV < 0 ? "A" : "B"} shown`, member: m,
+        open: () => ({ kind: "items" as const, items: [
+          { id: "alt:a", icon: Columns2, text: "A", label: "Version A", selected: altV < 0,
+            onSelect: () => setAltView((v) => ({ ...v, [f.id]: -1 })) },
+          { id: "alt:b", icon: Columns2, text: "B", label: "Version B — an alternative design", selected: altV >= 0,
+            onSelect: () => setAltView((v) => ({ ...v, [f.id]: 0 })) },
+          { id: "alt:keep", icon: BadgeCheck, label: "Keep the shown version and drop the other", closeOnAnswer: true,
+            onSelect: () => void keepAlt(f.id, mainRung, altV) },
+        ] }) }] : []),
+      { id: "el:open", icon: ArrowUpRight, label: "Open this section as its own page", primary: true, member: m,
+        onSelect: () => openFacet(f.id) },
+    ];
+  });
+  const stageDockRoot = /^(sec|gslide):/.test(stage.key ?? "") ? coSectionActions : stage.key ? coBlockActions : undefined;
+  const { scroller: stageScroller } = stage;
+  const setReaderScroller = useCallback((el: HTMLDivElement | null) => { scrollRef.current = el; stageScroller(el); }, [stageScroller]);
 
   // Modal drill: Escape closes the peek overlay.
   useEffect(() => {
@@ -810,8 +859,10 @@ export function PrismViewer({ docId }: { docId: string | null }) {
       )}
 
       {/* Deck stage — a relative wrapper so the sticky corner-logo module can
-          overlay whichever surface renders (detail / grid / scroll deck). */}
-      <div className="relative flex min-h-0 flex-1 flex-col">
+          overlay whichever surface renders (detail / grid / scroll deck). It is
+          also the surface of the stage's one Dock (element mode). */}
+      <DockFunctionsProvider value={stage.host}>
+      <div ref={stage.surface} className="relative flex min-h-0 flex-1 flex-col">
       {/* Scroll-reveal deck (default) · single-facet detail page (?facet=) */}
       {!doc ? (
         panel !== "generate" && <div className="flex flex-1 items-center justify-center rounded-xl border border-border text-sm text-tertiary">{status || "pick a doc from the gallery, or generate one"}</div>
@@ -821,7 +872,7 @@ export function PrismViewer({ docId }: { docId: string | null }) {
         <GridDeck facets={sections} title={doc.title} tagline={doc.doc?.tagline} accent={accent} brandId={doc.brand_id ?? undefined} canvasStyle={canvasStyle} onOpenFacet={openFacet} widthMode={widthMode} meta={{ brand: brands.find((b) => b.id === doc.brand_id)?.name || doc.brand_id || undefined, recipient: undefined, date: doc.updated_at }} onPickAlt={(fid, rung, ai) => keepAlt(fid, rung, ai ?? -1)} />
       ) : (
         <div className="relative min-h-0 flex-1">
-          <div ref={scrollRef} onClick={onFacetLink} className="h-full snap-y snap-mandatory overflow-y-auto rounded-xl border border-border" style={canvasStyle}>
+          <div ref={setReaderScroller} onClick={onFacetLink} className="h-full snap-y snap-mandatory overflow-y-auto rounded-xl border border-border" style={canvasStyle}>
             {sections.map((f, idx) => {
               const glanceBlocks = rungToBlocks(f.rungs?.L1);
               const lede = firstText(glanceBlocks);
@@ -878,75 +929,11 @@ export function PrismViewer({ docId }: { docId: string | null }) {
                 )}
                 <section
                   ref={(el) => { sectionRefs.current[idx] = el; }}
+                  {...dockRow(`sec:${f.id}`, { shape: "group", label: f.headline || f.title })}
+                  aria-label={f.headline || f.title}
                   data-idx={idx}
-                  className={`relative mx-auto flex min-h-[90vh] snap-start ${facetW} flex-col justify-center gap-4 px-8 py-[8vh]`}
+                  className={`relative mx-auto flex min-h-[90vh] snap-start ${facetW} flex-col justify-center gap-4 px-8 py-[8vh] outline-none`}
                 >
-                  <div className="absolute right-4 top-4 z-[1] flex gap-1">
-                    {sections.length > 1 && (
-                      <button
-                        onClick={scrollToIndex}
-                        className="rounded border border-current/15 px-2 py-0.5 text-[11px] opacity-70 transition-opacity hover:opacity-100"
-                        title="Jump to the index"
-                      >
-                        Index
-                      </button>
-                    )}
-                    <button
-                      onClick={() => setPeekFacet(f.id)}
-                      className="rounded border border-current/15 px-2 py-0.5 text-[11px] opacity-70 transition-opacity hover:opacity-100"
-                      title="Peek at this section's full detail (Esc to close)"
-                    >
-                      Peek ⤢
-                    </button>
-                    <button
-                      onClick={() => openFacet(f.id)}
-                      className="rounded border border-current/15 px-2 py-0.5 text-[11px] opacity-70 transition-opacity hover:opacity-100"
-                      title="Open this section as its own page"
-                    >
-                      Open ↗
-                    </button>
-                    <button
-                      onClick={() => { setEditFacet((cur) => (cur === f.id ? null : f.id)); setEditText(""); }}
-                      className="flex items-center gap-1 rounded border border-current/15 px-2 py-0.5 text-[11px] opacity-70 transition-opacity hover:opacity-100"
-                      style={editFacet === f.id ? { color: accent, opacity: 1 } : undefined}
-                      title="Edit this slide with AI"
-                    >
-                      <Sparkles size={11} /> Edit
-                    </button>
-                    {alts && alts.length > 0 && (
-                      <span className="flex items-center gap-1 rounded border border-current/15 px-1.5 py-0.5 text-[11px]">
-                        <button onClick={() => setAltView((v) => ({ ...v, [f.id]: -1 }))} className={altV < 0 ? "font-bold" : "opacity-70 hover:opacity-100"} style={altV < 0 ? { color: accent } : undefined} title="Version A">A</button>
-                        <span className="opacity-30">/</span>
-                        <button onClick={() => setAltView((v) => ({ ...v, [f.id]: 0 }))} className={altV >= 0 ? "font-bold" : "opacity-70 hover:opacity-100"} style={altV >= 0 ? { color: accent } : undefined} title="Version B — an alternative design">B</button>
-                        <button onClick={() => keepAlt(f.id, mainRung, altV)} className="ml-1 border-l border-current/15 pl-1.5 opacity-60 hover:opacity-100" title="Keep the shown version and drop the other">Keep</button>
-                      </span>
-                    )}
-                  </div>
-                  {editFacet === f.id && (
-                    <div className="absolute inset-x-8 top-14 z-[2] flex items-center gap-2 rounded-lg border border-current/20 bg-black/30 p-2 backdrop-blur">
-                      <Sparkles size={14} style={{ color: accent }} className="shrink-0" />
-                      <input
-                        autoFocus
-                        value={editText}
-                        onChange={(e) => setEditText(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") submitEdit();
-                          if (e.key === "Escape") { setEditFacet(null); setEditText(""); }
-                        }}
-                        disabled={editBusy}
-                        placeholder="Edit this slide — e.g. 'tighten the glance to one line', 'add a risk callout'…"
-                        className="min-w-0 flex-1 rounded border border-current/15 bg-transparent px-2 py-1 text-sm outline-none placeholder:opacity-40 focus:border-current/40"
-                      />
-                      <button
-                        onClick={submitEdit}
-                        disabled={editBusy || !editText.trim()}
-                        className="shrink-0 rounded-md px-3 py-1 text-sm disabled:opacity-40"
-                        style={{ background: `${accent}26`, color: accent }}
-                      >
-                        {editBusy ? "editing…" : "Edit ▸"}
-                      </button>
-                    </div>
-                  )}
                   <Reveal delay={0}>
                     <p className="text-xs font-medium uppercase tracking-[0.25em]" style={{ color: accent }}>
                       {String(idx + 1).padStart(2, "0")} · {f.kind}
@@ -1023,13 +1010,30 @@ export function PrismViewer({ docId }: { docId: string | null }) {
           className={`pointer-events-none absolute z-20 h-9 w-auto max-w-[128px] object-contain drop-shadow ${CORNER_POS[effectiveCorner]}`}
         />
       )}
+      {doc && (
+        <Dock id="prism-reader" label="Section functions" containerRef={stage.containerRef} groups={[]} selection={stage.selection}
+          rootRef={stageDockRoot} />
+      )}
       </div>
+      </DockFunctionsProvider>
 
-      {/* Modal drill — peek a section's full detail without leaving the deck. */}
+      {/* Modal drill — peek a section's full detail without leaving the deck.
+          In the frame's overlay layer, so it covers the window and not the
+          scrolled leaf (FrameOverlay). Its theme is inline (`canvasStyle`), so
+          nothing it reads is lost by leaving the tree.
+
+          A DECK WITH NO THEME STILL GETS A GROUND. `canvasStyle` is undefined
+          when the deck has no brand (or its brand does not resolve), and this
+          panel floats over a scrim, not over the page: without a ground of its
+          own it was transparent and the deck behind showed through the text
+          (todo 57115cfd). The engine's elevated surface is the default; a
+          deck theme's inline background still wins over it. */}
       {peekFacet && doc && (
+        <FrameOverlay>
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={() => setPeekFacet(null)}>
           <div
-            className="flex h-[85vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-border shadow-2xl"
+            data-prism-peek
+            className="flex h-[85vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-border bg-surface-elevated text-fg shadow-2xl"
             style={canvasStyle}
             onClick={(e) => e.stopPropagation()}
           >
@@ -1037,9 +1041,13 @@ export function PrismViewer({ docId }: { docId: string | null }) {
               <span className="text-xs uppercase tracking-wide opacity-60">Peek</span>
               <button onClick={() => setPeekFacet(null)} className="ml-auto rounded px-2 py-0.5 text-sm opacity-60 transition-opacity hover:opacity-100">✕ close</button>
             </div>
-            <DetailFacet doc={doc} facetId={peekFacet} accent={accent} canvasStyle={canvasStyle} onBack={() => setPeekFacet(null)} onOpenFacet={(id) => setPeekFacet(id)} />
+            {/* a layer the stage's Dock does not reach: its blocks keep their own controls */}
+            <DockFunctionsProvider value={null}>
+              <DetailFacet doc={doc} facetId={peekFacet} accent={accent} canvasStyle={canvasStyle} onBack={() => setPeekFacet(null)} onOpenFacet={(id) => setPeekFacet(id)} />
+            </DockFunctionsProvider>
           </div>
         </div>
+        </FrameOverlay>
       )}
     </div>
   );

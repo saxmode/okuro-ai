@@ -2,7 +2,7 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: okuro memory — inspect memory-utility signal (Meta-Harness P8).
-# index: imports | def memory | def utility | def audit | def summary | def subjects
+# index: imports | def memory | def utility | def audit | def summary | def subjects | def relabel_evidence
 # AGENT_HEADER_END -->
 """okuro memory — inspect memory-utility signal."""
 
@@ -206,3 +206,39 @@ def subjects(sample_k, neighbors, merge_threshold, min_confidence, lift_min,
         dropped = sum(res.get("dropped_as_duplicate", {}).values())
         ok(f"{p['id']} → {p['target']}: {res['total_rows'] - dropped} moved"
            + (f", {dropped} dup dropped" if dropped else "") + ", source retired")
+
+
+@memory.command("relabel-evidence")
+@click.option("--apply", "do_apply", is_flag=True,
+              help="Write the labels. Without it this is a dry run.")
+@click.option("--json", "as_json", is_flag=True,
+              help="Emit the result as JSON, every relabelled id included.")
+def relabel_evidence(do_apply: bool, as_json: bool):
+    """Label pre-288 memories that carry a measurement as 'evidence'.
+
+    Only gotcha / learning / architecture rows with a date plus a command or
+    measured output (okuro.sense.memory_relabel). Decision and convention
+    rows stay 'unverified'; nothing becomes owner_decision.
+    """
+    from okuro.db import get_db
+    from okuro.sense.memory_relabel import relabel
+
+    r = relabel(get_db(), apply=do_apply)
+    if as_json:
+        import json as _json
+        click.echo(_json.dumps(r, indent=2))
+        return
+    heading("Memory relabel — %s" % ("APPLY" if do_apply else "DRY RUN (zero mutation)"))
+    if r["cutoff"] is None:
+        warn("Migration 288 is not applied — nothing to relabel.")
+        return
+    info(f"Saved before migration 288 ({r['cutoff']} UTC)")
+    console.print(data_table(
+        ["topic: outcome", "rows"],
+        [[k, str(v)] for k, v in sorted(r["counts"].items())],
+    ))
+    info(f"Eligible: {len(r['eligible'])}")
+    if do_apply:
+        ok(f"Relabelled {r['changed']} memories as evidence.")
+    else:
+        ok("Dry run — nothing changed. Re-run with --apply to write the labels.")

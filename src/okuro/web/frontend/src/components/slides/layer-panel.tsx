@@ -1,11 +1,16 @@
 import { useState } from "react";
+import { ArrowDownToLine, ArrowUpToLine } from "lucide-react";
+import { dockRow } from "@/components/ui/dock";
+import { useDockFunctions } from "@/hooks/dock-functions";
 import type { Deck, SlideElement } from "./scene";
 import { reorderZ } from "./scene-ops";
 
 /**
  * LayerPanel — a compact, collapsible list of the current slide's top-level
- * elements. Click selects (shift-click multi-selects); ↑/↓ reorder z. Selection
- * stays in sync with the canvas via the shared `selectedIds`.
+ * elements. Click selects (shift-click multi-selects). Selection stays in sync
+ * with the canvas via the shared `selectedIds`. ELEMENT MODE (owner 2026-11-27):
+ * a top-level row carries no ↑/↓ of its own — its click also picks it, and the
+ * slides page's one Dock comes to it with Bring forward · Send backward.
  *
  * Rows render TOP-of-stack first (highest effective z) to match how layers read.
  */
@@ -80,43 +85,35 @@ export function LayerPanel({
     else onSelect([id]);
   };
 
-  const ico = "rounded border border-border px-1 text-[10px] leading-4 text-fg hover:border-accent hover:text-accent disabled:opacity-30";
+  // a top-level row's z functions, answered for the slides page's Dock (children follow their frame)
+  useDockFunctions((key) => {
+    const el = key.startsWith("layer:") ? els.find((e) => `layer:${e.id}` === key) : undefined;
+    return el ? [
+      { id: "el:forward", icon: ArrowUpToLine, label: "Bring forward", member: "ui:slides.layer-actions",
+        onSelect: () => onChange(reorderZ(deck, slideId, el.id, "up")) },
+      { id: "el:backward", icon: ArrowDownToLine, label: "Send backward", member: "ui:slides.layer-actions",
+        onSelect: () => onChange(reorderZ(deck, slideId, el.id, "down")) },
+    ] : null;
+  });
 
   // A row for one element + (recursively) its frame children, indented. Frame
   // children hold all generated text, so surfacing them makes that content
   // selectable from the layer tree (their canvas selection is by id too). z
   // reorder is a top-level concern (children are ordered by the frame's
-  // auto-layout), so the ↑/↓ controls show only at depth 0.
+  // auto-layout), so only a depth-0 row is a Dock element (Bring forward · Send backward).
   const renderRow = (el: SlideElement, depth: number): React.ReactNode => {
     const selected = sel.has(el.id);
     const kids = el.kind === "frame" ? el.children ?? [] : [];
     return (
       <div key={el.id}>
         <div
+          {...(depth === 0 ? dockRow(`layer:${el.id}`, { shape: "tile" }) : {})}
           onClick={(e) => click(el.id, e.shiftKey)}
-          className={`group flex cursor-pointer items-center gap-2 rounded py-1 pr-2 text-xs ${selected ? "bg-accent/15 text-accent" : "text-fg hover:bg-accent/5"}`}
+          className={`flex cursor-pointer items-center gap-2 rounded py-1 pr-2 text-xs ${selected ? "bg-accent/15 text-accent" : "text-fg hover:bg-accent/5"}`}
           style={{ paddingLeft: 8 + depth * 14 }}
         >
           <span className="w-4 shrink-0 text-center text-tertiary">{ICONS[el.kind]}</span>
           <span className="min-w-0 flex-1 truncate">{labelFor(el)}</span>
-          {depth === 0 && (
-            <span className="flex shrink-0 gap-0.5 opacity-0 group-hover:opacity-100">
-              <button
-                className={ico}
-                title="bring forward"
-                onClick={(e) => { e.stopPropagation(); onChange(reorderZ(deck, slideId, el.id, "up")); }}
-              >
-                ↑
-              </button>
-              <button
-                className={ico}
-                title="send backward"
-                onClick={(e) => { e.stopPropagation(); onChange(reorderZ(deck, slideId, el.id, "down")); }}
-              >
-                ↓
-              </button>
-            </span>
-          )}
         </div>
         {kids.map((c) => renderRow(c, depth + 1))}
       </div>

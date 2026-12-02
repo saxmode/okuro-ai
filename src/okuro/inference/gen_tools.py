@@ -5,9 +5,9 @@
 #          default GenerationService (Broker + ComfyAdapter + workflow registry),
 #          runs a generation, and persists the result to the generations dir —
 #          so sense/mcp_tools.py just delegates + formats (mirrors how the
-#          resonance tools delegate to okuro.resonance). Applies family prompting
-#          conventions even when the checkpoint isn't an ingested okuro bundle,
-#          so the tool is useful with just (prompt, ckpt, family).
+#          resonance tools delegate to okuro.resonance). A model runs through
+#          its REGISTERED workflow; okuro picks no model by family and ships no
+#          family graph (Onboarding v2 P5).
 # index:
 #   def _default_service / _optimize_for / _output_dir
 #   def run_generation      (prompt -> saved image paths + meta)
@@ -42,12 +42,10 @@ def _output_dir() -> Path:
         "OKURO_GENERATIONS_DIR", str(okuro_home() / "generations")))
 
 
-def _optimize_for(prompt: str, model_id: Optional[str], family: Optional[str]) -> dict:
-    """Model-conditioned prompt plan. Uses the ingested bundle block when the
-    model is an okuro bundle, else synthesises a family-only block so family
-    conventions (booru quality tags / negatives / natural-language) still apply."""
+def _optimize_for(prompt: str, model_id: Optional[str]) -> dict:
+    """Prompt plan from the model's OWN ingested prompting block (none: the
+    words as given) — never a family dialect table (Onboarding v2 P5)."""
     from okuro.ai_models.optimize import optimize_prompt, resolve_prompting
-    from okuro.ai_models.family import inherit
 
     block = None
     if model_id:
@@ -55,24 +53,22 @@ def _optimize_for(prompt: str, model_id: Optional[str], family: Optional[str]) -
             block = resolve_prompting(model_id)
         except Exception:
             block = None
-    if block is None and family:
-        block = {"family": family}
-    return optimize_prompt(prompt, inherit(block) if block else None)
+    return optimize_prompt(prompt, block)
 
 
-def _default_service(family: Optional[str]) -> GenerationService:
+def _default_service() -> GenerationService:
     from okuro.inference.broker import Broker
     adapter = ComfyAdapter(Broker())
     registry = GenerativeWorkflowRegistry()
-    return GenerationService(
-        adapter, registry,
-        optimize=lambda p, m: _optimize_for(p, m, family))
+    return GenerationService(adapter, registry, optimize=_optimize_for)
 
 
 # BundleFile.role → the component slot it fills for a diffusion model.
 _VAE_ROLES = {"vae"}
 _CLIP_ROLES = {"text_encoder", "text_encoders", "clip", "encoder"}
 _UNET_ROLES = {"weights", "unet", "diffusion", "diffusion_model"}
+# Conditioning components a plain text-to-video/-image graph does not load.
+_AUX_ROLES = {"audio_encoder"}
 _WEIGHT_EXTS = (".safetensors", ".sft")
 
 
@@ -87,6 +83,8 @@ def _classify_diffusion_files(bundle) -> tuple[list, list, list]:
         if not f.name.lower().endswith(_WEIGHT_EXTS):
             continue
         role = (f.role or "").lower()
+        if role in _AUX_ROLES or role.startswith("lora"):
+            continue   # conditioning / adapters: never the primary weights
         if role in _VAE_ROLES:
             vae.append(f)
         elif role in _CLIP_ROLES:
@@ -162,54 +160,6 @@ def resolve_model(model_id: str, *, home=None, bundles_root=None) -> Optional[di
     return {**common, "loader": "checkpoint", "ckpt_name": link.name}
 
 
-def resolve_model_for_family(
-    family: Optional[str], *, capability: str = "image", bundles_root=None
-) -> Optional[str]:
-    """Gap B — auto-pick an INSTALLED okuro model whose family matches.
-
-    The Studio's presets give a *family* (sdxl/illustrious/flux), never a model.
-    This lets ``/generate`` run from a preset without the user (or caller) naming
-    a checkpoint: scan installed bundles, keep those matching ``capability`` +
-    ``family``, and return the best (largest → most capable) bundle id. Returns
-    None when nothing is installed for the family (the caller then triggers the
-    setup/download flow — Gap A).
-    """
-    from okuro.ai_models.bundle import scan_bundles
-
-    fam = (family or "").lower()
-    cands = []
-    for b in scan_bundles(bundles_root):
-        if b.capability != capability:
-            continue
-        bfam = ((b.prompting or {}).get("family") or "").lower()
-        if fam and bfam != fam:
-            continue
-        cands.append(b)
-    if not cands:
-        return None
-    cands.sort(key=lambda b: (b.size_gb, b.id), reverse=True)
-    return cands[0].id
-
-
-def _best_installed_for(family, hint, bundles, *, capability="image"):
-    """Pick the best installed bundle for a curated choice's family: prefer one
-    whose id matches the ``hint`` token, else the largest (most capable)."""
-    fam = (family or "").lower()
-    h = (hint or "").lower()
-    cands = [b for b in bundles
-             if b.capability == capability
-             and ((b.prompting or {}).get("family") or "").lower() == fam]
-    if not cands:
-        return None
-    if h:
-        hit = [b for b in cands if h in b.id.lower()]
-        if hit:
-            hit.sort(key=lambda b: (b.size_gb, b.id), reverse=True)
-            return hit[0]
-    cands.sort(key=lambda b: (b.size_gb, b.id), reverse=True)
-    return cands[0]
-
-
 def _cloud_available() -> bool:
     """Is a bridge media provider installed AND authenticated right now."""
     try:
@@ -231,20 +181,14 @@ def _resolve_choices(preset, bundles, *, cloud_ok: bool) -> list[dict]:
 
     out = []
     for ch in (preset.choices or []):
-        if ch.engine == cp.ENGINE_CLOUD:
-            out.append({
-                "family": ch.family, "label": ch.label, "rationale": ch.rationale,
-                "recommended": ch.recommended, "installed": cloud_ok,
-                "model_id": _CLOUD_MODEL_ID if cloud_ok else None,
-                "vram_gb": None, "source": "cloud", "engine": ch.engine,
-            })
-            continue
-        b = _best_installed_for(ch.family, ch.model_hint, bundles)
+        cloud = ch.engine == cp.ENGINE_CLOUD
+        # a local choice names no model of okuro's own (Onboarding v2 P5):
+        # it is never resolved to an installed bundle by family
         out.append({
             "family": ch.family, "label": ch.label, "rationale": ch.rationale,
-            "recommended": ch.recommended, "installed": b is not None,
-            "model_id": b.id if b else None,
-            "vram_gb": b.vram_gb if b else None, "source": "curated",
+            "recommended": ch.recommended, "installed": cloud_ok if cloud else False,
+            "model_id": _CLOUD_MODEL_ID if (cloud and cloud_ok) else None,
+            "vram_gb": None, "source": "cloud" if cloud else "curated",
             "engine": ch.engine,
         })
     return out
@@ -302,11 +246,11 @@ def candidates_for_preset(preset_id: str, *, bundles_root=None) -> dict:
     """Curated per-style model picker, with runtime availability resolved.
 
     Powers the Studio's "Model & prompt" disclosure (feature C): every curated
-    choice across BOTH engines, plus any installed image model the curation
-    didn't list (so nothing runnable is hidden — DP10), plus the default
-    ``resolved`` pick. The pick comes from ``choice_for``, the same function
-    ``run_from_preset`` dispatches on, so the panel cannot claim one model while
-    another renders. Raises ``KeyError`` for an unknown preset.
+    choice (the cloud one — okuro curates no local model, Onboarding v2 P5)
+    plus the default ``resolved`` pick. The pick comes from ``choice_for``,
+    the same function ``run_from_preset`` dispatches on, so the panel cannot
+    claim one model while another renders. Raises ``KeyError`` for an
+    unknown preset.
     """
     from okuro.ai_models.bundle import scan_bundles
     from okuro.inference import comfy_presets as cp
@@ -314,38 +258,9 @@ def candidates_for_preset(preset_id: str, *, bundles_root=None) -> dict:
     preset = cp.get_preset(preset_id)
     if preset is None:
         raise KeyError(f"unknown preset {preset_id!r}")
-    bundles = list(scan_bundles(bundles_root))
-    out = _resolve_choices(preset, bundles, cloud_ok=_cloud_available())
-    covered = {c["family"].lower() for c in out}
-    # Any installed image model whose family isn't curated → still offer it,
-    # so nothing runnable is hidden (DP10).
-    #
-    # EXCEPT on a style with no local choice at all. Such a style is a CAPABILITY
-    # claim — "poster" is cloud-only because local checkpoints garble type — and
-    # appending arbitrary local models to it offers a renderer that cannot
-    # produce the promised outcome. It also made the UI's engine toggle appear on
-    # a style with only one engine.
-    local_curated = cp.ENGINE_LOCAL in preset.engines
-    for b in bundles if local_curated else []:
-        if b.capability != "image":
-            continue
-        fam = ((b.prompting or {}).get("family") or "").lower()
-        if not fam or fam in covered:
-            continue
-        covered.add(fam)
-        out.append({
-            "family": fam, "label": b.id,
-            "rationale": f"Installed {fam} model", "recommended": False,
-            "installed": True, "model_id": b.id, "vram_gb": b.vram_gb,
-            "source": "installed", "engine": cp.ENGINE_LOCAL,
-        })
+    out = _resolve_choices(preset, list(scan_bundles(bundles_root)),
+                           cloud_ok=_cloud_available())
     _choice, resolved = choice_for(preset_id, bundles_root=bundles_root)
-    if resolved is None:
-        # Nothing curated is available; an uncurated installed model still runs.
-        auto = resolve_model_for_family(preset.family, bundles_root=bundles_root)
-        if auto:
-            resolved = {"model_id": auto, "label": auto, "family": preset.family,
-                        "installed": True, "engine": cp.ENGINE_LOCAL}
     return {"preset": preset.id, "resolved": resolved, "choices": out}
 
 
@@ -368,48 +283,71 @@ def run_generation(
     on_cancel: Optional[callable] = None,
     preset: Optional[str] = None,
     tier: Optional[str] = None,
+    batch_size: int = 1,
+    expected_s: Optional[float] = None,
 ) -> dict:
     """Generate + persist. Pass an installed ``model_id`` (okuro resolves its
-    checkpoint, family, and licence) OR an explicit ``ckpt_name`` + ``family``.
-    ``on_progress`` receives live step progress (Gap C). Returns saved paths +
-    generation metadata."""
+    checkpoint and licence) OR an explicit ``ckpt_name``. ``family`` is
+    REFUSED (ValueError): okuro picks no model and builds no graph by family
+    (Onboarding v2 P5, owner decision Q2 = A). ``on_progress`` receives live step progress (Gap C). Returns saved paths +
+    generation metadata. ``batch_size`` pictures come from one run (one seed).
+
+    The model runs through a REGISTERED workflow (comfy_registry); okuro has
+    no built-in graph for any model (Onboarding v2 P5), so a model without
+    one is refused (:class:`~okuro.inference.comfy.ComfyNoGraph`). A Module
+    run (a Recipe, Quick/Best, levers, a pinned test) goes through Make and
+    its generic runner, never through here."""
+    if family is not None:
+        raise ValueError(
+            f"family={family!r} is not an input any more: okuro picks no model and builds "
+            "no graph by family — name an installed model_id (or ckpt_name) that has a "
+            "registered workflow, or onboard the model in Discoveries")
     lic = {"id": license_id} if license_id else None
     components = None
-    # Gap B: no explicit model at all — auto-pick an installed one for the
-    # family (the preset gives a family, never a checkpoint).
-    if not model_id and not ckpt_name and family:
-        model_id = resolve_model_for_family(family)
-    # Resolve an installed okuro model unless the caller gave both explicit.
-    if model_id and not (ckpt_name and family):
+    # Resolve an installed okuro model unless the caller named a checkpoint.
+    if model_id and not ckpt_name:
         resolved = resolve_model(model_id)
         if resolved:
-            ckpt_name = ckpt_name or resolved["ckpt_name"]
-            family = family or resolved["family"]
+            ckpt_name = resolved["ckpt_name"]
+            # the bundle's lineage label: what the licence gate reads
+            family = resolved["family"]
             components = resolved.get("components")
             if lic is None and resolved.get("license"):
                 lic = resolved["license"]
-    if not (ckpt_name and family):
-        raise ValueError(
-            "no model available: pass model_id / ckpt_name+family, or install a "
-            f"model for family {family!r} first (Studio setup)")
-    svc = service or _default_service(family)
+    if not ckpt_name:
+        raise ValueError("no model available: pass an installed model_id or a ckpt_name")
+    svc = service or _default_service()
     req = GenerationRequest(
         prompt=prompt, model_id=model_id or ckpt_name, ckpt_name=ckpt_name,
         family=family, task=task, license=lic,
         org_revenue_usd=org_revenue_usd, seed=seed, width=width, height=height,
         params_override=params_override or {}, negative_extra=negative_extra,
-        components=components)
+        components=components, batch_size=max(1, int(batch_size or 1)),
+        expected_s=expected_s)
     out = svc.generate(req, on_progress=on_progress, should_cancel=on_cancel)
     d = _output_dir()
     d.mkdir(parents=True, exist_ok=True)
     paths = []
     for i, img in enumerate(out.images):
-        p = d / f"gen_{out.seed}_{i}.png"
+        p = _free_path(d, f"gen_{out.seed}_{i}", ".png")
         p.write_bytes(img)
         paths.append(str(p))
+    # A video family returns CLIPS. They used to be dropped right here — the
+    # facade carried only pictures — so a rendered clip never reached disk or
+    # the asset store (p3 M6). Kept beside the pictures, named by container.
+    video_paths = []
+    for i, clip in enumerate(getattr(out, "videos", None) or []):
+        p = _free_path(d, f"gen_{out.seed}_{i}", _video_ext(clip))
+        p.write_bytes(clip)
+        video_paths.append(str(p))
+    paths += video_paths
     plan = out.prompt_plan or {}
+    meta = out.meta or {}
+    # okuro-produce R3: what the submitted graph executed.
+    run_meta = {k: meta[k] for k in ("executed", "graph_sha256") if k in meta}
     result = {
         "paths": paths, "count": len(paths), "seed": out.seed,
+        "videos": len(video_paths),
         "workflow_id": out.workflow_id, "license": out.license,
         "prompt_used": plan.get("prompt"), "endpoint": out.endpoint,
         # Feature C — transparency: what actually ran, and how the prompt was shaped.
@@ -419,6 +357,7 @@ def run_generation(
             "syntax": plan.get("syntax"), "prompt": plan.get("prompt"),
             "negative": plan.get("negative"), "notes": plan.get("notes") or [],
         },
+        "run_meta": run_meta,
     }
     # Studio write path: index every generated file into the unified media
     # bucket (source=studio) so the Studio + assets UIs read one filestore.
@@ -433,6 +372,37 @@ def run_generation(
     except Exception as _exc:  # pragma: no cover - defensive
         logger.warning("asset bucket register failed: %s", _exc)
     return result
+
+
+def _free_path(d: Path, stem: str, ext: str) -> Path:
+    """A file name nothing is using yet.
+
+    Results were named by seed alone, so a second generation with the same
+    seed — "Make again" on purpose, or two prompts that happen to draw the
+    same random seed — OVERWROTE the first result's file, and the first
+    result's store row then showed the second picture. A taken name gets a
+    counter instead; nothing already on disk is ever replaced.
+    """
+    p = d / f"{stem}{ext}"
+    n = 1
+    while p.exists():
+        p = d / f"{stem}-{n}{ext}"
+        n += 1
+    return p
+
+
+def _video_ext(data: bytes) -> str:
+    """Container of a rendered clip, from its magic bytes (ComfyUI's SaveWEBM
+    writes WebM/Matroska; SaveVideo may write MP4)."""
+    if data[:4] == b"\x1a\x45\xdf\xa3":
+        return ".webm"
+    if data[4:8] == b"ftyp":
+        return ".mp4"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif"
+    return ".webm"
 
 
 def _bucket_wh(params: dict) -> tuple[Optional[int], Optional[int]]:
@@ -501,7 +471,10 @@ def run_from_cloud_preset(
     }
     try:
         from okuro.assets import store as _assets_store
-        _assets_store.register_studio_output(r["paths"], result)
+        rows = _assets_store.register_studio_output(r["paths"], result)
+        # Same shape as run_generation: the ids a caller files a recipe on
+        # (Make's cloud picture route, p5 Q6).
+        result["asset_ids"] = [row["id"] for row in rows if row.get("id")]
     except Exception as _exc:  # pragma: no cover - defensive
         logger.warning("asset bucket register failed: %s", _exc)
     return result
@@ -529,9 +502,9 @@ def run_from_preset(
     checkpoint or on the cloud provider, and which one is available decides. Then
     resolves the tier params + style and dispatches on that choice's engine.
 
-    ``model_id``/``ckpt_name`` pin a specific model; without them okuro picks the
-    recommended available choice, falling through to the cloud entry when no local
-    model is installed — which is what makes a GPU-less box work.
+    ``model_id``/``ckpt_name`` pin a specific installed model (it runs on its
+    registered workflow); without them the style's cloud choice renders — okuro
+    curates no local model (Onboarding v2 P5, decision Q2 = A).
     """
     from okuro.inference import comfy_presets
 
@@ -550,8 +523,9 @@ def run_from_preset(
     pos, neg = comfy_presets.apply_style(spec, prompt)
     params = spec["params"]
     w, h = _bucket_wh(params)
+    # a named local model runs on its registered workflow (no family pick)
     result = run_generation(
-        pos, ckpt_name=ckpt_name, family=spec["family"], task=spec["task"],
+        pos, ckpt_name=ckpt_name, task=spec["task"],
         model_id=model_id, width=w, height=h, seed=seed,
         org_revenue_usd=org_revenue_usd,
         params_override=params, negative_extra=neg, service=service,
@@ -559,14 +533,15 @@ def run_from_preset(
         preset=spec["preset"], tier=spec["tier"])
     result["preset"] = spec["preset"]
     result["tier"] = spec["tier"]
-    result["engine"] = spec["engine"]
+    # this path always rendered locally (a named model on its workflow)
+    result["engine"] = comfy_presets.ENGINE_LOCAL
     return result
 
 
 def workflow_status(model_key: str, task: str = "text-to-image",
                     *, service: Optional[GenerationService] = None) -> dict:
     """UI/agent readiness check: is a ComfyUI workflow registered for this model?"""
-    svc = service or _default_service(None)
+    svc = service or _default_service()
     r = svc.readiness(model_key, task)
     return {"model": model_key, "task": task, "ready": r.workflow_ready,
             "workflow_id": r.workflow_id, "reason": r.reason}

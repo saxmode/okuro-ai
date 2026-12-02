@@ -31,7 +31,7 @@ import logging
 import shutil
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Dict, List, Tuple, Optional
+from typing import Any, Dict, List, Tuple, Optional
 from okuro.orchestrator.yamlfast import yload
 from okuro.db.engine import okuro_home
 
@@ -159,6 +159,80 @@ class CLIToolConfig:
     tier_map: Dict[str, str]
     effort_flag: str = ""
     effort_map: Dict[str, str] = field(default_factory=dict)
+    # Spawn isolation for the STREAMING path (bridge/streaming). Resolved by
+    # resolve_stream_isolation(): claude gets CLAUDE_STREAM_ISOLATION_DEFAULTS
+    # merged under whatever config.yaml says; every other tool gets {} (off).
+    # Read by orchestrator.spawn_isolation — NOT by autonomous_flags, which
+    # the streaming adapter never reads (its argv is built in the adapter).
+    stream_isolation: Dict[str, Any] = field(default_factory=dict)
+
+
+#: Streaming claude subagent spawn isolation — the defaults when config.yaml
+#: carries no ``cli.tools.claude.stream_isolation`` block. ON by default: a
+#: config file written before this key existed must still get the slim spawn,
+#: or the key is as dead as ``autonomous_flags`` is on the streaming path.
+#:
+#: MEASURED 2026-10-08 (claude 2.1.294, sonnet, one turn): turn-1 44,487 ->
+#: 22,164 tokens, wall 34.3 s -> 3.8 s; okuro MCP connected; Stop hooks from
+#: the --settings file fired.
+#:
+#: enabled                 --strict-mcp-config + --setting-sources + --settings
+#: setting_sources         value for --setting-sources ("" = no user/project/local)
+#: hook_events             okuro gate hooks put back via --settings
+#:                         (UserPromptSubmit §COMM injection deliberately absent)
+#: always_thinking         alwaysThinkingEnabled in the --settings file. Whether
+#:                         claude -p honours it from --settings is UNVERIFIED —
+#:                         no thinking/effort signal in result JSON, init event
+#:                         or debug log (probed 2026-10-08).
+#: effort                  canonical effort -> argv via effort_flag/effort_map
+#:                         (--effort is a documented CLI flag) and effortLevel in
+#:                         the settings file; "" = neither. "high" = what
+#:                         subagents inherited from ~/.claude/settings.json.
+#: passthrough_mcp_servers user-scope ~/.claude.json servers re-added to a
+#:                         spawn whose ROLE lists the server name in its
+#:                         ``tools`` column. playwright: the only non-okuro
+#:                         MCP server orchestrator subagents used for task work
+#:                         in the 30 days to 2026-10-08 (38 calls, 5 sessions).
+#: disallowed_tools        claude built-ins a subagent may not call
+#:                         (``--disallowedTools``). Agent: a subagent that
+#:                         starts its own subagents multiplies the spend of one
+#:                         subtask with no bound okuro can see. Grep/Glob are
+#:                         NOT here: the core protocol sanctions them as the
+#:                         fallback after cortex. MEASURED 2026-10-09: 0 Agent,
+#:                         Grep or Glob calls in 57 subagent sessions over 30
+#:                         days, so the block costs no current work. This key
+#:                         replaces the ``--disallowedTools Agent,Glob,Grep`` in
+#:                         ``autonomous_flags``, which the streaming path never
+#:                         read.
+CLAUDE_STREAM_ISOLATION_DEFAULTS: Dict[str, Any] = {
+    "enabled": True,
+    "setting_sources": "",
+    "hook_events": ["PreToolUse", "Stop"],
+    "always_thinking": True,
+    "effort": "high",
+    "passthrough_mcp_servers": ["playwright"],
+    "disallowed_tools": ["Agent"],
+}
+
+
+def resolve_stream_isolation(tool_name: str, raw: Any) -> Dict[str, Any]:
+    """Merge a tool's ``stream_isolation`` block over its defaults.
+
+    Only claude has defaults (the flags are claude CLI flags). A non-dict
+    value is ignored rather than fatal — a malformed block must not stop the
+    orchestrator loading; it falls back to the defaults.
+    """
+    base: Dict[str, Any] = (
+        dict(CLAUDE_STREAM_ISOLATION_DEFAULTS) if tool_name == "claude" else {}
+    )
+    if isinstance(raw, dict):
+        base.update(raw)
+    elif raw is not None:
+        _config_logger.warning(
+            "cli.tools.%s.stream_isolation is %s, not a mapping — using defaults",
+            tool_name, type(raw).__name__,
+        )
+    return base
 
 
 @dataclass
@@ -200,6 +274,17 @@ class OrchestratorConfig:
     # Critic/Scorer don't misread disclosed conditions as defects. Code/evidence
     # deliverables keep ``review_model``.
     review_model_conceptual: str = "opus"
+    # S1 — arm the reviewer's citation gate (`quote_verification`). When True,
+    # a REPORT-only phase must verify every {source, quote} pair declared in a
+    # ```citations fence against a body the task itself fetched and stored
+    # (fetch_record / POST /api/tasks/{id}/fetches). Report only, because a
+    # report is the deliverable whose claims are quotations; code and plan are
+    # unaffected either way.
+    # Ships FALSE. A gate whose evidence store is empty fails every honest
+    # deliverable in flight, so arming it is a decision with a date, not a
+    # side effect of deploying the code. A deliverable that declares no
+    # citations fence is unaffected even when this is on.
+    review_quote_verification: bool = False
     # Global default for the deliberation-on-continuation toggle. When True,
     # a continuation on a deliberate-mode task runs a fresh council round
     # (panel positions -> discussion -> user proceed -> decompose) instead of
@@ -214,6 +299,11 @@ class OrchestratorConfig:
     # preserved as a process-audience evidence copy (UI "Internal" tab). Ships
     # True; set False to revert to raw reviewer bodies in the user tab.
     tailor_user_artifacts: bool = True
+    # Re-plan primitive — run the phase review (orchestrator/replan.py) at
+    # every phase boundary: a small-model check whether the finished phase's
+    # findings invalidate the remaining plan, plus the drain of step signals.
+    # Ships True; False leaves step signals recorded but never reviewed.
+    replan_review: bool = True
     # F2 — autopilot. When True, every gate that would normally park on a human
     # decision (blocked_review, decision_gate, capability_gap, subtask_approval,
     # …) is instead answered from the user's profile: the resolver picks the
@@ -227,6 +317,9 @@ class OrchestratorConfig:
     # Whose profile the resolver answers as. Empty = the primary user. A named
     # profile lets the engine answer gates in a specific persona's voice.
     autopilot_profile: str = ""
+    # Global review trigger — the middle layer of task > config > default the
+    # dispatcher already resolves (R1). "" = the built-in default.
+    review_trigger: str = ""
 
 
 @dataclass
@@ -321,6 +414,9 @@ def load_config(config_path: Optional[Path] = None) -> Config:
             ),
             effort_flag=tool_data.get("effort_flag", ""),
             effort_map=tool_data.get("effort_map", {}),
+            stream_isolation=resolve_stream_isolation(
+                tool_name, tool_data.get("stream_isolation")
+            ),
         )
 
     cli_allowed = data["cli"].get("allowed")
@@ -399,14 +495,19 @@ def load_config(config_path: Optional[Path] = None) -> Config:
         sentinel_model=orch_data["sentinel_model"],
         decompose_cli=decompose_cli,
         review_model_conceptual=orch_data.get("review_model_conceptual", "opus"),
+        review_quote_verification=bool(
+            orch_data.get("review_quote_verification", False)
+        ),
         deliberate_continuations=bool(
             orch_data.get("deliberate_continuations", False)
         ),
         tailor_user_artifacts=bool(
             orch_data.get("tailor_user_artifacts", True)
         ),
+        replan_review=bool(orch_data.get("replan_review", True)),
         autopilot=bool(orch_data.get("autopilot", False)),
         autopilot_profile=str(orch_data.get("autopilot_profile", "") or ""),
+        review_trigger=_check_review_trigger(orch_data.get("review_trigger")),
     )
 
     # Parse sense config (optional — defaults if missing)
@@ -467,6 +568,16 @@ cli:
         high: high
         xhigh: xhigh
         max: max
+      # Streaming subagent spawn isolation. autonomous_flags above is NOT read
+      # by the streaming adapter; these keys are. Absent block = these defaults.
+      stream_isolation:
+        enabled: true                 # --strict-mcp-config --setting-sources "" --settings <okuro file>
+        setting_sources: ""
+        hook_events: [PreToolUse, Stop]
+        always_thinking: true
+        effort: high
+        passthrough_mcp_servers: [playwright]   # only for roles whose tools list names it
+        disallowed_tools: [Agent]     # --disallowedTools: a subagent may not start subagents
     antigravity:
       binary: agy
       # Replaced the `gemini` tool on 2026-07-18 — the Gemini CLI stopped
@@ -546,6 +657,10 @@ orchestrator:
   decompose_model: sonnet
   review_model: sonnet
   review_model_conceptual: opus
+  # S1 — arm the citation gate on report-only phases: every {source, quote}
+  # pair in a ```citations fence must verify against a body the task fetched
+  # itself (fetch_record). Off until the fetch store has something in it.
+  review_quote_verification: false
   sentinel_model: haiku
   # F2 — autopilot: auto-answer EVERY human gate from the profile instead of
   # parking. Resolver picks the most-probable allowed option, logs an
@@ -555,6 +670,9 @@ orchestrator:
   autopilot: false
   # Whose profile to answer as (empty = the primary user).
   autopilot_profile: ""
+  # Default review trigger for tasks that do not set one: per_artifact or
+  # closeout. Empty = the built-in default.
+  review_trigger: ""
   __DECOMPOSE_CLI_LINE__
 """
 
@@ -636,6 +754,15 @@ def _default_cli_from_detected(detected: Optional[List[str]] = None) -> Optional
         if name in detected_set:
             return name
     return None
+
+
+def _check_review_trigger(value) -> str:
+    """Validate the global review_trigger with the same schema every create
+    surface uses (run_options), so config cannot hold what a task could not."""
+    from okuro.orchestrator.run_options import REVIEW_TRIGGERS, check_choice
+
+    return check_choice("orchestrator.review_trigger", str(value or ""),
+                        REVIEW_TRIGGERS) or ""
 
 
 def _render_default_config_yaml(default_cli: Optional[str]) -> str:
@@ -765,6 +892,17 @@ def get_cli_tool_config(cli_name: str, config: Config, context: str = "CLI") -> 
         raise ValueError(
             f"{context} '{cli_name}' is blocked by cli.allowed: {config.cli_allowed}"
         )
+
+    # cli.allowed is THIS file's switch; the Antigravity route has a second,
+    # install-wide one (Google's terms, okuro.system.agy_terms) that an
+    # orchestrator config written before 3.3.0 — `allowed: [claude,
+    # antigravity, codex]` — must not override. Same refusal shape as
+    # cli.allowed, so every caller already handles it.
+    from okuro.system import agy_terms
+
+    if cli_name == agy_terms.PROVIDER or agy_terms.is_agy([config.cli_tools[cli_name].binary]):
+        if not agy_terms.enabled():
+            raise ValueError(f"{context} '{cli_name}' is off: {agy_terms.off_message()}")
 
     return config.cli_tools[cli_name]
 

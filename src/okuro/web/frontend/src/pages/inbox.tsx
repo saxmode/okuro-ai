@@ -1,29 +1,36 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
+import { useInboxImpression } from "@/components/inbox/use-inbox-impression";
 import { useQuery } from "@tanstack/react-query";
 import { useSearchParams } from "react-router";
 import { Inbox } from "lucide-react";
 import { Segmented } from "@/components/ui/segmented";
 import { BandFilter, type BandFilterChip } from "@/components/ui/band-filter";
-import { SectionLabel } from "@/components/ui/section-label";
 import { EmptyState } from "@/components/ui/empty-state";
 import { LoadingSkeleton } from "@/components/ui/loading-skeleton";
-import { FacetBar } from "@/components/ui/facet-bar";
+import { RowGroups } from "@/components/ui/row-groups";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { InboxRow, KIND_LABEL, KIND_ORDER } from "@/components/inbox/InboxRow";
+import { ASK_GROUPS } from "@/components/inbox/ask-groups";
 import { useInboxDispose } from "@/components/inbox/use-inbox-dispose";
-import { inboxApi, type InboxKind, type InboxState } from "@/lib/inbox-api";
+import { inboxApi, type InboxItem, type InboxKind, type InboxState } from "@/lib/inbox-api";
 import { sectionSlugs } from "@/shell/views/sections";
 import type { LeafViewProps } from "@/shell/views/registry";
 import { useSectionTitle } from "@/shell/components/PageTitle";
+import { SectionSwitch } from "@/shell/components/SectionSwitch";
+import { Button } from "@/components/ui/button";
+import { BoardView } from "@/components/board/BoardView";
+import { Dock } from "@/components/ui/dock";
+import { useInboxDock } from "@/components/inbox/inbox-dock";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
 
-// Sentinel project label for inbox rows with no project association. The
-// FacetBar treats null/"" as "skip", so we coerce null → this token to keep
-// unscoped items filterable as an explicit facet value.
+// Sentinel project value for inbox rows with no project association, so the
+// unscoped items stay filterable as an explicit choice (`?project=—`).
 const NO_PROJECT = "—";
+/** The rows while nothing has answered — one stable array (see `rawItems`). */
+const NO_ITEMS: InboxItem[] = [];
+/** The project Select's "no filter" value (a Select item cannot be empty). */
+const ALL_PROJECTS = "__all__";
 
-// Minimal shape FacetBar derives chips from. Carries an index signature so it
-// satisfies FacetBar's `Record<string, unknown>` constraint (InboxItem does
-// not). Project is the only facet field; coerced from null → NO_PROJECT.
-type ProjectFacetItem = { project: string; [k: string]: unknown };
 
 /**
  * /inbox — unified, ranked, deduped attention surface.
@@ -37,11 +44,15 @@ type ProjectFacetItem = { project: string; [k: string]: unknown };
  * tabs until they are retired in a later step.
  */
 
-// The two surfacing partitions the page toggles between.
-type InboxView = Extract<InboxState, "surfaced" | "staging">;
+// The two surfacing partitions the page toggles between, plus the board — the
+// same open work regrouped by project and lane (okuro-kanban b6).
+type InboxView = Extract<InboxState, "surfaced" | "staging"> | "board";
 
-/** Rows the LIST renders. A ranked queue is read from the top; 50 is plenty. */
-const LIST_LIMIT = 50;
+/** Rows the LIST renders. Since the list groups by what an item asks of you
+ *  (2026-11-21), it needs the whole partition: at 50, a decision ranked 51st
+ *  was missing from "Needs a decision". The surfacing gate keeps surfaced at
+ *  ~40–70 rows (per-kind caps, sense/inbox/reducer.py). */
+const LIST_LIMIT = 200;
 
 /**
  * Rows the COUNTING fetch asks for, and why it is not the same number.
@@ -78,11 +89,6 @@ const LIST_LIMIT = 50;
  */
 const COUNT_LIMIT = 200;
 
-const VIEW_OPTIONS: ReadonlyArray<{ value: InboxView; label: string }> = [
-  { value: "surfaced", label: "Inbox" },
-  { value: "staging", label: "Staging" },
-];
-
 /**
  * THE PARTITION IS A SECTION, so it lives in `?view=` and not in `useState`.
  *
@@ -93,9 +99,10 @@ const VIEW_OPTIONS: ReadonlyArray<{ value: InboxView; label: string }> = [
 const SECTION_OF: Record<InboxView, number> = {
   surfaced: Math.max(0, sectionSlugs("start", "inbox").indexOf("surfaced")),
   staging: Math.max(0, sectionSlugs("start", "inbox").indexOf("staging")),
+  board: Math.max(0, sectionSlugs("start", "inbox").indexOf("board")),
 };
 const VIEW_OF_SECTION = (index: number): InboxView =>
-  index === SECTION_OF.staging ? "staging" : "surfaced";
+  index === SECTION_OF.staging ? "staging" : index === SECTION_OF.board ? "board" : "surfaced";
 
 /**
  * THREE SUB-STATES, ALL THREE ADDRESSABLE — ruled S1/S2, 2026-09-15.
@@ -122,12 +129,15 @@ const VIEW_OF_SECTION = (index: number): InboxView =>
 export function InboxPage({ view: section, onSelectView }: Partial<LeafViewProps> = {}) {
   const [searchParams, setSearchParams] = useSearchParams();
   const [localSection, setLocalSection] = useState(0);
-  const view = VIEW_OF_SECTION(section ?? localSection);
-  const setView = (next: InboxView) => {
-    const index = SECTION_OF[next];
+  const sectionIndex = section ?? localSection;
+  const view = VIEW_OF_SECTION(sectionIndex);
+  const selectSection = (index: number) => {
     if (onSelectView) onSelectView(index);
     else setLocalSection(index);
   };
+  // The board's plate command (Expand all / Collapse all). `n` counts presses
+  // so the board can tell a new command from a re-render.
+  const [boardExpand, setBoardExpand] = useState<{ all: boolean; n: number } | null>(null);
 
   /** Merge one facet into the query. Never replaces the whole string — that is
    *  the mistake `work-gantt.tsx:247` is the enumerated instance of (p2 Q2). */
@@ -156,27 +166,34 @@ export function InboxPage({ view: section, onSelectView }: Partial<LeafViewProps
   const projectFilter = searchParams.get("project");
   const setProjectFilter = (next: string | null) => setFacet("project", next);
 
+  // The board fetches its own aggregate; the two list fetches below serve the
+  // partitions only and stay idle while the board is on screen.
+  const isBoard = view === "board";
+  const listState: InboxState = isBoard ? "surfaced" : view;
   const { data, isLoading } = useQuery({
-    queryKey: ["inbox", view, kindFilter],
+    queryKey: ["inbox", listState, kindFilter],
     queryFn: () =>
       inboxApi.list({
         kind: kindFilter ?? undefined,
-        state: view,
+        state: listState,
         limit: LIST_LIMIT,
       }),
+    enabled: !isBoard,
   });
 
   // Project filter is applied client-side over the already-loaded (kind +
   // view filtered) rows so kind AND project compose without a refetch.
-  const rawItems = data?.inbox ?? [];
-  const facetItems = useMemo<ProjectFacetItem[]>(
-    () =>
-      rawItems.map((it) => ({
-        ...it,
-        project: it.project ?? NO_PROJECT,
-      })),
-    [rawItems],
-  );
+  // ONE empty array, not a new `[]` per render: `projectOptions` derives from
+  // it and the plate's header memo depends on that, so a fresh array while
+  // loading republished the plate on every render — a render loop (measured
+  // 2026-11-21: the page test hung).
+  const rawItems = data?.inbox ?? NO_ITEMS;
+  /** The projects on the loaded rows, most items first, for the band's filter. */
+  const projectOptions = useMemo(() => {
+    const n = new Map<string, number>();
+    for (const it of rawItems) n.set(it.project ?? NO_PROJECT, (n.get(it.project ?? NO_PROJECT) ?? 0) + 1);
+    return [...n.entries()].sort((a, b) => b[1] - a[1]);
+  }, [rawItems]);
   const items = useMemo(
     () =>
       projectFilter == null
@@ -185,12 +202,22 @@ export function InboxPage({ view: section, onSelectView }: Partial<LeafViewProps
     [rawItems, projectFilter],
   );
 
+  // THE VIEW, stated by the pane that shows it — once per activation, never
+  // by the reads above or below (useInboxImpression). The board is a
+  // different aggregate and logs nothing, as before.
+  useInboxImpression("inbox", data ? items.map((it) => it.id) : undefined, {
+    state: listState,
+    kind: kindFilter,
+    enabled: !isBoard,
+  });
+
   // Counts per kind for the filter chips. Computed from the unfiltered
   // (kind="All") fetch for the active view so the badges stay stable while
   // a facet is active.
   const { data: allData } = useQuery({
-    queryKey: ["inbox", view, null, COUNT_LIMIT],
-    queryFn: () => inboxApi.list({ state: view, limit: COUNT_LIMIT }),
+    queryKey: ["inbox", listState, null, COUNT_LIMIT],
+    queryFn: () => inboxApi.list({ state: listState, limit: COUNT_LIMIT }),
+    enabled: !isBoard,
   });
   const counts = useMemo(() => {
     const acc: Record<string, number> = {};
@@ -211,6 +238,17 @@ export function InboxPage({ view: section, onSelectView }: Partial<LeafViewProps
     countsAreTotals ? (counts[kind] ?? 0) : null;
 
   const dispose = useInboxDispose();
+  // ======== THE DOCK (element mode, owner 2026-11-27; Q1 A): the queue's one bar ========
+  // A row carries no verbs: a click picks it (its title still opens it in place), and the bar comes
+  // to it with Defer · Dismiss · (Solve) · Act / Open. j / k walk the queue; Enter runs the last.
+  const surfaceRef = useRef<HTMLDivElement | null>(null);
+  const dock = useInboxDock({
+    surfaceRef,
+    items,
+    onDispose: (id, action) => dispose.mutate({ id, action }),
+    disabled: dispose.isPending,
+  });
+  const { ref: coRowActions } = useCopresenceTarget("ui:inbox.row-actions", "Item functions");
 
   const kindOptions = useMemo(
     () => [
@@ -254,12 +292,43 @@ export function InboxPage({ view: section, onSelectView }: Partial<LeafViewProps
     ? "Loading…"
     : listCapped && typeof scopeTotal === "number"
       ? `${items.length} of ${scopeTotal} ranked items`
-      : `${items.length} ranked item${items.length === 1 ? "" : "s"}`;
+      : listCapped
+        ? `${items.length} shown (the list stops at ${LIST_LIMIT})`
+        : `${items.length} ranked item${items.length === 1 ? "" : "s"}`;
 
-  const subtitle =
+  const subtitle = isBoard
+    ? "Every open item, one swimlane per project that has one — what waits on you first, then left to right by progress"
+    : "Below the bar — staged items not yet surfaced";
+
+  /* THE LIST'S GROUPS AND ITS LEAD (owner, 2026-11-21, option A). The lead
+     answers the collection's question — what needs me? — from the rows on
+     screen, so a filter changes it with the list. */
+  const groups = useMemo(
+    () =>
+      ASK_GROUPS.map((g) => {
+        const rows = items.filter((it) => g.kinds.includes(it.kind) && !dock.hidden.has(it.id));
+        if (g.key === "decide") rows.sort((a, b) => Number(b.kind === "gate") - Number(a.kind === "gate"));
+        return { ...g, rows };
+      }),
+    [items, dock.hidden],
+  );
+  const nOf = (key: string) => groups.find((g) => g.key === key)?.rows.length ?? 0;
+  const nGates = items.filter((it) => it.kind === "gate").length;
+  const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+  const lead =
     view === "staging"
-      ? "below the bar — staged items not yet surfaced"
-      : "One ranked queue — the high-value items that cleared the surfacing bar";
+      ? subtitle
+      : [
+          nOf("decide") > 0
+            ? `${plural(nOf("decide"), "item needs", "items need")} a decision from you${
+                nGates > 0 ? ` — ${plural(nGates, "gate blocks", "gates block")} a run` : ""
+              }.`
+            : "Nothing needs a decision from you.",
+          nOf("do") > 0 ? `${nOf("do")} to do.` : "",
+          nOf("know") > 0 ? `${nOf("know")} for your information.` : "",
+        ]
+          .filter(Boolean)
+          .join(" ");
 
   /**
    * THE TWO FILTER GROUPS ARE ONE ITEM NOW — D7, the owner 2026-09-17.
@@ -276,22 +345,31 @@ export function InboxPage({ view: section, onSelectView }: Partial<LeafViewProps
    * problem; both are ten facets asking for a row that does not exist.
    *
    * A CHIP IS SHOWN ONLY WHERE THE FACET IS NOT ITS DEFAULT, which is the
-   * difference between "what is filtered" and "what is selected". `surfaced`
-   * and `All` are the unfiltered queue — printing them as active filters would
-   * make the collapsed item claim two filters on a page with none, and the
-   * whole point of collapsing is that the item says what is on.
+   * difference between "what is filtered" and "what is selected". `All` is
+   * the unfiltered queue — printing it as an active filter would make the
+   * collapsed item claim a filter on a page with none, and the whole point of
+   * collapsing is that the item says what is on.
+   *
+   * THE SECTION IS NOT A FILTER (board redesign 2026-11-01, research B1-B4).
+   * Surfaced · Staging · Board are different SETS of rows, so they are the
+   * leaf's view tabs (`SectionSwitch`, options from `sectionsFor`) — not a
+   * hand-typed switch inside the Filter that then printed "Board" as an
+   * active filter chip.
    */
-  const activeChips = useMemo<BandFilterChip[]>(() => {
-    const out: BandFilterChip[] = [];
-    if (view !== "surfaced") {
-      out.push({
-        key: "view",
-        label: VIEW_OPTIONS.find((o) => o.value === view)?.label ?? view,
-      });
-    }
-    if (kindFilter) out.push({ key: "kind", label: KIND_LABEL[kindFilter] });
-    return out;
-  }, [view, kindFilter]);
+  // CO-PRESENCE: the controls okuro can SHOW here (ui_point targets).
+  const { ref: coSectionsRef } = useCopresenceTarget("ui:inbox.sections", "Surfaced, staging or board");
+  const { ref: coExpandRef } = useCopresenceTarget("ui:inbox.expand", "Open every board lane");
+  const { ref: coProjectsRef } = useCopresenceTarget("ui:inbox.projects", "Filter by project");
+  const { ref: coQueueRef } = useCopresenceTarget("ui:inbox.queue", "The ranked queue");
+  const { ref: coGroupsRef } = useCopresenceTarget("ui:inbox.groups", "Inbox groups");
+
+  const activeChips = useMemo<BandFilterChip[]>(
+    () => [
+      ...(kindFilter ? [{ key: "kind", label: KIND_LABEL[kindFilter] }] : []),
+      ...(projectFilter ? [{ key: "project", label: projectFilter === NO_PROJECT ? "No project" : projectFilter }] : []),
+    ],
+    [kindFilter, projectFilter],
+  );
 
   /* MEMOISED HERE BECAUSE THE DEPENDENCIES LIVE HERE — `useSectionTitle` keys
      on the slot's identity and deliberately does not guess at a dependency list
@@ -301,51 +379,92 @@ export function InboxPage({ view: section, onSelectView }: Partial<LeafViewProps
   const header = useMemo(
     () => ({
       actions: (
-        <BandFilter chips={activeChips} ariaLabel="Inbox filters">
-          <Segmented<InboxView>
-            ariaLabel="Switch between the surfaced Inbox and the Staging tray"
-            value={view}
-            onChange={setView}
-            options={VIEW_OPTIONS}
+        <>
+          <SectionSwitch
+            topic="start"
+            leaf="inbox"
+            view={sectionIndex}
+            onSelectView={selectSection}
+            ariaLabel="Inbox sections"
+            rootRef={coSectionsRef}
           />
-          <Segmented<InboxKind | null>
-            ariaLabel="Filter inbox by kind"
-            value={kindFilter}
-            onChange={setKindFilter}
-            options={kindOptions}
-          />
-        </BandFilter>
+          {isBoard ? (
+            // The board's one control lives in the plate, not in its body
+            // (research B5). Labelled by what the press will do.
+            <Button
+              ref={coExpandRef}
+              variant="ghost"
+              size="xs"
+              onClick={() =>
+                setBoardExpand((e) => ({ all: !(e?.all ?? false), n: (e?.n ?? 0) + 1 }))
+              }
+            >
+              {boardExpand?.all ? "Collapse all" : "Expand all"}
+            </Button>
+          ) : (
+            // The kind facet filters a ranked list; the board groups by
+            // project and lane instead, so the facet has nothing to act on.
+            <BandFilter chips={activeChips} ariaLabel="Inbox filters">
+              <Segmented<InboxKind | null>
+                ariaLabel="Filter inbox by kind"
+                value={kindFilter}
+                onChange={setKindFilter}
+                options={kindOptions}
+              />
+              {/* THE PROJECT FILTER JOINED THE KIND FILTER (owner, 2026-11-21,
+                  option A): the chip block above the list took a third of a
+                  phone screen and was a second filter beside this one. */}
+              <div>
+                <Select
+                  value={projectFilter ?? ALL_PROJECTS}
+                  onValueChange={(v) => setProjectFilter(v === ALL_PROJECTS ? null : v)}
+                >
+                  <SelectTrigger ref={coProjectsRef} aria-label="Project" className="w-field-sm">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={ALL_PROJECTS}>All projects</SelectItem>
+                    {projectOptions.map(([p, n]) => (
+                      <SelectItem key={p} value={p}>
+                        {p === NO_PROJECT ? "No project" : p} · {n}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </BandFilter>
+          )}
+        </>
       ),
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [view, kindFilter, kindOptions, activeChips],
+    [sectionIndex, kindFilter, kindOptions, activeChips, isBoard, boardExpand, coSectionsRef, coExpandRef, projectFilter, projectOptions, coProjectsRef],
   );
   useSectionTitle(header);
 
+  // Sentence case for the lead line: kit `standard` uppercases every .type-*
+  // role, and a sentence in capitals reads as a shout, not a rule.
+  if (isBoard) {
+    return (
+      <div className="page-shell space-y-4">
+        <p className="text-sm text-fg-muted">{subtitle}</p>
+        <BoardView expandAll={boardExpand} />
+      </div>
+    );
+  }
+
   return (
-    <div className="page-shell space-y-8">
-      {/* R1 (86b8f1f0) — THE LEAF TITLE IS THE SHELL'S. `TopicBar` renders
-          `<h1 class="c-title">Inbox</h1>` above this pane, so the page's own
-          PageHeader h1 is gone. The subtitle stayed: it is not decoration, it
-          names which PARTITION is on screen and changes with it, so it moves
-          down here as the block's lead and keeps its job. `text-fg-muted`
-          rather than the `text-tertiary` PageHeader used — that token is the
-          one AA failure on this leaf (kit todo c581c9b2) and re-homing the
-          line was the chance to stop feeding it. */}
-      <p className="type-small text-fg-muted">{subtitle}</p>
-
-      {/* THE VIEW SWITCH AND THE KIND FILTER ARE ON THE PLATE — see the memo
-          above. The FACET BAR stays here: it carries per-project counts off
-          the loaded set and is closer to a reading of the list than to a
-          chrome control. Flagged for A-2. */}
-      <FacetBar<ProjectFacetItem>
-        items={facetItems}
-        groups={[{ label: "Project", field: "project" }]}
-        active={projectFilter == null ? {} : { project: projectFilter }}
-        onChange={(next) => setProjectFilter(next.project ?? null)}
-      />
-
-      <SectionLabel>{listLabel}</SectionLabel>
+    <div ref={surfaceRef} className="page-shell relative space-y-6">
+      {/* R1 (86b8f1f0) — THE LEAF TITLE IS THE SHELL'S; this block's lead says
+          what needs you (collection template, owner 2026-11-21, option A) and
+          the line under it how much is on screen. View switch, kind and
+          project filters are on the plate. */}
+      <div className="flex flex-col gap-1">
+        <p className="type-body text-fg-muted max-w-[var(--prose-max)]" data-testid="inbox-lead">
+          {isLoading ? "Loading…" : lead}
+        </p>
+        <p className="type-small text-fg-muted">{listLabel}</p>
+      </div>
 
       {isLoading ? (
         <LoadingSkeleton lines={6} />
@@ -360,18 +479,38 @@ export function InboxPage({ view: section, onSelectView }: Partial<LeafViewProps
           }
         />
       ) : (
-        <div className="space-y-1" role="list" aria-label="Inbox items">
-          {items.map((item) => (
-            <InboxRow
-              key={item.id}
-              item={item}
-              peerMax={peerMaxByKind[item.kind]}
-              onDispose={(action) => dispose.mutate({ id: item.id, action })}
-              disabled={dispose.isPending}
-            />
-          ))}
+        <div ref={coQueueRef} role="list" aria-label="Inbox items">
+          {/* The "+ more" controls RowGroups draws are this group's members. */}
+          <div ref={coGroupsRef} data-okuro-members={'button[data-okuro-member="ui:inbox.groups"]'}>
+          <RowGroups
+            testId="inbox-groups"
+            memberKey="ui:inbox.groups"
+            groups={groups.map((g) => ({
+              key: g.key,
+              label: g.label,
+              meta: g.key === "decide" && nGates > 0 ? `${g.rows.length} · gates first` : `${g.rows.length}`,
+              items: g.rows,
+              preview: g.preview,
+              moreNoun: g.moreNoun,
+            }))}
+            renderItem={(item) => (
+              <InboxRow
+                key={item.id}
+                item={item}
+                layout="two-line"
+                dropProjectPrefix
+                peerMax={peerMaxByKind[item.kind]}
+                onDispose={(action) => dispose.mutate({ id: item.id, action })}
+                disabled={dispose.isPending}
+              />
+            )}
+          />
+          </div>
         </div>
       )}
+      {dock.solveNode}
+      <Dock id="inbox" label="Inbox tools" containerRef={surfaceRef} groups={[]} selection={dock.selection}
+        rootRef={dock.selection ? coRowActions : undefined} />
     </div>
   );
 }

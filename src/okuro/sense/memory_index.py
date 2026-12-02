@@ -178,8 +178,16 @@ def read_pointers(query: str | None = None, project: str | None = None,
     from okuro.db import get_db
     db = get_db()
 
+    # Provenance lives on the memory row, not the pointer (migration 288) —
+    # read through so the pointer line can print whose word it is.
     base_sql = """SELECT memory_id, topic_label, entities, flags, project,
-                         topic_kind, confidence
+                         topic_kind, confidence,
+                         (SELECT m.authority FROM agent_memory m
+                           WHERE m.id = memory_pointers.memory_id) AS authority,
+                         (SELECT m.owner_quote FROM agent_memory m
+                           WHERE m.id = memory_pointers.memory_id) AS owner_quote,
+                         (SELECT m.quote_status FROM agent_memory m
+                           WHERE m.id = memory_pointers.memory_id) AS quote_status
                   FROM memory_pointers
                   WHERE confidence >= ?"""
     params: list = [min_confidence]
@@ -225,7 +233,11 @@ def render_pointer_lines(rows: list[dict], id_prefix_len: int = 8) -> list[str]:
         flags = r.get("flags") or ""
         mid = (r.get("memory_id") or "")[:id_prefix_len]
         scope = r.get("project") or "system"
-        # Compact, structured, one line.
+        from okuro.sense.provenance import POINTER_QUOTE_MAX, label as _prov_label
+
+        # Compact, structured, one line. The provenance label sits right
+        # after the →handle (the rule on every memory surface), and the cap
+        # trims the descriptive head — never the handle or the label.
         parts = [
             f"[{kind}]",
             label or "(no-label)",
@@ -234,12 +246,13 @@ def render_pointer_lines(rows: list[dict], id_prefix_len: int = 8) -> list[str]:
             parts.append(f"@{entities}")
         if flags:
             parts.append(f"#{flags}")
-        parts.append(f"→{mid}")
-        parts.append(f"({scope})")
-        line = "- " + " | ".join(parts)
-        if len(line) > _POINTER_LINE_CAP:
-            line = line[: _POINTER_LINE_CAP - 1] + "…"
-        lines.append(line)
+        tail = (f" | →{mid} · {_prov_label(r.get('authority'), r.get('owner_quote'), r.get('quote_status'), quote_max=POINTER_QUOTE_MAX)}"
+                f" | ({scope})")
+        head = "- " + " | ".join(parts)
+        room = _POINTER_LINE_CAP - len(tail)
+        if len(head) > room:
+            head = head[: max(room - 1, 0)] + "…"
+        lines.append(head + tail)
     return lines
 
 

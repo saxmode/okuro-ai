@@ -85,10 +85,10 @@ def _brand_tokens(brand_id: str) -> dict[str, str]:
 
 def _sections_from_brief(content_brief: str, provider: Optional[str]) -> dict[str, Any]:
     """LLM: content brief → structured, audience-fitted page sections."""
-    from okuro.bridge.invoke import invoke
+    from okuro.bridge.isolated import invoke_isolated
 
-    res = invoke(prompt=content_brief, system_prompt=_SECTION_SYSTEM,
-                 capability="standard", provider=provider, timeout=180)
+    res = invoke_isolated(content_brief, system_prompt=_SECTION_SYSTEM,
+                          capability="standard", provider=provider, timeout=180)
     if not (isinstance(res, dict) and res.get("success")):
         raise RuntimeError(f"website copy generation failed: {(res or {}).get('error')}")
     out = res.get("output") or ""

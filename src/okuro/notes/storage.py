@@ -266,11 +266,34 @@ def _embed_pool():
     return _EMBED_POOL
 
 
-def _embed_and_store(chunk_ids: list[str], chunks: list[str]) -> None:
-    """Embed chunks and write their vectors. Runs off the request path."""
+def drain_embed_pool() -> None:
+    """Finish every queued note embed and stop the pool's threads.
+
+    The next save starts a new pool. For a caller that must know no deferred
+    vector write is still to come: the test suite drains it after every test,
+    so a job one test queued never runs inside the next one.
+    """
+    global _EMBED_POOL
+    pool, _EMBED_POOL = _EMBED_POOL, None
+    if pool is not None:
+        pool.shutdown(wait=True)
+
+
+def _embed_and_store(chunk_ids: list[str], chunks: list[str], db=None) -> int:
+    """Embed chunks and write their vectors. Runs off the request path.
+
+    ``db`` is the store the chunks were written to. A deferred job is handed
+    it at queue time: looking the store up when the job runs found whatever
+    store was current THEN — in the test suite, the next test's, mid-migration
+    (measured 2026-11-20: "database is locked", migration FAILED).
+
+    Returns how many vectors were actually written (a chunk deleted meanwhile
+    counts as written: nothing is left to do for it).
+    """
+    written = 0
     try:
         vecs = _embed_chunks(chunks)
-        db = get_db()
+        db = db if db is not None else get_db()
         with db.write():
             for cid, vec in zip(chunk_ids, vecs):
                 # The chunk may have been deleted by a newer save that landed
@@ -279,10 +302,11 @@ def _embed_and_store(chunk_ids: list[str], chunks: list[str]) -> None:
                 still_there = db.fetchone(
                     "SELECT 1 AS ok FROM note_chunks WHERE id = ?", (cid,)
                 )
-                if still_there:
-                    _write_vec(db, cid, vec)
+                if not still_there or _write_vec(db, cid, vec):
+                    written += 1
     except Exception as exc:  # noqa: BLE001 - a background task must never raise
         logger.warning("deferred note embed failed: %s", exc)
+    return written
 
 
 def backfill_missing_vectors(limit: int = 500) -> int:
@@ -290,7 +314,13 @@ def backfill_missing_vectors(limit: int = 500) -> int:
 
     Safety net for the deferred path: anything the pool dropped (process exit,
     embed service down) is picked up here. Safe to run repeatedly.
+
+    Counts only vectors actually written: a chunk whose embed failed is still
+    missing, so the run is partial (some failed) or skipped (all failed, or
+    the vector table could not be read) — okuro.system.job_status.
     """
+    from okuro.system.job_status import JobSkipped, finish
+
     db = get_db()
     try:
         rows = db.fetchall(
@@ -301,16 +331,19 @@ def backfill_missing_vectors(limit: int = 500) -> int:
         )
     except Exception as exc:  # vec table may not exist on a fresh DB
         logger.warning("vector backfill query failed: %s", exc)
-        return 0
+        raise JobSkipped(f"could not look for missing note vectors: {exc}") from exc
     if not rows:
         return 0
-    _embed_and_store([r["id"] for r in rows], [r["text"] for r in rows])
-    return len(rows)
+    fixed = _embed_and_store([r["id"] for r in rows], [r["text"] for r in rows])
+    finish(fixed, len(rows) - fixed, "note chunk embeds",
+           why="embed service down or vector write refused (see journal)")
+    return fixed
 
 
-def _write_vec(db, chunk_id: str, vec_bytes: Optional[bytes]) -> None:
+def _write_vec(db, chunk_id: str, vec_bytes: Optional[bytes]) -> bool:
+    """Write one vector; False when there was none or the write was refused."""
     if vec_bytes is None:
-        return
+        return False
     try:
         db.execute(
             "INSERT INTO vec_note_chunks (id, embedding) VALUES (?, ?)",
@@ -318,7 +351,8 @@ def _write_vec(db, chunk_id: str, vec_bytes: Optional[bytes]) -> None:
         )
     except Exception:
         # vec table may not exist yet on a fresh DB (created by ensure_vec_dims).
-        pass
+        return False
+    return True
 
 
 def _drop_vec(db, chunk_ids: list[str]) -> None:
@@ -491,13 +525,13 @@ def upsert_note(
     # bulk imports that verify searchability).
     if chunks:
         if sync_embed:
-            _embed_and_store(new_chunk_ids, chunks)
+            _embed_and_store(new_chunk_ids, chunks, db)
         else:
             try:
-                _embed_pool().submit(_embed_and_store, new_chunk_ids, chunks)
+                _embed_pool().submit(_embed_and_store, new_chunk_ids, chunks, db)
             except Exception as exc:  # pool exhausted / interpreter shutting down
                 logger.warning("could not queue note embed, doing it inline: %s", exc)
-                _embed_and_store(new_chunk_ids, chunks)
+                _embed_and_store(new_chunk_ids, chunks, db)
 
     return get_note(note_id)
 
@@ -527,10 +561,16 @@ def list_notes(
     shown", it is a wrong tree. The old default silently capped the list, which
     meant a bulk import could push the user's own notes off the end and look
     exactly like data loss.
+
+    Two derived fields for the page's Dock (component.dock, 2026-11-27):
+    `title_explicit` (a rename's Undo hands a derived title back to the first-line
+    rule, an explicit one back to its name) and `chars`, the body's length (the
+    list's "Longest" order) — a number, never the body.
     """
     db = get_db()
     sql = "SELECT id, title, project, folder_id, pinned, archived, created_at, " \
-          "updated_at, authored_at FROM notes WHERE archived = ?"
+          "updated_at, authored_at, title_explicit, LENGTH(body) AS chars " \
+          "FROM notes WHERE archived = ?"
     params: list = [1 if archived else 0]
     if project:
         sql += " AND project = ?"

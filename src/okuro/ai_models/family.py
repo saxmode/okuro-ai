@@ -3,9 +3,9 @@
 # role: source
 # purpose: Family-level prompting conventions — the INHERIT tier. A per-model
 #          bundle block holds only what is genuinely model-specific; the shared
-#          rules ("Pony needs score tags", "Flux is natural-language only",
-#          "Qwen3 samples at temp 0.6") live here, written once per family and
-#          inherited by every current + future merge of that family.
+#          rules of okuro's own TEXT families ("Qwen3 samples at temp 0.6") live
+#          here, written once per family and inherited by every merge of it.
+#          No produce dialect (Onboarding v2 P5): those live in Recipes.
 # index:
 #   FAMILY_CONVENTIONS               (curated seed — proof-cited)
 #   def conventions_for              (lookup)
@@ -16,15 +16,14 @@
 (per-model bundle block · family conventions · KG relations).
 
 Rationale (design report "Local inference — model knowledge ingestion + model-
-conditioned prompt optimization"): a fresh Pony merge must inherit "score tags
-mandatory" WITHOUT re-scraping. Encoding the rule once per family and merging it
+conditioned prompt optimization"): a fresh merge of a text family must inherit
+its sampling rule WITHOUT re-scraping. Encoding the rule once per family and merging it
 under the model-specific block at apply time solves the root problem once, not
 once per checkpoint (DP10).
 
-``FAMILY_CONVENTIONS`` is the offline seed for families we have proof for.
-Researched-at-ingest conventions (image families pulled from Civitai) will be
-persisted via ``record_family`` and layered on top in a later slice; ``inherit``
-already accepts an ``extra`` override so that path plugs in without a rewrite.
+``FAMILY_CONVENTIONS`` is the offline seed for okuro's own text families we have
+proof for; ``inherit`` accepts an ``extra`` override for researched conventions.
+A produce model's prompting is its Recipe's (``prompt.rewrite``), never a table here.
 """
 
 from __future__ import annotations
@@ -38,66 +37,11 @@ logger = logging.getLogger("okuro.ai_models.family")
 # per-modality table; nothing here is guessed. Keys mirror okuro.prompting/v1
 # field names so a family block merges structurally with a model block.
 FAMILY_CONVENTIONS: dict[str, dict] = {
-    # --- Image: booru-tag families --------------------------------------
-    "pony": {
-        "prompt_syntax": "booru_tags",
-        "constraints": {
-            "clip_skip": 2,
-            "requires_quality_prefix": True,
-            "negative_prompt": "weak_effect",
-            "no_weight_syntax": False,
-        },
-        "quality_tags": {
-            "prefix": ["score_9", "score_8_up", "score_7_up", "score_6_up"],
-            "rating": ["rating_safe", "rating_questionable", "rating_explicit"],
-        },
-        "negative_defaults": ["score_4", "score_3", "worst quality", "low quality", "blurry"],
-        "recommended_params": {
-            "cfg": 7.0, "steps": 26, "sampler": "Euler a", "clip_skip": 2,
-            "resolution_buckets": ["1024x1024", "832x1216", "1216x832"],
-        },
-    },
-    "illustrious": {
-        "prompt_syntax": "booru_tags",
-        "constraints": {"requires_quality_prefix": True, "negative_prompt": "strong"},
-        "quality_tags": {
-            "prefix": ["masterpiece", "best quality", "amazing quality", "very aesthetic", "newest"],
-        },
-        "negative_defaults": ["worst quality", "low quality", "blurry"],
-        "recommended_params": {
-            "cfg": 5.5, "steps": 24, "sampler": "Euler a",
-            "resolution_buckets": ["1024x1024", "832x1216", "1216x832"],
-        },
-    },
-    "sdxl": {
-        "prompt_syntax": "booru_tags",
-        "constraints": {"requires_quality_prefix": True, "negative_prompt": "recommended"},
-        "quality_tags": {"prefix": ["masterpiece", "best quality"]},
-        "negative_defaults": ["worst quality", "low quality", "blurry", "bad anatomy"],
-        "recommended_params": {
-            "cfg": 6.5, "steps": 28, "sampler": "DPM++ 2M",
-            "resolution_buckets": ["1024x1024", "832x1216", "1216x832"],
-        },
-    },
-    "sd15": {
-        "prompt_syntax": "booru_tags",
-        "constraints": {"requires_quality_prefix": True, "negative_prompt": "recommended"},
-        "quality_tags": {"prefix": ["masterpiece", "best quality"]},
-        "negative_defaults": ["worst quality", "low quality", "blurry", "bad anatomy", "extra limbs"],
-        "recommended_params": {
-            "cfg": 7.0, "steps": 25, "sampler": "DPM++ 2M",
-            "resolution_buckets": ["512x512", "512x768", "768x512"],
-        },
-    },
-    # --- Image: natural-language family ---------------------------------
-    "flux": {
-        "prompt_syntax": "natural_language",
-        "constraints": {"no_weight_syntax": True, "negative_prompt": "unsupported"},
-        "negative_defaults": [],
-        "recommended_params": {
-            "guidance": 3.5, "cfg": 1.0, "steps": 28, "resolution_buckets": ["1024x1024"],
-        },
-    },
+    # Produce (picture / clip / music / 3D) dialects are NOT here: a produce
+    # model's prompting is researched by its onboarding and kept in its Recipe
+    # (prompt.rewrite) — okuro ships no produce model knowledge (owner D6,
+    # Onboarding v2 P5, decision Q2 = A). The text families below are okuro's
+    # own bridge infrastructure (D9).
     # --- LLM: chat-template family (live path — slice 1 tags qwen3) ------
     "qwen3": {
         "prompt_syntax": "chat_template",

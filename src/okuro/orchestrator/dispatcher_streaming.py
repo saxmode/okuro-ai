@@ -146,7 +146,7 @@ import re
 import sqlite3
 import time
 from datetime import datetime as _dt
-from okuro.clock import utc_now_naive
+from okuro.clock import to_sql_utc, utc_now_naive
 from pathlib import Path as _Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -242,6 +242,14 @@ _DEFAULT_UNREVIEWED_BUFFER_ALARM_S: float = 300.0
 # 2 = require two consecutive non-improving rounds before giving up, so a
 # deliverable still making progress (decreasing findings) never trips it.
 _CONVERGENCE_STALL_ROUNDS: int = 2
+# A CAP / NEEDS_USER verdict ends the loop only after the session had this long
+# to take it: await_review polls the review queue every second and hands the
+# verdict over, then the agent writes its handover, session_report and final
+# message (todo d2da5348 class 5 — measured: the loop cancelled the CLI 2.2-2.7 ms
+# after publishing, before await_review could return, on 4 of 4 terminal
+# verdicts since 2026-11-22; the agent saw "MCP session expired during tool
+# call"). The session ending sooner ends the wait; nothing is reviewed in it.
+_TERMINAL_CLOSEOUT_GRACE_S: float = 90.0
 # L3 — family key used when an artifact's deliverable identity cannot be
 # resolved. Shared on purpose: every unresolved artifact lands in ONE family,
 # reproducing the pre-L3 single-budget behaviour. Giving each artifact its own
@@ -252,6 +260,11 @@ _FAMILY_FALLBACK: str = "__unresolved__"
 # whatever channel the sentinel arrived on (await_review start, session_report,
 # stream end, or the tool_invocations DB poll).
 _CLOSEOUT_TOOL: str = "__closeout__"
+
+# The okuro calls that END a subagent's okuro session: session_report, and session_closeout, which runs
+# write_memory -> log_progress -> session_report itself and is the checked path for the closeout block (todo
+# cd419ba7). One definition, okuro.sense.closeout.CLOSING_TOOLS, read by the stream sentinel and the DB poll alike.
+from okuro.sense.closeout import CLOSING_TOOLS as _CLOSING_TOOLS  # noqa: E402
 # WP-C — how a review round is triggered.
 #
 #   "per_artifact"  every artifact_write is its own closeout: one review and
@@ -259,20 +272,22 @@ _CLOSEOUT_TOOL: str = "__closeout__"
 #   "closeout"      artifacts buffer until the subagent signals its submission
 #                   is complete (await_review); one review over the batch.
 #
-# DEFAULT IS per_artifact, deliberately. `closeout` judges a COMPLETE
-# submission — strictly better, because reviewing on the first write can fail a
-# report for missing evidence the subagent had not written yet. But it shipped
-# with three production deadlocks in one day, so it stays opt-in until the
-# WP-B gate (`pytest -m e2e`) has been green on the real stdio path twice
-# running. Flipping this default is a one-line change AND a decision; do not
-# take it silently.
+# DEFAULT IS closeout (owner decision 2026-10-01). `closeout` judges a COMPLETE
+# submission: per_artifact reviewed every subtask twice (report, then
+# evidence), and the first review could fail a report for evidence the
+# subagent had not written yet. Closeout shipped 2026-07-30 with three
+# production deadlocks in one day (all fixed) and was held back to
+# per_artifact until the WP-B gate (`pytest -m e2e`) was green on the real
+# stdio path twice running — met 2026-10-01 (12/12, twice). per_artifact
+# stays available per task (`review_trigger`) and globally
+# (config orchestrator.review_trigger) as the fallback.
 #
 # Both modes run the SAME review code path: per_artifact simply synthesizes a
 # closeout per write. There is no second pipeline to keep in sync — that
 # duplication is what a mode flag usually costs, and it is not paid here.
 _REVIEW_TRIGGER_PER_ARTIFACT: str = "per_artifact"
 _REVIEW_TRIGGER_CLOSEOUT: str = "closeout"
-_DEFAULT_REVIEW_TRIGGER: str = _REVIEW_TRIGGER_PER_ARTIFACT
+_DEFAULT_REVIEW_TRIGGER: str = _REVIEW_TRIGGER_CLOSEOUT
 _PASS_VERDICTS: frozenset[str] = frozenset({"PASS"})
 _TERMINAL_VERDICTS: frozenset[str] = frozenset({"PASS", "CAP", "NEEDS_USER"})
 
@@ -414,7 +429,7 @@ def _mirror_registry_event_to_activity(
     | tool_call_done     | (suppressed)       | start already shown       |
     | message_stop+text  | text               | full assistant text       |
     | token (delta)      | (suppressed)       | too noisy per-token       |
-    | usage              | result             | input/output tokens       |
+    | usage              | (suppressed)       | operator totals, below    |
     | status / error     | text               | the message text          |
     | thinking_*         | thinking           | thinking text             |
     """
@@ -452,18 +467,17 @@ def _mirror_registry_event_to_activity(
         text = evt.get("text") or evt.get("delta") or ""
         if text.strip():
             emit({"type": "thinking", "preview": text})
-    elif et == "usage":
-        emit({
-            "type": "result",
-            "success": True,
-            "input_tokens": evt.get("input_tokens", 0),
-            "output_tokens": evt.get("output_tokens", 0),
-            "cost_usd": evt.get("cost_usd", 0),
-        })
+    # ``usage`` is per-message accounting, not something the AI did: one
+    # token-count row per assistant message was 391 of 985 rows of
+    # task-20261012-104210, each an empty "result" element in the owner's
+    # activity log. Its totals are folded per spawn (_accumulate_usage →
+    # the one ``spawn_usage`` task_event, operator level), so nothing a
+    # reader needs is lost; liveness rides the tool_use / thinking / text
+    # rows of the same messages (largest gap without them there: 29 s).
     elif et == "error":
         msg = evt.get("message") or evt.get("error") or "error"
         emit({"type": "text", "text": f"[error] {msg}"})
-    # tool_call_done / token / status / message_start: intentionally skipped
+    # tool_call_done / token / status / message_start / usage: intentionally skipped
     # tool_call_done is implied by the next tool_call_start or by the
     # final result; tokens are too noisy for the feed; status / message_start
     # are not user-visible.
@@ -481,7 +495,7 @@ def dispatch_subtask_streaming(
     review_runner: Optional[Any] = None,
     publish_review_fn: Optional[Any] = None,
     emit_event_fn: Optional[Any] = None,
-    wall_clock_s: float = _DEFAULT_SESSION_WALL_CLOCK_S,
+    wall_clock_s: Optional[float] = None,
     poll_interval_s: float = _DEFAULT_POLL_INTERVAL_S,
     max_rounds: int = _DEFAULT_MAX_ROUNDS,
     max_subtask_revisions: int = _DEFAULT_MAX_SUBTASK_REVISIONS,
@@ -516,6 +530,35 @@ def dispatch_subtask_streaming(
         "rounds": 0, "artifact_ids": [], "verdicts": [],
     }
 
+    # R2 — the wall clock that actually runs, resolved once and REPORTED.
+    # Precedence: an explicit caller value, then the one-shot per-subtask
+    # override the timeout_cap "extend and retry" action stages, then the
+    # default. The override used to be read only by the legacy dispatcher, so
+    # the user's extension was a no-op on the live path, and the timeout card
+    # quoted the legacy ladder's budget instead of this one.
+    # WP A4 — a drawn node's wall budget (``Subtask.wall_budget_s``) replaces
+    # the 60-min session clock: this session gets what is left of it. A
+    # caller's explicit value still wins (test / extension seam).
+    _budget = _budget_open(subtask, task, config)
+    if _budget is not None:
+        result["wall_budget_s"] = _budget["budget_s"]
+        if _budget["left_s"] <= 0:
+            result["failure_kind"] = "budget"
+            result["error"] = _budget_spent_words(_budget["budget_s"])
+            return result
+        if wall_clock_s is None:
+            wall_clock_s = _budget["left_s"]
+    if wall_clock_s is None:
+        from okuro.orchestrator.dispatcher import (
+            _consume_timeout_override, _read_timeout_override,
+        )
+        _task_dir = _Path(config.tasks_dir) / task.id
+        _override = _read_timeout_override(_task_dir, subtask.id)
+        if _override:
+            _consume_timeout_override(_task_dir, subtask.id)
+        wall_clock_s = float(_override or _DEFAULT_SESSION_WALL_CLOCK_S)
+    result["wall_clock_s"] = wall_clock_s
+
     # --- P4.2: the subtask lease ------------------------------------------
     #
     # Refuse to spawn a second subagent for work that already has a live one.
@@ -548,6 +591,7 @@ def dispatch_subtask_streaming(
 
     if _held:
         _holder = _held[0]
+        result["failure_kind"] = "refused"
         result["error"] = (
             f"subtask already has a live session "
             f"({_holder.get('session_id', '?')}, pid {_holder.get('pid', '?')}, "
@@ -570,10 +614,120 @@ def dispatch_subtask_streaming(
         result["duration"] = 0.0
         return result
 
+    # --- the brief contract ------------------------------------------------
+    #
+    # The brief this subtask is handed (dispatcher.dispatch_brief_fields) is
+    # checked with okuro.sense.brief_contract.check_brief BEFORE anything is
+    # spent on it: no snapshot, no role lookup, no spawn. "config", not a
+    # recoverable kind: the same plan renders the same brief, so a retry
+    # cannot fix it; the plan has to.
+    from okuro.orchestrator.dispatcher import brief_refusal
+
+    _brief_why = brief_refusal(subtask, task, effective_project_path)
+    if _brief_why:
+        result["failure_kind"] = "config"
+        result["error"] = _brief_why
+        logger.error("[%s/%s] %s", task.id, subtask.id, _brief_why)
+        return result
+
+    # --- S4: the store snapshot ------------------------------------------
+    #
+    # A subtask that DECLARES which brain tables it writes gets those tables
+    # copied to a sidecar before it is spawned. Opt-in and inert by default:
+    # an empty `mutates_store` (every legacy plan, every subtask nobody has
+    # annotated) takes none of this code.
+    #
+    # PLACED BEFORE ROLE AND PROMPT RESOLUTION, which is the cheapest place a
+    # refusal can land: an undeclared-table dispatch is a declaration bug and
+    # should not first pay for a role lookup and a prompt build. It sits after
+    # the P4.2 lease for the same reason in reverse — there is no point
+    # snapshotting for a subtask that already has a live session.
+    #
+    # A SNAPSHOT FAILURE FAILS THE DISPATCH. The subtask asked to be protected
+    # before it mutates the store; running it anyway would give it exactly the
+    # exposure the declaration exists to remove, and silently. The two failure
+    # kinds are deliberately different:
+    #
+    #   bad declaration -> "config"  — not in RECOVERABLE_KINDS, so the
+    #                                  recovery ladder does not spend three
+    #                                  backoffs on a name that cannot fix
+    #                                  itself. Two shapes reach it: a table
+    #                                  the store does not have, and a table
+    #                                  whose own triggers reach outside the
+    #                                  declared set (measured: `agent_memory`
+    #                                  without `agent_memory_fts`).
+    #   disk / lock     -> "infra"   — recoverable; a full disk or a held
+    #                                  migration lock may well have cleared in
+    #                                  30s, and R4 will try again
+    _declared_tables = [
+        str(t).strip() for t in (getattr(subtask, "mutates_store", None) or [])
+        if str(t).strip()
+    ]
+    if _declared_tables:
+        from okuro.db.sqlite import (
+            SQLiteDB, SnapshotTableNotSelfContained, UnknownTableError,
+        )
+
+        _snap_db = None
+        try:
+            _snap_db = SQLiteDB(_resolve_okuro_db_path())
+            _snapshot = _snap_db.snapshot_tables(
+                _declared_tables,
+                label=f"{task.id}-{subtask.id}",
+                group=task.id,
+            )
+        except (UnknownTableError, SnapshotTableNotSelfContained) as _bad_decl:
+            result["failure_kind"] = "config"
+            result["error"] = (
+                f"store snapshot refused: {_bad_decl} "
+                f"(subtask {subtask.id} declares mutates_store="
+                f"{_declared_tables})"
+            )
+            logger.error("[%s/%s] %s", task.id, subtask.id, result["error"])
+            return result
+        except Exception as _snap_exc:  # noqa: BLE001
+            result["failure_kind"] = "infra"
+            result["error"] = (
+                f"store snapshot failed ({_snap_exc!r}) — refusing to run "
+                f"{subtask.id} unprotected. It declares mutates_store="
+                f"{_declared_tables}; restore needs a snapshot to exist."
+            )
+            logger.error("[%s/%s] %s", task.id, subtask.id, result["error"])
+            return result
+        finally:
+            if _snap_db is not None:
+                try:
+                    _snap_db.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        result["store_snapshot"] = _snapshot
+        logger.info(
+            "[%s/%s] store snapshot: %s (%s, %d bytes)",
+            task.id, subtask.id, _snapshot["path"],
+            ", ".join(_snapshot["tables"]), _snapshot["bytes"],
+        )
+        # Observability, not protection — the snapshot already exists by here,
+        # so a failed emit must not undo a dispatch that is now safe to run.
+        # Same shape as dispatch_refused_lease's emit above.
+        try:
+            from okuro.orchestrator.state import emit_event as _emit
+
+            _emit(task.id, "store_snapshot", {
+                "subtask_id": subtask.id,
+                "path": _snapshot["path"],
+                "tables": _snapshot["tables"],
+                "bytes": _snapshot["bytes"],
+                "rows": _snapshot["rows"],
+            }, config.tasks_dir)
+        except Exception as _emit_exc:  # noqa: BLE001
+            logger.warning("store_snapshot emit failed: %r", _emit_exc)
+
     # --- resolve role / prompt ---------------------------------------------
     try:
         role_content = resolve_role(subtask.role, config)
     except (ValueError, FileNotFoundError) as e:
+        result["failure_kind"] = "config"
         result["error"] = f"Role resolution failed: {e}"
         logger.error(f"[{task.id}/{subtask.id}] {result['error']}")
         return result
@@ -587,6 +741,8 @@ def dispatch_subtask_streaming(
         session_id=session_id,
         effective_project_path=effective_project_path,
     )
+    if getattr(subtask, "continued_from", None):
+        prompt += _continued_lines(subtask, task, _budget)
 
     # --- resolve provider + adapters --------------------------------------
     chosen_provider = provider or _resolve_provider(task, config)
@@ -623,6 +779,19 @@ def dispatch_subtask_streaming(
     if review_runner is None:
         from okuro.orchestrator.reviewer.pipeline import run_review as review_runner  # type: ignore
 
+    # R4 — re-review only. The recovery ladder (engine.handle_failure) sets
+    # `rereview` when the reviewer could not judge a deliverable that EXISTS:
+    # the review runs again on that deliverable and no agent is spawned. The
+    # human "Retry" used to discard the shipped work to repair a reviewer
+    # fault.
+    if getattr(subtask, "rereview", False):
+        rereviewed = _rereview_existing(
+            task=task, subtask=subtask, config=config,
+            review_runner=review_runner, result=result,
+        )
+        if rereviewed is not None:
+            return rereviewed
+
     if emit_event_fn is None:
         from okuro.sense.task_events import append_event as emit_event_fn  # type: ignore
 
@@ -649,8 +818,10 @@ def dispatch_subtask_streaming(
             row.setdefault("ts", _dt.utcnow().isoformat())
             row.setdefault("subtask_id", subtask.id)
             row.setdefault("role", subtask.role)
+            from okuro.keyring.redact import redact  # no secret value in activity
+
             with open(_activity_path, "a") as af:
-                af.write(_json.dumps(row, default=str) + "\n")
+                af.write(_json.dumps(redact(row), default=str) + "\n")
         except Exception:
             pass
 
@@ -683,11 +854,29 @@ def dispatch_subtask_streaming(
         except Exception:
             pass
 
+    # --- spawn isolation ---------------------------------------------------
+    # claude only: strict MCP config, no user settings, okuro's own gate
+    # hooks via --settings, role-scoped passthrough MCP servers, --effort.
+    # Config: cli.tools.claude.stream_isolation (default ON). None = the
+    # inherited spawn, which is also the fallback if building them fails.
+    adapter_options: Optional[Dict[str, Any]] = None
+    if chosen_provider == "claude":
+        from okuro.orchestrator.spawn_isolation import claude_adapter_options_for
+
+        adapter_options = claude_adapter_options_for(
+            config, getattr(subtask, "role", "") or "",
+        )
+
     # --- spawn session ------------------------------------------------------
     stream_session_id: Optional[str] = None
     started_at = clock()
     try:
+        _create_kwargs: Dict[str, Any] = {}
+        if adapter_options:
+            # Additive: a registry double that predates the kwarg keeps working.
+            _create_kwargs["adapter_options"] = adapter_options
         stream_session_id = registry.create(
+            **_create_kwargs,
             provider=chosen_provider,
             model=resolved_model or None,
             messages=[{"role": "user", "content": prompt}],
@@ -705,10 +894,12 @@ def dispatch_subtask_streaming(
             # worktree, the subagent's process cwd MUST be that worktree
             # — not just a path mentioned in the prompt. Without this the
             # subprocess inherits the orchestrator's cwd (the real working
-            # tree) and parallel subagents race on a shared index. When no
-            # worktree was assigned, leave cwd None (inherit) to preserve
-            # prior single-tree behavior.
-            cwd=str(effective_project_path) if effective_project_path else None,
+            # tree) and parallel subagents race on a shared index. R14 — with
+            # no worktree the subagent runs in its OWN task folder, the
+            # workspace the approval gate resolves relative paths against. It
+            # used to inherit the engine's cwd (~/.okuro/orchestrator), so a
+            # relative "../" write escaped a gate that assumed the task folder.
+            cwd=_spawn_cwd(effective_project_path, config, task),
             # ROCK-SOLID v5 P4.1/P4.4 — the work this session is dispatched to
             # do. Bound to the session ROW (and from there to the per-session
             # bearer token every MCP call carries), not only exported into the
@@ -741,10 +932,21 @@ def dispatch_subtask_streaming(
                 "session_type": "subagent",
             },
         )
+        if getattr(subtask, "continued_from", None):
+            # WP A4 — the continued session exists: its brief carried the
+            # previous try's notes; the marker is spent.
+            try:
+                from okuro.orchestrator.state import update_subtask as _upd_sub
+
+                _upd_sub(task.id, subtask.id, {"continued_from": {}}, config.tasks_dir)
+            except Exception as _exc:  # noqa: BLE001
+                logger.warning("[%s/%s] continued_from not cleared: %r",
+                               task.id, subtask.id, _exc)
     except Exception as exc:  # noqa: BLE001
         logger.exception(
             "[%s/%s] streaming session spawn failed", task.id, subtask.id,
         )
+        result["failure_kind"] = "infra"
         result["error"] = f"bridge_stream_start failed: {exc}"
         result["duration"] = clock() - started_at
         return result
@@ -816,6 +1018,10 @@ def dispatch_subtask_streaming(
     family_rounds: Dict[str, int] = {}
     family = _FAMILY_FALLBACK
     output_lines: list[str] = []
+    # (tool_name, args) of the session's recent tool calls — read at the
+    # no-artifact site by job_park (a job id inside a Monitor command, a
+    # ScheduleWakeup that will never fire). Bounded.
+    recent_tool_calls: list[tuple] = []
     deadline = started_at + float(wall_clock_s)
     # Theme A — last observation timestamp = liveness signal. Reset on
     # ANY non-empty registry event batch (partial-message ``token``
@@ -905,9 +1111,41 @@ def dispatch_subtask_streaming(
     # carried). Drained into the next batch so they run through exactly the
     # same handler as a real one — no second review code path to keep in sync.
     _pending_synthetic_events: list[dict] = []
+    # OPTION 4 — the review starts at await_review CALL START on the stdio path.
+    #
+    # The registry inserts the tool_invocations row when the call STARTS, with
+    # executed_at NULL, and stamps executed_at only when it RETURNS — after a
+    # full keep-alive (30 s default, sense/mcp_tools.py). Read through
+    # COALESCE(executed_at, approved_at) the sentinel was invisible for that
+    # whole window, so every round paid one keep-alive of dead time before the
+    # review began (measured 30-61 s, artifact ee04a4f6).
+    #
+    # An in-flight row has no timestamp to compare against the batch, so it is
+    # ordered by WHEN THIS LOOP FIRST SAW IT instead. The scan runs at the top
+    # of every iteration, BEFORE the artifact poll: anything written before
+    # the call started is already in the store by then and is buffered in the
+    # same iteration. So a row first seen at or after the iteration that
+    # buffered the newest artifact closes that batch; a row seen earlier (a
+    # call already in flight when the revision began, or one that never
+    # returns) cannot. When this path stays silent, the executed_at path below
+    # still fires at the call's return — the old behaviour, never worse.
+    # When a CAP / NEEDS_USER verdict was published (the closeout window's
+    # start), else None — see _TERMINAL_CLOSEOUT_GRACE_S.
+    _closeout_since: Optional[float] = None
+    _loop_iter = 0
+    _await_first_seen: Dict[str, int] = {}
+    _inflight_await: set = set()
+    _newest_buffer_iter = 0
 
     try:
         while clock() < deadline:
+            _loop_iter += 1
+            if not per_artifact_mode:
+                _inflight_await = set(
+                    _poll_db_for_inflight_await_review(stream_session_id)
+                )
+                for _rid in _inflight_await:
+                    _await_first_seen.setdefault(_rid, _loop_iter)
             try:
                 payload = registry.events(stream_session_id, since_seq=since_seq)
             except Exception as exc:  # noqa: BLE001
@@ -929,6 +1167,24 @@ def dispatch_subtask_streaming(
             done = bool(payload.get("done"))
             if events:
                 last_observed_event_ts = clock()
+
+            if _closeout_since is not None:
+                # CLOSEOUT WINDOW — the verdict is published; the agent only
+                # takes it and wraps up. Its last message and usage are kept;
+                # nothing it writes now is reviewed.
+                for evt in events:
+                    if evt.get("type") == "usage":
+                        _accumulate_usage(usage_totals, evt)
+                    elif evt.get("type") == "message_stop":
+                        text = (evt.get("text") or "").strip()
+                        if text:
+                            output_lines.append(text)
+                            result["final_message"] = text
+                since_seq = max(since_seq, next_seq)
+                if done or clock() - _closeout_since >= _TERMINAL_CLOSEOUT_GRACE_S:
+                    break
+                time.sleep(poll_interval_s)
+                continue
 
             # Belt-and-suspenders: synthesize tool_call events for any
             # artifact_write rows the registry missed. The okuro stdio
@@ -979,12 +1235,15 @@ def dispatch_subtask_streaming(
                     call_id = evt.get("call_id") or ""
                     if tool_name and call_id:
                         pending_calls[call_id] = tool_name
+                    if tool_name and not evt.get("_synthetic"):
+                        recent_tool_calls.append((tool_name, evt.get("args") or {}))
+                        del recent_tool_calls[:-20]
                     # session_report signals the subagent is wrapping up
                     # cleanly. We let the natural "done" status close the
                     # loop; no special branch needed here, but track it for
                     # telemetry.
-                    if tool_name == "session_report":
-                        output_lines.append("[session_loop] session_report observed")
+                    if tool_name in _CLOSING_TOOLS:
+                        output_lines.append(f"[session_loop] {tool_name} observed")
                     # D1a — await_review START is the closeout sentinel. Its
                     # DONE never arrives until the verdict exists, and the
                     # verdict is what this triggers, so waiting for it would
@@ -1038,6 +1297,7 @@ def dispatch_subtask_streaming(
                         if not pending_artifact_ids:
                             pending_since = clock()   # WP-F
                         pending_artifact_ids.append(_aid)
+                        _newest_buffer_iter = _loop_iter   # Option 4
                         # A SENTINEL MUST BE NEWER THAN THE NEWEST ARTIFACT.
                         #
                         # The brief tells the subagent to re-call await_review
@@ -1056,10 +1316,23 @@ def dispatch_subtask_streaming(
                         # A genuine "my submission is complete" call happens
                         # AFTER the last write; a stale poll precedes it. So
                         # every buffered artifact pushes the sentinel cursor to
-                        # the store's own now, and only await_review calls made
-                        # after that count.
-                        _newest = _artifact_max_created_at(pending_artifact_ids)
-                        if _newest and _newest > _sentinel_since_iso:
+                        # that artifact's own created_at, and only await_review
+                        # calls made after that count.
+                        #
+                        # COMPARE INSTANTS, NEVER STRINGS. created_at is
+                        # 'YYYY-MM-DD HH:MM:SS'; the cursor was consumed from
+                        # executed_at, 'YYYY-MM-DDTHH:MM:SSZ'. On the same date
+                        # ' ' < 'T', so this guard never advanced and round 2
+                        # fired on the verdict-returning poll at the first
+                        # revised write — 35% of closeout-era reviews, measured
+                        # 2026-10-08. Both sides go through to_sql_utc, the
+                        # same canonical form the SQL side uses.
+                        _newest = to_sql_utc(
+                            _artifact_max_created_at(pending_artifact_ids)
+                        )
+                        if _newest and _newest > (
+                            to_sql_utc(_sentinel_since_iso) or ""
+                        ):
                             _sentinel_since_iso = _newest
                         # Record it as SEEN at buffer time, not at closeout.
                         # _poll_db_for_new_artifacts dedupes against this list;
@@ -1091,7 +1364,7 @@ def dispatch_subtask_streaming(
                                 "fires at closeout"
                             )
                         continue
-                    if tool_name not in (_CLOSEOUT_TOOL, "session_report"):
+                    if tool_name != _CLOSEOUT_TOOL and tool_name not in _CLOSING_TOOLS:
                         continue
                     # ---- CLOSEOUT ----------------------------------------
                     closeout_seen = True
@@ -1272,8 +1545,11 @@ def dispatch_subtask_streaming(
                             "[%s/%s] publish_review failed for artifact=%s",
                             task.id, subtask.id, aid,
                         )
+                        result.setdefault("failure_kind", "infra")
                         result["error"] = f"publish_review failed: {exc}"
                         final_verdict = "FAIL"
+                        _close_round(task, config, verdict_envelope, final_verdict=final_verdict,
+                                     attempt=rounds, max_attempts=max_rounds, failed=True)
                         break
 
                     # PR 4 — convergence telemetry. One row per published
@@ -1306,8 +1582,16 @@ def dispatch_subtask_streaming(
                     # a clean chance to call session_report.
                     if verdict_envelope["verdict"] in _PASS_VERDICTS:
                         final_verdict = "PASS"
+                        # WP A4 — an advisory check that could not run
+                        # passes with that fact as a caveat.
+                        if verdict_envelope.get("caveats"):
+                            converged_open = (list(converged_open)
+                                              + list(verdict_envelope["caveats"]))
                     elif verdict_envelope["verdict"] in _TERMINAL_VERDICTS:
                         final_verdict = verdict_envelope["verdict"]
+                        if final_verdict == "NEEDS_USER" and verdict_envelope.get("open_questions"):
+                            result["open_questions"] = list(verdict_envelope["open_questions"])
+                            result["check_passed"] = bool(verdict_envelope.get("check_passed"))
 
                     # Reviewer transport fault surfaced as a terminal NEEDS_USER
                     # (see _run_reviewer_for_artifact). Tag the result as an INFRA
@@ -1319,6 +1603,7 @@ def dispatch_subtask_streaming(
                     # (line 680 also uses ``or``).
                     if verdict_envelope.get("reviewer_infra_error"):
                         result["infra_error"] = True
+                        result.setdefault("failure_kind", "reviewer")
                         result["error"] = result["error"] or (
                             "reviewer stage unavailable (critic infra_error) — "
                             "deliverable not reviewed; escalated instead of "
@@ -1391,6 +1676,14 @@ def dispatch_subtask_streaming(
                             if (stalled and family_round_no < max_rounds)
                             else "CAP"
                         )
+                        if verdict_envelope.get("advisory"):
+                            # WP A4 — an advisory check never parks on the
+                            # owner: the loop ends as a PASS and every
+                            # still-open finding rides on as a caveat
+                            # (unresolved_findings → completed_partial).
+                            _stall_verdict = "PASS"
+                            converged_open = _ledger_open(finding_ledger)
+                            cap_reason = f"advisory: {cap_reason}"
                         logger.info(
                             "[%s/%s] forcing %s (%s) at family round %s/%s "
                             "(write %s, family=%s)",
@@ -1436,8 +1729,26 @@ def dispatch_subtask_streaming(
                                 task.id, subtask.id, _stall_verdict,
                             )
                         final_verdict = _stall_verdict
+                    # U3 r2 — the round's outcome is decided: close it.
+                    _close_round(task, config, verdict_envelope, final_verdict=final_verdict,
+                                 attempt=rounds, max_attempts=max_rounds)
                 elif etype == "status":
                     state = evt.get("state")
+                    if state == "running" and not result.get("model_ran"):
+                        # B6 — the model the session really runs, from the
+                        # adapter's own start event (claude: the CLI's
+                        # system/init). Recorded now so a running part
+                        # already names it; never re-derived from config.
+                        from okuro.orchestrator.run_model import (
+                            model_from_status, record_run_model,
+                        )
+                        _ran = model_from_status(evt, chosen_provider)
+                        if _ran:
+                            result["model_ran"] = _ran
+                            record_run_model(
+                                task.id, subtask.id, _ran,
+                                getattr(config, "tasks_dir", None),
+                            )
                     if state in {"done", "cancelled", "error"}:
                         # D1a SOFT PERIOD. The stream is closing with artifacts
                         # still buffered and no closeout sentinel — an in-flight
@@ -1506,6 +1817,10 @@ def dispatch_subtask_streaming(
                             result["error"] = result["error"] or _msg
                             if is_transient_infra_error(_msg):
                                 result["infra_error"] = True
+                            result.setdefault(
+                                "failure_kind",
+                                "infra" if result.get("infra_error") else "agent",
+                            )
                 elif etype == "usage":
                     # M5+ spawn_usage accounting. See _accumulate_usage for why
                     # this is not simply a running sum.
@@ -1514,6 +1829,9 @@ def dispatch_subtask_streaming(
                     text = (evt.get("text") or "").strip()
                     if text:
                         output_lines.append(text)
+                        # The closeout block ends the LAST message, and
+                        # `output` keeps only the first 8000 chars of the run.
+                        result["final_message"] = text
 
             since_seq = max(since_seq, next_seq)
 
@@ -1529,6 +1847,16 @@ def dispatch_subtask_streaming(
                 # (SessionAlreadyTerminal / RuntimeError) — caught, the
                 # flag is set, and we fall through to the failure path
                 # rather than spin.
+                # PARKED ON JOB — a session that ended to wait on a job gets
+                # no "write your artifact now" corrective: the wait is the
+                # deliberate outcome, typed at the no-artifact site below.
+                if (
+                    not seen_artifact_ids
+                    and final_verdict not in _TERMINAL_VERDICTS
+                    and _detect_job_park(stream_session_id, output_lines, task, subtask,
+                                         recent_tool_calls)
+                ):
+                    break
                 if (
                     not seen_artifact_ids
                     and not no_artifact_corrective_sent
@@ -1552,10 +1880,13 @@ def dispatch_subtask_streaming(
                 break
 
             if final_verdict in _TERMINAL_VERDICTS and final_verdict != "PASS":
-                # CAP / NEEDS_USER — no point waiting for the subagent to
-                # idle; the verdict has been published and await_review
-                # will surface it. Tear down to free the slot.
-                break
+                # CAP / NEEDS_USER — the verdict is published; await_review
+                # hands it over on its next poll. Tear down only once the
+                # session has taken it and finished, or after the closeout
+                # window — never in this iteration (todo d2da5348 class 5).
+                _closeout_since = clock()
+                time.sleep(poll_interval_s)
+                continue
 
             # D1a — await_review DB-poll fallback. THE ONE THAT MATTERS.
             #
@@ -1573,17 +1904,30 @@ def dispatch_subtask_streaming(
                 _seen_sentinel_at = _poll_db_for_await_review(
                     stream_session_id, since_iso=_sentinel_since_iso,
                 )
-                if _seen_sentinel_at:
+                # Option 4 — an await_review call that STARTED after the
+                # newest artifact was buffered, still in flight.
+                _fresh_inflight = None if _seen_sentinel_at else next(
+                    (
+                        _rid for _rid in sorted(_inflight_await)
+                        if _await_first_seen.get(_rid, 0) >= _newest_buffer_iter
+                    ),
+                    None,
+                )
+                if _seen_sentinel_at or _fresh_inflight:
                     # N2 — consume it immediately: only a sentinel written
                     # AFTER this one may trigger the next round.
                     if isinstance(_seen_sentinel_at, str):
-                        _sentinel_since_iso = _seen_sentinel_at
+                        _sentinel_since_iso = (
+                            to_sql_utc(_seen_sentinel_at) or _sentinel_since_iso
+                        )
                     _synthetic_closeout_sent = True
                     closeout_seen = True
                     logger.info(
-                        "[%s/%s] await_review seen via DB poll with %d "
+                        "[%s/%s] await_review seen via DB poll (%s) with %d "
                         "artifact(s) buffered — running the closeout review",
-                        task.id, subtask.id, len(pending_artifact_ids),
+                        task.id, subtask.id,
+                        "returned" if _seen_sentinel_at else "in flight",
+                        len(pending_artifact_ids),
                     )
                     _sid = f"closeout-db-{len(seen_artifact_ids)}"
                     pending_calls[_sid] = _CLOSEOUT_TOOL
@@ -1805,12 +2149,24 @@ def dispatch_subtask_streaming(
                         "[%s/%s] silent-watchdog publish_review failed",
                         task.id, subtask.id,
                     )
-                final_verdict = "CAP"
+                from okuro.orchestrator.reviewer.profiles import review_mode_of
+                if review_mode_of(subtask):
+                    # WP A4 — on a node whose review is advisory or off the
+                    # check never parks on the owner, so a silent session is
+                    # what it is: the agent's failure, on the retry ladder.
+                    # The CAP above only woke the session's await_review.
+                    result.setdefault("failure_kind", "agent")
+                    result["error"] = result["error"] or (
+                        "the AI went silent for "
+                        f"{float(silent_watchdog_s):.0f}s after writing its deliverable")
+                else:
+                    final_verdict = "CAP"
                 break
 
             time.sleep(poll_interval_s)
         else:
             # while-loop fell through without break — wall-clock cap hit.
+            result.setdefault("failure_kind", "timeout")
             result["error"] = result["error"] or (
                 f"session-loop wall-clock timeout after {wall_clock_s:.0f}s"
             )
@@ -1828,6 +2184,8 @@ def dispatch_subtask_streaming(
                 )
 
     result["duration"] = clock() - started_at
+    if _budget is not None:
+        _budget_close(subtask, task, config, _budget, result)
 
     # M5+ spawn_usage — one row per spawn, the per-spawn cost instrument.
     #
@@ -1877,12 +2235,17 @@ def dispatch_subtask_streaming(
     # picks them up.
     if final_verdict == "PASS" and seen_artifact_ids:
         result["success"] = True
-    elif final_verdict in {"CAP", "NEEDS_USER"} and not result["error"]:
+        result.pop("failure_kind", None)
+    elif final_verdict in {"CAP", "NEEDS_USER"}:
+        result.setdefault("failure_kind", "review")
+    if final_verdict in {"CAP", "NEEDS_USER"} and not result["error"]:
         # Provide an explicit error string so handle_failure has a
         # human-readable explanation for the blocked_review event. Plain
         # words only — this string surfaces verbatim in the user-facing
         # blocked-review card, so no machine ids / internal vocabulary.
-        if final_verdict == "NEEDS_USER":
+        if final_verdict == "NEEDS_USER" and result.get("open_questions"):
+            result["error"] = "the AI asked you a question; the step waits for your answer"
+        elif final_verdict == "NEEDS_USER":
             result["error"] = (
                 f"the AI could not resolve the flagged issue on its own after "
                 f"{rounds} quality-check attempt(s) and needs your decision"
@@ -1893,8 +2256,50 @@ def dispatch_subtask_streaming(
                 f"attempt(s) without passing"
             )
     elif not seen_artifact_ids and not result["error"]:
-        result["error"] = "subagent never wrote an artifact"
+        # PARKED ON JOB — the one member of the no-artifact bucket that is a
+        # deliberate, reportable wait gets a TYPED outcome instead of the
+        # bucket string; the engine parks it without spending a retry
+        # (orchestrator/job_park.py, memory 193f3630 for the bucket).
+        park = _detect_job_park(stream_session_id, output_lines, task, subtask,
+                                recent_tool_calls)
+        if park:
+            result["failure_kind"] = "parked_on_job"
+            result["parked_on_job"] = park
+            result["error"] = (
+                f"waiting for job {park['job_id']} to finish — parked, not a failure"
+            )
+        else:
+            result["failure_kind"] = "no_deliverable"
+            result["error"] = "subagent never wrote an artifact"
+            # ENDED WAITING — nothing to park on (no okuro job), but the
+            # session ended on a wait that never wakes a headless CLI. Same
+            # failure and retry; the error names the wait so the retry brief
+            # says how to wait instead (job_park.wait_corrective).
+            from okuro.orchestrator import job_park as _job_park
+            _wait = _job_park.background_wait(recent_tool_calls)
+            if _wait:
+                result["ended_waiting"] = _wait
+                result["error"] = _job_park.ended_waiting_error(_wait)
     return result
+
+
+def _detect_job_park(
+    session_id: Optional[str], output_lines: list, task: Task, subtask: Subtask,
+    tool_calls: Optional[list] = None,
+) -> Optional[Dict[str, Any]]:
+    """job_park.detect for this session; never raises (detection is advisory —
+    a failure here must leave the existing no-artifact path intact)."""
+    try:
+        from okuro.orchestrator import job_park
+
+        return job_park.detect(
+            session_id=session_id or "", final_texts=list(output_lines or []),
+            task_id=task.id, subtask_id=subtask.id, db_path=_resolve_okuro_db_path(),
+            tool_calls=list(tool_calls or []),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[%s/%s] job-park detection failed: %r", task.id, subtask.id, exc)
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -2169,23 +2574,30 @@ def _poll_db_for_session_report(
     db = db_path or _resolve_okuro_db_path()
     if not db.exists():
         return False
+    _closing = tuple(sorted(_CLOSING_TOOLS))
+    _closing_names = ",".join("?" * len(_closing))
     try:
         conn = sqlite3.connect(str(db), timeout=2.0)
         try:
             if since_iso:
+                # datetime() on the column, to_sql_utc on the parameter: the
+                # column is 'T…Z' and the watermark is space-separated, and a
+                # string compare of the two is not a time compare.
+                _since = to_sql_utc(since_iso) or since_iso
                 row = conn.execute(
                     "SELECT 1 FROM tool_invocations "
-                    "WHERE session_id = ? AND tool_name = 'session_report' "
-                    "AND (executed_at > ? OR approved_at > ?) "
+                    f"WHERE session_id = ? AND tool_name IN ({_closing_names}) "
+                    "AND (datetime(executed_at) > ? "
+                    "OR datetime(approved_at) > ?) "
                     "LIMIT 1",
-                    (session_id, since_iso, since_iso),
+                    (session_id, *_closing, _since, _since),
                 ).fetchone()
             else:
                 row = conn.execute(
                     "SELECT 1 FROM tool_invocations "
-                    "WHERE session_id = ? AND tool_name = 'session_report' "
+                    f"WHERE session_id = ? AND tool_name IN ({_closing_names}) "
                     "LIMIT 1",
-                    (session_id,),
+                    (session_id, *_closing),
                 ).fetchone()
         finally:
             conn.close()
@@ -2227,7 +2639,8 @@ def _artifact_max_created_at(
         try:
             marks = ",".join("?" for _ in ids)
             row = conn.execute(
-                f"SELECT MAX(created_at) FROM artifacts WHERE id IN ({marks})",
+                f"SELECT MAX(datetime(created_at)) FROM artifacts "
+                f"WHERE id IN ({marks})",
                 ids,
             ).fetchone()
         finally:
@@ -2281,17 +2694,25 @@ def _poll_db_for_await_review(
             # robust however the writer's clock relates to ours. Advancing to
             # our own utcnow() instead would leave a row stamped slightly
             # ahead of us matching forever, and round 2 would fire early.
+            #
+            # Every stamp in and out is canonical (datetime() in SQL,
+            # to_sql_utc in Python): executed_at is written 'T…Z' by
+            # mcp/_registry._iso_now while the cursor is advanced from
+            # artifacts.created_at, and those two shapes do not order as
+            # strings.
             if since_iso:
+                _since = to_sql_utc(since_iso) or since_iso
                 row = conn.execute(
-                    "SELECT MAX(COALESCE(executed_at, approved_at)) "
+                    "SELECT MAX(datetime(COALESCE(executed_at, approved_at))) "
                     "FROM tool_invocations "
                     "WHERE session_id = ? AND tool_name = 'await_review' "
-                    "AND (executed_at > ? OR approved_at > ?)",
-                    (session_id, since_iso, since_iso),
+                    "AND (datetime(executed_at) > ? "
+                    "OR datetime(approved_at) > ?)",
+                    (session_id, _since, _since),
                 ).fetchone()
             else:
                 row = conn.execute(
-                    "SELECT MAX(COALESCE(executed_at, approved_at)) "
+                    "SELECT MAX(datetime(COALESCE(executed_at, approved_at))) "
                     "FROM tool_invocations "
                     "WHERE session_id = ? AND tool_name = 'await_review'",
                     (session_id,),
@@ -2305,6 +2726,46 @@ def _poll_db_for_await_review(
         )
         return None
     return (row[0] if row else None) or None
+
+
+def _poll_db_for_inflight_await_review(
+    session_id: str,
+    *,
+    db_path: Optional[_Path] = None,
+) -> List[str]:
+    """Ids of this session's ``await_review`` calls that have STARTED and not
+    yet returned — the row exists, ``executed_at`` is still NULL.
+
+    The registry (mcp/_registry.py) inserts the row at call start and stamps
+    ``executed_at`` at return, a full keep-alive later. This is the call-start
+    signal the stdio path otherwise never shows the dispatcher. Ordering
+    against the artifact batch is the caller's job (see Option 4 in the
+    session loop); this only lists. Best-effort: any DB error returns [], and
+    the executed_at path stays load-bearing.
+    """
+    if not session_id:
+        return []
+    db = db_path or _resolve_okuro_db_path()
+    if not db.exists():
+        return []
+    try:
+        conn = sqlite3.connect(str(db), timeout=2.0)
+        try:
+            rows = conn.execute(
+                "SELECT id FROM tool_invocations "
+                "WHERE session_id = ? AND tool_name = 'await_review' "
+                "AND executed_at IS NULL",
+                (session_id,),
+            ).fetchall()
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "[session=%s] in-flight await_review poll failed (%r) — skipping",
+            session_id, exc,
+        )
+        return []
+    return [str(r[0]) for r in rows if r and r[0] is not None]
 
 
 def _poll_db_for_new_artifacts(
@@ -2530,6 +2991,70 @@ def _artifact_family_key(
     return family
 
 
+def _spawn_cwd(effective_project_path: Any, config: Config, task: Task) -> Optional[str]:
+    """Where the subagent runs: its worktree, else its own task folder (R14).
+
+    The approval gate resolves relative paths against the same place. None
+    only when the config carries no tasks_dir (bare test configs).
+    """
+    if effective_project_path:
+        return str(effective_project_path)
+    tasks_dir = getattr(config, "tasks_dir", None)
+    if not tasks_dir:
+        return None
+    return str((_Path(tasks_dir) / task.id).resolve())
+
+
+def _rereview_existing(*, task: Task, subtask: Subtask, config: Config,
+                       review_runner: Any, result: Dict[str, Any]
+                       ) -> Optional[Dict[str, Any]]:
+    """Review the subtask's current deliverable again; None = nothing to review.
+
+    The flag is cleared FIRST so a failed re-review can never loop on itself:
+    a content FAIL goes to the ordinary revision path (the agent re-runs with
+    the findings), a reviewer fault back onto the recovery ladder.
+    """
+    from okuro.orchestrator.state import update_subtask
+    update_subtask(task.id, subtask.id, {"rereview": False}, config.tasks_dir)
+    try:
+        from okuro.sense.artifacts import artifact_list
+        rows = artifact_list(task_id=task.id, subtask_id=subtask.id,
+                             include_superseded=False, limit=10)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[%s/%s] re-review: artifact_list failed: %r",
+                       task.id, subtask.id, exc)
+        return None
+    rows = sorted(rows, key=lambda r: (r.get("audience") != "user",))
+    if not rows:
+        return None
+    artifact_id = rows[0].get("id")
+    verdict = _run_reviewer_for_artifact(
+        task=task, subtask=subtask, artifact_id=artifact_id, config=config,
+        review_runner=review_runner, attempt=1, max_attempts=1,
+        prior_findings=list(getattr(subtask, "review_findings", None) or []),
+    )
+    result.update({
+        "rounds": 1, "artifact_ids": [artifact_id],
+        "verdicts": [verdict.get("verdict")],
+        "critic_findings": list(verdict.get("findings") or []),
+        "output": f"[re-review] verdict {verdict.get('verdict')}",
+    })
+    if verdict.get("verdict") == "PASS":
+        result["success"] = True
+        result["final_verdict"] = "PASS"
+        return result
+    if verdict.get("reviewer_infra_error"):
+        result["failure_kind"] = "reviewer"
+        result["infra_error"] = True
+        result["final_verdict"] = "NEEDS_USER"
+        result["error"] = "reviewer stage unavailable again on re-review"
+        return result
+    # A content verdict: the ordinary revision path with the findings.
+    result["failure_kind"] = "review_content"
+    result["error"] = "re-review found issues to fix"
+    return result
+
+
 def _run_reviewer_for_artifact(
     *,
     task: Task,
@@ -2552,7 +3077,183 @@ def _run_reviewer_for_artifact(
 
     Returns ``{"verdict", "findings", "implicated_acs"}`` with the
     response shape :func:`publish_review` expects.
+
+    WP A4 — the drawn node's review mode (``Subtask.review_mode``):
+    ``off`` returns PASS without running any reviewer; ``advisory`` runs it
+    but never returns a verdict that parks on the owner (see
+    :func:`_advisory_envelope`).
     """
+    from okuro.orchestrator.reviewer.profiles import (
+        REVIEW_ADVISORY, REVIEW_OFF, review_mode_of,
+    )
+    _mode = review_mode_of(subtask)
+    if _mode == REVIEW_OFF:
+        # No round is opened (no review_starting marker), so _close_round
+        # has nothing to close; PASS wakes the agent's await_review.
+        return {"verdict": "PASS", "findings": [], "implicated_acs": [],
+                "stage_timings": {}, "review_mode": REVIEW_OFF}
+    envelope = _review_envelope(task=task, subtask=subtask, artifact_id=artifact_id,
+                                config=config, review_runner=review_runner,
+                                attempt=attempt, max_attempts=max_attempts,
+                                prior_findings=prior_findings)
+    if _mode == REVIEW_ADVISORY:
+        return _advisory_envelope(envelope)
+    return envelope
+
+
+def _budget_label(budget_s: float) -> str:
+    """A wall budget as the owner reads it: "6 h", "1.5 h", "30 min"."""
+    hours = float(budget_s) / 3600.0
+    return f"{hours:g} h" if hours >= 1 else f"{float(budget_s) / 60.0:g} min"
+
+
+def _budget_spent_words(budget_s: float) -> str:
+    """The plain cause a spent wall budget ends a session with (the error
+    the engine routes on; the owner's card has its own words)."""
+    return f"the AI used its whole time budget of {_budget_label(budget_s)}"
+
+
+def _budget_open(subtask: Subtask, task: Task, config: Config) -> Optional[Dict[str, Any]]:
+    """WP A4 — the wall-budget account of a budgeted subtask at dispatch, or
+    None (no budget: today's clock). ``{budget_s, used_s, left_s}``.
+
+    A budget that is used up AND was stamped ``exhausted_at`` (the engine
+    ended the step on it and put it to the owner) can only be dispatched
+    again because the owner re-opened the step (Retry): that run starts a
+    fresh budget. A spent budget without the stamp is reported back as
+    spent (failure_kind ``budget``) — the engine then ends the step."""
+    budget_s = float(getattr(subtask, "wall_budget_s", 0.0) or 0.0)
+    if budget_s <= 0:
+        return None
+    run = dict(getattr(subtask, "budget_run", None) or {})
+    used = float(run.get("used_s") or 0.0)
+    renewed = False
+    if used >= budget_s and run.get("exhausted_at"):
+        used = 0.0
+        renewed = True
+        run = {"used_s": 0.0, "renewed_at": utc_now_naive().isoformat()}
+        try:
+            from okuro.orchestrator.state import append_log, update_subtask
+
+            update_subtask(task.id, subtask.id, {"budget_run": run}, config.tasks_dir)
+            append_log(task.id, {"type": "subtask_budget_renewed", "subtask": subtask.id,
+                                 "budget_s": budget_s}, config.tasks_dir)
+        except Exception as exc:  # noqa: BLE001 — the account is best-effort
+            logger.warning("[%s/%s] budget renewal not recorded: %r", task.id, subtask.id, exc)
+    return {"budget_s": budget_s, "used_s": used, "left_s": budget_s - used, "run": run,
+            "renewed": renewed}
+
+
+def _continued_lines(subtask: Subtask, task: Task, budget: Optional[Dict[str, Any]]) -> str:
+    """WP A4 — the brief of the session an owner's Continue on an exit card
+    started (``Subtask.continued_from``). TRUE words: it is a new session —
+    the step starts again — and it is handed the notes of the try it ends
+    (that try's role handover, never superseded by a Continue)."""
+    cls = str((getattr(subtask, "continued_from", None) or {}).get("reason_class") or "")
+    why = {"budget": "its time budget was used up",
+           "infra": "the AI service it runs on kept failing",
+           "stuck": "the run stopped moving"}.get(cls, "the run could not go on")
+    lines = ["", "", "## You start again after the owner's Continue",
+             f"This is a new session: the step starts again. The previous try ended because "
+             f"{why}, and the owner chose Continue."]
+    if budget is not None:
+        lines.append(f"You have {_budget_label(budget['left_s'])} for this try.")
+    lines.append("Use the notes of the previous try below, what it left in the task "
+                 "directory and its deliverables; do not redo work it finished.")
+    notes = ""
+    try:
+        from okuro.sense.role_handover import read_role_handover
+
+        ho = read_role_handover(subtask_id=subtask.id, task_id=task.id) or {}
+        brief = ho.get("brief") if isinstance(ho.get("brief"), dict) else {}
+        parts = [str(brief.get("summary") or "").strip()]
+        for key, label in (("open_questions", "Open questions"),
+                           ("produced_files", "Files it produced")):
+            vals = [str(v) for v in (brief.get(key) or [])][:8]
+            if vals:
+                parts.append(f"{label}: " + "; ".join(vals))
+        notes = "\n".join(p for p in parts if p)[:2000]
+    except Exception as exc:  # noqa: BLE001 — the brief still says what happened
+        logger.warning("[%s/%s] previous try's notes not read: %r", task.id, subtask.id, exc)
+    lines += ["", "### Notes of the previous try",
+              notes or "(the previous try wrote no notes)", ""]
+    return "\n".join(lines)
+
+
+def _budget_close(subtask: Subtask, task: Task, config: Config,
+                  budget: Dict[str, Any], result: Dict[str, Any]) -> None:
+    """Add this session's wall time to the subtask's budget account. A session
+    the wall clock ended is a spent budget: typed ``budget`` (not
+    ``timeout``), so the engine never asks a timeout question for it."""
+    used = budget["used_s"] + max(0.0, float(result.get("duration") or 0.0))
+    result["wall_budget_used_s"] = used
+    clock_was_budget = result.get("wall_clock_s") == budget["left_s"]
+    spent = used >= budget["budget_s"] or (
+        result.get("failure_kind") == "timeout" and clock_was_budget)
+    if spent and not result.get("success"):
+        result["failure_kind"] = "budget"
+        result["error"] = _budget_spent_words(budget["budget_s"])
+    try:
+        from okuro.orchestrator.state import update_subtask
+
+        run = dict(budget.get("run") or {})
+        run.pop("exhausted_at", None)
+        run["used_s"] = round(used, 3)
+        update_subtask(task.id, subtask.id, {"budget_run": run}, config.tasks_dir)
+    except Exception as exc:  # noqa: BLE001 — the account is best-effort
+        logger.warning("[%s/%s] budget account not written: %r", task.id, subtask.id, exc)
+
+
+#: WP A4 — the caveat an advisory check leaves when the reviewer could not run.
+_ADVISORY_UNREVIEWED = ("the quality check could not run (reviewer unavailable) — "
+                        "this deliverable was not reviewed")
+
+
+def _advisory_envelope(envelope: Dict[str, Any]) -> Dict[str, Any]:
+    """WP A4 — an ADVISORY review never parks on the owner.
+
+    * a reviewer that could not run → PASS, with the fact as a caveat (no
+      ``reviewer_infra_error``, which is what routes to the owner);
+    * NEEDS_USER / CAP from the reviewer → FAIL: the findings go back to the
+      agent as context and the loop goes on (its own round budget then ends
+      it as an advisory PASS with caveats, never CAP);
+    * PASS / FAIL unchanged.
+    """
+    out = dict(envelope)
+    out["advisory"] = True
+    if out.pop("reviewer_infra_error", False):
+        out["verdict"] = "PASS"
+        # The BLOCKED marker is for a review that parks; an advisory one passes
+        # with the fact as its caveat instead.
+        out["findings"] = [f for f in (out.get("findings") or [])
+                           if (f or {}).get("severity") != "blocked"]
+        out["caveats"] = [{"severity": "advisory", "summary": _ADVISORY_UNREVIEWED}]
+    elif out.get("verdict") in ("NEEDS_USER", "CAP"):
+        out["verdict"] = "FAIL"
+        # An open question the reviewer would have put to the owner goes to
+        # the agent instead, as a finding it can act on.
+        asked = [q for q in (out.pop("open_questions", None) or [])
+                 if isinstance(q, dict) and q.get("question")]
+        out["findings"] = list(out.get("findings") or []) + [
+            {"severity": "advisory", "summary": f"open question: {q['question']}"}
+            for q in asked]
+        out.pop("check_passed", None)
+    return out
+
+
+def _review_envelope(
+    *,
+    task: Task,
+    subtask: Subtask,
+    artifact_id: str,
+    config: Config,
+    review_runner: Any,
+    attempt: int,
+    max_attempts: int,
+    prior_findings: Optional[list] = None,
+) -> Dict[str, Any]:
+    """The review of one artifact as today's reviewer judges it (the body of
+    :func:`_run_reviewer_for_artifact` before the WP A4 review modes)."""
     # Build a one-subtask phase shim. Use SimpleNamespace so we don't
     # pollute the canonical Phase dataclass; the reviewer only reads
     # ``id`` and ``subtasks`` off the phase.
@@ -2615,6 +3316,12 @@ def _run_reviewer_for_artifact(
             # without the param stay callable.
             if "prior_findings" in _rparams and prior_findings:
                 review_kwargs["prior_findings"] = prior_findings
+            # U3 r2 — the round for the owner ("Quality check 2 of 5 …"), and
+            # its close is ours: only the loop knows what happens next (the
+            # same AI fixes it, the owner is asked, or it passed).
+            if "defer_complete" in _rparams:
+                review_kwargs.update(round_no=attempt, max_rounds=max_attempts,
+                                     defer_complete=True)
             # Thread the configured reviewer tier. Without this the critic +
             # scorer silently fell back to ``model or "haiku"`` (critic.py /
             # scorer.py) — a haiku-class reviewer judging a max-tier strategy
@@ -2677,6 +3384,9 @@ def _run_reviewer_for_artifact(
         }
 
     raw_verdict = (review.get("verdict") or "FAIL").upper()
+    # The open round this review left for the loop to close (round_open).
+    _round = {"round_open": bool(review_kwargs.get("defer_complete")),
+              "round_phase": phase_shim, "round_review": review}
 
     # Tag every finding with the artifact id so the subagent's
     # await_review response can point at the right blob.
@@ -2697,18 +3407,32 @@ def _run_reviewer_for_artifact(
     # tags the session-loop result as an INFRA cause. The user then sees the
     # "transient — just retry, no work changes needed" surface (engine.py:4294),
     # never a false accept. Findings are kept honest (load_bearing NOT demoted).
-    if review.get("critic_infra_error"):
+    #
+    # Lesson 71 — the same holds for a SCORER that could not judge (it used to
+    # come back FAIL and send the agent to fix a defect nobody found), and the
+    # verdict names what was down and what did pass: a blocked finding the
+    # agent's await_review reads back as BLOCKED. The owner routing (NEEDS_USER
+    # + reviewer_infra_error → recoverable blocked_review) is unchanged.
+    if review.get("critic_infra_error") or review.get("scorer_infra_error"):
         logger.warning(
-            "[%s/%s] critic infra_error on artifact=%s — escalating to "
+            "[%s/%s] reviewer infra_error on artifact=%s — escalating to "
             "blocked_review (reviewer unavailable); NOT shipping unreviewed work",
             task.id, subtask.id, artifact_id,
         )
+        from okuro.sense.review_queue import blocked_finding
+
+        findings = findings + [blocked_finding(
+            cause="reviewer_down",
+            blocked_on=_reviewer_down_dependency(review, review_kwargs.get("provider")),
+            checks_passed=_review_checks_passed(review),
+        )]
         return {
             "verdict": "NEEDS_USER",
             "findings": findings,
             "implicated_acs": _collect_implicated_acs(review),
             "reviewer_infra_error": True,
             "stage_timings": review.get("stage_timings") or {},
+            **_round,
         }
 
     # PR 1's review_queue accepts only PASS/FAIL/CAP/NEEDS_USER.
@@ -2735,7 +3459,63 @@ def _run_reviewer_for_artifact(
         # field, so the deterministic stage is the authoritative source.
         "implicated_acs": _collect_implicated_acs(review),
         "stage_timings": review.get("stage_timings") or {},
+        # NEEDS_USER on the AI's own open question: what it asked, and
+        # whether the check itself passed (the owner's card says so).
+        "open_questions": list(review.get("open_questions") or []),
+        "check_passed": bool(review.get("check_passed")),
+        **_round,
     }
+
+
+def _reviewer_down_dependency(review: Dict[str, Any], provider: Optional[str]) -> str:
+    """The stage that could not judge, its route and its own words (lesson 71)."""
+    stage = "critic" if review.get("critic_infra_error") else "scorer"
+    why = (review.get("critic_error") if stage == "critic" else review.get("error")) or ""
+    route = f"bridge provider '{provider or 'claude'}'"
+    return (f"the reviewer's {stage} stage could not judge ({route})"
+            + (f": {str(why)[:300]}" if why else ""))
+
+
+def _review_checks_passed(review: Dict[str, Any]) -> list:
+    """The review checks that DID pass before a stage went down: each passing
+    deterministic check by kind, and a critic that judged with no load-bearing
+    finding when only the scorer was down."""
+    passed = [f"deterministic {r.get('kind')}"
+              for r in (review.get("deterministic_results") or [])
+              if isinstance(r, dict) and r.get("passed")]
+    if not review.get("critic_infra_error"):
+        load_bearing = [f for f in (review.get("critic_findings") or [])
+                        if str((f or {}).get("severity", "")).lower() == "load_bearing"]
+        if not load_bearing and not review.get("short_circuited"):
+            passed.append("critic: no load-bearing finding")
+    return passed
+
+
+def _close_round(task: Task, config: Config, envelope: Dict[str, Any], *,
+                 final_verdict: Optional[str], attempt: int, max_attempts: int,
+                 failed: bool = False) -> None:
+    """Close the quality-check round ``_run_reviewer_for_artifact`` left open
+    with what the loop decided (U3 r2): no verdict yet → the same AI fixes
+    it; PASS (or converged) → passed; CAP / NEEDS_USER → the owner is asked;
+    ``failed`` (the verdict could not be delivered) → did not pass."""
+    if not envelope.get("round_open"):
+        return
+    envelope["round_open"] = False
+    if failed:
+        outcome = "not_passed"
+    elif final_verdict is None:
+        outcome = "fixing"
+    elif final_verdict == "PASS":
+        outcome = "passed"
+    elif final_verdict in ("CAP", "NEEDS_USER"):
+        outcome = "needs_you"
+    else:
+        outcome = "not_passed"
+    from okuro.orchestrator.reviewer.pipeline import close_review_round
+
+    close_review_round(task, envelope.get("round_phase"), config.tasks_dir,
+                       envelope.get("round_review"), outcome=outcome,
+                       round_no=attempt, max_rounds=max_attempts)
 
 
 __all__ = ["dispatch_subtask_streaming"]

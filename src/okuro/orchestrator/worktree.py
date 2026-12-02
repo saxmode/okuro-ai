@@ -189,14 +189,32 @@ def setup_worktree(
 def cleanup_worktree(worktree_path: Optional[Path]) -> None:
     """Best-effort tear-down. Never raises.
 
-    Steps: ``git worktree remove --force`` (which also clears the
-    .git/worktrees bookkeeping), then a filesystem ``rmtree`` if the dir
-    survives. The branch is intentionally LEFT ALONE so the operator can
-    inspect / merge / delete on their own schedule.
+    A tree with uncommitted changes is kept (R14). Otherwise ``git worktree
+    remove --force`` (which also clears the .git/worktrees bookkeeping), then
+    a filesystem ``rmtree`` if the dir survives. The branch is intentionally
+    LEFT ALONE so the operator can inspect / merge / delete on their own
+    schedule.
     """
     if worktree_path is None:
         return
     if not worktree_path.exists():
+        return
+    # R14 — never destroy work. `remove --force` + rmtree threw away anything
+    # the subagent had not committed. A tree with uncommitted changes is KEPT
+    # (named in the log); committed work stays on its branch, which
+    # cleanup_stale_branches no longer force-deletes.
+    try:
+        dirty = subprocess.run(
+            ["git", "status", "--porcelain"], cwd=str(worktree_path),
+            capture_output=True, text=True, timeout=15,
+        )
+        if dirty.returncode == 0 and dirty.stdout.strip():
+            logger.warning("[worktree] kept %s — it has uncommitted work",
+                           worktree_path)
+            return
+    except Exception as exc:
+        logger.warning("[worktree] status check raised %r — keeping %s",
+                       exc, worktree_path)
         return
     try:
         # Run git worktree remove from inside the project root, not the
@@ -286,13 +304,20 @@ def cleanup_stale_branches(project_path: str, prefix: str = "okuro/") -> int:
             branch = line.strip()
             if not branch or branch in live_branches:
                 continue
-            # -D (force delete) — these branches are intentionally orphan.
+            # R14 — `-d`, never `-D`: git deletes a branch only when it is
+            # merged. The docstring always said "merged", the code force-
+            # deleted — and nothing ever merged a subagent's worktree branch
+            # back, so committed work was destroyed at the next engine start.
+            # An unmerged branch is kept (and named) for the user to merge.
             del_result = subprocess.run(
-                ["git", "branch", "-D", branch],
+                ["git", "branch", "-d", branch],
                 cwd=project_path, capture_output=True, text=True, timeout=10,
             )
             if del_result.returncode == 0:
                 deleted += 1
+            else:
+                logger.warning("[worktree] kept unmerged branch %s — it holds "
+                               "work nobody merged", branch)
         return deleted
     except (subprocess.SubprocessError, OSError):
         return 0

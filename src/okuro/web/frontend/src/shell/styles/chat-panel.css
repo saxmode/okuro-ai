@@ -1,0 +1,359 @@
+/* ===========================================================================
+   THE CHAT SIDE PANEL — one right-edge token squeezes the whole frame.
+   ===========================================================================
+   `--sh-right-edge` is the panel's live width, 0px while closed, written on
+   <html> by `shell/chat/panel-state.ts`. Every rule below that reads it is a
+   place that anchors to the WINDOW's right edge and must now anchor to the
+   content's. Closed, every expression collapses to what it was before this
+   file existed — the shell's geometry gates measure exactly that state.
+
+   WHY PADDING ON `.app` AND NOT `right` ON IT. `.app` is `overflow:hidden`; a
+   narrower `.app` would clip the window controls, which the owner ruled must
+   not move (D1). Padding narrows `.app`'s CONTENT box — the flex row of
+   sidebar + `.plane`, and `.plane` is the 100cqw container every page column
+   is written in, so the whole page reflows by itself — while `right:0` for an
+   absolutely positioned child still means the window's edge. So `.winctl`
+   stays put with no rule here at all.
+
+   REGISTERED so it interpolates: the panel slides on the shell's own clock
+   (`--sh-speed-medium`, `--sh-curve`) and every dependent box follows the
+   same frame, the way `--sh-bar-w` already works (tokens.css). */
+@property --sh-right-edge{syntax:'<length>';inherits:true;initial-value:0px}
+
+:root{--sh-right-edge:0px;--sh-chat-w:0px;
+  transition:--sh-right-edge var(--sh-speed-medium) var(--sh-curve)}
+@media (prefers-reduced-motion: reduce){:root{transition:none}}
+
+/* The readers of the token live at their own definitions in shell.css —
+   `.app`'s padding-right, `--sh-overlay-right` (the plate's notch and every
+   frame drawer), `.c-track`'s margin-right (the title band: title, view tabs,
+   filters, actions), `.genact`, `.sh-fab-mount`, `.fb-panel-host` and the
+   desktop `.sh-health-host` — so no expression is copied here to drift.
+   A NEW BOX positioned against `.app` or the window that holds page content
+   must read it too; tests/web/test_chat_occlusion_live.py fails if one does not. */
+
+/* ---------------------------------------------------------------------------
+   THE PANEL — below the top strip (the window controls live in the strip),
+   down to the window's bottom, as wide as the token. Its inner column keeps
+   the OPEN width while the outer box animates, so nothing reflows mid-slide;
+   anchored to the moving left edge it reads as sliding in from the right.
+   --------------------------------------------------------------------------- */
+.chat-panel{position:fixed;z-index:6;right:0;top:var(--sh-strip-h);bottom:0;
+  width:var(--sh-right-edge);overflow:hidden;
+  background:var(--sh-ground);color:var(--sh-ink);
+  border-left:1px solid var(--sh-hairline);
+  font-family:var(--sh-font);font-size:var(--font-size-sm,14px)}
+.chat-panel:not([data-open]){border-left-width:0}
+.chat-panel-inner{position:absolute;top:0;bottom:0;left:0;display:flex;flex-direction:column;min-height:0}
+.chat-panel-resize{position:absolute;z-index:2;top:0;bottom:0;left:0;width:6px;cursor:col-resize}
+.chat-panel-resize:hover{background:color-mix(in srgb, var(--sh-ink) 12%, transparent)}
+/* THE HEADER is `CalmHeader` (components/inline/session-header.tsx) in both
+   states — before a session and inside it — so the first message does not
+   make it jump; its pieces are shell/components/ChatPanelHeader.tsx. */
+.chat-panel-card{display:flex;flex-direction:column;gap:var(--sh-s-8);
+  padding:var(--sh-s-8) var(--sh-s-12);border:1px solid var(--sh-hairline);border-radius:var(--radius-md,2rem);
+  font-size:var(--font-size-xs,12px);line-height:1.5;color:var(--color-fg-muted,#999)}
+.chat-panel-card[data-calm]{border-color:transparent;padding-left:0;padding-right:0;gap:var(--sh-s-4)}
+.chat-panel-card ul{margin:var(--sh-s-4) 0 0;padding-left:var(--sh-s-16);list-style:disc}
+.chat-panel-notice{margin:0 var(--sh-s-12) var(--sh-s-8);padding:var(--sh-s-8) var(--sh-s-12);
+  border:1px solid var(--sh-hairline);border-radius:var(--radius-md,2rem);
+  font-size:var(--font-size-xs,12px);line-height:1.5}
+.chat-panel-notice-body{margin:var(--sh-s-8) 0 0;max-height:16rem;overflow:auto;white-space:pre-wrap;
+  font-family:var(--font-mono,"JetBrains Mono", ui-monospace, 'SF Mono', 'Cascadia Code', 'Roboto Mono', Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace);font-size:var(--font-size-3xs,11px);color:var(--color-fg-muted,#999)}
+.chat-panel-notice-x{color:var(--color-fg-muted,#999)}
+.chat-panel-notice-x:hover{color:var(--sh-ink)}
+/* The corner's chat glyph sits beside the health bell in a ONE-glyph fold of
+   its own (Corner.tsx): it folds with the plate (owner 2026-11-04), and the
+   open fold's trailing margin is its pitch to the arrow. */
+.genact > .sh-chat-fold{--pl-n:1}
+.sh-chat-toggle[data-on]{color:var(--sh-ink)}
+
+/* THE TOOL SCOPE (owner ruling 2) — `12 tools · Knowledge` — is a row of the
+   header's ⋯ menu now (calm header, option A); the badge is gone. */
+/* THE TWO SETTINGS ON TOP (owner 2026-11-04): one row under the header, the
+   header's own gutter and hairline; wraps instead of clipping at the minimum
+   width. A switch that lifts a safeguard (Auto-approve) takes the warning
+   tone while it is on — data-warn, hover included. */
+.chat-panel-settings{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sh-s-4) var(--sh-s-16);
+  padding:var(--sh-s-4) var(--sh-s-12);border-bottom:1px solid var(--sh-hairline);
+  font-size:var(--font-size-3xs,11px);color:var(--color-fg-muted,#999)}
+.chat-panel-setting{display:inline-flex;align-items:center;gap:var(--sh-s-8);cursor:pointer;user-select:none}
+.chat-panel-setting:hover{color:var(--sh-ink)}
+.chat-panel-setting[data-warn],.chat-panel-setting[data-warn]:hover{color:var(--color-warning)}
+
+/* ---------------------------------------------------------------------------
+   THE PHONE FORM (owner ruling 6) — a full-screen sheet over the phone frame.
+   Nothing squeezes (the token stays 0 on a phone); it rises from the bottom
+   the way the panel sheet does and covers the footer while open, so the lane
+   rules below it (footer, `#sh-fab`) are untouched. Its door is the chat glyph
+   in the panel sheet's toolbar (PhoneShell), never a fixed control of its own.
+   Above the footer (2), the config opener (3) and the health host (8).
+   --------------------------------------------------------------------------- */
+.chat-panel[data-frame=phone]{top:0;left:0;right:0;bottom:0;width:auto;z-index:9;border-left-width:0;
+  padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);
+  transform:translateY(100%);visibility:hidden;
+  transition:transform var(--sh-speed-medium) var(--sh-curve),visibility 0s linear var(--sh-speed-medium)}
+.chat-panel[data-frame=phone][data-open]{transform:none;visibility:visible;
+  transition:transform var(--sh-speed-medium) var(--sh-curve),visibility 0s}
+.chat-panel[data-frame=phone] .chat-panel-inner{position:absolute;inset:0;width:auto}
+.chat-panel[data-frame=phone] .chat-panel-resize{display:none}
+@media (prefers-reduced-motion: reduce){.chat-panel[data-frame=phone]{transition:none}}
+
+/* THE PEEK (shell/chat/peek.ts) — while okuro is out on the page the sheet
+   LOWERS until only a peek's height of it is left, and the peek bar sits on
+   that strip: okuro's spot (the blob lands in `.chat-peek-spot`), the stage's
+   caption, a close. The sheet is inert meanwhile; the whole bar raises it.
+   One height for the sheet's rest and the bar (and the frame's lane, phone.css). */
+:root{--ph-peek-h:calc(var(--sh-s-48) + var(--sh-s-12) + env(safe-area-inset-bottom,0px))}
+.chat-panel[data-frame=phone][data-open][data-peek]{transform:translateY(calc(100% - var(--ph-peek-h)))}
+.chat-peek{position:fixed;z-index:9;left:0;right:0;bottom:0;height:var(--ph-peek-h);
+  display:flex;align-items:stretch;gap:var(--sh-s-4);
+  padding:0 max(var(--sh-s-8), env(safe-area-inset-right,0px)) env(safe-area-inset-bottom,0px) max(var(--sh-s-8), env(safe-area-inset-left,0px));
+  background:var(--sh-ground);color:var(--sh-ink);border-top:1px solid var(--sh-hairline);
+  font-family:var(--sh-font);
+  opacity:0;visibility:hidden;
+  transition:opacity var(--sh-speed-medium) var(--sh-curve),visibility 0s linear var(--sh-speed-medium)}
+.chat-peek[data-shown]{opacity:1;visibility:visible;transition:opacity var(--sh-speed-medium) var(--sh-curve),visibility 0s}
+.chat-peek button{display:inline-flex;align-items:center;min-height:calc(var(--sh-s-32) + var(--sh-s-12));
+  background:none;border:0;color:inherit;font:inherit;cursor:pointer;border-radius:var(--radius-md,2rem)}
+.chat-peek button:focus-visible{outline:2px solid var(--color-accent);outline-offset:-2px}
+.chat-peek-raise{flex:1;min-width:0;gap:var(--sh-s-12);padding:0 var(--sh-s-8) 0 0;text-align:left}
+.chat-peek-spot{flex:none;width:var(--sh-s-48);height:var(--sh-s-48)}
+.chat-peek-caption{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  font-size:var(--font-size-sm,14px);color:var(--color-fg-muted)}
+.chat-peek-up{flex:none;width:var(--sh-s-16);height:var(--sh-s-16);color:var(--color-fg-muted)}
+.chat-peek-close{flex:none;justify-content:center;width:calc(var(--sh-s-32) + var(--sh-s-12));color:var(--color-fg-muted)}
+.chat-peek-close svg{width:var(--sh-s-16);height:var(--sh-s-16)}
+@media (prefers-reduced-motion: reduce){.chat-peek,.chat-peek[data-shown]{transition:none}}
+
+/* ---------------------------------------------------------------------------
+   CO-PRESENCE — SPIKE (owner rulings 2026-11-04/05). okuro is ONE blob: home
+   is the chat's stage (upper third of the panel), trips go out onto the page
+   (shell/components/CopresenceLayer.tsx flies it; the transform is set in JS,
+   origin top-left, the canvas drawn at 120px and scaled). Above the page and
+   the panel (6), below dialogs. Tokens only: accent = okuro, warning = it is
+   asking you.
+   --------------------------------------------------------------------------- */
+/* THE STAGE FLOATS OVER THE CONVERSATION (owner 2026-11-06: "no border at the
+   bottom, so the chat lies visually BEHIND the blob"), AND SINCE 2026-11-07 IT
+   IS A LENS OVER A CONVERSATION THAT STEPS BACK — the owner's pick of C + E on
+   docs/research/chat-stage-glass-2026-11-07 (the full-width glass before it read
+   "not very sexy": a flat rectangle of blur, no light, no shape of its own).
+
+   ITS BOX DOES NOT MOVE. CopresenceLayer aims the blob at `[data-okuro-stage]`'s
+   rect (homePt: the centre line, 42 % down; size min(120px, 62 % of its
+   height)), so the stage keeps its place under the settings row and its height.
+   It only stops taking room: a negative margin of its own height pulls the NEXT
+   box — the session's <main>, or the scroller before a session — up under it,
+   and z-index lifts it over that box. That box is inset by the stage and
+   `--co-stage-fade` (padding), so at rest nothing is touched: the first line
+   starts below the stage, and the newest line sits at the bottom, far from it.
+   `scroll-padding` is what scrollIntoView aligns to (focus does not consult it;
+   shell/chat/stage-guard.ts brings a focused control out from under the stage).
+   Adjacency (`+`) is the coupling on purpose: the margin moves exactly the next
+   sibling, so the inset goes there.
+
+   IT TAKES NO POINTER. The chat visibly scrolls behind it, so a wheel or a
+   finger on it scrolls that chat — natively, through to the scroller below.
+   What a click there may reach is decided by shell/chat/stage-guard.ts: nothing
+   under the lens, nothing that has stepped back past half (it reads the
+   opacity this sheet animates). okuro's "a click anywhere sends it home" is a
+   document-level pointerdown and is never touched.
+
+   E — THE LENS (`.co-lens`, a real element so the guard can measure it): one
+   floating disc of glass around okuro's home, 1.25 × okuro's size, centred on
+   the same point homePt aims at. A small blur that lifts colour (saturate,
+   brightness), the ground as a tint, a hairline rim in the ink, a white catch of
+   light on its top edge, okuro's own colour glowing up from its bottom, and a
+   deep drop shadow — the scrim token, so the dark kit gets the prototype's black
+   and the light kit a lighter grey. Outside the lens the chat stays crisp; only
+   a light fade of the ground under the settings row (`::before`, at an opacity:
+   the shell's rule for veils). NO mix-blend-mode anywhere near it: measured on
+   the prototype 2026-11-07, a blending sibling switches the backdrop blur off.
+
+   C — DEPTH: the conversation steps back as it passes under the stage. Each
+   text block — a turn of the user's, a footnote, the working row, and inside an
+   answer every paragraph, list item, heading, table and code block (a whole
+   answer would be too coarse: its lower lines would dim in the reading area;
+   a table or a code block goes whole because each sits in its own horizontal
+   scroller, which a row's view timeline would follow instead) — scales to
+   .86, dims to .2 and softens to 2.6px. A CSS scroll-driven animation,
+   no script: the timeline is the scroller's view inset to the stage's band
+   (`view(block 0 100%-band)`), and the range runs from the block's BOTTOM edge
+   entering the band to it leaving at the top — so a block steps back only once
+   all of it is inside the band, and nothing below the band ever changes. The
+   end is written as `entry-crossing 100%` plus the band's height, NOT as
+   `exit-crossing 100%`: the build runs Lightning CSS 1.32 twice, the first pass
+   drops that end's default 100% and the second reads the bare name back as 0%
+   (measured 2026-11-07 — the shipped range would have ended at the block's
+   TOP). A calc with a var() is left alone by both.
+   Engines without scroll-driven animations get the lens alone (the desktop
+   window is Chromium 140; they arrived in 115). Reduced motion: dim only.
+
+   WITHOUT A BLUR THE LENS IS SOLID: no backdrop-filter, one that lies about it
+   (WebKitGTK, `data-backdrop=none` — boot.js), or a viewer who asked for less
+   transparency — the same disc, rim and shadow, filled with the ground.
+
+   THE CAPTION IS A CAPSULE OF THE SAME GLASS. It sits at the stage's foot,
+   where the chat has barely stepped back (a block's depth starts when its
+   bottom enters the band) — measured: bare text there, even with a halo of the
+   ground, left okuro's words on top of a crisp line at 2.8:1. Same glass, rim
+   and catch of light as the lens, a denser tint (70 %: at 55 % a crisp table
+   row under it left the 10th-percentile pixel at 4.45:1 in the light theme),
+   no drop shadow; solid where the lens is. */
+.chat-panel{--co-stage-h:clamp(150px,30vh,240px);--co-stage-fade:var(--sh-s-24);
+  --co-blob:min(120px, var(--co-stage-h) * .62);--co-lens:calc(var(--co-blob) * 1.25);
+  --co-glass:blur(7px) saturate(1.7) brightness(1.08) contrast(1.05)}
+.co-stage{position:relative;z-index:1;flex:none;height:var(--co-stage-h);margin-bottom:calc(-1 * var(--co-stage-h));
+  display:flex;align-items:flex-end;justify-content:center;padding-bottom:var(--sh-s-12);pointer-events:none}
+.co-stage::before{content:"";position:absolute;z-index:-1;inset:0;pointer-events:none;
+  background:linear-gradient(var(--color-surface),transparent 38%);opacity:.55}
+.co-lens{position:absolute;z-index:-1;left:50%;top:42%;width:var(--co-lens);height:var(--co-lens);
+  transform:translate(-50%,-50%);border-radius:50%;pointer-events:none;
+  -webkit-backdrop-filter:var(--co-glass);backdrop-filter:var(--co-glass);
+  background:
+    radial-gradient(circle at 32% 26%,color-mix(in srgb,#fff 10%,transparent),transparent 42%),
+    radial-gradient(circle,color-mix(in srgb,var(--color-surface) 45%,transparent),color-mix(in srgb,var(--color-surface) 25%,transparent) 70%);
+  border:1px solid color-mix(in srgb,var(--color-fg) 10%,transparent);
+  box-shadow:inset 0 1px 0 color-mix(in srgb,#fff 28%,transparent),
+    inset 0 calc(-1 * var(--sh-s-12)) var(--sh-s-24) color-mix(in srgb,var(--color-accent) 14%,transparent),
+    0 var(--sh-s-16) var(--sh-s-48) color-mix(in srgb,var(--color-background-scrim) 75%,transparent),
+    0 0 0 1px color-mix(in srgb,var(--color-surface) 60%,transparent)}
+.co-stage-caption{font-size:var(--font-size-3xs,11px);color:var(--color-fg-muted);letter-spacing:.02em;
+  padding:var(--sh-s-4) var(--sh-s-12);border-radius:999px;
+  -webkit-backdrop-filter:var(--co-glass);backdrop-filter:var(--co-glass);
+  background:color-mix(in srgb,var(--color-surface) 70%,transparent);
+  border:1px solid color-mix(in srgb,var(--color-fg) 10%,transparent);
+  box-shadow:inset 0 1px 0 color-mix(in srgb,#fff 18%,transparent)}
+/* The solid fallbacks come AFTER both rules they override (same specificity:
+   measured, a capsule rule placed after them kept its glass under reduced
+   transparency). */
+@supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){.co-lens,.co-stage-caption{background:var(--color-surface)}}
+:root[data-backdrop=none] :is(.co-lens,.co-stage-caption){background:var(--color-surface)}
+@media (prefers-reduced-transparency: reduce){
+  .co-lens,.co-stage-caption{-webkit-backdrop-filter:none;backdrop-filter:none;background:var(--color-surface)}
+}
+.co-stage + main .transcript-scroll,.co-stage + .co-under{
+  padding-top:calc(var(--co-stage-h) + var(--co-stage-fade));
+  scroll-padding-top:calc(var(--co-stage-h) + var(--co-stage-fade))}
+@keyframes co-depth{to{transform:translateY(calc(-1 * var(--sh-s-8))) scale(.86);opacity:.2;filter:blur(2.6px)}}
+@keyframes co-depth-dim{to{opacity:.2}}
+@supports (animation-timeline: view()){
+  .co-stage + main .transcript-scroll > div > :not(article:has(> div)),
+  .co-stage + main .transcript-scroll > div > article > div > :not(ul,ol,table),
+  .co-stage + main .transcript-scroll > div > article > div > :is(ul,ol) > li,
+  .co-stage + .co-under > *{
+    transform-origin:50% 0;
+    animation:co-depth linear both;
+    animation-timeline:view(block 0px calc(100% - var(--co-stage-h)));
+    animation-range:entry-crossing 100% entry-crossing calc(100% + var(--co-stage-h))}
+  @media (prefers-reduced-motion: reduce){
+    .co-stage + main .transcript-scroll > div > :not(article:has(> div)),
+    .co-stage + main .transcript-scroll > div > article > div > :not(ul,ol,table),
+    .co-stage + main .transcript-scroll > div > article > div > :is(ul,ol) > li,
+    .co-stage + .co-under > *{animation-name:co-depth-dim}
+  }
+}
+.co-agent{position:fixed;left:0;top:0;z-index:7;width:120px;height:120px;transform-origin:0 0;pointer-events:none;will-change:transform}
+.co-tagbox{position:fixed;left:0;top:0;z-index:8;pointer-events:none;opacity:0;transition:opacity .25s ease;
+  display:flex;align-items:center;gap:var(--sh-s-4)}
+.co-tagbox[data-shown]{opacity:1}
+.co-tag{font-size:var(--font-size-3xs,11px);line-height:1.6;padding:0 var(--sh-s-8);border-radius:999px;white-space:nowrap;
+  background:var(--color-accent);color:var(--color-surface)}
+.co-tag[data-state=ask],.co-tag[data-state=show]{background:var(--color-warning);color:var(--color-fg)}
+/* Asking on the item: the only part of the layer that takes the pointer. */
+.co-ask{display:flex;gap:var(--sh-s-4)}
+.co-ask-btn{pointer-events:auto;cursor:pointer;font:inherit;font-size:var(--font-size-3xs,11px);line-height:1.6;
+  padding:0 var(--sh-s-8);border-radius:999px;white-space:nowrap;border:1px solid var(--color-warning);
+  background:var(--color-surface);color:var(--color-fg)}
+.co-ask-btn[data-primary]{background:var(--color-fg);border-color:var(--color-fg);color:var(--color-surface)}
+.co-ask-btn:focus-visible{outline:2px solid var(--color-accent);outline-offset:2px}
+/* THE PHONE: the chat sheet and its peek are z 9, and okuro is drawn over the
+   chat it lives in — so the blob and its tag sit just above them. A thumb
+   answers there: Allow / Not now are touch-sized (44px). */
+.co-agent[data-frame=phone]{z-index:10}
+.co-tagbox[data-frame=phone]{z-index:11}
+.co-tagbox[data-frame=phone] .co-ask{gap:var(--sh-s-8)}
+.co-tagbox[data-frame=phone] .co-ask-btn{min-height:calc(var(--sh-s-32) + var(--sh-s-12));min-width:calc(var(--sh-s-32) + var(--sh-s-12));
+  padding:0 var(--sh-s-16);font-size:var(--font-size-sm,14px)}
+.co-mark{flex:none;font-size:var(--font-size-3xs,11px);line-height:1.5;padding:0 var(--sh-s-4);border-radius:999px;
+  border:1px solid var(--color-accent);color:var(--color-accent)}
+.co-mark[data-mark=seen]{border-color:var(--sh-hairline);color:var(--color-fg-muted)}
+.co-mark[data-mark=ask]{border-color:var(--color-warning);color:var(--color-warning)}
+/* WHERE OKURO LOOKS (owner pick 2026-11-07, option C "Scan" —
+   docs/research/okuro-reading-highlight-2026-11-07). Drawn by the LAYER
+   (CopresenceLayer `.co-scan`): a fixed box on the target's shown rect, never
+   a style on the page's element — the target only wears [data-okuro-here]
+   (tests read it). On landing one beam sweeps it left to right, once (its
+   span is keyed by the visit); a faint wash and border stay while okuro is
+   there and fade when it leaves. Tokens only, plain alpha: no blend mode (one
+   beside a backdrop blur switches the blur off — measured 2026-11-07). */
+.co-scan{--co-scan-ink:var(--color-accent);position:fixed;left:0;top:0;z-index:6;width:0;height:0;
+  box-sizing:border-box;overflow:hidden;pointer-events:none;opacity:0;transition:opacity .3s ease;
+  border:1px solid color-mix(in srgb,var(--co-scan-ink) 35%,transparent);
+  background:color-mix(in srgb,var(--co-scan-ink) 6%,transparent)}
+.co-scan[data-shown]{opacity:1}
+.co-scan[data-unseen]{visibility:hidden}
+.co-scan[data-tone=warning]{--co-scan-ink:var(--color-warning)}
+.co-scan[data-frame=phone]{z-index:8}
+/* .8 s: shorter than a walk's 1.1 s dwell, so the resting wash shows after every sweep. */
+.co-scan-beam{position:absolute;inset:0;
+  background:linear-gradient(100deg,transparent 0%,transparent 35%,color-mix(in srgb,var(--co-scan-ink) 32%,transparent) 50%,transparent 65%,transparent 100%);
+  background-size:260% 100%;background-position:120% 0;animation:co-scan-beam .8s cubic-bezier(.4,0,.2,1) 1 forwards}
+@keyframes co-scan-beam{from{background-position:120% 0}to{background-position:-20% 0}}
+/* Less transparency: an opaque border, no wash, no beam. */
+.co-scan[data-opaque]{background:none;border-color:var(--co-scan-ink)}
+@media (prefers-reduced-motion: reduce){.co-scan{transition:none}.co-scan-beam{display:none}}
+/* Pointing at lines (shell/chat/quote.ts): the words okuro shows in an open
+   note, painted with the CSS Custom Highlight API — the editor's DOM is never
+   touched. Gone when okuro goes home. */
+::highlight(okuro-quote){background-color:var(--color-accent-subtle);text-decoration:underline;text-decoration-color:var(--color-accent)}
+.sb-blob[data-away]{opacity:0;transition:opacity .3s ease}
+/* THE GUIDE'S STEP CARD (owner ruling 2026-11-08, option B of
+   docs/research/okuro-guide-2026-11-07; shell/components/GuideCard.tsx): a
+   small glass card hanging off okuro beside the control — "2 of 4" with its
+   dots, what okuro understood (success ink), an off-plan answer (warning ink),
+   what to do (bold), one plain line under it, Stop. The layer places it every
+   frame (never on the control, okuro or the control's box); it is the only
+   part of the layer besides Allow / Not now that takes the pointer. While a
+   guide runs okuro, its scan and the card sit above dialogs (a step can be in
+   one: "Add a person"). Tokens only. */
+.co-guide{position:fixed;left:0;top:0;z-index:61;width:280px;max-width:calc(100vw - var(--sh-s-16));
+  padding:var(--sh-s-8) var(--sh-s-12) var(--sh-s-12);border-radius:var(--radius-sm);pointer-events:auto;
+  font-size:var(--font-size-3xs,11px);line-height:1.5;color:var(--color-fg);
+  background:color-mix(in srgb,var(--color-surface) 82%,transparent);
+  -webkit-backdrop-filter:blur(10px) saturate(1.4);backdrop-filter:blur(10px) saturate(1.4);
+  border:1px solid color-mix(in srgb,var(--color-fg) 13%,transparent);
+  box-shadow:inset 0 1px 0 color-mix(in srgb,#fff 14%,transparent),
+    0 var(--sh-s-12) var(--sh-s-32) color-mix(in srgb,var(--color-background-scrim) 65%,transparent);
+  animation:co-guide-in .18s ease both}
+@keyframes co-guide-in{from{opacity:0}to{opacity:1}}
+.co-guide[data-tone=warn]{border-color:var(--color-warning)}
+.co-guide[data-tone=ok]{border-color:color-mix(in srgb,var(--color-success) 50%,transparent)}
+.co-guide-top{display:flex;align-items:center;gap:var(--sh-s-8);font-size:var(--font-size-3xs,11px);
+  color:var(--color-fg-subtle);text-transform:uppercase;letter-spacing:.08em}
+.co-guide-sp{flex:1}
+.co-guide-dots{display:inline-flex;gap:3px}
+.co-guide-dots i{width:6px;height:6px;border-radius:50%;background:var(--sh-hairline)}
+.co-guide-dots i[data-at=done]{background:var(--color-accent)}
+.co-guide-dots i[data-at=now]{background:var(--color-fg)}
+.co-guide-btn{cursor:pointer;font:inherit;font-size:var(--font-size-3xs,11px);line-height:1.6;letter-spacing:0;text-transform:none;
+  padding:0 var(--sh-s-8);border-radius:var(--radius-sm);white-space:nowrap;
+  border:1px solid var(--color-border);background:transparent;color:var(--color-fg-muted)}
+.co-guide-btn:hover{color:var(--color-fg);border-color:var(--color-fg-muted)}
+.co-guide-btn[data-primary]{background:var(--color-fg);border-color:var(--color-fg);color:var(--color-surface);font-weight:600}
+.co-guide-btn:focus-visible{outline:2px solid var(--color-accent);outline-offset:2px}
+.co-guide-ack{margin:var(--sh-s-4) 0 0;color:color-mix(in srgb,var(--color-success) 55%,var(--color-fg))}
+.co-guide-lead{margin:var(--sh-s-4) 0 0;color:color-mix(in srgb,var(--color-warning) 65%,var(--color-fg))}
+.co-guide-do{margin:var(--sh-s-4) 0 0;font-size:var(--font-size-2xs,12px);font-weight:600;color:var(--color-fg)}
+.co-guide-why{margin:var(--sh-s-4) 0 0;color:var(--color-fg-muted)}
+.co-agent[data-guide]{z-index:60}
+.co-scan[data-guide]{z-index:59}
+/* THE PHONE: docked above the lowered sheet's peek, the screen's width;
+   its buttons are thumb-sized. */
+.co-guide[data-frame=phone]{width:auto;max-width:none}
+.co-guide[data-frame=phone] .co-guide-btn{min-height:calc(var(--sh-s-32) + var(--sh-s-12));min-width:calc(var(--sh-s-32) + var(--sh-s-12));padding:0 var(--sh-s-12)}
+@supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){.co-guide{background:var(--color-surface)}}
+:root[data-backdrop=none] .co-guide{background:var(--color-surface)}
+@media (prefers-reduced-transparency: reduce){.co-guide{-webkit-backdrop-filter:none;backdrop-filter:none;background:var(--color-surface)}}
+@media (prefers-reduced-motion: reduce){.co-guide{animation:none}}

@@ -2,8 +2,8 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: okuro·prism workflow NODE 2 (recipient) — resolve who the deck is FOR and
-#   what that implies. Reuses compiler.profile (people graph + cognitive-lens PII
-#   firewall + person×brand disambiguation) verbatim, then reasons over that profile
+#   what that implies. Reuses compiler.profile (people v2 seam: words to the model,
+#   numbers to code only + person×brand disambiguation) verbatim, then reasons over that profile
 #   AND the Understanding to produce a RecipientBrief: what this reader cares about,
 #   what they decide, what to lead with, what to suppress.
 # index: recipient_brief | NeedsDisambiguation | _BRIEF_SYSTEM
@@ -11,9 +11,9 @@
 """Node 2 — recipient: named readers -> ``RecipientBrief``.
 
 Recipient resolution is NOT rebuilt here. ``compiler.profile.profile`` already
-walks the okuro people graph, reads the cognitive lens through the PII firewall,
-blends several recipients to the safest envelope, and refuses to guess when a
-person wears more than one brand hat. Reimplementing any of that would be a
+reads each reader through the people v2 seam (words for this prompt, numbers
+for the envelope only), blends several recipients to the safest envelope, and
+refuses to guess when a person wears more than one brand hat. Reimplementing any of that would be a
 second policy to keep in sync (DP10), so this node calls it and keeps the
 resulting ``AudienceProfile`` verbatim inside the brief.
 
@@ -97,15 +97,19 @@ def recipient_brief(
     audience = _profile.profile(recipients, brand_pins=brand_pins, web_fn=web_fn)
     audience_d = audience.to_dict()
 
-    # The profile is firewalled; the NAME was not. This node sent recipient
-    # names straight to the LLM while every other attribute of the same
-    # person went through cognitive_profile_for_llm. Names are now opt-in
-    # via mention_audience_members (default False) — prism owns the setter
-    # and the no-attribution lint; people ships the gate.
-    reader_view = [
-        {"role": r.role, "brand": r.brand,
-         "lens": r.lens, "sliders": r.sliders, "source": r.source,
-         **({"name": r.name} if mention_audience_members else {})}
+    # What this prompt may say about a reader (owner decisions 2026-11-21):
+    # the profile v2 WORDS (`guidance`, registry instruction text from the
+    # people seam) and a short label. Never a number: the reader's values set
+    # engine B's own knobs (the DELIVERY ENVELOPE below is their result) and
+    # stay in code — the raw slider vector that used to sit here carried the
+    # prohibited axes certainty and risk_framing to the model.
+    # Name, role and brand are opt-in together via mention_audience_members
+    # (default False): "CEO at X" identifies, and on a three-person board the
+    # role names someone as surely as the name does.
+    readers = [
+        {"guidance": r.guidance, "lens": r.lens, "source": r.source,
+         **({"name": r.name, "role": r.role, "brand": r.brand}
+            if mention_audience_members else {})}
         for r in audience.recipients
     ]
     doc_view = {
@@ -119,10 +123,11 @@ def recipient_brief(
         "section_headings": [s.heading for s in understanding.sections],
     }
     user = (
-        "READER PROFILE (from the okuro people graph):\n" + llm.dumps(reader_view) +
+        "READER PROFILE (from the okuro people graph):\n" + llm.dumps(readers) +
         f"\n\nDELIVERY ENVELOPE: jargon_tolerance={audience.jargon_tolerance!r}, "
         f"depth_ceiling={audience.depth_ceiling} ({audience.depth_ceiling_rung}), "
         f"prefer_modules={audience.prefer_modules}, avoid_modules={audience.avoid_modules}, "
+        f"usage_conflicts={audience.usage_conflicts}, "
         f"composite={audience.composite}\n\n"
         "DOCUMENT UNDERSTANDING:\n" + llm.dumps(doc_view) +
         "\n\nWhat does this reader need from this document? Return ONLY the JSON."

@@ -33,6 +33,12 @@ export interface KnowledgeNode {
   is_supersedes_head?: boolean;
   body_preview?: string | null;
   layer?: string | null; // architectural layer for kg_entity code_refs
+  /** Whether the owner endorsed it (okuro.sense.provenance). */
+  authority?: "owner_decision" | "agent_proposal" | "evidence" | "unverified" | null;
+  /** His words when endorsed. */
+  owner_quote?: string | null;
+  /** Whether his words were found in his own messages (migration 291). */
+  quote_status?: "unchecked" | "found" | "not_found" | null;
 }
 
 // ── Tour types (kind=tour artifacts emitted by tour-builder role) ────

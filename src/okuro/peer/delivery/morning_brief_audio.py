@@ -92,16 +92,16 @@ def render_brief_audio(script: str) -> dict:
                 mix, engine = None, "kokoro"
 
         if mix is None:
-            clips: list["np.ndarray"] = []
-            gap = np.zeros(int(0.28 * sr), dtype="float32")
+            clips = []
             for seg in segments:
-                samples, sr = tts.synth(seg, None, role="narrator", engine=engine)
-                if len(samples):
-                    clips.append(np.asarray(samples, dtype="float32"))
-                    clips.append(gap)
+                clip = tts.synth(seg, None, role="narrator", engine=engine)
+                if len(clip[0]):
+                    clips.append(clip)
+                    sr = clip[1]
             if not clips:
                 raise RuntimeError("no audio produced")
-            mix = _normalize(np.concatenate(clips), np)
+            # 280 ms from each speech end; the fx tail rings on under the pause.
+            mix = _normalize(tts.join(clips, sr, 0.28, trailing_gap=True), np)
 
         # okuro brand chord-drone bed (pre-roll intro + fade-out tail). Before the
         # write, so audio_seconds below counts the bed. brand() owns the config

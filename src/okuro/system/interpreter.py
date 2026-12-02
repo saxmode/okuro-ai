@@ -1,15 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # <!-- AGENT_HEADER
 # role: code
-# purpose: Materialize renamed Python interpreter copies so macOS Activity Monitor / launchd / Linux ps show "okuro-<service>" instead of "python", AND so the macOS Activity Monitor icon resolves to Okuro.icns instead of the generic Python rocket.
+# purpose: Materialize renamed Python interpreters (copies on macOS, symlinks to the venv's python on Linux) so macOS Activity Monitor / launchd / Linux ps show "okuro-<service>" instead of "python", AND so the macOS Activity Monitor icon resolves to Okuro.icns instead of the generic Python rocket.
 # index:
 #   imports
 #   _BUNDLE_RELATIVE_DIR
 #   _LIBEXEC_RELATIVE_DIR
+#   OKURO_BUNDLE_ID / BUNDLE_NAMES / def bundle_owner / def okuro_bundle /
+#   def claim_okuro_bundle  (THE ownership predicate for ~/Applications/Okuro.app)
 #   def ensure_okuro_interpreter
 #   def _real_python_binary
 #   def _ad_hoc_codesign
 #   def _materialize_copy
+#   def _venv_python
+#   def _materialize_symlink
 #   def _ensure_bundle_pyvenv_cfg
 # AGENT_HEADER_END -->
 """Renamed Python interpreter for service ExecStart paths.
@@ -54,13 +58,25 @@ Linux + macOS-without-bundle (e.g. fresh checkout before install.sh
 ran) fall back to ``<venv>/libexec/okuro-<service>`` — same renaming
 trick, no icon benefit but proc_name still right.
 
+On Linux that libexec entry is a SYMLINK to the venv's own
+``bin/python``, not a copy. Linux takes ``comm`` from the name the
+process was exec'd under, so the symlink is enough for ``ps``. A copy
+pins the base interpreter it was taken from: rebasing the venv onto
+another Python (a uv-managed one, or the next OS release removing
+``/usr/lib/python3.X``) left the copy loading the wrong stdlib
+("No module named '_ssl'", measured 2026-10-23), and a copy of a
+python-build-standalone binary cannot start at all. The symlink follows
+whatever the venv points at, so the venv stays the one source of truth.
+
 * On macOS we run an ad-hoc codesign on every copy so Gatekeeper
   doesn't refuse the unsigned duplicate (the original interpreter is
   signed; the copy inherits no signature).
 
-* Idempotent: each call compares mtime/size of the source binary
-  against the existing copy and only re-copies on change. Safe to
-  call on every install / update / service-install.
+* Idempotent: each call compares the source binary's mtime against the
+  copy's (the copy carries it) and only re-copies on change. Safe to
+  call on every install / update / service-install. On macOS this is
+  also what keeps the copy's code identity stable: every re-copy is a
+  new ad-hoc signature, and the Keychain asks again for each one.
 """
 
 from __future__ import annotations
@@ -68,6 +84,7 @@ from __future__ import annotations
 import logging
 import os
 import platform
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -87,12 +104,23 @@ _BUNDLE_RELATIVE_DIR = "Applications/Okuro.app/Contents/MacOS"
 _LIBEXEC_RELATIVE_DIR = "libexec"
 
 
-def _real_python_binary(interpreter: str = sys.executable) -> Path:
-    """Resolve symlinks to the real Python interpreter binary on disk.
+def _real_python_binary(interpreter: str | None = None) -> Path:
+    """The BASE interpreter binary on disk, symlinks resolved.
 
     macOS proc_pidpath resolves symlinks at exec time, so a hard link or
     copy must be made of the *real* binary, not a symlink chain.
+
+    Always the base interpreter (``sys._base_executable``), never the
+    caller's own ``sys.executable``: inside an okuro process that is an
+    earlier renamed copy (okuro-cli, okuro-daemon, ...). On macOS the ad-hoc
+    signature of a copy depends on what it was copied FROM — measured
+    2026-11-13 on macOS 27: ``okuro-cli`` copied from the Homebrew stub has
+    cdhash b6d927..., copied from a signed ``okuro-orchestrator`` copy
+    6c8a4c.... The Keychain binds "Always Allow" to that cdhash, so a source
+    that depends on who ran the install re-asked the owner after updates.
     """
+    if interpreter is None:
+        interpreter = getattr(sys, "_base_executable", None) or sys.executable
     return Path(os.path.realpath(interpreter))
 
 
@@ -110,8 +138,11 @@ def _venv_root() -> Path:
     return Path(sys.executable).parent.parent
 
 
-def _ad_hoc_codesign(target: Path) -> None:
+def _ad_hoc_codesign(target: Path, identifier: str | None = None) -> None:
     """Run ``codesign --force --sign - <target>`` on macOS.
+
+    ``identifier`` names the signature when ``target`` is a temp file about to
+    be renamed (codesign otherwise derives it from the temp file's name).
 
     Without this Gatekeeper refuses to exec the unsigned interpreter
     copy ("killed: 9" on launchd, "code signature invalid" in
@@ -123,7 +154,8 @@ def _ad_hoc_codesign(target: Path) -> None:
         return
     try:
         subprocess.run(
-            ["codesign", "--force", "--sign", "-", str(target)],
+            ["codesign", "--force", "--sign", "-",
+             *(["--identifier", identifier] if identifier else []), str(target)],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -144,31 +176,80 @@ def _ad_hoc_codesign(target: Path) -> None:
 
 
 def _materialize_copy(src: Path, target: Path) -> None:
-    """Copy ``src`` to ``target`` if the source mtime/size has changed.
+    """Copy ``src`` to ``target`` unless the copy was made from this source.
 
-    Skip-on-match is stat-only — no hash. Source binary is ~5-25 MB; a
-    full hash on every service install is wasteful and the mtime+size
-    signal catches every realistic upgrade path.
+    Skip-on-match is stat-only — no hash: the copy carries the source's
+    mtime, so an equal mtime means "copied from this very source". Size is
+    NOT compared: ``codesign`` rewrites the copy's signature, so its size
+    never equals the source's. Comparing it made every call re-copy and
+    re-sign (every ``okuro`` CLI run rewrote okuro-cli, measured 2026-11-13).
 
     Caller must catch OSError. We re-raise it so callers can surface the
     failure as a fallback to ``sys.executable``.
     """
     target.parent.mkdir(parents=True, exist_ok=True)
 
-    if target.exists():
-        src_stat = src.stat()
-        tgt_stat = target.stat()
-        if (
-            src_stat.st_size == tgt_stat.st_size
-            and int(src_stat.st_mtime) == int(tgt_stat.st_mtime)
-        ):
-            return
+    src_stat = src.stat()
+    if target.exists() and target.stat().st_mtime_ns == src_stat.st_mtime_ns:
+        return
 
-    # copy2 preserves mode + mtime so the skip-on-match check stays
-    # accurate across runs.
-    shutil.copy2(src, target)
-    target.chmod(0o755)
-    _ad_hoc_codesign(target)
+    # Built beside the target and swapped in whole (todo 0cefb277): the target
+    # may be the interpreter a running service exec'd — Linux refuses to write
+    # it (ETXTBSY), macOS rewrites the running image in place.
+    tmp = target.with_name(f"{target.name}.installing.{os.getpid()}")
+    try:
+        shutil.copy2(src, tmp)
+        tmp.chmod(0o755)
+        _ad_hoc_codesign(tmp, identifier=target.name)
+        # codesign rewrote the file and its mtime; put the source's back so the
+        # check above recognises this copy next time.
+        os.utime(tmp, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _venv_python() -> Path | None:
+    """The venv's own ``bin/python``, symlinks NOT resolved.
+
+    Not ``sys.executable``: inside a running service that IS
+    ``<venv>/libexec/okuro-<service>``, and linking a service name at
+    itself would loop. ``bin/python`` is the same for every okuro process
+    in the venv. ``exists()`` follows the link, so a venv whose base
+    interpreter is gone returns None and the caller copies instead.
+    """
+    bin_dir = _venv_root() / "bin"
+    for name in ("python", "python3"):
+        candidate = bin_dir / name
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _materialize_symlink(link_to: Path, target: Path) -> None:
+    """Make ``target`` a relative symlink to ``link_to``.
+
+    Replaces a regular file (the copy an earlier okuro left) or a symlink
+    pointing elsewhere; a correct symlink is left alone. The swap is an
+    atomic rename, so a service exec'ing ``target`` at that moment sees
+    either the old entry or the new one, never a missing file.
+
+    Caller must catch OSError, as for ``_materialize_copy``.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    rel = os.path.relpath(link_to, target.parent)
+
+    if target.is_symlink() and os.readlink(target) == rel:
+        return
+
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    try:
+        tmp.unlink()
+    except FileNotFoundError:
+        pass
+    tmp.symlink_to(rel)
+    os.replace(tmp, target)
 
 
 def _ensure_bundle_pyvenv_cfg(bundle_macos_dir: Path) -> None:
@@ -251,20 +332,110 @@ def _ensure_bundle_lib_symlink(bundle_macos_dir: Path) -> None:
         )
 
 
+# ── which .app is okuro's (report 9da9754e, finding I, 2026-11-30) ─────
+#
+# okuro used to own ~/Applications/Okuro.app BY NAME: install.sh mkdir'ed into
+# it, _bundle_available() was "the directory exists", and every interpreter
+# call rewrote Contents/MacOS/okuro and Contents/Info.plist. Safari's "Add to
+# Dock" puts a web app called "Okuro" at exactly that path (the owner had one,
+# bundle id com.apple.Safari.WebApp.8B0FF53E-…), so an install or update
+# silently turned it into okuro's launcher, and the dev wipe deleted it.
+#
+# A bundle is okuro's when its Info.plist says CFBundleIdentifier ==
+# OKURO_BUNDLE_ID (every okuro bundle has said so since the first generator,
+# 291e78038). Anything else at the path — another app, a plist okuro cannot
+# read — is somebody else's and is never written, rewritten or removed.
+# Every reader of the question asks bundle_owner(): this module, install.sh
+# (through claim_okuro_bundle), `okuro uninstall`; scripts/mac-wipe.sh carries
+# the same rule in shell (a test holds the two to the same id).
+
+OKURO_BUNDLE_ID = "ai.okuro.app"
+
+#: Where okuro's .app may live, in order. "Okuro.app" is the name it has always
+#: had; the second is taken only when the first holds another app, so okuro
+#: still gets its Dock icon without touching the user's.
+BUNDLE_NAMES = ("Okuro.app", "Okuro (okuro).app")
+
+
+def _bundle_candidates(home: Path | None = None) -> list[Path]:
+    return [(home or Path.home()) / "Applications" / name for name in BUNDLE_NAMES]
+
+
+def bundle_owner(app: Path) -> str:
+    """``"absent"`` (nothing at the path), ``"okuro"`` (its Info.plist names
+    :data:`OKURO_BUNDLE_ID`) or ``"foreign"`` (anything else — including a
+    directory with no readable Info.plist). The one ownership predicate."""
+    app = Path(app)
+    if not os.path.lexists(app):
+        return "absent"
+    try:
+        with open(app / "Contents" / "Info.plist", "rb") as f:
+            ident = plistlib.load(f).get("CFBundleIdentifier")
+    except Exception:  # noqa: BLE001 — unreadable is not ours
+        return "foreign"
+    return "okuro" if ident == OKURO_BUNDLE_ID else "foreign"
+
+
+def okuro_bundle(home: Path | None = None) -> Path | None:
+    """The .app okuro uses: the first candidate that is okuro's, else the first
+    free one; None when every candidate holds another app. No I/O but stat
+    and the Info.plist reads."""
+    owners = [(app, bundle_owner(app)) for app in _bundle_candidates(home)]
+    for app, owner in owners:
+        if owner == "okuro":
+            return app
+    for app, owner in owners:
+        if owner == "absent":
+            return app
+    return None
+
+
+def claim_okuro_bundle(home: Path | None = None) -> Path | None:
+    """:func:`okuro_bundle`, created when it does not exist yet — with okuro's
+    Info.plist written first, so the directory is okuro's (by the predicate)
+    from the moment it exists. None when every candidate is another app's.
+    install.sh calls this; nothing else creates the bundle."""
+    app = okuro_bundle(home)
+    if app is None or bundle_owner(app) == "okuro":
+        return app
+    try:
+        app.parent.mkdir(parents=True, exist_ok=True)
+        app.mkdir()                       # exclusive: never into something that just appeared
+        (app / "Contents").mkdir()
+        (app / "Contents" / "Info.plist").write_text(_BUNDLE_INFO_PLIST)
+        (app / "Contents" / "MacOS").mkdir()
+        (app / "Contents" / "Resources").mkdir()
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        logger.warning("could not create %s (%s) — okuro runs without an app bundle", app, exc)
+    return app if bundle_owner(app) == "okuro" else None
+
+
+def _owned_bundle() -> Path | None:
+    for app in _bundle_candidates():
+        if bundle_owner(app) == "okuro":
+            return app
+    return None
+
+
 def _bundle_macos_dir() -> Path:
-    """``~/Applications/Okuro.app/Contents/MacOS`` (no I/O)."""
-    return Path.home() / _BUNDLE_RELATIVE_DIR
+    """``Contents/MacOS`` of okuro's own bundle — the default
+    ``~/Applications/Okuro.app`` when okuro has none yet."""
+    app = _owned_bundle()
+    return (app / "Contents" / "MacOS") if app else Path.home() / _BUNDLE_RELATIVE_DIR
 
 
 def _bundle_available() -> bool:
-    """True iff the ``.app`` bundle skeleton exists on disk.
+    """True iff an .app that is okuro's (:func:`bundle_owner`) exists.
 
-    install.sh creates the bundle on macOS before any service install,
-    so this is normally True after a successful install. False during
-    early bootstrap or on a dev box that hasn't run install.sh yet —
-    callers should fall back to libexec/ in that case.
+    install.sh creates it on macOS (claim_okuro_bundle) before any service
+    install, so this is normally True after a successful install. False
+    during early bootstrap, on a dev box that hasn't run install.sh yet, or
+    when the only bundles at okuro's names belong to other apps — callers
+    then fall back to libexec/.
     """
-    return _bundle_macos_dir().parent.parent.is_dir()
+    return _owned_bundle() is not None
 
 
 # Canonical bundle launcher script. Sourced into ``Contents/MacOS/okuro``
@@ -575,6 +746,12 @@ def _ensure_macos_bundle_launcher(bundle_macos_dir: Path) -> None:
     contents_dir = bundle_macos_dir.parent
     launcher_path = bundle_macos_dir / "okuro"
     plist_path = contents_dir / "Info.plist"
+    # Never rewrite another app's launcher or Info.plist (finding I): this
+    # function overwrites both, so it asks the ownership predicate itself.
+    if bundle_owner(contents_dir.parent) != "okuro":
+        logger.warning("%s is not okuro's app (CFBundleIdentifier is not %s) — left untouched",
+                       contents_dir.parent, OKURO_BUNDLE_ID)
+        return
 
     # Prefer the compiled native launcher (defeats Python.framework's
     # __PYVENV_LAUNCHER__ re-exec, gives correct Dock title + icon AND
@@ -584,8 +761,10 @@ def _ensure_macos_bundle_launcher(bundle_macos_dir: Path) -> None:
     # _try_compile_native_launcher's docstring.
     if not _try_compile_native_launcher(launcher_path):
         try:
-            launcher_path.write_text(_BUNDLE_LAUNCHER_SCRIPT)
-            launcher_path.chmod(0o755)
+            # Swapped in whole: the launcher may be running (todo 0cefb277).
+            from okuro.sense.providers._profile_compliance import atomic_write_text
+
+            atomic_write_text(str(launcher_path), _BUNDLE_LAUNCHER_SCRIPT, mode=0o755)
         except OSError as exc:
             logger.warning(
                 "could not write bundle launcher %s (%s) — Spotlight "
@@ -640,11 +819,13 @@ def ensure_okuro_interpreter(service_name: str = "okuro") -> Path:
     mapping). Falls back to ``<venv>/libexec/<name>`` if the bundle
     isn't present.
 
-    On Linux, always uses ``<venv>/libexec/<name>``.
+    On Linux, always uses ``<venv>/libexec/<name>``, as a symlink to the
+    venv's ``bin/python`` (see the module docstring for why not a copy).
 
     Idempotent: re-copies only when the source binary's mtime/size has
-    changed (e.g. after a Python point-release upgrade). Returns the
-    path either way.
+    changed (e.g. after a Python point-release upgrade); a symlink that
+    already points at the venv's python is left alone. Returns the path
+    either way.
 
     Falls back to ``sys.executable`` if the copy can't be created
     (read-only filesystem, permission error, weird interpreter setup
@@ -678,7 +859,11 @@ def ensure_okuro_interpreter(service_name: str = "okuro") -> Path:
     # ── Linux + macOS fallback ───────────────────────────────────────
     target = _venv_root() / _LIBEXEC_RELATIVE_DIR / service_name
     try:
-        _materialize_copy(src, target)
+        venv_python = _venv_python() if platform.system() == "Linux" else None
+        if venv_python is not None:
+            _materialize_symlink(venv_python, target)
+        else:
+            _materialize_copy(src, target)
         return target
     except OSError as exc:
         logger.warning(

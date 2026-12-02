@@ -1,0 +1,21 @@
+-- <!-- AGENT_HEADER
+-- role: code
+-- purpose: 205_sessions_entrypoint — how the CLI that spawned a session was
+--   launched, so compliance can separate a human-present session from a
+--   headless `claude -p` run.
+-- index: content
+-- AGENT_HEADER_END -->
+--
+-- sessions.entrypoint — the CLI's own launch label, verbatim, captured from
+--   the MCP subprocess env at bootstrap (claude-code: CLAUDE_CODE_ENTRYPOINT,
+--   'cli' for a terminal session, 'sdk-cli' for `claude -p`). Historical rows
+--   are backfilled from the transcript's own `entrypoint` field; a row whose
+--   transcript cannot be found is set to 'unknown' so the backfill does not
+--   retry it forever. NULL = not yet resolved.
+--
+-- WHY. Measured 2026-10-13: 626 of 724 claude-code transcripts in 30 days were
+--   `sdk-cli` single-prompt runs (integration probes, "reply OK", orchestrator
+--   spawns). They were scored as interactive sessions and pulled the published
+--   session_report rate to 38.7% against 100% for real terminal sessions.
+
+ALTER TABLE sessions ADD COLUMN entrypoint TEXT;

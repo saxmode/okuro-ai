@@ -5,8 +5,11 @@
  * ===========================================================================
  * WHY THIS EXISTS, AND WHY NOTHING CHEAPER WOULD DO
  * ===========================================================================
- * The desktop app is pywebview on WebKitGTK. Measured 2026-09-17 in a WebKit2
- * 4.1 window against the built bundle:
+ * Written when the desktop app's Linux window was WebKitGTK. Since 2026-10-13
+ * every okuro window is Chromium (Qt WebEngine / WebView2), so this now runs
+ * only for a WebKitGTK BROWSER (GNOME Web) opened as the fallback — `boot.js`
+ * sets `data-backdrop="none"` for exactly that engine. Measured 2026-09-17 in a
+ * WebKit2 4.1 window against the built bundle:
  *
  *     CSS.supports('backdrop-filter','blur(10px)')   ->  true
  *     getComputedStyle(plate).backdropFilter         ->  "blur(16px)"

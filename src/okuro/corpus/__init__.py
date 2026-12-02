@@ -13,14 +13,20 @@ tools and the API router:
 
   corpora_root, corpus_path        — portable path resolution (paths.py)
   add_corpus, sync_corpus,         — lifecycle operations (lifecycle.py)
-  remove_corpus, list_corpora, get_corpus
+  remove_corpus, list_corpora, get_corpus,
+  estimate_captions_for            — caption dry run (counts + provider, no call)
+  estimate_attachments_for         — attachment dry run (counts, no download)
+  list_attachments                 — an item's / a corpus's attachment links
   adapter_types, describe_types    — the source registry (adapters/)
 """
 
 from okuro.corpus.paths import corpora_root, corpus_path
 from okuro.corpus.adapters import adapter_types, build_adapter, describe_types
+from okuro.corpus.attachments import list_attachments
 from okuro.corpus.lifecycle import (
     add_corpus,
+    estimate_attachments_for,
+    estimate_captions_for,
     sync_corpus,
     remove_corpus,
     list_corpora,
@@ -34,6 +40,9 @@ __all__ = [
     "build_adapter",
     "describe_types",
     "add_corpus",
+    "estimate_captions_for",
+    "estimate_attachments_for",
+    "list_attachments",
     "sync_corpus",
     "remove_corpus",
     "list_corpora",

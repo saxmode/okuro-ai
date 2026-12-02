@@ -8,6 +8,7 @@ JSON; if a rule changes in the engine, every route changes with it and none of
 them has to be edited.
 
     GET  /api/design-engine/fonts              families installed here, faces measured
+    GET  /api/design-engine/fonts.css          every family's served faces, for picker previews
     GET  /api/design-engine/stages             the growth choreography
     GET  /api/design-engine/rules              the rule catalogue
     GET  /api/design-engine/kits               shipped + user-authored brands
@@ -33,16 +34,18 @@ outright; see that module for why the refusal is not a default.
 from __future__ import annotations
 
 import logging
-import subprocess
 from dataclasses import asdict
-from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from okuro.notify.errors import plain_error
+
 from . import emit as emitter
-from . import explain, growth, kits, scale, schema, sizing, store
+from . import explain, font_inventory, font_serving, growth, kits, scale, schema, sizing, store
 from . import colour as c
 from .resolve import COMPONENT_STYLES, Ground, Request, Resolver
 from .schema import (
@@ -64,74 +67,13 @@ router = APIRouter(prefix="/api/design-engine", tags=["design-engine"])
 # ---------------------------------------------------------------------------
 
 
-@lru_cache(maxsize=1)
-def installed_families() -> list[dict]:
-    """Every font family this machine can actually render, with real weights.
+def installed_families(rescan: bool = False) -> list[dict]:
+    """Every font family this machine can render — `font_inventory`'s one list.
 
-    MEASURED, twice over. `fc-list` finds the files; the OS/2 `usWeightClass`
-    inside each file gives the number. fontconfig's own weight scale is not
-    that number and does not map onto CSS weights one to one, so reading it
-    would put a plausible wrong number in front of a builder.
-
-    This is the only I/O in the engine's world, and it is in the API layer
-    deliberately: `resolve` and `emit` stay pure functions of a brand, which is
-    what makes a sheet reproduce byte for byte.
+    Kept as the API's name for it; the scan, the groups, the variable-font
+    weights and the rescan-on-change live in `font_inventory`.
     """
-    try:
-        out = subprocess.run(
-            ["fc-list", "--format", "%{family[0]}|%{style[0]}|%{file}\n"],
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
-        ).stdout
-    except (OSError, subprocess.SubprocessError) as exc:  # pragma: no cover - host dependent
-        logger.warning("fc-list unavailable, font list is empty: %s", exc)
-        return []
-
-    try:
-        from fontTools.ttLib import TTFont  # type: ignore
-    except ImportError:  # pragma: no cover - fontTools ships with okuro
-        TTFont = None  # type: ignore
-
-    families: dict[str, dict[str, int]] = {}
-    seen_files: set[str] = set()
-    for line in out.splitlines():
-        parts = line.split("|")
-        if len(parts) != 3:
-            continue
-        family, style, path = (p.strip() for p in parts)
-        # Italics are a second axis, not a fatness range; a weight slot holds
-        # an upright descriptor.
-        if not family or "italic" in style.lower() or "oblique" in style.lower():
-            continue
-        if path in seen_files or not path.lower().endswith((".ttf", ".otf")):
-            continue
-        seen_files.add(path)
-        weight: int | None = None
-        if TTFont is not None:
-            try:
-                with TTFont(path, lazy=True, fontNumber=0) as font:
-                    os2 = font.get("OS/2")
-                    weight = int(getattr(os2, "usWeightClass", 0)) or None
-            except Exception:  # pragma: no cover - a broken font file
-                weight = None
-        if weight is None:
-            continue
-        faces = families.setdefault(family, {})
-        # A duplicate descriptor across two files is the same fatness range;
-        # keep the first measurement rather than letting file order decide.
-        faces.setdefault(style, weight)
-
-    return [
-        {
-            "family": family,
-            "faces": dict(sorted(faces.items(), key=lambda kv: kv[1])),
-            "quad": list(growth.weight_quad(faces) or ()),
-        }
-        for family, faces in sorted(families.items())
-        if faces
-    ]
+    return font_inventory.families(rescan=rescan)
 
 
 # ---------------------------------------------------------------------------
@@ -413,24 +355,40 @@ def _sizes(brand: Brand) -> dict:
     }
 
 
-def _type(brand: Brand) -> dict:
+def _family(font: schema.FontSettings) -> dict:
+    """One typeface as the rail reads it: name, fallbacks, four slots, offer."""
     slots = []
     for slot in (1, 2, 3, 4):
-        descriptor = brand.font.descriptor(slot)
+        descriptor = font.descriptor(slot)
         try:
-            numeric: int | None = brand.font.numeric(slot)
+            numeric: int | None = font.numeric(slot)
         except ValueError:
             numeric = None
         slots.append({"slot": slot, "descriptor": descriptor, "numeric": numeric})
     return {
-        "family": brand.font.family,
-        "stack": brand.font.stack,
+        "family": font.family,
+        "stack": font.stack,
         "slots": slots,
-        "offered": [
-            {"descriptor": d, "numeric": n} for d, n in brand.font.offered_weights()
-        ],
+        "offered": [{"descriptor": d, "numeric": n} for d, n in font.offered_weights()],
+    }
+
+
+def _type(brand: Brand) -> dict:
+    return {
+        # The MAIN family keeps the top-level keys it always had, so a reader
+        # that predates the second family reads exactly what it read before.
+        **_family(brand.font),
+        "second": None if brand.font_second is None else _family(brand.font_second),
         "assignment": {
             band: getattr(brand.weights, band) for band in schema.TYPE_BANDS
+        },
+        # WHICH FAMILY EACH BAND WEARS, resolved -- `main` wherever there is no
+        # second family, whatever the stored assignment says (`Brand.family_of`).
+        "families": {
+            band: "second"
+            if brand.font_second is not None and brand.family_of(band) is brand.font_second
+            else "main"
+            for band in schema.TYPE_BANDS
         },
         # THE CASE TOGGLE TRAVELS BESIDE THE WEIGHT ASSIGNMENT, keyed by the same
         # four bands, because the rail reads one type panel and a second shape for
@@ -468,6 +426,7 @@ def resolved_model(brand: Brand) -> dict:
             "signature": brand.motion.signature,
             "default_curve": brand.motion.default_curve,
             "default_speed": brand.motion.default_speed,
+            "dock": brand.motion.dock.model_dump(mode="json"),
         },
         # Effect intensities are FACTORS. Both forms travel: `.px(base)` is what
         # the emitter renders, the factor is what a brand saves.
@@ -493,6 +452,9 @@ def resolved_model(brand: Brand) -> dict:
         # a shade for itself.
         "brand_colours": _brand_colours(brand),
         "additional": brand.additional_colours(),
+        "categories": brand.category_colours(),
+        "media": brand.media_colours(),
+        "charts": {"base": brand.charts.base},
         "flags": [_flag(f) for f in lint(brand)],
     }
 
@@ -619,8 +581,27 @@ def _brand_of(payload: dict) -> Brand:
 
 
 @router.get("/fonts")
-def fonts() -> dict:
-    return {"families": installed_families()}
+def fonts(rescan: bool = Query(False)) -> dict:
+    """The font list. `rescan=true` re-reads it now instead of on the next change."""
+    return {"families": installed_families(rescan=rescan)}
+
+
+@router.get("/fonts.css")
+def fonts_css() -> Response:
+    """Every listed family's faces, served, under its preview name (todo 523a90ac).
+
+    The typeface picker links this sheet so each name draws in the SERVER's face
+    on any client; a browser fetches a file only for the previews it renders.
+
+    BEARER-GATED LIKE `/fonts`, unlike `/engine.css`: it enumerates every font on
+    this machine, and the picker can carry the bearer (`?token=`). The font files
+    it points at are the public `/engine-fonts/<id>` route, unchanged.
+    """
+    return Response(
+        content=emitter.preview_font_faces(font_serving.preview_sources()),
+        media_type="text/css",
+        headers={"Cache-Control": "no-cache"},
+    )
 
 
 @router.get("/stages")
@@ -631,6 +612,71 @@ def stages() -> dict:
 @router.get("/rules")
 def rules() -> dict:
     return {"rules": [asdict(r) for r in explain.RULES.values()]}
+
+
+class RuleWrite(BaseModel):
+    value: Any = None
+    reason: str
+    ruled_by: str = "owner"
+
+
+@router.get("/rulebook")
+def rulebook_route(kind: str | None = None) -> dict:
+    """The owner's design rules as they stand: default merged with his edits,
+    each with its reason and who ruled it (okuro.design_engine.rulebook)."""
+    from . import rulebook
+
+    rows = rulebook.current()
+    if kind:
+        rows = [r for r in rows if r["kind"] == kind]
+    return {"rules": rows, "kinds": list(rulebook.KINDS), "history": rulebook.history(limit=20)}
+
+
+@router.get("/rulebook/history")
+def rulebook_history_route(limit: int = 100) -> dict:
+    from . import rulebook
+
+    return {"history": rulebook.history(limit=limit)}
+
+
+@router.put("/rulebook/{rule_id}")
+def rulebook_set_route(rule_id: str, body: RuleWrite) -> dict:
+    """Set, add or (value=null) retire one rule. A reason is required."""
+    from . import rulebook
+
+    try:
+        return rulebook.set_rule(rule_id, body.value, reason=body.reason, ruled_by=body.ruled_by)
+    except rulebook.RuleError as exc:
+        # The rulebook's own refusal is a sentence that names what is missing
+        # ("a rule change needs a reason"), so it rides along as the reason.
+        raise plain_error(400, "Couldn't save this rule", exc, with_reason=True) from exc
+
+
+@router.delete("/rulebook/{rule_id}")
+def rulebook_revert_route(rule_id: str, reason: str, ruled_by: str = "owner") -> dict:
+    """Return one rule to its shipped default (or remove a rule the owner added)."""
+    from . import rulebook
+
+    try:
+        return rulebook.revert(rule_id, reason=reason, ruled_by=ruled_by)
+    except rulebook.RuleError as exc:
+        raise plain_error(400, "Couldn't put this rule back to its default", exc, with_reason=True) from exc
+
+
+@router.get("/usage/{kit_id}")
+def usage_route(kit_id: str, rung: list[str] | None = Query(default=None)) -> dict:
+    """What the kit's values are FOR: page roles, element binding, templates,
+    collapse rules and the hierarchy lint (okuro.design_engine.usage)."""
+    from . import usage as usage_mod
+
+    try:
+        brand = store.load(kit_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown kit {kit_id!r}") from exc
+    try:
+        return usage_mod.usage(brand, tuple(rung) if rung else ("XL", "L"))
+    except ValueError as exc:
+        raise plain_error(400, "Couldn't show what this kit's values are for", exc, with_reason=True) from exc
 
 
 def _kit_rows() -> list[dict]:
@@ -653,6 +699,44 @@ def _kit_rows() -> list[dict]:
     exceptional one, and an overview that 500s because one row is broken hides
     the other three. The row comes back marked `unreadable` and the screen says
     so; `colour` and `font` are simply absent.
+
+    AND THE ROW CARRIES WHAT THE ENGINE ALREADY KNOWS ABOUT THE KIT. `lint` ran
+    on `GET /kits/{id}`, on `/essentials` and on `/nesting` -- every surface
+    that AUTHORS a kit -- and on none that CHOOSES one, so a picker could offer
+    a system whose own engine had already measured its brand figure at 1.02:1
+    and say nothing. A finding is information, never a gate: nothing here
+    repairs a kit, nothing here hides one, and the engine's own severity is the
+    only ranking (`colour.SEVERITY`).
+
+    THE SAME `_flag` SHAPE AS EVERY OTHER ROUTE, deliberately. A narrower
+    "summary" -- a count, or the codes alone -- would be a second shape for one
+    concept, and the picker would need its own type and its own adapter to
+    reach the one sentence that names the slot to author. Serialised whole, the
+    list's flags are byte-identical to the authoring page's, so `lib/flags.ts`
+    reads them with no translation. The cost is a few hundred bytes per flagged
+    kit against a payload that already carries every kit's colour and typeface.
+
+    ONE LINT PER KIT PER REQUEST, and no cache. `store.load` was already called
+    per row, `lint` is pure arithmetic over that loaded brand -- WCAG ratios on
+    a handful of authored colours plus four font-weight lookups -- and the store
+    is a directory a human edits, so a cache would need an invalidation story
+    for a file that changes outside this process. Pinned by
+    `test_the_list_lints_each_kit_exactly_once`.
+
+    AND THE ROW CARRIES THE SIGNAL INKS, BECAUSE A FINDING ABOUT ONE IS ABOUT A
+    CHOICE. `foreground.contrast-short` on `signals.error` reports the reading
+    the CURRENTLY SELECTED ink achieves -- register rule 7 gives the role two
+    candidates and the author picks -- so a picker holding the flag and not the
+    pair can only say "3.68:1, under AA" and let a reader conclude the kit is
+    broken. Measured: that reading was made twice in one session. The flag is
+    the same flag; what was missing was the other candidate and its ratio.
+
+    NOTHING NEW IS COMPUTED HERE. `_signal_inks` is the same function `GET
+    /kits/{id}` already serves under `brand_colours.signals`, serialised whole
+    for the same reason the flags are: a narrower "summary" would be a second
+    shape for one concept, and the page reads both routes with one type. Four
+    roles of nine scalars against a payload that already carries every kit's
+    flags.
     """
     rows: list[dict] = []
     for row in store.list_kits():
@@ -665,6 +749,8 @@ def _kit_rows() -> list[dict]:
         else:
             entry["colour"] = brand.brand.canonical
             entry["font"] = brand.font.family
+            entry["flags"] = [_flag(f) for f in lint(brand)]
+            entry["signals"] = _signal_inks(brand)
         rows.append(entry)
     return rows
 
@@ -682,11 +768,16 @@ def list_kits() -> dict:
 
 
 DEFAULT_KIT = "okuro-ds"
-"""The brand the page opens ON, before anybody has chosen anything.
+"""The brand the page opens on when the ACTIVE kit cannot be opened.
 
 There has to be one. The page used to open on an empty form and render nothing
 until a builder filled it in and waited for three more round trips, so the first
 thing it said about a system that derives itself was a blank canvas.
+
+IT IS THE FALLBACK, NOT THE ANSWER (owner, 2026-09-25): "the current active
+design system needs to be the preselected one. So that edits to the live ui
+can be done fast." Opening a constant meant every visit started on a kit that
+was not painting the app, one click away from the one being tuned.
 """
 
 
@@ -705,7 +796,11 @@ def boot() -> dict:
     """
     rows = _kit_rows()
     ids = [row["id"] for row in rows]
-    chosen = DEFAULT_KIT if DEFAULT_KIT in ids else (ids[0] if ids else None)
+    active = _active_kit_id()
+    if active in ids:
+        chosen = active
+    else:
+        chosen = DEFAULT_KIT if DEFAULT_KIT in ids else (ids[0] if ids else None)
 
     brand = store.load(chosen) if chosen else Brand()
     return {
@@ -714,7 +809,9 @@ def boot() -> dict:
         # THE CONFIGURED RUNGS, so the page previews what the app renders.
         # Every emit below passes them for the same reason: a preview at a
         # different rung than the live sheet is an illustration, not evidence.
-        "sheet": emitter.emit(brand, rungs=_configured_rungs()).css,
+        "sheet": emitter.emit(
+            brand, font_sources=font_serving.sources(brand), rungs=_configured_rungs()
+        ).css,
         "stages": [asdict(s) for s in growth.STAGES],
         "rules": [asdict(r) for r in explain.RULES.values()],
         # THE SAME ROWS THE LIST ROUTE SERVES, so the overview is complete on
@@ -722,7 +819,7 @@ def boot() -> dict:
         # concept is how the SYSTEMS scene would come to render a swatch on
         # reload and none on open.
         "kits": rows,
-        "active": _active_kit_id(),
+        "active": active,
         # THE VIEWER'S RUNG, and the key is deliberately NOT `rung`. Both
         # authoring pages already hold a `rung` of their own -- the preview
         # scene's, which is ephemeral and may be null for "the default". Two
@@ -773,7 +870,14 @@ def create_kit(body: BrandBody) -> dict:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"id": brand.id, "origin": "user", "path": str(path)}
+    # THE BRAND AS STORED, not as sent: `store.save` shades any pole nobody
+    # authored, so the page adopts this to show what the engine wrote.
+    return {
+        "id": brand.id,
+        "origin": "user",
+        "path": str(path),
+        "brand": store.load(brand.id).model_dump(mode="json"),
+    }
 
 
 @router.put("/kits/{kit_id}")
@@ -790,7 +894,14 @@ def save_kit(kit_id: str, body: BrandBody) -> dict:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"id": brand.id, "origin": "user", "path": str(path)}
+    # THE BRAND AS STORED, not as sent: `store.save` shades any pole nobody
+    # authored, so the page adopts this to show what the engine wrote.
+    return {
+        "id": brand.id,
+        "origin": "user",
+        "path": str(path),
+        "brand": store.load(brand.id).model_dump(mode="json"),
+    }
 
 
 @router.delete("/kits/{kit_id}")
@@ -807,10 +918,9 @@ def delete_kit(kit_id: str) -> dict:
 @router.post("/essentials")
 def essentials(body: EssentialsBody) -> dict:
     """A typeface and a colour -> a whole valid brand. Writes nothing."""
-    faces = next(
-        (f["faces"] for f in installed_families() if f["family"] == body.font_family),
-        None,
-    )
+    # CASE IGNORED, as fontconfig matches: "Spinwerad" finds `spinwerad`.
+    measured = font_inventory.find(body.font_family)
+    faces = measured["faces"] if measured else None
     try:
         result = growth.brand_from_essentials(
             body.id, body.font_family, body.brand_colour, faces=faces
@@ -834,7 +944,9 @@ def resolve_brand(body: BrandBody) -> dict:
 @router.post("/sheet")
 def sheet(body: BrandBody) -> Response:
     brand = _brand_of(body.brand)
-    rendered = emitter.emit(brand, rungs=_configured_rungs())
+    rendered = emitter.emit(
+        brand, font_sources=font_serving.sources(brand), rungs=_configured_rungs()
+    )
     return Response(content=rendered.css, media_type="text/css")
 
 
@@ -881,7 +993,12 @@ def nesting(body: NestingBody) -> dict:
     guests = tuple(_brand_of(g) for g in body.guests)
     resolver = Resolver(host)
     ground = _host_ground(resolver, body.ground)
-    rendered = emitter.emit(host, guests=guests, rungs=_configured_rungs())
+    rendered = emitter.emit(
+        host,
+        guests=guests,
+        font_sources=font_serving.sources(host, *guests),
+        rungs=_configured_rungs(),
+    )
     return {
         "css": rendered.css,
         "host": {
@@ -906,8 +1023,9 @@ def sheet_of_kit(kit_id: str) -> Response:
         brand = store.load(kit_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    sources = kits.get(kit_id).font_sources if kit_id in kits.KITS else None
-    rendered = emitter.emit(brand, font_sources=sources, rungs=_configured_rungs())
+    rendered = emitter.emit(
+        brand, font_sources=font_serving.sources(brand), rungs=_configured_rungs()
+    )
     return Response(content=rendered.css, media_type="text/css")
 
 
@@ -1059,12 +1177,41 @@ def engine_css() -> Response:
     """
     kit_id = _active_kit_id()
     brand = store.load(kit_id)
-    sources = kits.get(kit_id).font_sources if kit_id in kits.KITS else None
-    rendered = emitter.emit(brand, font_sources=sources, rungs=_configured_rungs())
+    rendered = emitter.emit(
+        brand, font_sources=font_serving.sources(brand), rungs=_configured_rungs()
+    )
     return Response(
         content=rendered.css,
         media_type="text/css",
         headers={"Cache-Control": "no-store"},
+    )
+
+
+@public_router.get(font_serving.ROUTE + "/{name}")
+def engine_font(name: str) -> Response:
+    """One font file the sheets name -- the server is the truth for typography.
+
+    PUBLIC FOR THE REASON `/engine.css` IS: a CSS `url()` fetch carries no
+    bearer. What it can reach is decided by `font_serving.file_for`, which
+    answers only for a file the font inventory listed; every other name is 404.
+
+    `no-cache`, not `no-store`: the browser keeps the file and revalidates it
+    against its ETag, so a page load costs a 304 rather than the whole font,
+    and a font replaced on disk is seen on the next load.
+
+    `Access-Control-Allow-Origin: *` because `@font-face` is a CORS-gated fetch:
+    a page on another origin -- a sandboxed preview frame is origin `null` --
+    links the sheet fine and then has every face blocked (measured 2026-11-27,
+    "blocked by CORS policy", 0 loaded). The route is public already, so the
+    header widens nothing; it only lets those pages use what it serves.
+    """
+    path = font_serving.file_for(name)
+    if path is None or not path.is_file():
+        raise HTTPException(status_code=404, detail="no such font")
+    return FileResponse(
+        path,
+        media_type=font_serving.MEDIA_TYPES.get(path.suffix.lower(), "font/ttf"),
+        headers={"Cache-Control": "no-cache", "Access-Control-Allow-Origin": "*"},
     )
 
 

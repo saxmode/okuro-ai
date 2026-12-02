@@ -10,7 +10,7 @@
 #   only (both already in okuro's main venv). Call house() at the synth seam —
 #   see its docstring for who does and does not get the chain.
 # index: def _rbj | def _chorus | def _delay | def _reverb | def _compress
-#   | def apply | def house
+#   | def tail_seconds | def apply | def house
 # AGENT_HEADER_END -->
 """okuro voice post-fx — exact port of the fx-lab (Web Audio) chain.
 
@@ -54,6 +54,12 @@ def house(samples, sr):
 
     Globally switchable via ``voice_fx.enabled`` in ~/.okuro/tts-config.yaml —
     off returns the input array untouched (identity, not a dry re-render).
+
+    LONGER THAN ITS INPUT when on: the delay and reverb ring out past the last
+    spoken sample (:func:`tail_seconds`), so the clip ends with its tail instead
+    of a cut. The input's length is where the speech ends — the seam records
+    it (``tts.Speech.speech_end``) so a timeline places the next turn by the
+    voice, not by the tail.
     """
     if samples is None or len(samples) == 0:
         return samples
@@ -151,8 +157,51 @@ def _compress(sig, sr, threshold_db, ratio, knee=30.0, attack=0.003, release=0.2
     return sig * (10.0 ** (g / 20.0))
 
 
+#: A delay echo below this level (relative to the signal) counts as gone.
+_ECHO_FLOOR_DB = -60.0
+#: Ring-out cap — a feedback of 1 or more never decays.
+_MAX_TAIL_S = 3.0
+#: Trailing output below this absolute level is trimmed off the tail (-70 dBFS).
+_TRIM_FLOOR = 10.0 ** (-70.0 / 20.0)
+
+
+def tail_seconds(fx) -> float:
+    """How long the chain rings on after its input ends — the longest wet send.
+
+    reverb: the IR length (``decay_s``); delay: every echo of the feedback
+    train above -60 dB; chorus: its longest delay line. 0 when the chain is off.
+    """
+    import math
+
+    if not fx or not fx.get("enabled"):
+        return 0.0
+    tails = [0.0]
+    rv = fx.get("reverb")
+    if rv:
+        tails.append(float(rv["decay_s"]))
+    dl = fx.get("delay")
+    if dl:
+        fb = abs(float(dl["feedback"]))
+        if fb >= 1.0:
+            echoes = math.inf
+        elif fb <= 0.0:
+            echoes = 1
+        else:   # echo k sounds at fb**(k-1) of the signal
+            echoes = 1 + math.floor((_ECHO_FLOOR_DB / 20.0) / math.log10(fb))
+        tails.append(echoes * float(dl["seconds"]))
+    ch = fx.get("chorus")
+    if ch:
+        tails.append((20.0 + float(ch["depth_ms"])) / 1000.0)
+    return min(_MAX_TAIL_S, max(tails))
+
+
 def apply(samples, sr, fx):
-    """Apply the fx chain to a mono float array. Returns input dry on any fault."""
+    """Apply the fx chain to a mono float array. Returns input dry on any fault.
+
+    The output is the input plus the chain's ring-out (:func:`tail_seconds`),
+    trimmed where it falls below -70 dBFS: the first ``len(samples)`` samples
+    are the processed voice, the rest is its delay/reverb tail.
+    """
     if not fx or not fx.get("enabled"):
         return samples
     try:
@@ -162,6 +211,9 @@ def apply(samples, sr, fx):
         return samples
     try:
         x = np.asarray(samples, dtype=np.float64).reshape(-1)
+        voiced = x.size
+        # Room for the tail: every stage below keeps its input length.
+        x = np.concatenate([x, np.zeros(int(round(tail_seconds(fx) * sr)))])
         # --- series ---
         if fx.get("highpass_hz"):
             x = _rbj(x, sr, "highpass", fx["highpass_hz"], q=1.0)
@@ -192,6 +244,8 @@ def apply(samples, sr, fx):
         peak = float(np.max(np.abs(out))) if out.size else 0.0
         if peak > 1.0:
             out = out / peak * 0.98
+        audible = np.flatnonzero(np.abs(out[voiced:]) >= _TRIM_FLOOR)
+        out = out[:voiced + (int(audible[-1]) + 1 if audible.size else 0)]
         return out.astype(np.float32)
     except Exception as exc:  # noqa: BLE001
         sys.stderr.write(f"voice fx error ({exc}) — shipping dry\n")

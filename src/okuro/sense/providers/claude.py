@@ -22,6 +22,7 @@ except ImportError:  # pragma: no cover - non-POSIX
     fcntl = None  # type: ignore[assignment]
 
 from . import register
+from ._hook_registry import iter_emissions, render_emission, scripts_for
 from .base import ProviderAdapter
 
 
@@ -30,11 +31,12 @@ log = logging.getLogger(__name__)
 
 # THE single declaration of every hook script okuro writes under
 # `~/.claude/hooks/`: filename -> a callable returning that script's body.
-# Three things read it and none of them may disagree with the others:
+# Four things read it and none of them may disagree with the others:
 #
 #   install_hooks()        writes exactly these files, in this order
 #   _strip_okuro_from_event  recognises de-tagged entries by these basenames
 #   _purge_stale_project_overrides  archives project-local copies of them
+#   okuro_gate_hook_entries  hands the same matchers to isolated spawns
 #
 # Bodies are callables so this table can sit above the constants and builders
 # it names — each name resolves at call time, not at import time.
@@ -52,55 +54,55 @@ log = logging.getLogger(__name__)
 # Adding a hook here now updates the installer, the sweep and the purge in one
 # edit; there is no second list left to forget.
 _OKURO_HOOK_SCRIPTS: tuple[tuple[str, Callable[[], str]], ...] = (
-    # Grep → cortex redirect.
-    ("check-grep.py", lambda: build_check_grep_hook()),
-    # System-state shell reads → okuro sysinfo tools. COMPILED from the
-    # tool_routing contract, so this hook's routes and the bootstrap packet's
-    # routing table are the same definition.
-    ("check-system.py", lambda: build_check_system_hook()),
-    # Direct reads of okuro's own store → the typed MCP tool. The interpreter
-    # path: python/sqlite3/node reaching okuro.db, which no command-name gate
-    # can cover. Compiles to an empty body when the contract yields no store
-    # guard — then the file is not written, but its path stays registered.
-    ("check-store.py", lambda: build_check_store_hook()),
-    # Nested agents must bootstrap for themselves. The middleware's A8 gate is
-    # keyed on the transport, so a subagent inherits it already satisfied;
-    # only the hook layer can see `agent_id` and tell the callers apart.
-    ("check-agent-bootstrap.py", lambda: build_check_agent_bootstrap_hook()),
-    # Read(full file) → cortex_read_header for large files in indexed
-    # projects (the A9b enforcement gap).
-    ("check-read.py", lambda: CHECK_READ_HOOK),
-    # Session compliance reminder.
-    ("session-compliance.py", lambda: SESSION_COMPLIANCE_HOOK),
-    # Per-turn profile context injection via Claude Code's UserPromptSubmit
-    # `additionalContext` channel, so style-critical profile rules are present
-    # before the model drafts the answer.
-    ("user-prompt-profile.py", lambda: USER_PROMPT_PROFILE_HOOK),
-    # Profile-compliance Stop hook. Reads ~/.okuro/profile-hook-rules.json at
-    # runtime; install_hooks() writes that cache from the active profile.
-    ("profile-compliance.py", lambda: PROFILE_COMPLIANCE_HOOK),
-    # Codebase-intelligence bypass Stop hook. Shebang baked to the okuro
-    # interpreter (sys.executable) so its thin body can import the shared
-    # provider-agnostic detector core.
-    (
-        "codebase-intel.py",
-        lambda: CODEBASE_INTEL_HOOK.replace("__OKURO_PYTHON__", sys.executable, 1),
+    # EVERY Claude hook script is GENERATED from the hook-spec registry, the
+    # declaration every other provider's emitters come from; script names,
+    # events and matchers live there, not here. Declaration order:
+    #   check-grep / check-system / check-store / check-git-stash / check-read
+    #       the tool gates; each Claude emission names its body builder below,
+    #       so these stay Claude Code's self-contained scripts. check-store
+    #       compiles to an empty body when the contract yields no store guard —
+    #       then the file is not written, but its path stays registered.
+    #   check-agent-bootstrap.py  nested agents must bootstrap for themselves
+    #       (PreToolUse mcp__okuro__.*). The middleware's A8 gate is keyed on
+    #       the transport, so a subagent inherits it already satisfied; only
+    #       the hook layer can see `agent_id` and tell callers apart.
+    #   user-prompt-profile.py  per-turn profile (UserPromptSubmit additionalContext)
+    #   context-relay.py  Context Relay, ONE script on PostToolUse,
+    #       UserPromptSubmit, PreCompact, SessionStart(compact)
+    #   check-agent-brief.py / subagent-closeout.py  the subagent contract
+    # No main-session Stop hook (retired 2026-11-24, see _RETIRED_HOOK_FILENAMES).
+    # One file per script name: context-relay.py serves four registrations.
+    *(
+        (name, (lambda em=em: render_emission(em)))
+        for name, em in scripts_for("claude").items()
     ),
-    # PreCompact marker writer — drops a session-keyed marker before context
-    # compression so the next UserPromptSubmit hook can inject a save-now
-    # directive. Two-step because PreCompact hooks cannot themselves reach the
-    # model on the next turn.
-    ("precompact-save.py", lambda: PRECOMPACT_SAVE_HOOK),
-    # UserPromptSubmit marker reader — consumes the marker precompact-save.py
-    # dropped and injects the directive via additionalContext. Sibling to
-    # user-prompt-profile.py: separate concerns, separate hook scripts.
-    ("user-prompt-compaction.py", lambda: USER_PROMPT_COMPACTION_HOOK),
 )
 
 
 # DERIVED — never hand-edit. Project-local copies with these names are stale
 # overrides — see `_purge_stale_project_overrides`.
 _OKURO_HOOK_FILENAMES = frozenset(name for name, _ in _OKURO_HOOK_SCRIPTS)
+
+# Scripts okuro no longer installs. Still recognised as okuro's by the
+# settings.json sweep (every event, not only the ones okuro still writes), so
+# an entry pointing at one is retired instead of firing a stale script forever,
+# and install_hooks() deletes the file itself when it carries okuro's
+# generated-file line. Retired 2026-11-24 (hook parity, owner option A):
+#   profile-compliance.py, codebase-intel.py  -> trace-ingest detection for
+#     every provider (okuro.trace.detectors); report 5f4cf5fa measured the hook
+#     scoring a stale text in 83% of turns, so ingest is the more accurate check.
+#     PROFILE_COMPLIANCE_HOOK stays below as the reference that transcription is
+#     pinned to; it is no longer installed.
+#   session-compliance.py -> the MCP "Session-end reminder" on okuro tool
+#     results + the provisional closeout reconciler.
+_RETIRED_HOOK_FILENAMES = frozenset({
+    "precompact-save.py", "user-prompt-compaction.py",
+    "session-compliance.py", "profile-compliance.py", "codebase-intel.py",
+})
+
+#: The line every okuro-written hook script carries; a retired file without it
+#: is not okuro's to delete.
+_GENERATED_MARK = "Auto-generated by okuro"
 
 
 def _safe_archive_segment(slug: str) -> str:
@@ -223,30 +225,30 @@ if not command:
 hit = _match(command)
 if hit:
     native, call = hit
-    print(
-        f"`{{native}}` is a system-state read. okuro answers it directly: "
-        f"{{call}}\\n\\n"
-        f"That returns parsed, structured state instead of text you have to "
-        f"scrape, and it works the same on every provider. This route is "
-        f"generated from okuro's tool_routing contract — the same source as "
-        f"the routing table in your bootstrap packet.",
-        file=sys.stderr,
-    )
+    print(__DENIAL__.format(native=native, call=call), file=sys.stderr)
     sys.exit(2)
 
 sys.exit(0)
 '''
 
 
+# THE DENIAL IS SPLICED, like the matcher. Until 2026-11-27 this template
+# carried its own copy of the route denial, and it kept two sentences that
+# `_gate_contract.ROUTE_DENIAL_TEMPLATE` had removed as maintainer-addressed
+# (okuro's portability claim, okuro's build architecture). Cursor, Codex and
+# Antigravity read the contract's text; Claude Code — the provider with the
+# most gates — read the stale one, and the purity scan never saw it because it
+# scans the constant, not this copy. A copy held equal by hand is a second rule.
 def build_check_system_hook() -> str:
     """Render the system-state hook with the compiled routes embedded.
 
-    The matcher body is spliced from ``_gate_contract`` rather than written
-    here: Cursor's emitter needs the identical route-matching semantics behind
-    a different payload and denial shape, and two hand-written copies of "what
-    counts as a system-state read" is the drift this contract exists to end.
+    The matcher body and the denial text are spliced from ``_gate_contract``
+    rather than written here: Cursor's emitter needs the identical
+    route-matching semantics behind a different payload and denial shape, and
+    two hand-written copies of "what counts as a system-state read" (or of what
+    the agent is told when it is one) is the drift this contract exists to end.
     """
-    from ._gate_contract import SHELL_ROUTE_MATCHER_SRC
+    from ._gate_contract import ROUTE_DENIAL_TEMPLATE, SHELL_ROUTE_MATCHER_SRC
     rendered = CHECK_SYSTEM_HOOK_TEMPLATE.format(
         routes=compile_system_state_routes()
     )
@@ -254,7 +256,7 @@ def build_check_system_hook() -> str:
     # exactly, so the extraction is provably a no-op on the emitted hook.
     return rendered.replace(
         "__MATCHER__", "\n" + SHELL_ROUTE_MATCHER_SRC.strip() + "\n"
-    )
+    ).replace("__DENIAL__", repr(ROUTE_DENIAL_TEMPLATE))
 
 
 # NO BENCHMARK IN THE EMITTED MESSAGES. Both denial prints below once carried
@@ -301,11 +303,17 @@ try:
     # carries, not the hook process's -- they are not guaranteed to match, and
     # every directory test below depends on getting this right.
     session_cwd = data.get('cwd') or os.getcwd()
+    # WHOSE session this is. Nested agents share one MCP connection and one
+    # `.current` slot, so the payload's own agent_id is the only identity here
+    # that another agent cannot overwrite mid-flight; session_id says which
+    # client session, so another session's cortex use never counts as ours.
+    caller_agent = data.get('agent_id')
+    caller_session = data.get('session_id')
 except Exception:
     sys.exit(0)
 
-# Cortex has been tried in this session -- grep is the sanctioned fallback now.
-if _cortex_already_tried():
+# Cortex has been tried by THIS caller -- grep is the sanctioned fallback now.
+if _cortex_already_tried(caller_agent, caller_session):
     sys.exit(0)
 
 if command:
@@ -313,17 +321,14 @@ if command:
     hunted = _bash_hunt_target(command, session_cwd)
     if hunted is None:
         sys.exit(0)
-    if not _cortex_covers(hunted):
+    if not _cortex_covers(hunted, session_cwd):
         sys.exit(0)
-    print('cortex indexes this path. That shell hunt reaches the same code via '
-          'cortex_search(query, project=...) for meaning, or '
-          'cortex_search_code(pattern) for an exact symbol or string -- both '
-          'search the whole indexed project and return ~2 KB instead of ~25 KB. '
-          'Once you have asked cortex, grep is the sanctioned fallback for what '
-          'it could not answer. Piping (`... | grep x`) and grep on one named '
-          'file are never blocked.',
-          file=sys.stderr)
+    print(__HUNT_SHELL_DENIAL__, file=sys.stderr)
     sys.exit(2)
+
+# A relative path is the SESSION's, like every path in the payload.
+if path and not os.path.isabs(path):
+    path = os.path.join(session_cwd, path)
 
 # Allow: targeting one specific file — that is what Grep is for.
 if path and os.path.isfile(path):
@@ -334,34 +339,33 @@ if path and os.path.isfile(path):
 # and the blocker only ever fired on a bare repo-root search — which agents
 # rarely issue. That hole is why the hook produced no measurable behaviour
 # change in the okuro repo itself.
-target = path or os.getcwd()
-if _cortex_covers(target):
-    print(f'cortex indexes this path. Use cortex_search("{pattern}", project=...) '
-          f'for meaning, or cortex_search_code("{pattern}") for an exact symbol '
-          f'or string — both search the whole indexed project and return ~2 KB '
-          f'instead of ~25 KB. '
-          f'Once you have asked cortex, Grep is the sanctioned fallback for '
-          f'what it could not answer, and it is always correct for a single '
-          f'named file.',
-          file=sys.stderr)
+target = path or session_cwd
+if _cortex_covers(target, session_cwd):
+    print(__HUNT_TOOL_DENIAL__.format(pattern=pattern, tool='Grep'), file=sys.stderr)
     sys.exit(2)
 
 sys.exit(0)
 """
 
 
-CHECK_STORE_HOOK_SRC = '#!/usr/bin/env python3\n# PreToolUse hook: direct reads of okuro\'s store -> the typed MCP tool\n# Auto-generated by okuro from data/agent_rules.yaml. Do not edit manually.\n# Exit 0 = allow, Exit 2 = block with feedback\n#\n# THE INTERPRETER PATH. Gating command NAMES cannot close this: an agent\n# reaches the store through python, sqlite3, node, perl, jq -- the set of\n# programs that can open a SQLite file is unbounded because a shell is\n# Turing-complete. What IS bounded is the RESOURCE, so this matches the\n# store\'s path anywhere in the command text, INCLUDING inside a heredoc body\n# where argv parsing never looks. Every real violation this session hid the\n# path in a `python3 - <<PY` body.\n#\n# WHY THE MARKER CARRIES A DIRECTORY. `okuro.db` alone is also the dotted\n# module path, and okuro\'s own documented migration command is\n# `python -c "... from okuro.db import get_db; ... migrate()"`. Matching the\n# bare string would deny a documented operational procedure. A file reference\n# always carries `.okuro/okuro.db`; an import never does.\nimport sys, json\n\n_MARKER = __MARKER__\n_CALL = __CALL__\n\n# Operational commands that legitimately touch the store FILE rather than\n# querying it for information an MCP tool serves. Backups, migrations and\n# integrity checks have no okuro-tool equivalent, so denying them would leave\n# the agent with no route -- which is how a gate stops being trusted.\n_OPERATIONAL = (\'migrate\', \'backup\', \'.dump\', \'vacuum\', \'PRAGMA integrity_check\',\n                \'sqlite3_backup\', \'cp \', \'rsync\')\n\n\ntry:\n    data = json.load(sys.stdin)\n    command = (data.get(\'tool_input\') or {}).get(\'command\', \'\')\nexcept Exception:\n    sys.exit(0)\n\nif not command or _MARKER not in command:\n    sys.exit(0)\n\nif any(op in command for op in _OPERATIONAL):\n    sys.exit(0)\n\nprint(\n    "That reads okuro\'s own store directly. Use the typed tool for what "\n    "you need: "\n    + _CALL + "\\n\\n"\n    "A typed tool carries the caveats a raw query drops -- window bounds, "\n    "echo classification, counting notes. Operational work on the file "\n    "(migrate, backup, integrity check) is not blocked.",\n    file=sys.stderr,\n)\nsys.exit(2)\n'
+CHECK_STORE_HOOK_SRC = '#!/usr/bin/env python3\n# PreToolUse hook: direct reads of okuro\'s store -> the typed MCP tool\n# Auto-generated by okuro from data/agent_rules.yaml. Do not edit manually.\n# Exit 0 = allow, Exit 2 = block with feedback\n#\n# THE INTERPRETER PATH. Gating command NAMES cannot close this: an agent\n# reaches the store through python, sqlite3, node, perl, jq -- the set of\n# programs that can open a SQLite file is unbounded because a shell is\n# Turing-complete. What IS bounded is the RESOURCE, so this matches the\n# store\'s path anywhere in the command text, INCLUDING inside a heredoc body\n# where argv parsing never looks. Every real violation this session hid the\n# path in a `python3 - <<PY` body.\n#\n# WHY THE MARKER CARRIES A DIRECTORY. `okuro.db` alone is also the dotted\n# module path, and okuro\'s own documented migration command is\n# `python -c "... from okuro.db import get_db; ... migrate()"`. Matching the\n# bare string would deny a documented operational procedure. A file reference\n# always carries `.okuro/okuro.db`; an import never does.\nimport sys, json\n\n_MARKER = __MARKER__\n_CALL = __CALL__\n\n# Operational commands that legitimately touch the store FILE rather than\n# querying it for information an MCP tool serves. Backups, migrations and\n# integrity checks have no okuro-tool equivalent, so denying them would leave\n# the agent with no route -- which is how a gate stops being trusted.\n_OPERATIONAL = (\'migrate\', \'backup\', \'.dump\', \'vacuum\', \'PRAGMA integrity_check\',\n                \'sqlite3_backup\', \'cp \', \'rsync\')\n\n\ntry:\n    data = json.load(sys.stdin)\n    command = (data.get(\'tool_input\') or {}).get(\'command\', \'\')\nexcept Exception:\n    sys.exit(0)\n\nif not command or _MARKER not in command:\n    sys.exit(0)\n\nif any(op in command for op in _OPERATIONAL):\n    sys.exit(0)\n\nprint(__DENIAL__.format(call=_CALL), file=sys.stderr)\nsys.exit(2)\n'
 
 
 def build_check_store_hook() -> str:
-    """Render the store guard with its marker and route embedded."""
-    from ._gate_contract import compile_store_guard
+    """Render the store guard with its marker, route and denial embedded.
+
+    The denial is ``_gate_contract.STORE_DENIAL_TEMPLATE``, spliced: the
+    neutral core every other provider runs reads the same constant.
+    """
+    from ._gate_contract import STORE_DENIAL_TEMPLATE, compile_store_guard
     guard = compile_store_guard()
     if not guard:
         return ""
     return CHECK_STORE_HOOK_SRC.replace(
         "__MARKER__", repr(guard["marker"])
-    ).replace("__CALL__", repr(guard["call"]))
+    ).replace("__CALL__", repr(guard["call"])).replace(
+        "__DENIAL__", repr(STORE_DENIAL_TEMPLATE)
+    )
 
 
 # Tools an unbootstrapped caller may still reach. Mirrors
@@ -410,10 +414,30 @@ _ALLOWLIST = __ALLOWLIST__
 _PREFIX = 'mcp__okuro__'
 _STATE_DIR = os.path.expanduser('~/.cache/okuro-agent-bootstrap')
 _TTL = 86400  # agent ids are single-use; forget them after a day
+_CALL_TTL = 600  # a per-call slot lives for one call; a server consumes it at once
 
 
 def _marker(agent_id):
     return os.path.join(_STATE_DIR, agent_id)
+
+
+def _sweep_calls():
+    # Per-call slots a server did not consume (one older than this hook's
+    # contract, a call that never arrived). One per okuro call, so they are
+    # swept on every write, not once a day. Never fatal.
+    try:
+        now = time.time()
+        for name in os.listdir(_STATE_DIR):
+            if not name.startswith('.call.'):
+                continue
+            p = os.path.join(_STATE_DIR, name)
+            try:
+                if now - os.stat(p).st_mtime > _CALL_TTL:
+                    os.unlink(p)
+            except OSError:
+                pass
+    except OSError:
+        pass
 
 
 def _sweep():
@@ -455,13 +479,58 @@ tool = data.get('tool_name') or ''
 # for a nested agent and absent for the top-level session, and PreToolUse runs
 # BEFORE the server handles the call, so writing it here is ordered correctly.
 #
-# Single-writer by construction: Claude Code blocks the parent while a child
-# runs, and parallel calls within one agent share its id.
+# NOT single-writer: parallel nested agents of ONE session each write it.
+# Measured 2026-10-19 (relay P6): two parallel subagents' calls interleaved on
+# one MCP server, so between agent A's write and A's call reaching the server,
+# agent B could overwrite the slot. Hence the per-CALL slot below.
+#
+# ONE SLOT PER CALL, `.call.<tool_use_id>`, read first. The payload's
+# tool_use_id IS the `_meta["claudecode/toolUseId"]` of the MCP tools/call that
+# follows (measured 8 of 8, verbatim), and the server holds that id for the
+# call it serves, so it reads exactly its own call's agent and deletes the
+# slot. Race-free, whatever the other agents of the session do.
+#
+# THE CALL'S CLIENT SESSION, `.call.<tool_use_id>.sid`, written first (the
+# agent file is the commit). The server cannot know which client session a
+# call belongs to: it holds the id its process was STARTED with, and Claude
+# Code's /clear mints a new session id inside the same process without
+# restarting its MCP children. Measured 2026-11-28: shim a014d6af..., every
+# payload 7c93d48a..., so the cortex-tried marker went under the old id and
+# check-grep, which keys by this payload's session_id, refused every hunt.
+# This payload's own session_id, carried by the same call id, ends that.
+#
+# ONE SLOT PER CLIENT SESSION, `.current.<session_id>`, the fallback. The bare `.current` is
+# one file for every Claude Code session on the machine; under the relay one
+# okuro service reads it for all of them, so session B's call adopted session
+# A's nested agent. The server reads the slot of the session it serves
+# (session_state.caller_identity_path). Written via rename, so a reader never
+# sees a half-written id. The bare file is still written for servers that
+# predate the slots, until none of those runs any more.
 if tool.startswith(_PREFIX):
     try:
         os.makedirs(_STATE_DIR, exist_ok=True)
         with open(os.path.join(_STATE_DIR, '.current'), 'w') as _cf:
             _cf.write(str(agent_id or ''))
+        _sid = str(data.get('session_id') or '')
+        if re.fullmatch(r'[A-Za-z0-9_-]{1,128}', _sid):
+            _slot = os.path.join(_STATE_DIR, '.current.' + _sid)
+            _tmp = _slot + '.' + str(os.getpid()) + '.tmp'
+            with open(_tmp, 'w') as _sf:
+                _sf.write(str(agent_id or ''))
+            os.replace(_tmp, _slot)
+        _tuid = str(data.get('tool_use_id') or '')
+        if re.fullmatch(r'[A-Za-z0-9_-]{1,128}', _tuid):
+            _call = os.path.join(_STATE_DIR, '.call.' + _tuid)
+            if re.fullmatch(r'[A-Za-z0-9_-]{1,128}', _sid):
+                _tmp = _call + '.sid.' + str(os.getpid()) + '.tmp'
+                with open(_tmp, 'w') as _sf:
+                    _sf.write(_sid)
+                os.replace(_tmp, _call + '.sid')
+            _tmp = _call + '.' + str(os.getpid()) + '.tmp'
+            with open(_tmp, 'w') as _sf:
+                _sf.write(str(agent_id or ''))
+            os.replace(_tmp, _call)
+            _sweep_calls()
     except OSError:
         pass  # the server falls back to one shared dict -- today's behaviour
 
@@ -529,13 +598,22 @@ def build_check_grep_hook() -> str:
     the placeholder line, which is the right failure but only because the name
     was wrong first.
     """
-    from ._gate_contract import CORTEX_SEQUENCE_SRC
+    from ._gate_contract import (
+        CORTEX_SEQUENCE_SRC,
+        HUNT_DETECT_SRC,
+        HUNT_SHELL_DENIAL,
+        HUNT_TOOL_DENIAL_TEMPLATE,
+    )
 
-    from ._gate_contract import HUNT_DETECT_SRC
-
-    return CHECK_GREP_HOOK_TEMPLATE.replace(
-        "__HUNT_DETECT__", HUNT_DETECT_SRC.strip()
-    ).replace("__CORTEX_SEQUENCE__", CORTEX_SEQUENCE_SRC.strip())
+    return (
+        CHECK_GREP_HOOK_TEMPLATE
+        .replace("__HUNT_DETECT__", HUNT_DETECT_SRC.strip())
+        .replace("__CORTEX_SEQUENCE__", CORTEX_SEQUENCE_SRC.strip())
+        # The denials too: the contract owns what the agent is told, the
+        # template owns only the payload and the exit code.
+        .replace("__HUNT_SHELL_DENIAL__", repr(HUNT_SHELL_DENIAL))
+        .replace("__HUNT_TOOL_DENIAL__", repr(HUNT_TOOL_DENIAL_TEMPLATE))
+    )
 
 
 def build_check_agent_bootstrap_hook() -> str:
@@ -544,25 +622,62 @@ def build_check_agent_bootstrap_hook() -> str:
     )
 
 
-CHECK_READ_HOOK = """\
+# STASH, CONSUMER SIDE. The rule (why pop/apply/branch can only be refused
+# pre-execution, the 2026-10-08 incident, scope and escapes) moved to
+# `_gate_contract.GIT_STASH_RULE_SRC` so every provider's shell gate carries
+# it. Claude Code sees the whole command before any of it runs, so refusing
+# here stops the chain at its first segment; this template is only the payload
+# shim around the shared `_stash_refusal`.
+CHECK_GIT_STASH_TEMPLATE = r'''#!/usr/bin/env python3
+# PreToolUse hook: `git stash pop|apply|branch` in a repo whose stash stack is shared by every worktree
+# Auto-generated by okuro. Do not edit manually.
+# Exit 0 = allow, Exit 2 = block with feedback
+import json, os, re, shlex, subprocess, sys
+
+__STASH_RULE__
+
+
+try:
+    data = json.load(sys.stdin)
+    command = (data.get('tool_input') or {}).get('command', '')
+    cwd = data.get('cwd') or os.getcwd()
+except Exception:
+    sys.exit(0)
+
+refusal = _stash_refusal(command, cwd)
+if refusal:
+    print(refusal, file=sys.stderr)
+    sys.exit(2)
+sys.exit(0)
+'''
+
+
+def build_check_git_stash_hook() -> str:
+    """Splice the SHARED stash rule (``_gate_contract.GIT_STASH_RULE_SRC``) into Claude Code's payload shim."""
+    from ._gate_contract import GIT_STASH_RULE_SRC
+
+    return CHECK_GIT_STASH_TEMPLATE.replace("__STASH_RULE__", GIT_STASH_RULE_SRC.strip())
+
+
+CHECK_GIT_STASH_HOOK = build_check_git_stash_hook()
+
+
+CHECK_READ_TEMPLATE = """\
 #!/usr/bin/env python3
 # PreToolUse hook: redirects large Read calls to cortex_read_header + cortex_read_section
 # Auto-generated by okuro. Do not edit manually.
 # Exit 0 = allow, Exit 2 = block with feedback
 #
 # Rationale: `Read(full_file)` on large source files blows token budget when
-# `cortex_read_header(path)` + `cortex_read_section(path, start, end)` does
-# the same job with 5-10x less context. This hook blocks large in-project
+# `cortex_read_header(path)` + `cortex_read_section(path, start_line, end_line)`
+# do the same job with 5-10x less context. This hook blocks large in-project
 # Reads so agents reach for cortex first. Small files (configs, READMEs,
 # short source) pass through — cortex header on a 50-line file is overkill.
 import sys, json, os
 """ + _CORTEX_DETECT_FN + """
 
-_LINE_THRESHOLD = 200  # above this, prefer cortex
-_ALWAYS_OK_EXTENSIONS = {
-    '.md', '.txt', '.json', '.yaml', '.yml', '.toml', '.cfg', '.ini',
-    '.env', '.sh', '.sql',
-}
+__READ_RULE__
+
 
 try:
     data = json.load(sys.stdin)
@@ -570,58 +685,29 @@ try:
     file_path = ti.get('file_path', '')
     offset = ti.get('offset')
     limit = ti.get('limit')
+    # The session's directory, from the payload: the hook process's own cwd is
+    # not guaranteed to be it (todo 03dba8f6).
+    session_cwd = data.get('cwd') or os.getcwd()
 except Exception:
     sys.exit(0)
 
-if not file_path:
-    sys.exit(0)
-
-# Allow: caller asked for a bounded window. `Read(offset, limit)` with a
-# small `limit` is functionally equivalent to `cortex_read_section` and is
-# required by Edit's "must read first" contract. Only full-file Reads are
-# the target of this hook.
-if isinstance(limit, int) and limit > 0 and limit <= 100:
-    sys.exit(0)
-
-project_root = os.getcwd()
-
-# Allow: Read outside the project tree (user data, temp files, logs).
-try:
-    if not os.path.realpath(file_path).startswith(os.path.realpath(project_root) + os.sep):
-        sys.exit(0)
-except OSError:
-    sys.exit(0)
-
-# Allow: cortex not available — no alternative to route to.
-if not _cortex_covers(file_path or project_root):
-    sys.exit(0)
-
-# Allow: non-source files where cortex headers don't add value.
-ext = os.path.splitext(file_path)[1].lower()
-if ext in _ALWAYS_OK_EXTENSIONS:
-    sys.exit(0)
-
-# Allow: file is small enough that Read is cheaper than cortex round-trip.
-try:
-    with open(file_path, 'rb') as f:
-        line_count = sum(1 for _ in f)
-except (OSError, ValueError):
-    sys.exit(0)
-
-if line_count <= _LINE_THRESHOLD:
-    sys.exit(0)
-
-# Block: large source file in an indexed project. Route to cortex.
-rel = os.path.relpath(file_path, project_root)
-print(
-    f'Use cortex_read_header("{rel}") to get this file\\'s purpose + section '
-    f'index ({line_count} lines), then cortex_read_section(path, start, end) '
-    f'for the specific range you need. Read(full_file) on files > {_LINE_THRESHOLD} '
-    f'lines wastes tokens when cortex can return a targeted slice.',
-    file=sys.stderr,
-)
-sys.exit(2)
+refusal = _read_refusal(file_path, limit, session_cwd)
+if refusal:
+    print(refusal, file=sys.stderr)
+    sys.exit(2)
+sys.exit(0)
 """
+
+
+def build_check_read_hook() -> str:
+    """Splice the SHARED read rule (``_gate_contract.READ_RULE_SRC``) into Claude Code's payload shim. The project
+    root is the payload's cwd (the session's directory), the hook process's cwd only when the payload has none."""
+    from ._gate_contract import READ_RULE_SRC
+
+    return CHECK_READ_TEMPLATE.replace("__READ_RULE__", READ_RULE_SRC.strip())
+
+
+CHECK_READ_HOOK = build_check_read_hook()
 
 
 USER_PROMPT_PROFILE_HOOK = r"""#!/usr/bin/env python3
@@ -663,71 +749,10 @@ sys.exit(0)
 """
 
 
-# ALL THREE CLOSE-OUT CALLS, UNCONDITIONALLY. The reminder used to read
-# "Also: write_memory() if you learned something, log_progress() if you did
-# real work" — making two of the three conditional on the agent's own
-# judgement, while the packet and every provider file call all three
-# mandatory. An agent resolves that split toward the weaker statement, and
-# this hook is the LAST thing it reads before ending.
-SESSION_COMPLIANCE_HOOK = """\
-#!/usr/bin/env python3
-# Stop hook: session compliance reminder
-# Auto-generated by okuro. Do not edit manually.
-# Exit 0 always (advise, never block).
-import sys, json, os, time
-
-COOLDOWN = 1800  # 30 minutes between reminders
-MIN_SESSION_AGE = 600  # 10 minutes before first reminder
-
-# Check for session marker
-markers = ['/tmp/.tm-session-claude-code', '/tmp/.okuro-session-claude-code']
-marker_path = None
-for m in markers:
-    if os.path.isfile(m):
-        marker_path = m
-        break
-
-if not marker_path:
-    sys.exit(0)
-
-try:
-    with open(marker_path) as f:
-        marker = json.load(f)
-except Exception:
-    sys.exit(0)
-
-# Already reported? Done.
-reported_markers = ['/tmp/.tm-session-reported-claude-code', '/tmp/.okuro-session-reported-claude-code']
-if any(os.path.isfile(r) for r in reported_markers):
-    sys.exit(0)
-
-elapsed = time.time() - marker.get('ts', time.time())
-if elapsed < MIN_SESSION_AGE:
-    sys.exit(0)
-
-marker_ts = str(marker.get('ts', '0')).replace('.', '_')
-flag = f'/tmp/.okuro-compliance-reminded-{marker_ts}'
-if os.path.isfile(flag):
-    try:
-        last_reminded = float(open(flag).read().strip())
-        if time.time() - last_reminded < COOLDOWN:
-            sys.exit(0)
-    except Exception:
-        pass
-
-try:
-    with open(flag, 'w') as f:
-        f.write(str(time.time()))
-except Exception:
-    pass
-
-print('Session close-out. Call all three before you end:\\n'
-      '  write_memory() . log_progress() . session_report()',
-      file=sys.stderr)
-sys.exit(0)
-"""
-
-
+# NOT INSTALLED since 2026-11-24 (see _RETIRED_HOOK_FILENAMES). Kept as the
+# reference text: okuro.sense.providers._profile_compliance.detect_profile_violations
+# is a line-for-line transcription of it, pinned by tests/trace/test_ingest_detectors.py,
+# and okuro.measure.comm replays it. What it did as a Stop hook:
 # Stop hook that enforces the active user profile's communication preferences.
 # Reads ~/.okuro/profile-hook-rules.json (written at install time + on profile
 # update). Inspects the last assistant message in the transcript and runs
@@ -890,7 +915,7 @@ def _strip_fences(text):
             continue
         if not _fence:
             _out.append(_line)
-    return "\\n".join(_out)
+    return "\n".join(_out)
 
 
 _prose_text = _strip_fences(last_text)
@@ -1036,9 +1061,8 @@ if rules.get("avoid_question_restatement"):
 # 3,000-char reply that is mostly a table is a good reply.
 #
 # 2,000 is PROVISIONAL, derived from the labelled session's floor (2,032) and
-# nothing else. LOG ONLY — a threshold from one labelled session has no kill
-# criteria yet, and reply_volume is deliberately absent from
-# blockable_detectors() so no env flip can turn it into a refusal by accident.
+# nothing else. LOG ONLY, like every detector here since the forced-rewrite
+# switch was removed (2026-11-28).
 _rv_min = int(rules.get("reply_volume_min_chars", 0) or 0)
 if _rv_min > 0:
     _prose = 0
@@ -1081,180 +1105,84 @@ try:
 except Exception:
     pass  # logging is best-effort — never break the user's session
 
-# Mode gate. Global "log" exits clean — the original-violation tokens are
-# already paid for and a redraft just doubles cost. Two ways to enforce:
-#   mode="block"       -> every violation blocks (opt-in, whole-profile)
-#   block_detectors[]  -> only the NAMED detectors block, while the rest keep
-#                         logging. The default is DERIVED from
-#                         _profile_compliance._DETECTOR_VALIDITY (the two
-#                         mechanical checks), where the violation is a fact
-#                         about the text rather than a judgement about its
-#                         content and cannot be satisfied by rewording.
-# Only the blocking violations go in the reason: feeding back a log-only
-# violation would ask for a redraft nobody decided to enforce.
-# The stop_hook_active loop guard above caps this at one redraft per turn.
-_block_keys = rules.get("block_detectors") or []
-_blocking = [
-    v for v in violations
-    if any(str(v).startswith(str(k)) for k in _block_keys)
-]
-if str(rules.get("mode", "log")).lower() == "block":
-    _blocking = violations
-
-if _blocking:
-    reason = (
-        "Profile-compliance violation(s): "
-        + "; ".join(_blocking)
-        + ". Re-emit the previous response correcting these issues."
-    )
-    print(json.dumps({"decision": "block", "reason": reason}))
-    sys.exit(0)
+# NO REFUSAL. This reference body once refused a finished reply when the rules
+# said `mode: "block"` or named it in `block_detectors` (the forced rewrite).
+# The hook retired 2026-11-24 and the owner removed the switch 2026-11-28
+# (batch 2 item 9 = A, todo 64a75ef8): it only detects and logs, which is all
+# okuro.measure.comm replays it for.
 
 _exit_clean()
 """
 
 
 # --------------------------------------------------------------------------
-# PreCompact hook — fires before context compression. Writes a marker file
-# the next UserPromptSubmit hook will pick up to inject a "save NOW" directive
-# (mempalace-inspired). The PreCompact hook itself can't reach the model, so
-# this two-step pattern is the only way to make the agent act after compaction
-# without losing the current turn.
-#
-# Marker location: /tmp/.okuro-compaction-pending-<session_id>
-# Auto-cleans on /tmp wipe; UserPromptSubmit hook deletes after consuming.
+# Context Relay hook — every relay event. The event name is read from the
+# payload's `hook_event_name`, so one script serves all four registrations.
+# Exit 0 with no output on any failure: the relay must never break the agent.
+# The one deliberate non-zero exit (2) is the PreCompact hold, decided inside
+# okuro.relay.engine.
 # --------------------------------------------------------------------------
-PRECOMPACT_SAVE_HOOK = r"""#!/usr/bin/env python3
-# PreCompact hook: write a compaction-pending marker for next-turn save directive.
+CONTEXT_RELAY_HOOK = """#!__OKURO_PYTHON__
+# Context Relay hook (PostToolUse, UserPromptSubmit, PreCompact, SessionStart).
 # Auto-generated by okuro. Do not edit manually.
-# Exit 0 always (advisory; never block compaction).
-import sys, json, os, re, time
-
-MARKER_DIR = "/tmp"
-MARKER_PREFIX = ".okuro-compaction-pending-"
-
+import sys
 try:
-    data = json.load(sys.stdin)
+    from okuro.relay.hook import main
 except Exception:
     sys.exit(0)
-
-session_id = data.get("session_id", "")
-trigger = data.get("trigger", "auto")  # "manual" | "auto"
-
-# Sanitize session_id — only alphanumerics, underscore, hyphen.
-if not isinstance(session_id, str):
-    sys.exit(0)
-session_id = re.sub(r"[^a-zA-Z0-9_-]", "", session_id)[:64]
-if not session_id:
-    sys.exit(0)
-
-marker_path = os.path.join(MARKER_DIR, MARKER_PREFIX + session_id)
-try:
-    with open(marker_path, "w") as f:
-        json.dump({
-            "ts": time.time(),
-            "trigger": trigger,
-            "session_id": session_id,
-        }, f)
-except OSError:
-    pass  # best-effort — never block compaction
-
-sys.exit(0)
+sys.exit(main(["claude-code"]))
 """
 
 
 # --------------------------------------------------------------------------
-# UserPromptSubmit hook — checks for a compaction-pending marker for this
-# session_id. When present, injects an explicit save-now directive via
-# additionalContext so the model writes memory/progress/session_report
-# before resuming work on a context-compressed transcript.
+# Subagent contract (owner decision 2026-11-24, report 35e8bd84). The two
+# hooks (check-agent-brief.py on PreToolUse(Agent|Task), subagent-closeout.py
+# on SubagentStop) are GENERATED from okuro.sense.providers._hook_registry:
+# the spec there names the neutral core (okuro.sense.brief_contract.gate_spawn,
+# okuro.sense.closeout.gate_return), the Claude emission names the event and
+# matcher, and run_hook() holds Claude Code's payload shim and contract (exit 2
+# + stderr for a refused spawn; {"decision": "block"} once per agent_id for a
+# stop). Codex, Antigravity and Cursor are emitted from the same specs.
 # --------------------------------------------------------------------------
-# The emitted directive no longer says "This is a one-shot directive — it will
-# not fire again until the next compaction event." That sentence describes the
-# HOOK's firing policy to whoever maintains it, and it tells the agent the
-# instruction is cheap to ignore because nothing will repeat it. "session_report
-# only if the session is winding down" became "if this session is ending" —
-# same condition, without inviting the agent to grade its own momentum.
-USER_PROMPT_COMPACTION_HOOK = r"""#!/usr/bin/env python3
-# UserPromptSubmit hook: surface compaction-save directive after context compression.
-# Auto-generated by okuro. Do not edit manually.
-import sys, json, os, re
-
-MARKER_DIR = "/tmp"
-MARKER_PREFIX = ".okuro-compaction-pending-"
-
-try:
-    data = json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-
-session_id = data.get("session_id", "")
-if not isinstance(session_id, str):
-    sys.exit(0)
-session_id = re.sub(r"[^a-zA-Z0-9_-]", "", session_id)[:64]
-if not session_id:
-    sys.exit(0)
-
-marker_path = os.path.join(MARKER_DIR, MARKER_PREFIX + session_id)
-if not os.path.isfile(marker_path):
-    sys.exit(0)
-
-# Consume the marker so we inject the directive exactly once per compaction.
-try:
-    os.unlink(marker_path)
-except OSError:
-    pass
-
-directive = (
-    "[okuro·compaction] Your context was just compacted — earlier transcript "
-    "detail is now lossy.\n"
-    "BEFORE answering this turn:\n"
-    "1. write_memory(topic=..., content=...) for any non-obvious learnings.\n"
-    "2. log_progress(project=..., status=..., summary=...) if you did "
-    "substantive work since last save.\n"
-    "3. session_report(...) if this session is ending.\n"
-    "Then proceed with the user's prompt."
-)
-
-print(json.dumps({
-    "hookSpecificOutput": {
-        "hookEventName": "UserPromptSubmit",
-        "additionalContext": directive,
-    }
-}))
-sys.exit(0)
-"""
-
-
-# Stop hook: codebase-intelligence bypass detector. Unlike the other hooks
-# (self-contained by design), this one delegates to the importable, unit-tested
-# provider-agnostic core in okuro.sense.providers._codebase_intel — so the
-# detection logic is shared with any future provider path, not duplicated. The
-# shebang is baked to the okuro interpreter (__OKURO_PYTHON__ → sys.executable
-# at install) so `import okuro` always resolves; if it somehow can't, the hook
-# no-ops. Log-only, never blocks.
-CODEBASE_INTEL_HOOK = """#!__OKURO_PYTHON__
-# Stop hook: detect codebase-intelligence bypass (search / code-absence claim
-# without cortex_scope). Auto-generated by okuro. Do not edit manually.
-import sys, json
-try:
-    data = json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-if data.get("stop_hook_active"):
-    sys.exit(0)
-try:
-    from okuro.sense.providers._codebase_intel import run_stop_hook
-    run_stop_hook(data)
-except Exception:
-    pass
-sys.exit(0)
-"""
 
 
 @register
 class ClaudeAdapter(ProviderAdapter):
     name = "claude"
+
+    def skills_dir(self) -> str:
+        """Claude Code reads user skills from ~/.claude/skills/<name>/SKILL.md; /<name> starts one."""
+        return os.path.expanduser("~/.claude/skills")
+
+    def footprint(self) -> list[dict]:
+        """Everything okuro writes for Claude Code. settings.json is the user's: okuro's hooks (marker or script
+        name), its outputStyle and autoCompactWindow values and its deny rules go — every other key stays."""
+        from okuro.keyring.agent_deny import claude_deny_rules
+        from okuro.relay.policy import CLAUDE_COMPACT_AT
+
+        from . import _footprint as fp
+
+        scripts, names = fp.hook_scripts(self.name, ".claude/hooks", retired=_RETIRED_HOOK_FILENAMES)
+        return [
+            fp.owned_file(".claude/CLAUDE.md", role="instructions"),
+            fp.owned_file(f".claude/output-styles/{self._OUTPUT_STYLE_FILENAME}", guard=self._OUTPUT_STYLE_NAME),
+            *scripts,
+            fp.owned_hooks(".claude/settings.json", names),
+            fp.owned_json_values(
+                ".claude/settings.json",
+                equals={"outputStyle": self._OUTPUT_STYLE_NAME, "autoCompactWindow": CLAUDE_COMPACT_AT},
+                members={"permissions.deny": claude_deny_rules()},
+            ),
+            fp.owned_file(".claude/.settings.json.okuro.lock", guard=None),
+            fp.owned_file(".claude/settings.json.okuro.bak", guard=None,
+                          when="settings.json held the user's own hooks at okuro's first merge"),
+            fp.owned_file(".claude/projects/*/memory/MEMORY.md", guard=_CLAUDE_MEMORY_STUB.splitlines()[0],
+                          when="a Claude Code project memory folder exists"),
+            *fp.skill_files(self.name, ".claude/skills"),
+            *fp.mcp_entries(self.name),
+            fp.owned_mcp(".mcp.json", "json", "mcpServers", fp.server_names(),
+                         legacy="Claude Code project-scope entry canon wrote before 2026-07-17; deploy strips it"),
+        ]
 
     def detect(self) -> bool:
         return shutil.which("claude") is not None
@@ -1527,6 +1455,31 @@ class ClaudeAdapter(ProviderAdapter):
             "degradation": None,
         }
 
+    def event_capabilities(self) -> dict:
+        """Per event kind (artifact 4ece2788, re-measured 2026-11-24 against code.claude.com/docs/en/hooks and
+        the 2.1.331 binary). M = measured, D = documented."""
+        from ._hook_registry import EventCapability as C
+
+        src = "D code.claude.com/docs/en/hooks + M binary 2.1.331 strings (artifact 4ece2788, 2026-11-24)"
+        return {
+            "session_start": C("SessionStart", False, "hookSpecificOutput.additionalContext; exit 2 only shows "
+                                                     "stderr to the user", src, can_inject=True),
+            "pre_turn": C("UserPromptSubmit", True, '{"decision": "block", "reason"} or exit 2; '
+                                                    "additionalContext or plain stdout injects context", src, can_inject=True),
+            "pre_tool": C("PreToolUse", True, "exit 2 + stderr, or hookSpecificOutput.permissionDecision "
+                                              '"deny" + permissionDecisionReason',
+                          "M okuro gates shipped and exercised in tests/hooks since 2026-07-27; " + src, can_inject=True),
+            "post_tool": C("PostToolUse", False, 'decision "block" + reason is fed to Claude; no undo', src, can_inject=True),
+            "stop": C("Stop", True, '{"decision": "block", "reason"} or exit 2; capped at 8 continuations', src, can_inject=True),
+            "subagent_start": C("SubagentStart", False, "hookSpecificOutput.additionalContext into the subagent "
+                                                        "only; the spawn is gated as PreToolUse(Agent)", src, can_inject=True),
+            "subagent_stop": C("SubagentStop", True, '{"decision": "block", "reason"}: the reason becomes the '
+                                                     "subagent's next instruction; or exit 2",
+                               "M subagent-closeout.py tests 2026-11-24; " + src, can_inject=True),
+            "pre_compact": C("PreCompact", True, 'exit 2 or decision "block"; stdout on exit 0 = summary '
+                                                 "instructions", src, can_inject=True),
+        }
+
     def install_hooks(self) -> list[str]:
         generated = []
         hooks_dir = os.path.expanduser("~/.claude/hooks")
@@ -1543,6 +1496,11 @@ class ClaudeAdapter(ProviderAdapter):
         #    when the tool_routing contract yields no store guard). We skip the
         #    write but still keep its path, so the matcher registered below is
         #    unchanged from before this loop existed.
+        #    Swapped in whole, never rewritten in place: every Claude Code
+        #    session launches these per tool call, and one launched between a
+        #    truncate and a write read an empty or half script (todo 94915bbe).
+        from ._profile_compliance import atomic_write_text
+
         hook_paths: dict[str, str] = {}
         for hook_filename, build_body in _OKURO_HOOK_SCRIPTS:
             path = os.path.join(hooks_dir, hook_filename)
@@ -1550,26 +1508,19 @@ class ClaudeAdapter(ProviderAdapter):
             body = build_body()
             if not body:
                 continue
-            with open(path, "w") as f:
-                f.write(body)
-            os.chmod(path, 0o755)
+            atomic_write_text(path, body, mode=0o755)
             generated.append(path)
 
         grep_hook_path = hook_paths["check-grep.py"]
         system_hook_path = hook_paths["check-system.py"]
         store_hook_path = hook_paths["check-store.py"]
-        agent_gate_path = hook_paths["check-agent-bootstrap.py"]
         read_hook_path = hook_paths["check-read.py"]
-        compliance_hook_path = hook_paths["session-compliance.py"]
-        user_prompt_hook_path = hook_paths["user-prompt-profile.py"]
-        profile_hook_path = hook_paths["profile-compliance.py"]
-        codebase_intel_hook_path = hook_paths["codebase-intel.py"]
-        precompact_hook_path = hook_paths["precompact-save.py"]
-        user_prompt_compaction_path = hook_paths["user-prompt-compaction.py"]
+        git_stash_hook_path = hook_paths["check-git-stash.py"]
+        generated.extend(self._remove_retired_scripts(hooks_dir))
 
-        # 6. Refresh profile caches from the active profile so the hooks have
-        #    something to enforce. Hook no-ops when this file is missing, so
-        #    a write failure here degrades gracefully.
+        # 6. Refresh profile caches from the active profile. The rules cache is
+        #    what the trace-ingest detectors score every provider's replies
+        #    against; the per-turn text is what every per-turn hook injects.
         try:
             rules_path = self._write_profile_hook_rules()
             generated.append(rules_path)
@@ -1589,13 +1540,15 @@ class ClaudeAdapter(ProviderAdapter):
         settings_path = os.path.expanduser("~/.claude/settings.json")
         okuro_entries = self._build_okuro_hook_entries(
             grep_hook_path, system_hook_path, store_hook_path, read_hook_path,
-            agent_gate_path,
-            compliance_hook_path,
-            user_prompt_hook_path, profile_hook_path,
-            precompact_hook_path, user_prompt_compaction_path,
-            codebase_intel_hook_path,
+            git_stash_hook_path,
         )
         self._merge_settings_hooks(settings_path, okuro_entries)
+        # Context Relay: compact at okuro's configured point, so the relay's
+        # save line sits ahead of it (owner 2026-11-08: save 800k, compact 880k).
+        self.merge_settings_auto_compact(settings_path)
+        # Secret hygiene rule 2: deny rules for the vault, its key material
+        # and value-printing commands (okuro.keyring.agent_deny).
+        self.merge_settings_deny(settings_path)
         generated.append(settings_path)
 
         # Heal registered projects that still carry legacy in-repo hook
@@ -1605,6 +1558,70 @@ class ClaudeAdapter(ProviderAdapter):
         generated.extend(self._purge_stale_project_overrides())
 
         return generated
+
+    @staticmethod
+    def _remove_retired_scripts(hooks_dir: str) -> list[str]:
+        """Delete retired okuro hook scripts from ``hooks_dir``: only files that
+        carry okuro's generated-file line, so a user's own file of the same name
+        stays. Their settings.json entries go in the merge (every event)."""
+        removed: list[str] = []
+        for name in sorted(_RETIRED_HOOK_FILENAMES):
+            path = os.path.join(hooks_dir, name)
+            try:
+                with open(path, errors="replace") as f:
+                    ours = _GENERATED_MARK in f.read(4096)
+                if ours:
+                    os.unlink(path)
+                    removed.append(f"deleted:{path}")
+            except OSError:
+                continue
+        return removed
+
+    def okuro_gate_hook_entries(
+        self,
+        events: tuple[str, ...] = ("PreToolUse", "Stop"),
+        hooks_dir: str | None = None,
+        *,
+        always: tuple[str, ...] = (),
+    ) -> dict[str, list[dict]]:
+        """okuro's hook matchers for ``events``, for a spawn's ``--settings``.
+
+        READ-ONLY twin of :meth:`install_hooks`: the same declaration
+        (``_OKURO_HOOK_SCRIPTS`` -> :meth:`_build_okuro_hook_entries`), the
+        same installed script paths, nothing written. Exists for spawns that
+        drop user settings (``--setting-sources ""``) and so lose every hook
+        ``install_hooks`` merged into ~/.claude/settings.json — the
+        orchestrator puts the gates back through ``--settings`` with this.
+
+        An inner hook whose script is not on disk is dropped (and its
+        matcher with it when nothing is left): a ``--settings`` file naming
+        a missing command would error on every matching tool call.
+        ``check-store.py`` legitimately compiles to nothing on some installs.
+
+        ``always`` names hooks (``meta.okuro_hook``) kept on EVERY event they
+        are registered on, whatever ``events`` says — the Context Relay
+        (``context-relay``) must ride every launch path, while the per-turn
+        profile on the same UserPromptSubmit event stays out (todo 3157f463).
+        """
+        hooks_dir = hooks_dir or os.path.expanduser("~/.claude/hooks")
+        p = {name: os.path.join(hooks_dir, name) for name, _ in _OKURO_HOOK_SCRIPTS}
+        entries = self._build_okuro_hook_entries(
+            p["check-grep.py"], p["check-system.py"], p["check-store.py"],
+            p["check-read.py"], p["check-git-stash.py"],
+        )
+        out: dict[str, list[dict]] = {}
+        wanted = [*events, *(e for e in entries if e not in events)]
+        for event in wanted:
+            kept = []
+            for m in entries.get(event, []):
+                if event not in events and (m.get("meta") or {}).get("okuro_hook") not in always:
+                    continue
+                inner = [h for h in m.get("hooks", []) if os.path.isfile(h.get("command", ""))]
+                if inner:
+                    kept.append({**m, "hooks": inner})
+            if kept:
+                out[event] = kept
+        return out
 
     # -----------------------------------------------------------------
     # ~/.claude/settings.json merge — atomic, locked, non-destructive
@@ -1632,20 +1649,20 @@ class ClaudeAdapter(ProviderAdapter):
         system_hook_path: str,
         store_hook_path: str,
         read_hook_path: str,
-        agent_gate_path: str,
-        compliance_hook_path: str,
-        user_prompt_hook_path: str,
-        profile_hook_path: str,
-        precompact_hook_path: str,
-        user_prompt_compaction_path: str,
-        codebase_intel_hook_path: str,
+        git_stash_hook_path: str | None = None,
     ) -> dict[str, list[dict]]:
         """Return the okuro-managed matcher entries grouped by event name.
 
         Each matcher and each inner hook carries an `_okuro: "managed"` tag
         and a `meta.okuro_hook` name so we can identify ours unambiguously
         even if a user later adds their own matcher with the same name.
+
+        ``git_stash_hook_path`` and every other hook-spec registry script live
+        in the hooks dir the paths passed in live in.
         """
+        hooks_dir = os.path.dirname(grep_hook_path)
+        if git_stash_hook_path is None:
+            git_stash_hook_path = os.path.join(hooks_dir, "check-git-stash.py")
         def matcher(matcher_name: str, hook_name: str, command: str) -> dict:
             return {
                 "matcher": matcher_name,
@@ -1661,43 +1678,28 @@ class ClaudeAdapter(ProviderAdapter):
                 ],
             }
 
-        return {
-            "PreToolUse": [
-                matcher("Grep", "check-grep", grep_hook_path),
-                # Same hook, second surface. The capability "hunt for code" is
-                # reachable through Bash (`grep -r`, `find -name`), and binding
-                # only to `Grep` moved the traffic there rather than stopping
-                # it. Enforcement must name the ACTION; a matcher names a tool,
-                # so every tool that reaches the action needs its own entry.
-                matcher("Bash", "check-grep", grep_hook_path),
-                # Third gate on the same Bash surface. Separate hook because
-                # its detection is command-identity, not path-coverage — see
-                # compile_system_state_routes() on why they are not merged.
-                matcher("Bash", "check-system", system_hook_path),
-                # Fourth gate on Bash. Resource-matched, not command-matched:
-                # it is the only one that can see the interpreter path.
-                matcher("Bash", "check-store", store_hook_path),
-                matcher("Read", "check-read", read_hook_path),
-                # Matched on the okuro tool surface itself, not on a native
-                # tool: this gate's whole job is to stand in front of okuro's
-                # MCP tools for a caller the MCP server cannot distinguish.
-                # Verified 2026-07-28 that PreToolUse matchers do fire on
-                # mcp__okuro__* names.
-                matcher("mcp__okuro__.*", "check-agent-bootstrap", agent_gate_path),
-            ],
-            "Stop": [
-                matcher("", "session-compliance", compliance_hook_path),
-                matcher("", "profile-compliance", profile_hook_path),
-                matcher("", "codebase-intel", codebase_intel_hook_path),
-            ],
-            "UserPromptSubmit": [
-                matcher("", "user-prompt-profile", user_prompt_hook_path),
-                matcher("", "user-prompt-compaction", user_prompt_compaction_path),
-            ],
-            "PreCompact": [
-                matcher("", "precompact-save", precompact_hook_path),
-            ],
+        # Every hook-spec registry emission, in declaration order: the tool
+        # gates (Grep and Bash check-grep, check-system, check-store,
+        # check-git-stash, check-read), the nested-agent bootstrap gate on
+        # mcp__okuro__.* (matched on the okuro tool surface itself: verified
+        # 2026-07-28 that PreToolUse matchers fire on mcp__okuro__* names), the
+        # per-turn profile, the Context Relay on its four events, the subagent
+        # brief and closeout. So PreToolUse and UserPromptSubmit keep the
+        # matcher order they always had. Event, matcher and script name come
+        # from the registry's Claude rows, never typed here; the gate paths
+        # passed in win, so a caller's hooks dir is honoured. okuro registers
+        # no main-session Stop hook.
+        gate_paths = {
+            "check-grep.py": grep_hook_path, "check-system.py": system_hook_path,
+            "check-store.py": store_hook_path, "check-git-stash.py": git_stash_hook_path,
+            "check-read.py": read_hook_path,
         }
+        entries: dict[str, list[dict]] = {}
+        for em in iter_emissions("claude"):
+            path = gate_paths.get(em.filename) or os.path.join(hooks_dir, em.filename)
+            entries.setdefault(em.native_event, []).append(
+                matcher(em.matcher or "", os.path.splitext(em.filename)[0], path))
+        return entries
 
     @staticmethod
     def _strip_okuro_from_event(matchers: list) -> list:
@@ -1817,6 +1819,19 @@ class ClaudeAdapter(ProviderAdapter):
                     log.warning("settings.json backup to %s failed: %s", backup_path, e)
 
             new_hooks_block = dict(hooks_block)
+            # Every event, not only the ones okuro writes now: a hook okuro
+            # stopped registering (the retired Stop hooks) must leave too. An
+            # event emptied only by removing okuro's own entries is dropped.
+            for event in list(new_hooks_block):
+                current = new_hooks_block[event]
+                if event in okuro_entries or not isinstance(current, list):
+                    continue
+                cleaned = self._strip_okuro_from_event(current)
+                if cleaned != current:
+                    if cleaned:
+                        new_hooks_block[event] = cleaned
+                    else:
+                        del new_hooks_block[event]
             for event, okuro_matchers in okuro_entries.items():
                 current = new_hooks_block.get(event)
                 if isinstance(current, list):
@@ -1829,6 +1844,41 @@ class ClaudeAdapter(ProviderAdapter):
             new_settings["hooks"] = new_hooks_block
 
             self._atomic_write_json(settings_path, new_settings)
+
+    def merge_settings_deny(self, settings_path: str) -> int:
+        """Add okuro's secret deny rules to ``permissions.deny`` (union —
+        a user's own rules are never removed). Locked + atomic like the hook
+        merge. Returns the number of rules added."""
+        from okuro.keyring.agent_deny import merge_claude_deny
+
+        claude_dir = os.path.dirname(settings_path)
+        os.makedirs(claude_dir, exist_ok=True)
+        lock_path = os.path.join(claude_dir, ".settings.json.okuro.lock")
+        with self._settings_lock(lock_path):
+            existing = self._read_existing_settings(settings_path)
+            merged, added = merge_claude_deny(existing)
+            if added:
+                self._atomic_write_json(settings_path, merged)
+        return added
+
+    def merge_settings_auto_compact(self, settings_path: str) -> bool:
+        """Set ``autoCompactWindow`` to the Context Relay's compaction point
+        when the user has set none. Never overrides a value they chose (a
+        ``/autocompact`` per-model window also beats this key, per Claude
+        Code's docs). Locked + atomic like the hook merge. True when written."""
+        from okuro.relay.policy import CLAUDE_COMPACT_AT
+
+        claude_dir = os.path.dirname(settings_path)
+        os.makedirs(claude_dir, exist_ok=True)
+        lock_path = os.path.join(claude_dir, ".settings.json.okuro.lock")
+        with self._settings_lock(lock_path):
+            existing = self._read_existing_settings(settings_path)
+            if "autoCompactWindow" in existing:
+                return False
+            merged = dict(existing)
+            merged["autoCompactWindow"] = CLAUDE_COMPACT_AT
+            self._atomic_write_json(settings_path, merged)
+        return True
 
     def _read_existing_settings(self, settings_path: str) -> dict:
         """Return parsed settings.json, or `{}` if the file is absent.
@@ -2059,7 +2109,7 @@ class ClaudeAdapter(ProviderAdapter):
                 for entry in sorted(hooks_dir.iterdir()):
                     if not entry.is_file():
                         continue
-                    if entry.name not in _OKURO_HOOK_FILENAMES:
+                    if entry.name not in _OKURO_HOOK_FILENAMES | _RETIRED_HOOK_FILENAMES:
                         continue
 
                     if self._is_git_tracked(proj, entry):
@@ -2100,7 +2150,8 @@ class ClaudeAdapter(ProviderAdapter):
     def _is_okuro_hook_command(cmd) -> bool:
         if not isinstance(cmd, str) or not cmd:
             return False
-        return os.path.basename(cmd) in _OKURO_HOOK_FILENAMES
+        name = os.path.basename(cmd)
+        return name in _OKURO_HOOK_FILENAMES or name in _RETIRED_HOOK_FILENAMES
 
     def _clean_settings_hooks(self, settings_path: Path):
         """Strip okuro-canonical hook entries from a project settings.json.

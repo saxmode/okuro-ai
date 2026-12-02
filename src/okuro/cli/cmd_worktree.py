@@ -13,6 +13,8 @@
 #   def wt
 #   def wt_add
 #   def wt_list
+#   def wt_prune   (logic: okuro.repos.worktree_prune)
+#   def wt_waiting (logic: okuro.repos.waiting)
 # AGENT_HEADER_END -->
 """okuro wt — create and inspect branch-bound git worktrees.
 
@@ -26,7 +28,13 @@ cheap path and — critically — writes the ``.okuro-worktree`` binding
 file that the pre-commit BIND guard reads. Without a binding, BIND has
 nothing to compare HEAD against and silently passes.
 
-Retiring merged worktrees is deliberately not implemented here yet.
+``okuro wt prune`` retires cleanly merged trees (owner rule 2026-10-04); the
+post-merge hook and the daemon task ``worktree-prune`` run it, so a merged
+tree goes without anyone asking.
+
+``okuro wt waiting`` is the other half: every branch carrying work main does
+not have, its age and the one decision it needs (class B8, finished work
+parked on a branch).
 """
 
 from pathlib import Path
@@ -321,3 +329,106 @@ def wt_list(repo_arg):
     if unbound:
         warn(f"{unbound} worktree(s) UNBOUND — the BIND guard cannot protect them.")
         info("Fix with: okuro setup-git-guards   (backfills bindings)")
+
+
+@wt.command("prune")
+@click.option(
+    "--repo", "repo_arg", default=None,
+    help="Repo path. Defaults to the current directory.",
+)
+@click.option("--dry-run", is_flag=True, help="Report what would go; remove nothing.")
+@click.option("--keep-branch", is_flag=True, help="Remove the tree, keep its branch ref.")
+@click.option("--quiet", is_flag=True, help="Print removals and errors only (for hooks).")
+@click.argument("targets", nargs=-1, metavar="[TREE]...")
+def wt_prune(repo_arg, dry_run, keep_branch, quiet, targets):
+    """Remove worktrees that are cleanly merged — merged into main with
+    commits of their own, no uncommitted or untracked change, not locked,
+    past the grace period, no process inside.
+    Everything else stays, with the reason.
+
+    Name one or more TREEs (directory name, branch or path) to prune only
+    those; the same checks apply. A name that matches no worktree removes
+    nothing at all."""
+    from okuro.repos.worktree_prune import prune, unknown_targets
+
+    start = Path(repo_arg or ".").resolve()
+    try:
+        root = _repo_root(start)
+        unknown = unknown_targets(root, targets)
+        if unknown:
+            fail("No worktree named: " + ", ".join(unknown) + " — nothing removed. "
+                 "See: okuro wt list")
+            raise SystemExit(1)
+        verdicts = prune(root, dry_run=dry_run, keep_branch=keep_branch,
+                         only=targets or None)
+    except subprocess.CalledProcessError:
+        fail(f"Not a git repo: {start}")
+        raise SystemExit(1)
+
+    gone = [v for v in verdicts if v.remove]
+    kept = [v for v in verdicts if not v.remove and v.reason != "main worktree"]
+    if not quiet:
+        heading("Worktree prune" + (" (dry run)" if dry_run else ""))
+        if kept:
+            console.print(data_table(["kept", "branch", "why"],
+                                     [[v.path.name, v.branch or "—", v.reason] for v in kept]))
+    if quiet:       # the hook log: say why every merged-looking tree stayed
+        for v in kept:
+            if v.merged:
+                info(f"kept {v.path.name} ({v.branch}) — {v.reason}")
+    for v in gone:
+        if dry_run:
+            info(f"would remove {v.path.name} ({v.branch}) — {v.reason}")
+        elif v.removed:
+            ok(f"removed {v.path.name}" + (f" + branch {v.branch}" if v.branch_deleted else "")
+               + f" — {v.reason}")
+        if v.error:
+            warn(f"{v.path.name}: {v.error}")
+    if not quiet or gone:
+        verb = "would remove" if dry_run else "removed"
+        info(f"{verb} {sum(1 for v in gone if dry_run or v.removed)}, kept {len(kept)}")
+
+
+@wt.command("waiting")
+@click.option(
+    "--repo", "repo_arg", default=None,
+    help="Repo path. Defaults to the current directory.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Print the list as JSON.")
+@click.option("--note", nargs=2, metavar="BRANCH DECISION", default=None,
+              help="Record the one decision BRANCH waits on (git branch description).")
+def wt_waiting(repo_arg, as_json, note):
+    """Every branch with work main does not have: age, how far behind, whether
+    it merges clean, and the one decision it needs. Read from git; changes
+    nothing except the note --note writes."""
+    from okuro.repos import waiting as wmod
+
+    start = Path(repo_arg or ".").resolve()
+    try:
+        repo = _repo_root(start)
+        if note:
+            try:
+                wmod.record(repo, note[0], note[1])
+            except ValueError as exc:
+                fail(str(exc))
+                raise SystemExit(1)
+            if not as_json:
+                ok(f"recorded for {note[0]}: {note[1]}")
+            return
+        rows = wmod.waiting(repo)
+    except subprocess.CalledProcessError:
+        fail(f"Not a git repo: {start}")
+        raise SystemExit(1)
+
+    if as_json:
+        click.echo(wmod.as_json(rows))
+        return
+    heading(f"Waiting to merge — {len(rows)} branch(es)")
+    console.print(data_table(
+        ["branch", "age", "vs main", "merge", "decision"],
+        [[w.branch, f"{w.age_days}d", f"+{w.ahead} / -{w.behind}"
+          + (f" ({w.in_base_by_patch} in main)" if w.in_base_by_patch else ""),
+          w.merge, w.decision + ("" if w.decision_source == "recorded" else "  (derived)")]
+         for w in rows],
+    ))
+    info("Record a decision: okuro wt waiting --note <branch> \"<who>: <the one decision>\"")

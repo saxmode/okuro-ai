@@ -4,6 +4,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
 import { ArrowLeft, Loader2, RefreshCw, AlertTriangle } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
 import {
   Dialog,
   DialogContent,
@@ -280,12 +281,14 @@ function TierList({
   detection: EmbedDetection;
   onChange: (tier: "low" | "high", device: string) => void;
 }) {
+  // CO-PRESENCE: the tiers (a Switch each) — the switch itself asks first in a dialog.
+  const { ref: coTiersRef } = useCopresenceTarget("ui:settings.embed-tiers", "Available tiers");
   const [device, setDevice] = useState<string>(cfg.device);
   const showDevicePicker = (target: "low" | "high") =>
     target === "high" && detection.gpus.length > 0;
 
   return (
-    <div className="flex flex-col gap-3">
+    <div ref={coTiersRef} className="flex flex-col gap-3">
       <div className="text-xs case-label tracking-wider text-fg-tertiary">
         Available tiers
       </div>
@@ -331,6 +334,8 @@ function TierList({
               {!isCurrent && (
                 <Button
                   size="sm"
+                  data-okuro-member="ui:settings.embed-tiers"
+                  data-okuro-value={t.tier.toUpperCase()}
                   onClick={() => onChange(t.tier, targetDevice)}
                 >
                   Switch to {t.tier.toUpperCase()}
@@ -380,6 +385,8 @@ function SwitchModal({
   loading: boolean;
   onConfirm: () => void;
 }) {
+  // CO-PRESENCE: the dialog's confirm is the user's — it may drop and rebuild the search index.
+  const { ref: coConfirmRef } = useCopresenceTarget("ui:settings.embed-confirm", "Switch");
   const eta = useMemo(() => {
     if (!estimate?.eta_seconds) return null;
     if (estimate.eta_seconds < 60) return `${estimate.eta_seconds} s`;
@@ -443,7 +450,7 @@ function SwitchModal({
           <Button variant="ghost" onClick={onClose}>
             Keep current
           </Button>
-          <Button onClick={onConfirm} disabled={loading || !estimate}>
+          <Button ref={coConfirmRef} onClick={onConfirm} disabled={loading || !estimate}>
             {loading && <Loader2 size={12} className="animate-spin mr-1" />}
             {estimate?.dim_changed
               ? "Switch and reindex"

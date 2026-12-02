@@ -63,10 +63,17 @@ def is_empty_payload(data: Any) -> bool:
     that covers ``{"invocations": []}``, ``{"count": 0, "events": []}`` and
     ``{"matches": [], "backend": "rg"}`` without naming any of them. A dict
     with no collection at all is a scalar answer, not an empty one.
+
+    A dict carrying its own ``id`` is ONE RECORD, never a result set: its
+    empty list/dict fields are attributes of a row that exists. Without this,
+    todo_add's freshly created todo (``"context": {}``) was annotated
+    "no_rows" (2026-10-05).
     """
     if isinstance(data, list):
         return len(data) == 0
     if not isinstance(data, dict):
+        return False
+    if data.get("id") not in (None, "", [], {}):
         return False
     collections = [
         v for k, v in data.items()
@@ -224,7 +231,6 @@ _EXPLAINERS: dict[str, Callable[[dict], dict]] = {
     "search_thoughts": _explain_semantic_search,
     "role_diary_search": _explain_semantic_search,
     "roles_knowledge": _explain_semantic_search,
-    "transcript_search": _explain_semantic_search,
     "person_match": _explain_semantic_search,
     "target_group_match": _explain_semantic_search,
     "read_role_handover": _explain_role_handover,

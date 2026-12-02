@@ -1,0 +1,534 @@
+[
+{
+"id": "hold",
+"name": "Hold still",
+"says": "The camera does not move.",
+"class": "feel",
+"verb": "The camera stays still, a locked-off static frame",
+"atoms": [
+{
+"move": "hold",
+"dir": 1,
+"w": 1.0
+}
+],
+"amount": 0.0,
+"speed": "steady",
+"feels": "calm, observed",
+"pitfall": "Asking for a still camera is a choice you make here; saying nothing is not the same.",
+"start": "picture",
+"duration_s": 5
+},
+{
+"id": "handheld",
+"name": "Handheld",
+"says": "A small, living shake.",
+"class": "feel",
+"verb": "The camera is handheld, with a slight natural shake",
+"atoms": [
+{
+"move": "shake",
+"dir": 1,
+"w": 1.0
+}
+],
+"amount": 0.4,
+"speed": "steady",
+"feels": "tense, documentary",
+"pitfall": "",
+"start": "picture",
+"duration_s": 5
+},
+{
+"id": "push_in",
+"name": "Move closer",
+"says": "The camera body moves toward the subject.",
+"class": "slide",
+"verb": "The camera pushes in toward the subject",
+"atoms": [
+{
+"move": "dolly",
+"dir": 1,
+"w": 1.0
+}
+],
+"amount": 0.5,
+"speed": "steady",
+"feels": "focus, intimacy",
+"pitfall": "Not a zoom: the view changes as the camera moves.",
+"start": "picture",
+"duration_s": 5
+},
+{
+"id": "pull_out",
+"name": "Move back",
+"says": "The camera body moves away from the subject.",
+"class": "slide",
+"verb": "The camera pulls back from the subject",
+"atoms": [
+{
+"move": "dolly",
+"dir": -1,
+"w": 1.0
+}
+],
+"amount": 0.5,
+"speed": "steady",
+"feels": "distance, release",
+"pitfall": "",
+"start": "picture",
+"duration_s": 5
+},
+{
+"id": "creep_in",
+"name": "Creep in",
+"says": "A slow, small move closer.",
+"class": "slide",
+"verb": "The camera creeps slowly toward the subject",
+"atoms": [
+{
+"move": "dolly",
+"dir": 1,
+"w": 1.0
+}
+],
+"amount": 0.2,
+"speed": "slow",
+"feels": "unease, anticipation",
+"pitfall": "",
+"start": "picture",
+"duration_s": 5
+},
+{
+"id": "rush_in",
+"name": "Rush in",
+"says": "A fast move closer.",
+"class": "slide",
+"verb": "The camera rushes in toward the subject",
+"atoms": [
+{
+"move": "dolly",
+"dir": 1,
+"w": 1.0
+}
+],
+"amount": 0.8,
+"speed": "fast",
+"feels": "urgency, shock",
+"pitfall": "",
+"start": "picture",
+"duration_s": 5
+},
+{
+"id": "reveal",
+"name": "Reveal",
+"says": "Back away and rise to show the scene.",
+"class": "composite",
+"verb": "The camera pulls back and rises to reveal the scene",
+"atoms": [
+{
+"move": "dolly",
+"dir": -1,
+"w": 1.0
+},
+{
+"move": "pedestal",
+"dir": 1,
+"w": 0.6
+}
+],
+"amount": 0.6,
+"speed": "slow",
+"feels": "scale, discovery",
+"pitfall": "",
+"start": "picture",
+"duration_s": 5
+},
+{
+"id": "slide_left",
+"name": "Slide left",
+"says": "The camera body moves sideways to the left.",
+"class": "slide",
+"verb": "The camera slides to the left",
+"atoms": [
+{
+"move": "truck",
+"dir": -1,
+"w": 1.0
+}
+],
+"amount": 0.5,
+"speed": "steady",
+"feels": "scanning",
+"pitfall": "",
+"start": "picture",
+"duration_s": 5
+},
+{
+"id": "slide_right",
+"name": "Slide right",
+"says": "The camera body moves sideways to the right.",
+"class": "slide",
+"verb": "The camera slides to the right",
+"atoms": [
+{
+"move": "truck",
+"dir": 1,
+"w": 1.0
+}
+],
+"amount": 0.5,
+"speed": "steady",
+"feels": "scanning",
+"pitfall": "",
+"start": "picture",
+"duration_s": 5
+},
+{
+"id": "rise",
+"name": "Rise",
+"says": "The camera body moves up.",
+"class": "slide",
+"verb": "The camera rises upward",
+"atoms": [
+{
+"move": "pedestal",
+"dir": 1,
+"w": 1.0
+}
+],
+"amount": 0.5,
+"speed": "slow",
+"feels": "hope, overview",
+"pitfall": "",
+"start": "picture",
+"duration_s": 5
+},
+{
+"id": "sink",
+"name": "Sink",
+"says": "The camera body moves down.",
+"class": "slide",
+"verb": "The camera sinks downward",
+"atoms": [
+{
+"move": "pedestal",
+"dir": -1,
+"w": 1.0
+}
+],
+"amount": 0.5,
+"speed": "slow",
+"feels": "weight, defeat",
+"pitfall": "",
+"start": "picture",
+"duration_s": 5
+},
+{
+"id": "look_left",
+"name": "Look left",
+"says": "The camera turns left, staying in place.",
+"class": "turn",
+"verb": "The camera pans left",
+"atoms": [
+{
+"move": "pan",
+"dir": 1,
+"w": 1.0
+}
+],
+"amount": 0.5,
+"speed": "steady",
+"feels": "attention shifts",
+"pitfall": "",
+"start": "picture",
+"duration_s": 5
+},
+{
+"id": "look_right",
+"name": "Look right",
+"says": "The camera turns right, staying in place.",
+"class": "turn",
+"verb": "The camera pans right",
+"atoms": [
+{
+"move": "pan",
+"dir": -1,
+"w": 1.0
+}
+],
+"amount": 0.5,
+"speed": "steady",
+"feels": "attention shifts",
+"pitfall": "",
+"start": "picture",
+"duration_s": 5
+},
+{
+"id": "look_up",
+"name": "Look up",
+"says": "The camera tilts up, staying in place.",
+"class": "turn",
+"verb": "The camera tilts up",
+"atoms": [
+{
+"move": "tilt",
+"dir": 1,
+"w": 1.0
+}
+],
+"amount": 0.5,
+"speed": "steady",
+"feels": "awe",
+"pitfall": "",
+"start": "picture",
+"duration_s": 5
+},
+{
+"id": "look_down",
+"name": "Look down",
+"says": "The camera tilts down, staying in place.",
+"class": "turn",
+"verb": "The camera tilts down",
+"atoms": [
+{
+"move": "tilt",
+"dir": -1,
+"w": 1.0
+}
+],
+"amount": 0.5,
+"speed": "steady",
+"feels": "inspection",
+"pitfall": "",
+"start": "picture",
+"duration_s": 5
+},
+{
+"id": "whip_look",
+"name": "Whip look",
+"says": "A very fast turn to the side.",
+"class": "composite",
+"verb": "The camera whip-pans sharply to the side",
+"atoms": [
+{
+"move": "pan",
+"dir": 1,
+"w": 1.0,
+"speed": "snap"
+}
+],
+"amount": 0.9,
+"speed": "snap",
+"feels": "surprise, transition",
+"pitfall": "",
+"start": "picture",
+"duration_s": 5
+},
+{
+"id": "half_circle_left",
+"name": "Half circle left",
+"says": "The camera circles half way round the subject, to the left.",
+"class": "around",
+"verb": "The camera arcs around the subject to the left",
+"atoms": [
+{
+"move": "arc",
+"dir": -1,
+"w": 1.0
+}
+],
+"amount": 0.5,
+"speed": "steady",
+"feels": "reveals all sides",
+"pitfall": "A wider arc shows more sides of the subject and moves the camera further.",
+"start": "picture",
+"duration_s": 5
+},
+{
+"id": "half_circle_right",
+"name": "Half circle right",
+"says": "The camera circles half way round the subject, to the right.",
+"class": "around",
+"verb": "The camera arcs around the subject to the right",
+"atoms": [
+{
+"move": "arc",
+"dir": 1,
+"w": 1.0
+}
+],
+"amount": 0.5,
+"speed": "steady",
+"feels": "reveals all sides",
+"pitfall": "A wider arc shows more sides of the subject and moves the camera further.",
+"start": "picture",
+"duration_s": 5
+},
+{
+"id": "full_circle",
+"name": "Full circle",
+"says": "The camera circles once around the subject.",
+"class": "around",
+"verb": "The camera circles all the way around the subject",
+"atoms": [
+{
+"move": "arc",
+"dir": 1,
+"w": 1.0
+}
+],
+"amount": 1.0,
+"speed": "steady",
+"feels": "heroic, epic",
+"pitfall": "A full circle ends where it began: the first and last frame look alike.",
+"start": "picture",
+"duration_s": 5
+},
+{
+"id": "zoom_in",
+"name": "Zoom in",
+"says": "The lens zooms in; the camera does not move.",
+"class": "lens",
+"verb": "The camera zooms in",
+"atoms": [
+{
+"move": "zoom",
+"dir": 1,
+"w": 1.0
+}
+],
+"amount": 0.5,
+"speed": "steady",
+"feels": "scrutiny",
+"pitfall": "Not a move closer: nothing shifts in perspective.",
+"start": "picture",
+"duration_s": 5
+},
+{
+"id": "zoom_out",
+"name": "Zoom out",
+"says": "The lens zooms out; the camera does not move.",
+"class": "lens",
+"verb": "The camera zooms out",
+"atoms": [
+{
+"move": "zoom",
+"dir": -1,
+"w": 1.0
+}
+],
+"amount": 0.5,
+"speed": "steady",
+"feels": "context",
+"pitfall": "Not a move back: nothing shifts in perspective.",
+"start": "picture",
+"duration_s": 5
+},
+{
+"id": "crash_zoom",
+"name": "Crash zoom",
+"says": "A sudden fast zoom in.",
+"class": "composite",
+"verb": "The camera crash-zooms in fast",
+"atoms": [
+{
+"move": "zoom",
+"dir": 1,
+"w": 1.0,
+"speed": "snap"
+}
+],
+"amount": 0.8,
+"speed": "snap",
+"feels": "shock, comedy",
+"pitfall": "",
+"start": "picture",
+"duration_s": 5
+},
+{
+"id": "dolly_zoom",
+"name": "Dolly zoom",
+"says": "Move closer while zooming out: the background stretches.",
+"class": "composite",
+"verb": "The camera pushes in while the lens zooms out, a dolly zoom",
+"atoms": [
+{
+"move": "dolly",
+"dir": 1,
+"w": 1.0
+},
+{
+"move": "zoom",
+"dir": -1,
+"w": 1.0
+}
+],
+"amount": 0.6,
+"speed": "steady",
+"feels": "vertigo, dread",
+"pitfall": "",
+"start": "picture",
+"duration_s": 5
+},
+{
+"id": "follow",
+"name": "Follow",
+"says": "The camera trails the subject as it moves away.",
+"class": "composite",
+"verb": "The camera follows the subject, tracking behind it",
+"atoms": [
+{
+"move": "follow",
+"dir": 1,
+"w": 1.0
+}
+],
+"amount": 0.5,
+"speed": "steady",
+"feels": "pursuit",
+"pitfall": "A meaning more than a geometry: hard to measure.",
+"start": "picture",
+"duration_s": 5
+},
+{
+"id": "tilt_horizon",
+"name": "Tilt the horizon",
+"says": "The camera rolls so the horizon slants.",
+"class": "feel",
+"verb": "The camera rolls, tilting the horizon",
+"atoms": [
+{
+"move": "roll",
+"dir": 1,
+"w": 1.0
+}
+],
+"amount": 0.4,
+"speed": "slow",
+"feels": "disorientation",
+"pitfall": "",
+"start": "picture",
+"duration_s": 5
+},
+{
+"id": "fly_through",
+"name": "Fly through",
+"says": "The camera flies forward through the scene.",
+"class": "composite",
+"verb": "The camera flies forward through the scene",
+"atoms": [
+{
+"move": "fly",
+"dir": 1,
+"w": 1.0
+}
+],
+"amount": 0.7,
+"speed": "fast",
+"feels": "thrill",
+"pitfall": "",
+"start": "picture",
+"duration_s": 5
+}
+]

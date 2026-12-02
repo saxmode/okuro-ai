@@ -119,6 +119,9 @@ def _gather(min_age_days: int, max_age_days: int) -> dict:
                SUM(CASE WHEN native_session_id LIKE 'agent-%' THEN 1 ELSE 0 END) AS subagent,
                SUM(CASE WHEN native_session_id NOT LIKE 'agent-%' THEN 1 ELSE 0 END) AS human
         FROM interaction_scanned
+        -- Non-work sessions (okuro.sense.interaction.nonwork) were scanned but
+        -- hold no task; counting them would dilute every rate built on this.
+        WHERE non_work IS NULL
         """
     ) or {}
 
@@ -276,7 +279,14 @@ def run_analysis(
 
     Returns ``{batch_id, findings, markers_in, sessions_in}`` or a
     ``skipped_reason`` when the window holds too little to reason over.
+
+    A model call that failed or answered unparseably is persisted as an
+    errored batch (sessions stay unanalyzed) and then RAISES ``JobSkipped`` —
+    the week's analysis did not happen, and the run must say so
+    (okuro.system.job_status; it returned {"error": ...} and read ok).
     """
+    from okuro.system.job_status import JobSkipped
+
     from okuro.bridge.invoke import invoke
     from okuro.sense.interaction.lifecycle import mark_analyzed
 
@@ -317,18 +327,15 @@ def run_analysis(
     if not result.get("success"):
         _persist(batch_id, gathered, {"findings": []}, model, window,
                  error=result.get("error") or "invoke failed")
-        return {
-            "batch_id": batch_id,
-            "error": result.get("error") or "invoke failed",
-            "findings": [],
-        }
+        raise JobSkipped(f"analysis model call failed: "
+                         f"{result.get('error') or 'invoke failed'}"[:300])
 
     try:
         parsed = _parse(result.get("output") or "")
     except Exception as exc:
         _persist(batch_id, gathered, {"findings": []}, model, window,
                  error=f"parse failed: {exc}")
-        return {"batch_id": batch_id, "error": f"parse failed: {exc}", "findings": []}
+        raise JobSkipped(f"analysis reply unparseable: {exc}"[:300]) from exc
 
     findings = _persist(batch_id, gathered, parsed, model, window)
 

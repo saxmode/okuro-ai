@@ -27,9 +27,12 @@ import { useDisclosure } from "../hooks/useDisclosure";
 import { pickQuote, type Quote } from "@/lib/quotes";
 import { ActivityMeter } from "./ActivityMeter";
 import { BriefList } from "./BriefList";
+import { SystemOverview } from "./SystemOverview";
 import { Blob } from "./Blob";
 import { Corner } from "./Corner";
 import { useShellPulse } from "./PulseData";
+import { useCopresenceTarget } from "../chat/copresence";
+import { loadOpenRow, saveOpenRow, type SidebarRow } from "../state";
 
 /* TWENTY SECONDS, AND THE PANEL NO LONGER MATCHES `QuoteDisplay`.
    The owner, 2026-09-19: *"quote rotation is too slow. was faster before."*
@@ -52,7 +55,7 @@ import { useShellPulse } from "./PulseData";
    shell, one of these two constants has to lose. */
 const QUOTE_ROTATION_MS = 20_000;
 
-type RowKey = "briefs" | "messages" | "activity";
+type RowKey = SidebarRow;
 
 /**
  * THE FOUR WINDOW CONTROLS THE CUTOVER DROPPED, PORTED BACK VERBATIM.
@@ -237,13 +240,22 @@ export function Sidebar({
   const { isActive } = useShellPulse();
   const turn = useRotatingQuote(isActive);
   const infoRef = useRef<HTMLDivElement>(null);
+  // CO-PRESENCE: okuro can show the Daily briefs row (the guided tour; okuro's
+  // manual, web/ui_manual.json: ui:sidebar.briefs).
+  const { ref: coBriefsRef } = useCopresenceTarget("ui:sidebar.briefs", "Daily briefs");
+  // …and the SYSTEM row and the activity meter (the guided tour v2.1 cues them).
+  const { ref: coSystemRef } = useCopresenceTarget("ui:sidebar.system", "System");
+  const { ref: coMeterRef } = useCopresenceTarget("ui:sidebar.meter", "Activity meter");
 
   /* ONE ROW OPEN AT A TIME. The block is anchored to the panel's BOTTOM and
      grows upward into the blob, so independent toggles would let three open
      sections eat the whole panel with no single place to stop it. One-at-a-time
      bounds the growth by construction instead of by a max-height guess. */
-  const [openRow, setOpenRow] = useState<RowKey | null>(null);
+  /* REMEMBERED PER VIEWER (owner, 2026-11-02) — a reload reopens the row that
+     was open. `state.ts` owns the key and rejects anything it does not know. */
+  const [openRow, setOpenRow] = useState<RowKey | null>(loadOpenRow);
   const toggleRow = (k: RowKey) => setOpenRow((cur) => (cur === k ? null : k));
+  useEffect(() => saveOpenRow(openRow), [openRow]);
 
   return (
     /* THE PANEL IS NO LONGER ITS OWN TOGGLE. The owner ruled it 2026-09-16 after
@@ -292,8 +304,13 @@ export function Sidebar({
           y=512 in a 1024 frame, 40px collapsed, both transitions); what paints
           inside it is now the pulse engine on a canvas instead of a static
           radial gradient. Under `prefers-reduced-motion: reduce` no canvas
-          mounts and the gradient is what remains — see `Blob.tsx`. */}
-      <Blob />
+          mounts and the gradient is what remains — see `Blob.tsx`.
+          THE SLOT IS THE SPACE THE STACK LEAVES — the owner, 2026-10-13: the
+          blob shrinks to the space left, down to a 40px floor, and the
+          accordion never paints over it. `shell.css` has the arithmetic. */}
+      <div className="sb-blob-slot">
+        <Blob />
+      </div>
 
       {/* THE FIVE SLOTS ARE PINNED LEAVES NOW — see `Pins.tsx` for the store
           and why leaves only. They were inert `<i>` placeholders whose comment
@@ -347,7 +364,7 @@ export function Sidebar({
               impossible without a `stopPropagation` on every one of them — that
               handler went in the previous batch, so these need nothing. */}
           <QuoteBlock turn={turn} />
-          <Row k="briefs" label="DAILY BRIEFS" open={openRow} onToggle={toggleRow}>
+          <Row k="briefs" label="DAILY BRIEFS" open={openRow} onToggle={toggleRow} coRef={coBriefsRef}>
             <BriefList />
           </Row>
           <Row k="messages" label="MESSAGES" open={openRow} onToggle={toggleRow}>
@@ -361,6 +378,14 @@ export function Sidebar({
           <Row k="activity" label="ACTIVITY" open={openRow} onToggle={toggleRow}>
             <p className="sb-note">NOT BUILT YET</p>
           </Row>
+          {/* SYSTEM — CPU, RAM, the GPUs and one session line per provider
+              (owner, 2026-11-01). LAST, so it sits right above the icon row:
+              the drawer grows upward and this is the one he keeps open. It is
+              told whether it is open only to pick its poll rate — see
+              `SystemOverview.tsx`. */}
+          <Row k="system" label="SYSTEM" open={openRow} onToggle={toggleRow} coRef={coSystemRef}>
+            <SystemOverview open={openRow === "system"} />
+          </Row>
         </div>
 
         <PinRow />
@@ -372,7 +397,7 @@ export function Sidebar({
             standing in the collapsed panel. A wrapper with nothing on it CAN be
             zero, and the meter inside it simply overflows and is clipped, which
             is the same thing `.sb-drawer` does one level up. */}
-        <div className="sb-meter-slot">
+        <div className="sb-meter-slot" ref={coMeterRef}>
           <ActivityMeter />
         </div>
       </div>
@@ -390,19 +415,37 @@ export function Sidebar({
  * that is not itself a sixth glyph. Re-assigning a filled slot belongs in
  * Settings, where every other profile preference already lives.
  */
-function PinRow() {
+export function PinRow() {
   const { pins, setPin } = usePins();
   const navigate = useNavigate();
   const [picking, setPicking] = useState<number | null>(null);
   const catalogue = pinCatalogue();
+  // CO-PRESENCE: okuro can show the five pinned pages as one row (its buttons are its members).
+  const { ref: coPinsRef } = useCopresenceTarget("ui:sidebar.pins", "Pinned pages");
 
   return (
-    <div className="sb-icons">
+    <div className="sb-icons" ref={coPinsRef} data-okuro-members="button">
       {Array.from({ length: PIN_SLOTS }, (_, slot) => {
         const resolved = resolvePin(pins[slot]);
-        // The old glyph set stays the FALLBACK art, so a slot never renders as
-        // a blank box while the profile loads or after a leaf is renamed away.
-        const Icon = PANEL_ICONS[slot] ?? PANEL_ICONS[0]!;
+        /* THE GLYPH COMES FROM THE PINNED LEAF, NOT FROM THE SLOT — fixed
+           2026-09-20. The owner: *"im sidepanel sind die icons zwar verlinkt,
+           aber es sind nicht die icons der subelemente die verlinkt sind."*
+
+           The line here read `PANEL_ICONS[slot]`, and its own comment called
+           that set the FALLBACK art — but nothing ever preferred anything
+           over it, so the fallback WAS the art. Five glyphs bound to the slot
+           position meant a pin could jump to NOTES while drawing a
+           speedometer: the target moved with the pin, the picture never did.
+
+           `icons.tsx` is blunt about what that set is — "SO THIS IS AN
+           INVENTION AND IT IS LABELLED ONE", five guesses at what the old
+           sidebar's panels were. The leaf's own glyph is not a guess: it is
+           the one the navigation already draws, and `leafIcon` is parity-
+           tested against `kids.length`.
+
+           PANEL_ICONS keeps exactly the job it was written for — the art for
+           an EMPTY slot, where there is no leaf to ask. */
+        const Icon = resolved?.icon ?? PANEL_ICONS[slot] ?? PANEL_ICONS[0]!;
         return (
           <button
             key={slot}
@@ -490,12 +533,15 @@ function Row({
   label,
   open,
   onToggle,
+  coRef,
   children,
 }: {
   k: RowKey;
   label: string;
   open: RowKey | null;
   onToggle(k: RowKey): void;
+  /** A row okuro can point at (useCopresenceTarget's ref), when it is one. */
+  coRef?: ReturnType<typeof useCopresenceTarget>["ref"];
   children: React.ReactNode;
 }) {
   const isOpen = open === k;
@@ -503,6 +549,7 @@ function Row({
   return (
     <>
       <button
+        ref={coRef}
         type="button"
         className="sb-row sh-ctl"
         aria-expanded={isOpen}
@@ -601,7 +648,19 @@ export function Chrome({
 
   return (
     <>
-      <div className="winctl sh-plate" {...plate}>
+      {/* NO `sh-plate` HERE — THE STRIP UNDERNEATH IS THE PLATE.
+          `shell.css` predicted this in writing when the class was added: the
+          window controls sit inside the top strip, which already wears one, so
+          a second veil and a second blur stack on the same pixels. The owner
+          saw it against white content on 2026-10-01 — *"there is an overlap
+          between the system-window icons and the top plate. if a content button
+          is white the difference can be seen"* — and the measurement matches:
+          `.winctl` 1561..1721 x 0..64 lies entirely inside `.top-plate`'s
+          0..64 band, two veils at opacity .4 reading as .64.
+
+          THE BLUR IS NOT LOST, ONLY THE DUPLICATE. `.genact` at the bottom
+          corner keeps its own, because nothing is underneath it there. */}
+      <div className="winctl" {...plate}>
         {/* THE FOUR THAT COLLAPSE. A wrapper rather than four collapsing
             children, because `gap` still applies between zero-width items — four
             glyphs at width 0 would have left 3 x 24px of dead plate behind. One

@@ -123,8 +123,27 @@ def sync_config() -> dict:
         "org_label": (fb.get("org_label") or "").strip(),
         "install_id": (fb.get("install_id") or "").strip(),
         "endpoint": (fb.get("endpoint") or DEFAULT_ENDPOINT).strip(),
-        "anon_key": (fb.get("anon_key") or DEFAULT_ANON_KEY).strip(),
+        "anon_key": _key_value(fb.get("anon_key")),
     }
+
+
+def _key_value(configured) -> str:
+    """The anon key, with ``secret:<name>`` resolved from the keyring.
+
+    config.yaml holds the NAME (secret hygiene rule 1: the keyring is the only
+    place a value exists); an unresolvable name degrades to the default key,
+    never to the reference string sent as a credential.
+    """
+    from okuro.keyring.refs import SecretRefError, parse_ref, resolve
+
+    raw = (configured or "").strip()
+    name = parse_ref(raw)
+    if name:
+        try:
+            return resolve(name).strip()
+        except (SecretRefError, ValueError):
+            return DEFAULT_ANON_KEY
+    return raw or DEFAULT_ANON_KEY
 
 
 def ensure_install_id() -> str:

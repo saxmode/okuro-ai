@@ -7,7 +7,7 @@
 //   hero at topic 0). The last topic's deepest + → is the TERMINAL (no silent loop
 //   — the caller shows an "End of deck" toast). Extracted from the runtime so the
 //   axis model + wrap + zero-dead-key boundaries are unit-testable in isolation.
-// index: navigate | jumpToTopic | firstCoord | lastCoord | positionLabel
+// index: navigate | jumpToTopic | snapToCell | firstCoord | lastCoord | positionLabel
 // AGENT_HEADER_END -->
 import type { DeckDoc, DeckLevel, DeckTopic, GridCoord, GridRow } from "./deck-types";
 import { DECK_LEVELS, hasCell, levelDisplayNum } from "./deck-types";
@@ -48,10 +48,18 @@ export function nearestLevel(topic: DeckTopic, level: DeckLevel): DeckLevel | nu
   return best;
 }
 
-/** The first content coordinate (topic 0, shallowest) — where hero → enters. */
+/** The level a reader lands on when ENTERING a topic from the cover or the index:
+ *  the audience's entry level (P5.1) snapped to what the topic has, else the
+ *  topic's shallowest. */
+function entryLevelFor(deck: DeckDoc, topic: DeckTopic): DeckLevel | null {
+  return (deck.entryLevel && nearestLevel(topic, deck.entryLevel)) || firstLevel(topic);
+}
+
+/** The first content coordinate — where hero → enters: topic 0 at the audience's
+ *  entry level (shallowest when the deck carries none). */
 export function firstCoord(deck: DeckDoc): GridCoord {
   const t0 = deck.topics[0];
-  const lvl = t0 ? firstLevel(t0) : null;
+  const lvl = t0 ? entryLevelFor(deck, t0) : null;
   return lvl ? { row: lvl, col: 0 } : { row: "index", col: 0 };
 }
 /** The last topic at its shallowest level — where End lands. */
@@ -116,13 +124,24 @@ export function navigate(deck: DeckDoc, c: GridCoord, dir: NavDir): NavResult {
   return { coord: { row: "hero", col: 0 }, axis: "x", event: "exit" }; // back out to cover
 }
 
+/** A coordinate the deck can show. A deep link (URL hash, a shared link) may name a
+ *  level its topic does not have — a thin topic ships fewer levels (K3) — and must
+ *  land on the nearest level it does have, never on an empty stage. */
+export function snapToCell(deck: DeckDoc, c: GridCoord): GridCoord {
+  if (!isLevel(c.row)) return c;
+  const topic = deck.topics[c.col];
+  if (!topic) return { row: "hero", col: 0 };
+  const lvl = nearestLevel(topic, c.row);
+  return lvl ? { row: lvl, col: c.col } : { row: "index", col: c.col };
+}
+
 /** Number-key jump: topic N at the CURRENT depth (frozen R25), snapped to a level
- *  the target topic has. From hero/index, lands at the topic's shallowest. */
+ *  the target topic has. From hero/index, lands at the audience's entry level. */
 export function jumpToTopic(deck: DeckDoc, c: GridCoord, topicIndex: number): GridCoord | null {
   const topic = deck.topics[topicIndex];
   if (!topic) return null;
   const cur = isLevel(c.row) ? c.row : null;
-  const lvl = (cur && nearestLevel(topic, cur)) || firstLevel(topic);
+  const lvl = (cur && nearestLevel(topic, cur)) || entryLevelFor(deck, topic);
   return lvl ? { row: lvl, col: topicIndex } : { row: "index", col: topicIndex };
 }
 

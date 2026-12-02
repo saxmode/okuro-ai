@@ -17,13 +17,18 @@
  * (D13) and the deliberation-panel-gated CapabilityGapCard (D14).
  */
 import { useState } from "react";
+import { useDraft } from "@/components/task/question-draft";
+import type { ProjectionQuestion } from "@/types/projection";
 import { useQueryClient } from "@tanstack/react-query";
 import type { SnapshotBlocker, GatePresentation } from "@/types/api";
 import { api } from "@/lib/api";
-import { humanizeSlug, parseApiDate } from "@/lib/format";
+import { formatElapsedSince, humanizeSlug } from "@/lib/format";
 import { Button } from "@/components/ui/button";
+import { Ban, Check, CheckCheck, CircleStop, OctagonX, PenLine, Play, RotateCcw, Route, ShieldCheck, SkipForward } from "lucide-react";
+import { CardAnswers } from "@/components/task/deck-answers";
 import { GatePanel } from "@/components/task/gate-panel";
 import { PART } from "@/lib/nouns";
+import { QuestionDetails } from "@/components/task/question-details";
 
 /**
  * GateBody — renders the plain-language gate copy. Prefers the backend's
@@ -37,68 +42,72 @@ function GateBody({
   fallback,
   extraDetails,
   taskId,
+  more,
 }: {
   payload?: Record<string, unknown>;
   fallback?: string;
   extraDetails?: React.ReactNode;
   /** Enables the P2.4 "re-check this wording"
-   *  control inside the technical-details disclosure. */
+   *  control inside the details. */
   taskId?: string;
+  /** Owner-level details of the card (the parts it is about, …) — the
+   *  same one disclosure as the why and the diagnostics (fb55aa4a). */
+  more?: React.ReactNode;
 }) {
   const p = payload?.presentation as GatePresentation | undefined;
   const details = p?.technical_details?.trim();
-
-  if (!p?.headline) {
-    // Back-compat: no structured presentation — show the (already clean) text.
-    return (
-      <div className="space-y-2">
-        {fallback && <p className="text-xs text-fg-muted">{fallback}</p>}
-        {(details || extraDetails) && (
-          <GateDetails text={details} extra={extraDetails} taskId={taskId} />
-        )}
-      </div>
-    );
-  }
+  const why = p?.headline ? p.explanation : undefined;
 
   return (
     <div className="space-y-1.5">
-      <p className="text-sm font-medium text-fg">{p.headline}</p>
-      {p.explanation && (
-        <p className="text-xs text-fg-muted">{p.explanation}</p>
+      {p?.headline ? (
+        <p className="text-sm font-medium text-fg">{p.headline}</p>
+      ) : (
+        // Back-compat: no structured presentation — show the (already clean) text.
+        fallback && <p className="text-xs text-fg-muted">{fallback}</p>
       )}
-      {p.action && (
+      {p?.headline && p.action && (
         <p className="text-xs font-medium text-fg">{p.action}</p>
       )}
-      {(details || extraDetails) && (
-        <GateDetails text={details} extra={extraDetails} taskId={taskId} />
+      {(why || more || details || extraDetails) && (
+        <GateDetails why={why} more={more} text={details} extra={extraDetails} taskId={taskId} />
       )}
     </div>
   );
 }
 
-/** Collapsed "Show technical details" disclosure — engineer diagnostics only. */
+/** The card's ONE "Details" disclosure (owner 2026-10-12, fb55aa4a): why it
+ *  asks, what it is about, then the engineer diagnostics. */
 function GateDetails({
+  why,
+  more,
   text,
   extra,
   taskId,
 }: {
+  why?: string;
+  more?: React.ReactNode;
   text?: string;
   extra?: React.ReactNode;
   taskId?: string;
 }) {
   return (
-    <details className="mt-1 rounded border border-border bg-surface/60 p-2">
-      <summary className="cursor-pointer select-none text-3xs case-label tracking-wider text-tertiary">
-        Show technical details
-      </summary>
-      {text && (
-        <p className="mt-1.5 whitespace-pre-wrap font-mono text-3xs text-tertiary">
-          {text}
-        </p>
+    <QuestionDetails>
+      {why && <p className="text-xs text-fg-muted">{why}</p>}
+      {more}
+      {(text || extra || taskId) && (
+        <div className="rounded border border-border bg-surface/60 p-2">
+          <div className="text-3xs case-label tracking-wider text-tertiary">Technical details</div>
+          {text && (
+            <p className="mt-1.5 whitespace-pre-wrap font-mono text-3xs text-tertiary">
+              {text}
+            </p>
+          )}
+          {extra && <div className="mt-1.5">{extra}</div>}
+          {taskId && <RefreshGateCopy taskId={taskId} />}
+        </div>
       )}
-      {extra && <div className="mt-1.5">{extra}</div>}
-      {taskId && <RefreshGateCopy taskId={taskId} />}
-    </details>
+    </QuestionDetails>
   );
 }
 
@@ -203,24 +212,8 @@ type ProposedRole = {
   why: string;
 };
 
-// ROCK-SOLID v5 P1.3 — used as "waiting {relativeSince(...)}" on all 5
-// blocker card kinds. Was "stuck {N} min" everywhere (evidence inventory
-// mismatch #7), including panel_confirmation where nothing is stuck — the
-// system is waiting exactly as designed, INFO not ALARM.
-function relativeSince(iso: string): string {
-  if (!iso) return "";
-  const ts = parseApiDate(iso).getTime();
-  if (!isFinite(ts)) return "";
-  const mins = Math.max(0, Math.round((Date.now() - ts) / 60000));
-  if (mins < 1) return "just now";
-  if (mins < 60) return `${mins} min`;
-  const hrs = Math.floor(mins / 60);
-  const rem = mins % 60;
-  return rem ? `${hrs}h ${rem}m` : `${hrs}h`;
-}
-
 /**
- * The "waiting N min" line every blocker card carries, plus the P2.2 stale
+ * The "waiting 2h 15m" line every blocker card carries, plus the P2.2 stale
  * note. One component rather than five copies: the copy on this line has
  * already drifted once (it read "stuck N min" on all five, including
  * panel_confirmation where nothing is stuck).
@@ -234,7 +227,7 @@ function WaitingFor({ blocker }: { blocker: SnapshotBlocker }) {
   if (!blocker.since) return null;
   return (
     <div className="text-3xs text-tertiary">
-      waiting {relativeSince(blocker.since)}
+      waiting {formatElapsedSince(blocker.since)}
       {blocker.stale && (
         <span className="ml-1.5">· still here whenever you are</span>
       )}
@@ -297,10 +290,18 @@ export function BlockerCard({
   blocker,
   taskId,
   onResolve,
+  feed,
+  partNames,
 }: {
   blocker: SnapshotBlocker | null;
   taskId: string;
   onResolve?: (response: unknown) => void;
+  /** B6 feed question for this blocker — when present the quality-check
+   *  card speaks its words (subject, why, the checker's issue, options with
+   *  consequences) instead of the presentation copy. */
+  feed?: ProjectionQuestion;
+  /** Role names of the parts the question is about (never part numbers). */
+  partNames?: string[];
 }) {
   if (!blocker) return null;
 
@@ -341,6 +342,7 @@ export function BlockerCard({
           blocker={blocker}
           header={header}
           onResolve={onResolve}
+          partNames={partNames}
         />
       </div>
     );
@@ -374,6 +376,8 @@ export function BlockerCard({
           blocker={blocker}
           header={header}
           onResolve={onResolve}
+          feed={feed}
+          partNames={partNames}
         />
       </div>
     );
@@ -489,23 +493,13 @@ function CapabilityGapInner({
           )}
         </div>
       )}
-      <div className="flex flex-wrap gap-2">
-        <Button
-          onClick={() => resolve("accept")}
-          disabled={pending !== null}
-          size="sm"
-        >
-          {pending === "accept" ? "…" : "Approve role creation"}
-        </Button>
-        <Button
-          onClick={() => resolve("decline")}
-          disabled={pending !== null}
-          size="sm"
-          variant="secondary"
-        >
-          {pending === "decline" ? "…" : "Decline"}
-        </Button>
-      </div>
+      {/* in the deck, the card's Dock line (deck-answers.tsx) */}
+      <CardAnswers answers={[
+        { id: "decline", label: "Decline", icon: Ban, variant: "secondary", disabled: pending !== null,
+          busy: pending === "decline", onSelect: () => void resolve("decline") },
+        { id: "accept", label: "Approve role creation", icon: Check, primary: true, disabled: pending !== null,
+          busy: pending === "accept", onSelect: () => void resolve("accept") },
+      ]} />
       {error && <p className="text-3xs text-error">{error}</p>}
     </div>
   );
@@ -528,11 +522,14 @@ function PanelConfirmInner({
   const top_similarity = (blocker.payload?.top_similarity as number) ?? 0;
   const mentioned_roles =
     (blocker.payload?.mentioned_roles as string[]) ?? [];
-  const [selected, setSelected] = useState<Set<string>>(
+  // The owner's choices live in the question's draft, so they survive the
+  // deck moving the card between dock and modal (question-draft.tsx).
+  const [selected, setSelected] = useDraft<Set<string>>(
+    "roles.selected",
     () => new Set(quality_weak ? [] : proposed.map((p) => p.role_id)),
   );
-  const [extras, setExtras] = useState<Set<string>>(() => new Set(mentioned_roles));
-  const [extraTyped, setExtraTyped] = useState("");
+  const [extras, setExtras] = useDraft<Set<string>>("roles.extras", () => new Set(mentioned_roles));
+  const [extraTyped, setExtraTyped] = useDraft("roles.typed", "");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -686,13 +683,10 @@ function PanelConfirmInner({
           className="w-full rounded border border-border bg-surface px-2 py-1.5 text-xs text-fg placeholder:text-tertiary focus:border-accent focus:outline-none"
         />
       </div>
-      <div className="flex gap-2">
-        <Button onClick={confirm} disabled={pending} size="sm" className="flex-1">
-          {pending
-            ? "Confirming…"
-            : `Confirm panel (${selected.size + extras.size + extraTyped.split(",").filter((s) => s.trim()).length})`}
-        </Button>
-      </div>
+      <CardAnswers className="flex gap-2" answers={[
+        { id: "confirm-panel", icon: Check, primary: true, busy: pending, onSelect: () => void confirm(),
+          label: `Confirm panel (${selected.size + extras.size + extraTyped.split(",").filter((s) => s.trim()).length})` },
+      ]} />
       {error && <p className="text-3xs text-error">{error}</p>}
     </div>
   );
@@ -764,9 +758,8 @@ function GenericBlocker({
       )}
       <div className="flex gap-2">
         {hasEndpoint ? (
-          <Button onClick={go} disabled={pending} size="sm">
-            {pending ? "…" : "Continue"}
-          </Button>
+          <CardAnswers answers={[{ id: "continue", label: "Continue", icon: Play, primary: true, busy: pending,
+            onSelect: () => void go() }]} />
         ) : (
           <p className="text-3xs text-tertiary">
             This task needs you, but this okuro build doesn't recognise how to
@@ -784,11 +777,15 @@ function BlockedReviewInner({
   blocker,
   header,
   onResolve,
+  feed,
+  partNames,
 }: {
   taskId: string;
   blocker: SnapshotBlocker;
   header: string;
   onResolve?: (response: unknown) => void;
+  feed?: ProjectionQuestion;
+  partNames?: string[];
 }) {
   const qc = useQueryClient();
   const recommended = recommendedOption(blocker.payload);
@@ -806,8 +803,10 @@ function BlockedReviewInner({
     verdict === "NEEDS_USER" || (blocker.payload?.cause as string) === "decision";
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [showDecide, setShowDecide] = useState(needsDecision);
-  const [decision, setDecision] = useState("");
+  // The owner's note to the AI lives in the question's draft, so it survives
+  // the deck moving the card between dock and modal (question-draft.tsx).
+  const [showDecide, setShowDecide] = useDraft("qc.showNote", needsDecision);
+  const [decision, setDecision] = useDraft("qc.note", "");
 
   // action="retry" re-runs the flagged subtasks (work + review); "override"
   // accepts the FAIL; "decide" injects the user's authoritative ruling (locked
@@ -815,7 +814,7 @@ function BlockedReviewInner({
   // instead of re-inventing one each round. All hit the same endpoint; the
   // body's `action` selects the path.
   async function resolve(
-    action: "retry" | "override" | "decide",
+    action: "retry" | "override" | "decide" | "replan" | "continue" | "stop",
     extra?: Record<string, unknown>,
   ) {
     setPending(action);
@@ -835,6 +834,129 @@ function BlockedReviewInner({
     }
   }
 
+  if (feed) {
+    const opt = (id: string) => feed.options.find((o) => o.option_id === id);
+    const rec = feed.recommendation?.option_id ?? recommended;
+    const tryAgain = opt("retry");
+    // a failure no retry can fix: the feed offers the plan change instead
+    const changePlan = opt("replan");
+    const accept = opt("override");
+    // WP A4 — an exit card (a spent time budget, a stuck plan, the AI service
+    // down): Continue (the step starts again and keeps the notes of its last
+    // try; the feed says what it costs) or Stop (end this run). No note: the
+    // run could not go on for a reason that is not the work's.
+    const goOn = opt("continue");
+    const stopRun = opt("stop");
+    return (
+      <div
+        className="space-y-3 rounded border border-warning/50 bg-warning-subtle/40 p-4"
+        data-testid="quality-check-card"
+      >
+        <div className="flex items-baseline justify-between gap-3">
+          {/* the feed's heading: "Quality check" only when a review failed */}
+          <div className="text-2xs case-label tracking-wider text-warning" data-testid="quality-check-heading">
+            {feed.headline ?? "Quality check"}
+          </div>
+          <WaitingFor blocker={blocker} />
+        </div>
+        <p className="text-sm font-medium text-fg">{feed.subject}</p>
+        {feed.issue && (
+          <blockquote className="rounded border border-border bg-surface p-2 text-xs text-fg-muted" data-testid="quality-check-issue">
+            <span className="text-3xs case-label tracking-wider text-tertiary">{feed.issue_word ?? "The check says"}</span>
+            <p className="mt-1">{feed.issue}</p>
+          </blockquote>
+        )}
+        {showDecide && (
+          <div className="space-y-1.5 rounded border border-accent/40 bg-accent-subtle/30 p-2">
+            <div className="text-3xs case-label tracking-wider text-accent">Your note to the AI</div>
+            <textarea
+              value={decision}
+              onChange={(e) => setDecision(e.target.value)}
+              rows={3}
+              placeholder="Tell the AI what to do — e.g. 'Keep the original wording and finish the deck.'"
+              className="w-full rounded border border-border bg-surface p-2 text-2xs text-fg"
+            />
+            <Button
+              onClick={() => resolve("decide", { decision, subtask_id: cappedSubtasks[0] ?? "" })}
+              disabled={pending !== null || decision.trim().length === 0}
+              size="sm"
+            >
+              {pending === "decide" ? "Sending…" : "Try again with this note"}
+            </Button>
+          </div>
+        )}
+        {/* the answers, the backend's recommendation the main one; in the deck the card's Dock line */}
+        <CardAnswers answers={[
+          ...(tryAgain ? [{ id: "retry", label: tryAgain.label, icon: RotateCcw, primary: rec === "retry",
+            variant: variantForOption("retry", rec), disabled: pending !== null, busy: pending === "retry",
+            onSelect: () => void resolve("retry") }] : []),
+          ...(changePlan ? [{ id: "replan", label: changePlan.label, icon: Route, primary: rec === "replan",
+            variant: variantForOption("replan", rec), disabled: pending !== null, busy: pending === "replan",
+            testId: "quality-check-replan", onSelect: () => void resolve("replan") }] : []),
+          ...(goOn ? [{ id: "continue", label: goOn.label, icon: Play, primary: rec === "continue",
+            variant: variantForOption("continue", rec), disabled: pending !== null, busy: pending === "continue",
+            testId: "quality-check-continue", onSelect: () => void resolve("continue") }] : []),
+          ...(stopRun ? [{ id: "stop", label: stopRun.label, icon: CircleStop, primary: rec === "stop",
+            variant: variantForOption("stop", rec), disabled: pending !== null, busy: pending === "stop",
+            testId: "quality-check-stop", onSelect: () => void resolve("stop") }] : []),
+          ...(!showDecide && !goOn ? [{ id: "note", label: "Try again with a note", icon: PenLine,
+            variant: "outline" as const, disabled: pending !== null, onSelect: () => setShowDecide(true) }] : []),
+          ...(accept ? [{ id: "override", label: accept.label, icon: ShieldCheck, primary: rec === "override",
+            variant: variantForOption("override", rec), disabled: pending !== null, busy: pending === "override",
+            onSelect: () => void resolve("override") }] : []),
+        ]} />
+        <QuestionDetails>
+          {feed.why_now && <p className="text-xs text-fg-muted">{feed.why_now}</p>}
+          {partNames && partNames.length > 0 && (
+            <p className="text-3xs text-tertiary">About: {partNames.join(", ")}</p>
+          )}
+          <ul className="space-y-0.5 text-3xs text-tertiary">
+            {[tryAgain, changePlan, goOn, stopRun, accept].filter(Boolean).map((o) => (
+              <li key={o!.option_id}>
+                <span className="text-fg-muted">{o!.label}</span> — {o!.consequence}
+              </li>
+            ))}
+            {feed.recommendation && (
+              <li>
+                okuro suggests: <span className="text-fg-muted">{feed.recommendation.label}</span>
+                {feed.recommendation.reason ? ` — ${feed.recommendation.reason}` : ""}
+              </li>
+            )}
+            <li>{feed.who_may_answer.text}</li>
+          </ul>
+        </QuestionDetails>
+        {error && <p className="text-3xs text-error">{error}</p>}
+      </div>
+    );
+  }
+
+  // WP A4 — an exit card shown without the feed (the task header): the
+  // engine's own words, and its two answers only. Retry / Override / Decide
+  // do not apply to it (the endpoint refuses them).
+  if (blocker.payload?.reason_class) {
+    return (
+      <div
+        className="space-y-3 rounded border border-warning/50 bg-warning-subtle/40 p-4"
+        data-testid="exit-card"
+      >
+        <div className="flex items-baseline justify-between">
+          <div className="text-2xs case-label tracking-wider text-warning">{header}</div>
+          <WaitingFor blocker={blocker} />
+        </div>
+        <GateBody payload={blocker.payload} fallback={blocker.summary} taskId={taskId} />
+        <CardAnswers answers={[
+          { id: "stop", label: "Stop", icon: CircleStop, primary: recommended === "stop",
+            variant: variantForOption("stop", recommended), disabled: pending !== null, busy: pending === "stop",
+            testId: "exit-stop", onSelect: () => void resolve("stop") },
+          { id: "continue", label: "Continue", icon: Play, primary: recommended !== "stop",
+            variant: variantForOption("continue", recommended), disabled: pending !== null, busy: pending === "continue",
+            testId: "exit-continue", onSelect: () => void resolve("continue") },
+        ]} />
+        {error && <p className="text-3xs text-error">{error}</p>}
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-3 rounded border border-warning/50 bg-warning-subtle/40 p-4">
       <div className="flex items-baseline justify-between">
@@ -847,6 +969,24 @@ function BlockedReviewInner({
         payload={blocker.payload}
         fallback={blocker.summary}
         taskId={taskId}
+        more={
+          <>
+            {cappedSubtasks.length > 0 && (
+              <div className="text-3xs text-tertiary">
+                <span className="case-label tracking-wider">Affected part:</span>{" "}
+                <span className="font-mono text-fg-muted">
+                  {cappedSubtasks.join(", ")}
+                </span>
+              </div>
+            )}
+            <p className="text-3xs text-tertiary">
+              <strong>Decide</strong> — tell the AI what to do, then it re-runs (best
+              when it's waiting on your call). <strong>Retry</strong> — run the flagged
+              work again and re-check it. <strong>Override</strong> — accept the result
+              as-is and move on.
+            </p>
+          </>
+        }
         extraDetails={
           findings.length > 0 ? (
             <div className="space-y-1.5">
@@ -882,14 +1022,6 @@ function BlockedReviewInner({
           ) : undefined
         }
       />
-      {cappedSubtasks.length > 0 && (
-        <div className="text-3xs text-tertiary">
-          <span className="case-label tracking-wider">Affected part:</span>{" "}
-          <span className="font-mono text-fg-muted">
-            {cappedSubtasks.join(", ")}
-          </span>
-        </div>
-      )}
       {showDecide && (
         <div className="space-y-1.5 rounded border border-accent/40 bg-accent-subtle/30 p-2">
           <div className="text-3xs case-label tracking-wider text-accent">
@@ -921,42 +1053,16 @@ function BlockedReviewInner({
           while the payload had a specific answer. "Decide" is an affordance
           for retry-with-guidance, so it takes the highlight only when the
           gate recommends retry AND the form is not already open. */}
-      <div className="flex flex-wrap gap-2">
-        {!showDecide && (
-          <Button
-            onClick={() => setShowDecide(true)}
-            disabled={pending !== null}
-            size="sm"
-            variant={variantForOption("retry", recommended)}
-            className="flex-1"
-          >
-            Decide
-          </Button>
-        )}
-        <Button
-          onClick={() => resolve("retry")}
-          disabled={pending !== null}
-          size="sm"
-          variant={showDecide ? variantForOption("retry", recommended) : "outline"}
-          className={showDecide ? undefined : "flex-1"}
-        >
-          {pending === "retry" ? "Retrying…" : "Retry flagged work"}
-        </Button>
-        <Button
-          onClick={() => resolve("override")}
-          disabled={pending !== null}
-          size="sm"
-          variant={variantForOption("override", recommended)}
-        >
-          {pending === "override" ? "…" : "Override & continue"}
-        </Button>
-      </div>
-      <p className="text-3xs text-tertiary">
-        <strong>Decide</strong> — tell the AI what to do, then it re-runs (best
-        when it's waiting on your call). <strong>Retry</strong> — run the flagged
-        work again and re-check it. <strong>Override</strong> — accept the result
-        as-is and move on.
-      </p>
+      <CardAnswers answers={[
+        ...(!showDecide ? [{ id: "decide", label: "Decide", icon: PenLine, variant: variantForOption("retry", recommended),
+          disabled: pending !== null, onSelect: () => setShowDecide(true) }] : []),
+        { id: "retry", label: "Retry flagged work", icon: RotateCcw, primary: recommended === "retry",
+          variant: showDecide ? variantForOption("retry", recommended) : "outline", disabled: pending !== null,
+          busy: pending === "retry", onSelect: () => void resolve("retry") },
+        { id: "override", label: "Override & continue", icon: ShieldCheck, primary: recommended !== "retry",
+          variant: variantForOption("override", recommended), disabled: pending !== null, busy: pending === "override",
+          onSelect: () => void resolve("override") },
+      ]} />
       {error && <p className="text-3xs text-error">{error}</p>}
     </div>
   );
@@ -967,11 +1073,15 @@ function TimeoutCapInner({
   blocker,
   header,
   onResolve,
+  partNames,
 }: {
   taskId: string;
   blocker: SnapshotBlocker;
   header: string;
   onResolve?: (response: unknown) => void;
+  /** Role names from the B6 feed — when present, the part number and role
+   *  id stay out of the owner's view. */
+  partNames?: string[];
 }) {
   const qc = useQueryClient();
   const recommended = recommendedOption(blocker.payload);
@@ -1019,6 +1129,41 @@ function TimeoutCapInner({
         payload={blocker.payload}
         fallback={blocker.summary}
         taskId={taskId}
+        more={
+          partNames && partNames.length > 0 ? (
+            <p className="text-3xs text-tertiary" data-testid="timeout-about">
+              About: {partNames.join(", ")} · tried {retries} of {maxRetries}
+              {lastTimeout > 0 ? ` · last limit ${Math.round(lastTimeout / 60)} min` : ""}
+            </p>
+          ) : (
+          <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-3xs text-tertiary">
+            {subtaskId && (
+              <div>
+                <span className="case-label tracking-wider">{PART}</span>
+                <span className="ml-2 font-mono text-fg-muted">{subtaskId}</span>
+              </div>
+            )}
+            {role && (
+              <div>
+                <span className="case-label tracking-wider">role</span>
+                <span className="ml-2 font-mono text-fg-muted">{role}</span>
+              </div>
+            )}
+            <div>
+              <span className="case-label tracking-wider">retries</span>
+              <span className="ml-2 font-mono text-fg-muted">
+                {retries}/{maxRetries}
+              </span>
+            </div>
+            {lastTimeout > 0 && (
+              <div>
+                <span className="case-label tracking-wider">last timeout</span>
+                <span className="ml-2 font-mono text-fg-muted">{lastTimeout}s</span>
+              </div>
+            )}
+          </div>
+          )
+        }
         extraDetails={
           lastError ? (
             <pre className="whitespace-pre-wrap break-all text-3xs text-fg-muted">
@@ -1027,72 +1172,24 @@ function TimeoutCapInner({
           ) : undefined
         }
       />
-      <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-3xs text-tertiary">
-        {subtaskId && (
-          <div>
-            <span className="case-label tracking-wider">{PART}</span>
-            <span className="ml-2 font-mono text-fg-muted">{subtaskId}</span>
-          </div>
-        )}
-        {role && (
-          <div>
-            <span className="case-label tracking-wider">role</span>
-            <span className="ml-2 font-mono text-fg-muted">{role}</span>
-          </div>
-        )}
-        <div>
-          <span className="case-label tracking-wider">retries</span>
-          <span className="ml-2 font-mono text-fg-muted">
-            {retries}/{maxRetries}
-          </span>
-        </div>
-        {lastTimeout > 0 && (
-          <div>
-            <span className="case-label tracking-wider">last timeout</span>
-            <span className="ml-2 font-mono text-fg-muted">{lastTimeout}s</span>
-          </div>
-        )}
-      </div>
       {/* Visual hierarchy across the 4 options (evidence inventory #16 —
           same row, no cue which is the safe default): Extend + retry is
           the recommended default (primary, filled); Mark done / Skip are
           real but secondary choices (outline); Permanently fail stays
           destructive (red) — the one option that can't be undone by
           retrying again. */}
-      <div className="flex flex-wrap gap-2">
-        <Button
-          onClick={() => resolve("extend_and_retry")}
-          disabled={pending !== null}
-          size="sm"
-          variant={variantForOption("extend_and_retry", recommended)}
-        >
-          {pending === "extend_and_retry" ? "…" : "Extend + retry"}
-        </Button>
-        <Button
-          onClick={() => resolve("mark_done")}
-          disabled={pending !== null}
-          size="sm"
-          variant={variantForOption("mark_done", recommended)}
-        >
-          {pending === "mark_done" ? "…" : "Mark done"}
-        </Button>
-        <Button
-          onClick={() => resolve("skip")}
-          disabled={pending !== null}
-          size="sm"
-          variant="outline"
-        >
-          {pending === "skip" ? "…" : "Skip + cascade"}
-        </Button>
-        <Button
-          onClick={() => resolve("permanent_fail")}
-          disabled={pending !== null}
-          size="sm"
-          variant="destructive"
-        >
-          {pending === "permanent_fail" ? "…" : "Permanently fail"}
-        </Button>
-      </div>
+      <CardAnswers answers={[
+        { id: "permanent_fail", label: "Permanently fail", icon: OctagonX, variant: "destructive",
+          disabled: pending !== null, busy: pending === "permanent_fail", onSelect: () => void resolve("permanent_fail") },
+        { id: "skip", label: "Skip + cascade", icon: SkipForward, variant: "outline",
+          disabled: pending !== null, busy: pending === "skip", onSelect: () => void resolve("skip") },
+        { id: "mark_done", label: "Mark done", icon: CheckCheck, primary: recommended === "mark_done",
+          variant: variantForOption("mark_done", recommended), disabled: pending !== null, busy: pending === "mark_done",
+          onSelect: () => void resolve("mark_done") },
+        { id: "extend_and_retry", label: "Extend + retry", icon: RotateCcw, primary: recommended !== "mark_done",
+          variant: variantForOption("extend_and_retry", recommended), disabled: pending !== null,
+          busy: pending === "extend_and_retry", onSelect: () => void resolve("extend_and_retry") },
+      ]} />
       {error && <p className="text-3xs text-error">{error}</p>}
     </div>
   );

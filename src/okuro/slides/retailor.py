@@ -105,15 +105,16 @@ def _axis_directives(
 
 def build_retailor_instruction(
     *,
-    recipient_ident: str = "",
-    lens: str = "",
+    reader: str = "",
     density: Optional[str] = None,
     jargon: Optional[str] = None,
     language: Optional[str] = None,
 ) -> str:
     """Compose the natural-language re-tailor instruction handed to the edit
     agent. Always pins the edit to text-only ``update_element`` ops with stable
-    geometry + ids, then layers the recipient lens and explicit axes."""
+    geometry + ids, then layers the reader block (peer.profile_v2.reader_ops —
+    registry text, plus the name only on the owner's opt-in) and the explicit
+    axes."""
     parts: list[str] = [
         "RE-TAILOR this deck for a different audience. This is a WORDING pass, "
         "NOT a redesign: adjust ONLY the text of existing elements via "
@@ -124,13 +125,8 @@ def build_retailor_instruction(
         "the source.",
     ]
 
-    if recipient_ident or lens:
-        recip = "RECIPIENT (tune wording, framing, and flight-level to them):"
-        if recipient_ident:
-            recip += f"\n  {recipient_ident}"
-        if lens:
-            recip += f"\n{lens}"
-        parts.append(recip.strip())
+    if reader.strip():
+        parts.append(reader.strip())
 
     parts.extend(_axis_directives(density, jargon, language))
 
@@ -149,11 +145,12 @@ def retailor_deck(
     jargon: Optional[str] = None,
     language: Optional[str] = None,
     as_variant: bool = True,
+    mention_audience_members: bool = False,
     provider: Optional[str] = None,
 ) -> dict[str, Any]:
     """Re-tailor an existing deck to a recipient + density/jargon/language axes.
 
-    Builds a re-tailor instruction (recipient lens + explicit axes) and runs it
+    Builds a re-tailor instruction (reader block + explicit axes) and runs it
     through the shared scoped-ops edit path (``update_element`` only — geometry
     and ids stay stable). With ``as_variant`` the result is saved as a NEW deck
     linked to the source (``variantOf`` + ``variantMeta``); otherwise the deck is
@@ -170,22 +167,31 @@ def retailor_deck(
     if not (person_id or density or jargon or language):
         raise ValueError("nothing to re-tailor — pass person_id and/or density/jargon/language")
 
-    # Recipient lens (reuse the generator's identity + person_lens projection).
-    ident, lens = "", ""
+    # The reader, through the people seam: registry guidance only; the name
+    # (and the variant title naming them) only on the owner's opt-in (D-P1).
+    # Raises one of reader_ops.REFUSALS: a constraint no renderer honours, or
+    # a reader record that cannot be read for that check (fail closed).
+    reader = {"block": "", "lines": 0, "named": ""}
     if person_id:
-        from okuro.slides.generate import _recipient_identity
+        from okuro.peer.profile_v2.reader_ops import reader_guidance, skip_reason
 
-        ident = _recipient_identity(person_id)
-        try:
-            from okuro.peer.persons import person_lens
-
-            lens = person_lens(person_id, context=doc.title) or ""
-        except Exception as exc:  # noqa: BLE001
-            logger.info("person_lens failed for %s: %s", person_id, exc)
+        # A WORDING pass: it patches text and cannot draw, so the reader's
+        # presentation never reaches it (review fbdb307a M1).
+        reader = reader_guidance(person_id, can_draw=False,
+                                 mention_audience_members=mention_audience_members,
+                                 surface="slides retailor")
+        # Nothing to act on: a wording pass would be a paid call that re-words
+        # for nobody, and a variant would claim a tailoring that never happened.
+        if not reader["block"] and not (density or jargon or language):
+            detail = doc.to_detail()
+            detail.update(op_errors=[], ops_applied=0, as_variant=False,
+                          applied={"person_id": person_id, "reader_guidance": 0},
+                          skipped=skip_reason(reader))
+            return detail
+    named = reader["named"]
 
     instruction = build_retailor_instruction(
-        recipient_ident=ident,
-        lens=lens,
+        reader=reader["block"],
         density=density,
         jargon=jargon,
         language=language,
@@ -219,7 +225,9 @@ def retailor_deck(
             new_deck["maxDepth"] = max_depth
         if person_id:
             new_deck["recipient"] = person_id
-        suffix = ident or person_id or language or density or jargon or "variant"
+        # The title is deck content a later edit sends to a model: it names
+        # the reader only when the owner chose to name them.
+        suffix = named or language or density or jargon or "variant"
         title = f"{doc.title} — {suffix}"
         # New id: drop the source id so save_deck mints a fresh slug from title.
         new_deck.pop("id", None)
@@ -242,7 +250,7 @@ def retailor_deck(
     detail = saved.to_detail()
     detail["op_errors"] = op_errors
     detail["ops_applied"] = ops_applied
-    detail["applied"] = applied
+    detail["applied"] = {**applied, "reader_guidance": reader["lines"]}
     detail["as_variant"] = as_variant
     return detail
 

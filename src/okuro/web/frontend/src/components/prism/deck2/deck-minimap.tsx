@@ -41,7 +41,7 @@ export function DeckMiniMap({ deck, current, onNavigate }: DeckMiniMapProps) {
                   data-testid={active ? "mm-dot-active" : undefined}
                   disabled={!has}
                   aria-current={active ? "true" : undefined}
-                  title={`${t.title} · ${DECK_LEVEL_LABELS[l]}`}
+                  title={`${t.title} · ${DECK_LEVEL_LABELS[l]}${has ? "" : " — nothing new at this depth"}`}
                   onClick={() => has && onNavigate({ row: l, col: ti })}
                 />
               );

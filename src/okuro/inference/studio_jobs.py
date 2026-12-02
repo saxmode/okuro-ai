@@ -9,7 +9,7 @@
 #          (DP10) so the UI has a single progress contract: {phase, message, pct}.
 # index:
 #   JobState / ProgressEvent / Job        (contracts)
-#   class JobManager                       (create / get / run_async / events_since)
+#   class JobManager                       (create / get / running / run_async / events_since)
 #   JOBS                                   (process-wide singleton)
 # AGENT_HEADER_END -->
 """Studio job registry — progress for setup + generation.
@@ -107,6 +107,13 @@ class JobManager:
     def get(self, job_id: str) -> Optional[Job]:
         with self._lock:
             return self._jobs.get(job_id)
+
+    def running(self) -> list[dict]:
+        """Jobs still running, by kind and id — what a restart would cut (the
+        deploy drain waits for them; /api/health ``studio_jobs_running``)."""
+        with self._lock:
+            jobs = list(self._jobs.values())
+        return [{"name": f"{j.kind} (job {j.id[:8]})"} for j in jobs if j.state == RUNNING]
 
     def cancel(self, job_id: str) -> bool:
         """Request cancellation of a running job. Returns False for an unknown or

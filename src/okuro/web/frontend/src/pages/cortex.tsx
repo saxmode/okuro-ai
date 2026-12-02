@@ -14,6 +14,7 @@ import {
   FolderOpen,
 } from "lucide-react";
 import { Input } from "@/components/ui/input";
+import { PathPicker } from "@/components/ui/path-picker";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { EmptyState } from "@/components/ui/empty-state";
@@ -32,6 +33,7 @@ import { cn } from "@/lib/utils";
 import { sectionSlugs } from "@/shell/views/sections";
 import type { LeafViewProps } from "@/shell/views/registry";
 import { useSectionTitle } from "@/shell/components/PageTitle";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
 
 /**
  * /cortex — codebase search + index visibility.
@@ -194,6 +196,9 @@ const SECTION_AT = (index: number): CortexSection => {
 };
 
 export function CortexPage({ view, onSelectView }: Partial<LeafViewProps> = {}) {
+  // CO-PRESENCE: the search mode and the query are steps of okuro's guide (a search only reads the index).
+  const { ref: coModeRef } = useCopresenceTarget("ui:cortex.mode", "Search mode");
+  const { ref: coQueryRef } = useCopresenceTarget("ui:cortex.query", "Search query");
   /**
    * THE MODE IS A SECTION, so it lives in `?view=` — Q7/Q-C1, ruled.
    *
@@ -344,6 +349,7 @@ export function CortexPage({ view, onSelectView }: Partial<LeafViewProps> = {}) 
     () => ({
       actions: (
         <Segmented
+          rootRef={coModeRef}
           ariaLabel="Cortex search mode"
           value={mode}
           onChange={(v) => setMode(v as string)}
@@ -356,7 +362,7 @@ export function CortexPage({ view, onSelectView }: Partial<LeafViewProps> = {}) 
       ),
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [mode],
+    [mode, coModeRef],
   );
   useSectionTitle(header);
 
@@ -404,6 +410,7 @@ export function CortexPage({ view, onSelectView }: Partial<LeafViewProps> = {}) 
           <div className="relative">
             <Search className="absolute left-2.5 top-2.5 h-3.5 w-3.5 text-tertiary" />
             <Input
+              ref={coQueryRef}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder={
@@ -666,6 +673,10 @@ function RegisteredRootsPanel({
 }) {
   const setOpen = (next: boolean | ((v: boolean) => boolean)) =>
     onOpenChange(typeof next === "function" ? next(open) : next);
+  // CO-PRESENCE: the folder and Register are steps of okuro's guide; Register is the user's
+  // (with "Reindex immediately" it also starts indexing the whole folder).
+  const { ref: coFolderRef } = useCopresenceTarget("ui:cortex.root-path", "Project folder");
+  const { ref: coRegisterRef } = useCopresenceTarget("ui:cortex.register", "Register");
   const [path, setPath] = useState("");
   const [slug, setSlug] = useState("");
   const [name, setName] = useState("");
@@ -804,13 +815,18 @@ function RegisteredRootsPanel({
               </span>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-[2fr_1fr_1fr] gap-2">
-              <Input
-                value={path}
-                onChange={(e) => setPath(e.target.value)}
-                placeholder="/absolute/path/to/project"
-                className="bg-surface text-xs h-8 font-mono"
-                required
-              />
+              <div ref={coFolderRef} className="min-w-0">
+                <PathPicker
+                  mode="directory"
+                  value={path}
+                  onChange={setPath}
+                  placeholder="/absolute/path/to/project"
+                  aria-label="Project folder"
+                  inputClassName="bg-surface text-xs h-8"
+                  size="sm"
+                  required
+                />
+              </div>
               <Input
                 value={slug}
                 onChange={(e) => setSlug(e.target.value)}
@@ -835,6 +851,7 @@ function RegisteredRootsPanel({
                 Reindex immediately after registering
               </label>
               <Button
+                ref={coRegisterRef}
                 type="submit"
                 size="sm"
                 className="h-7 text-xs"

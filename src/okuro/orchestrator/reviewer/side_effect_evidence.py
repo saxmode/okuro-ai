@@ -8,9 +8,12 @@
 #   UNPROVEN even when satisfied, forcing retry exhaustion. This module
 #   reads those side effects directly (okuro.db, git log) and renders an
 #   authoritative evidence block injected into the Critic prompt.
+#   Also the Recipe store's own verdict on every Recipe the phase names
+#   (which declared modes can run and are proven), so a mode finding quotes
+#   the contract's sentence instead of re-arguing it each round.
 # index: imports | _is_memory_ac | _is_git_ac | detect_side_effect_acs
 #        | _gather_memory_evidence | _gather_git_evidence
-#        | build_side_effect_evidence
+#        | recipe_ids_in / recipe_mode_evidence | build_side_effect_evidence
 # AGENT_HEADER_END -->
 """Orchestrator-side verification of side-effect acceptance criteria.
 
@@ -181,18 +184,84 @@ def _gather_git_evidence(task: Any, *, limit: int = 15) -> list[str]:
     return [ln for ln in res.stdout.splitlines() if ln.strip()][:limit]
 
 
-def build_side_effect_evidence(task: Any, phase: Any) -> str:
+#: A Recipe id as a deliverable writes it: ``<module>/<model_ref>``.
+_RECIPE_ID_RE = re.compile(r"\b([a-z][a-z0-9-]*)/([A-Za-z0-9][\w.\-]*[\w])")
+
+
+def recipe_ids_in(texts: list[str]) -> list[str]:
+    """Recipe ids named in ``texts`` that exist in the store (a ``<module>``
+    that is a Module, a version under that id), first-seen order."""
+    try:
+        from okuro.ai_models import recipes as R
+
+        modules = {m["id"] for m in R.list_modules()}
+    except Exception as exc:  # noqa: BLE001 — no store: nothing to verify
+        log.warning("side_effect_evidence: recipe store unavailable: %s", exc)
+        return []
+    out: list[str] = []
+    for text in texts:
+        for mod, ref in _RECIPE_ID_RE.findall(text or ""):
+            rid = f"{mod}/{ref}"
+            if mod in modules and rid not in out and R.get(rid) is not None:
+                out.append(rid)
+    return out
+
+
+def recipe_mode_evidence(recipe_ids: list[str]) -> str:
+    """The store's verdict per Recipe (newest version): declared modes, which
+    cannot run on their graph (write-time refusal), which a test run proved,
+    and the contract's sentence for the rest. '' when there is none."""
+    from okuro.ai_models import recipes as R
+
+    lines: list[str] = []
+    for rid in recipe_ids:
+        try:
+            rec = max(R.versions(rid), key=lambda r: r["version"])
+            cov = R.coverage(rid, rec["version"])
+            problems = R.mode_problems(rec)
+        except Exception as exc:  # noqa: BLE001 — one unreadable Recipe is skipped
+            log.warning("side_effect_evidence: coverage of %s failed: %s", rid, exc)
+            continue
+        own = sorted(rec.get("graphs") or {})
+        lines.append(f"- `{rid}` v{rec['version']} ({rec['status']}) declares "
+                     f"{', '.join(cov['declared']) or 'no mode'}; graph per mode: "
+                     f"{', '.join(own) or 'none (one graph serves every declared mode)'}")
+        for m, why in problems.items():
+            lines.append(f"  - CANNOT RUN {m}: {why}")
+        lines.append(f"  - proven by a test run: {', '.join(cov['proven']) or 'none yet'}")
+        if cov["refusal"]:
+            lines.append(f"  - store refusal: {cov['refusal']}")
+    if not lines:
+        return ""
+    return ("## Recipe mode coverage (read directly from the Recipe store — the "
+            "contract's own verdict)\n" + "\n".join(lines) + "\n\n"
+            "Judge every mode claim by THIS block. A mode marked CANNOT RUN is a "
+            "load_bearing defect: quote that line as the finding's suggested_fix — it "
+            "says exactly what to change. A draft needs no proof yet: the store keeps it "
+            "a draft until each declared mode is proven, so missing proof on a draft is "
+            "not a finding; claiming a mode works without the proof is.")
+
+
+def build_side_effect_evidence(task: Any, phase: Any,
+                               deliverable_text: Optional[dict] = None) -> str:
     """Render the ORCHESTRATOR-VERIFIED evidence block for the Critic prompt.
 
-    Returns a markdown string. When no side-effect ACs are declared (the
-    common case) returns a single ``_(none)_`` sentinel so the prompt slot
-    stays inert — no behavioural change for the vast majority of phases.
+    Returns a markdown string. When no side-effect ACs are declared and the
+    phase names no Recipe (the common case) returns a single ``_(none)_``
+    sentinel so the prompt slot stays inert — no behavioural change for the
+    vast majority of phases. ``deliverable_text`` (name -> body) is searched
+    for Recipe ids next to the phase's own step descriptions.
     """
     acs = detect_side_effect_acs(phase)
-    if not acs["memory"] and not acs["git"]:
+    texts = [str(getattr(st, attr, "") or "")
+             for st in getattr(phase, "subtasks", []) or []
+             for attr in ("description", "output_summary")]
+    texts += [str(v or "") for v in (deliverable_text or {}).values()]
+    recipes_block = recipe_mode_evidence(recipe_ids_in(texts))
+    if not acs["memory"] and not acs["git"] and not recipes_block:
         return "_(no side-effect acceptance criteria — nothing to pre-verify)_"
 
-    sections: list[str] = []
+    sections: list[str] = [recipes_block] if recipes_block else []
 
     if acs["memory"]:
         rows = _gather_memory_evidence(task, acs["memory"])

@@ -236,12 +236,30 @@ export interface Sizes {
   radius_base: number;
 }
 
-export interface TypeModel {
+/** One typeface: its family, fallbacks, four weight slots and measured faces. */
+export interface FontJson {
+  family: string;
+  stack: string;
+  slot_1: string;
+  slot_2: string;
+  slot_3: string;
+  slot_4: string;
+  faces: Record<string, number> | null;
+}
+
+export type FamilyChoice = "main" | "second";
+
+export interface TypeFamilyModel {
   family: string;
   stack: string;
   slots: { slot: number; descriptor: string; numeric: number | null }[];
   offered: { descriptor: string; numeric: number }[];
+}
+
+export interface TypeModel extends TypeFamilyModel {
+  second?: TypeFamilyModel | null;
   assignment: Record<"titles" | "headings" | "leads" | "paragraphs", number>;
+  families?: Record<"titles" | "headings" | "leads" | "paragraphs", FamilyChoice>;
 }
 
 export interface ResolvedModel {
@@ -266,6 +284,14 @@ export interface ResolvedModel {
   border: { weights: number[]; opacity: number };
   brand_colours: BrandColourModel;
   additional: AdditionalColour[];
+  /** The standard category set every kit carries (ruling 2026-10-05), same
+   *  row shape as `additional`: `category-1` … `category-5`, label = colour,
+   *  plus the `standard` value a kit inherits when it authors nothing. */
+  categories: CategoryColour[];
+  /** The media set (owner ruling 2026-11-24), the `categories` row shape, named
+   *  by kind: `media-image` … `media-motion`, label = the schema field. */
+  media: CategoryColour[];
+  charts: { base: "foreground" | "accent" };
   flags: Flag[];
 }
 
@@ -284,6 +310,12 @@ export interface AdditionalColour {
   value: string;
   polarity: "light" | "dark";
   foreground: string;
+}
+
+/** A standard category row: an additional-colour row plus the inherited value. */
+export interface CategoryColour extends AdditionalColour {
+  /** The schema default every kit inherits — what "reset to standard" writes. */
+  standard: string;
 }
 
 /** One pole of the brand colour: the shade behind it, and what the engine advises. */
@@ -359,6 +391,20 @@ export interface BrandJson {
      */
     foregrounds?: Record<string, string> | null;
   };
+  /** The standard category set — authored defaults every kit inherits,
+   *  overridable per kit (ruling 2026-10-05). Emitted `--category-1..5`. */
+  categories: { blue: string; green: string; amber: string; pink: string; violet: string };
+  /** The media set — 5 item and 6 property colours, authored defaults every kit
+   *  inherits, overridable per kit (ruling 2026-11-24). Emitted `--media-<kind>`;
+   *  `object3d` is emitted as `--media-3d`. */
+  media: {
+    image: string; film: string; sound: string; text: string; object3d: string;
+    character: string; clothing: string; lighting: string; scene: string; angle: string;
+    motion: string;
+  };
+  /** What a chart is painted with when the brand has no additional colours:
+   *  shades of the foreground or of the accent. */
+  charts: { base: "foreground" | "accent" };
   neutrals: { black: string; white: string };
   /* NO `defaults` FIELD — a brand no longer states a rung (2026-09-17). The
      viewer's rung arrives on the boot payload as `viewport.rungs`, not on the
@@ -385,15 +431,15 @@ export interface BrandJson {
     /** 0..10 free palette entries. The engine computes each one's foreground. */
     additional: { value: string; label: string }[];
   };
-  font: {
-    family: string;
-    stack: string;
-    slot_1: string;
-    slot_2: string;
-    slot_3: string;
-    slot_4: string;
-    faces: Record<string, number> | null;
-  };
+  font: FontJson;
+  /**
+   * THE SECOND TYPEFACE — owner, 2026-11-25. Null = one family everywhere.
+   * Optional in this type because a kit file from before it, and every
+   * hand-built test brand, simply has no key; the server always sends both.
+   */
+  font_second?: FontJson | null;
+  /** Which family each band wears. Ignored (all main) while `font_second` is null. */
+  families?: Record<"titles" | "headings" | "leads" | "paragraphs", FamilyChoice>;
   weights: { titles: number; headings: number; leads: number; paragraphs: number };
   /**
    * WHICH BANDS ARE SET IN UPPERCASE — his ruling of 2026-08-19, one boolean per
@@ -464,6 +510,16 @@ export interface FontFamily {
   family: string;
   faces: Record<string, number>;
   quad: string[];
+  /**
+   * `font_inventory`'s grouping (owner's choice C, 2026-11-25): yours = the
+   * user's own font folders, system = can set German, other = other scripts.
+   * Optional so a fixture or an older server without it still type-checks.
+   */
+  group?: "yours" | "system" | "other";
+  latin?: boolean;
+  /** A variable font: its faces are the named weights of its weight axis. */
+  variable?: boolean;
+  files?: string[];
 }
 
 export interface Adaptation {

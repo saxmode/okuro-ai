@@ -23,11 +23,19 @@
  *
  * `tests/mounts.test.tsx` asserts that remainder resolves, because it is the one
  * thing here that is a claim about React Router rather than about okuro.
+ *
+ * THE SECTION SWITCH (RUNS · GANTT · SCHEDULES) RIDES WITH WHOEVER OWNS THE
+ * PLATE. The plate holds ONE section slot per bar, and `TasksPage` already
+ * publishes its search, filter and Create into it — so for RUNS and SCHEDULES
+ * the page renders the switch inside its own row, and for GANTT, whose page
+ * publishes nothing, `GanttSection` below publishes the switch alone.
  */
 
-import { lazy } from "react";
+import { lazy, useMemo } from "react";
 import { Route, Routes } from "react-router";
 import { retryOnce } from "@/lib/lazy-with-retry";
+import { useSectionTitle } from "../components/PageTitle";
+import { SectionSwitch } from "../components/SectionSwitch";
 import type { LeafViewProps } from "../views/registry";
 import { sectionSlugs } from "../views/sections";
 
@@ -45,7 +53,26 @@ const TaskDetailPage = lazy(
  *  section above GANTT must not silently start rendering the run list. */
 const GANTT = sectionSlugs("work", "tasks").indexOf("gantt");
 
-export default function WorkTasks({ id, view }: LeafViewProps) {
+function GanttSection({ view, onSelectView }: Pick<LeafViewProps, "view" | "onSelectView">) {
+  const header = useMemo(
+    () => ({
+      actions: (
+        <SectionSwitch
+          topic="work"
+          leaf="tasks"
+          view={view}
+          onSelectView={onSelectView}
+          ariaLabel="Tasks"
+        />
+      ),
+    }),
+    [view, onSelectView],
+  );
+  useSectionTitle(header);
+  return <WorkGanttPage />;
+}
+
+export default function WorkTasks({ id, view, onSelectView }: LeafViewProps) {
   if (id) {
     return (
       <Routes>
@@ -53,8 +80,8 @@ export default function WorkTasks({ id, view }: LeafViewProps) {
       </Routes>
     );
   }
-  if (GANTT >= 0 && view === GANTT) return <WorkGanttPage />;
+  if (GANTT >= 0 && view === GANTT) return <GanttSection view={view} onSelectView={onSelectView} />;
   /* RUNS and SCHEDULES are two sections of ONE page, so the page needs the
      index. GANTT is a different page, which is why it is dispatched here. */
-  return <TasksPage view={view} />;
+  return <TasksPage view={view} onSelectView={onSelectView} />;
 }

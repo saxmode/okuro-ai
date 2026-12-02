@@ -1,21 +1,19 @@
 import { useEffect, useRef, useCallback, useMemo } from "react";
+import type { ColorClass } from "@/types/api";
+import { TONE_VAR } from "@/lib/color-class";
+import { roleOf } from "@/lib/status-vocabulary";
+import { connectorPath, type Box } from "@/lib/connection-geometry";
+
 export interface Connection {
   id: string;
   fromId: string;
   toId: string;
+  /** Drives the dash and the moving dot ("running" animates). */
   status: string;
+  /** The colour ROLE — the target node's own `color_class`, so an edge and
+   *  the node it enters can never disagree. Absent → `roleOf(status)`. */
+  role?: ColorClass;
 }
-
-const STATUS_COLOR: Record<string, string> = {
-  done: "var(--color-status-success, #11d425)",
-  running: "var(--color-status-success, #11d425)",
-  active: "var(--color-status-success, #11d425)",
-  pending: "var(--color-borders-default, #2a2a2a)",
-  waiting_approval: "var(--color-status-warning, #c52998)",
-  failed: "var(--color-status-error, #f92f77)",
-  skipped: "var(--color-borders-default, #2a2a2a)",
-  approved: "var(--color-status-warning, #c52998)",
-};
 
 const STATUS_DASH: Record<string, string | undefined> = {
   done: undefined,
@@ -68,23 +66,33 @@ export function ConnectionSVG({
     pathsRef.current.clear();
     dotsRef.current.clear();
 
+    const rowOf = (el: Element): Box | null => {
+      const row = el.closest('[data-testid^="step-row-"]');
+      return row ? row.getBoundingClientRect() : null;
+    };
+    // Lines into parts scrolled out of a row all end at the same edge point;
+    // draw each distinct line once.
+    const drawn = new Set<string>();
+
     for (const conn of connections) {
       const fromEl = container.querySelector(`[data-subtask-id="${conn.fromId}"]`);
       const toEl = container.querySelector(`[data-subtask-id="${conn.toId}"]`);
       if (!fromEl || !toEl) continue;
 
-      const fromRect = fromEl.getBoundingClientRect();
-      const toRect = toEl.getBoundingClientRect();
+      const geo = connectorPath(
+        fromEl.getBoundingClientRect(),
+        toEl.getBoundingClientRect(),
+        rect,
+        rowOf(fromEl),
+        rowOf(toEl),
+      );
+      if (!geo) continue;
+      const key = `${Math.round(geo.start.x)},${Math.round(geo.start.y)}>${Math.round(geo.end.x)},${Math.round(geo.end.y)}`;
+      if (drawn.has(key)) continue;
+      drawn.add(key);
+      const d = geo.d;
 
-      const x1 = fromRect.left - rect.left + fromRect.width / 2;
-      const y1 = fromRect.top - rect.top + fromRect.height;
-      const x2 = toRect.left - rect.left + toRect.width / 2;
-      const y2 = toRect.top - rect.top;
-
-      const cy = (y2 - y1) * 0.5;
-      const d = `M ${x1} ${y1} C ${x1} ${y1 + cy}, ${x2} ${y2 - cy}, ${x2} ${y2}`;
-
-      const color = STATUS_COLOR[conn.status] ?? STATUS_COLOR["pending"]!;
+      const color = TONE_VAR[conn.role ?? roleOf(conn.status)];
       const dash = STATUS_DASH[conn.status];
 
       const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
@@ -93,6 +101,9 @@ export function ConnectionSVG({
       path.setAttribute("stroke", color);
       path.setAttribute("stroke-width", "1.5");
       if (dash) path.setAttribute("stroke-dasharray", dash);
+      // Ends at a row edge (its part is scrolled out of view): fainter, so it
+      // reads as "continues there".
+      if (geo.clamped) path.setAttribute("stroke-opacity", "0.5");
       svg.appendChild(path);
       pathsRef.current.set(conn.id, path);
 
@@ -123,9 +134,13 @@ export function ConnectionSVG({
     const ro = new ResizeObserver(() => drawPaths());
     ro.observe(container);
     window.addEventListener("resize", drawPaths);
+    // A step row scrolled sideways (L-2) moves its cards without a resize;
+    // scroll does not bubble, so listen in the capture phase.
+    container.addEventListener("scroll", drawPaths, true);
     return () => {
       ro.disconnect();
       window.removeEventListener("resize", drawPaths);
+      container.removeEventListener("scroll", drawPaths, true);
     };
   }, [drawPaths, containerRef]);
 
@@ -133,6 +148,8 @@ export function ConnectionSVG({
   // `cx`/`cy` in place — paths and other DOM are untouched per frame.
   useEffect(() => {
     if (!hasRunning) return;
+    // MR7 — reduced motion stops the JS loop too, not only CSS animations.
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
     let stopped = false;
 
     const tick = () => {
@@ -164,7 +181,9 @@ export function ConnectionSVG({
     <svg
       ref={svgRef}
       className="pointer-events-none absolute inset-0"
-      style={{ zIndex: 0 }}
+      // Lines into parts scrolled out of a row (L-2) end at the Pipeline's
+      // edge instead of running over the side panel.
+      style={{ zIndex: 0, overflow: "hidden" }}
     />
   );
 }

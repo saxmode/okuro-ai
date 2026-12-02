@@ -1,8 +1,7 @@
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import {
   Background,
   BackgroundVariant,
-  Controls,
   ReactFlow,
   ReactFlowProvider,
   type Edge,
@@ -11,6 +10,11 @@ import {
 import * as dagre from "@dagrejs/dagre";
 import "@xyflow/react/dist/style.css";
 import { useGraphColorMode } from "@/lib/graph-theme";
+import { useCanvasZoom } from "@/components/graph/canvas";
+
+/** This graph's camera for the page's Dock zoom tool (dockZoomItem; owner K2B: zoom is a
+ *  view tool in the Dock, never canvas-corner controls). */
+export interface NoteGraphZoom { zoom: number; onZoom(z: number): void; onFit(): void }
 
 interface GraphNode {
   id: string;
@@ -26,6 +30,8 @@ interface NoteGraphProps {
   edges: GraphEdge[];
   activeId: string | null;
   onSelect: (id: string) => void;
+  /** the graph's zoom, handed to the page's Dock while the graph is mounted (null when it goes) */
+  onZoomTool?: (z: NoteGraphZoom | null) => void;
 }
 
 const NODE_W = 168;
@@ -33,7 +39,10 @@ const NODE_H = 36;
 
 /** Obsidian-style link graph. Dagre lays nodes out left→right; clicking a node
  *  opens that note. Note→note edges only (ghost links have no target). */
-function GraphInner({ nodes, edges, activeId, onSelect }: NoteGraphProps) {
+function GraphInner({ nodes, edges, activeId, onSelect, onZoomTool }: NoteGraphProps) {
+  const zoomTool = useCanvasZoom();
+  useEffect(() => { onZoomTool?.(zoomTool); }, [zoomTool, onZoomTool]);
+  useEffect(() => () => onZoomTool?.(null), [onZoomTool]);
   // R6 (372ccdb2): ONE theme bridge for every `@xyflow/react` mount in okuro.
   // The vendor sheet carries its own light and dark blocks and defaults to
   // `light`, so a mount without this draws a light canvas on the dark ground —
@@ -96,7 +105,7 @@ function GraphInner({ nodes, edges, activeId, onSelect }: NoteGraphProps) {
       minZoom={0.2}
     >
       <Background variant={BackgroundVariant.Dots} gap={22} size={1} color="var(--color-border-subtle)" />
-      <Controls position="bottom-right" showInteractive={false} />
+      {/* zoom is the page Dock's view tool (owner K2B) — no zoom controls in the canvas corner */}
     </ReactFlow>
   );
 }

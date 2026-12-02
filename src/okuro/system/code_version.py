@@ -68,6 +68,11 @@ _MAX_SUBJECTS = 3
 # Same cap, same reason, for edited-file paths.
 _MAX_DIRTY = 5
 
+# Cap on the uncommitted source-tree entries a drift carries (``source_dirty``).
+# The count travels separately, so a tree with hundreds of untracked files costs
+# a bounded dict, not a bounded-by-nothing one.
+_MAX_SOURCE_DIRTY = 20
+
 # Only the importable package can change what a running server executes.
 _WATCHED_SUBTREE = "src/okuro"
 
@@ -82,6 +87,19 @@ def _repo_root() -> Optional[Path]:
         root = Path(__file__).resolve().parents[_REPO_ROOT_DEPTH]
     except IndexError:
         return None
+    return root if (root / ".git").exists() else None
+
+
+def checkout_root() -> Optional[Path]:
+    """The install's git checkout, also from a serving-tree process — for
+    questions about the CHECKOUT (in-process MCP servers run it, not the
+    tree), never about this process's own code."""
+    try:
+        from okuro.system.serving import source_checkout
+
+        root = source_checkout()
+    except Exception:  # noqa: BLE001
+        return _repo_root()
     return root if (root / ".git").exists() else None
 
 
@@ -398,7 +416,9 @@ def _ensure_baseline(root: Path, started: float, git=None) -> None:
          "ignored": ignored,
          "watched_paths": frozenset(imported),
          "scoped_to_imports": bool(imported),
-         "modules_len": None}
+         "modules_len": None,
+         # set by prime_baseline only: a lazy baseline cannot know it
+         "head_at_boot": None}
     )
 
 
@@ -516,19 +536,95 @@ def prime_baseline() -> bool:
     if root is None or started is None:
         return False
     try:
-        _ensure_baseline(root, started, _git_runner(root))
+        git = _git_runner(root)
+        _ensure_baseline(root, started, git)
         _baseline["primed_at_boot"] = True
+        # The commit this process booted on, once: a second prime after a merge
+        # must not move it, or "HEAD moved since boot" could never be seen.
+        if not _baseline.get("head_at_boot"):
+            _baseline["head_at_boot"] = git("rev-parse", "HEAD")
         return True
     except Exception:  # noqa: BLE001 — priming must never break server startup
         return False
 
 
+def _porcelain_entries(porcelain: str) -> list[tuple[str, str]]:
+    """(status, path) of ``git status --porcelain`` lines, in order: the live
+    side of a rename, quotes stripped, an untracked directory kept as its
+    ``dir/`` entry. The status is the line's first token (``??`` untracked,
+    ``!!`` ignored, anything else a tracked change); the caller's strip() may
+    eat the leading space of `` M``, so no fixed column is assumed."""
+    out = []
+    for ln in porcelain.splitlines():
+        parts = ln.strip().split(maxsplit=1)
+        if len(parts) == 2:
+            out.append((parts[0], parts[1].split(" -> ")[-1].strip('"')))
+    return out
+
+
+def _porcelain_paths(porcelain: str) -> list[str]:
+    """Paths of ``git status --porcelain`` lines (see :func:`_porcelain_entries`)."""
+    return [path for _, path in _porcelain_entries(porcelain)]
+
+
+def _source_dirty(git) -> tuple[Optional[list[str]], Optional[int],
+                                Optional[list[str]], Optional[int]]:
+    """Uncommitted source under the importable package:
+    ``(tracked, tracked_count, untracked, untracked_count)``, or four Nones.
+
+    ``tracked`` — modifications to TRACKED files (edited, staged, deleted,
+    renamed): what a RESTART of the service would load that is not committed.
+    The thin relay's stale refusal names these as the cause: with the editable
+    install a restart picks up every half-edit in the tree, for every session.
+
+    ``untracked`` — untracked FILES with a watched suffix: at most a note,
+    never the cause. Nothing imports a file git has never seen without a
+    tracked edit that does, and that edit is listed above. An untracked
+    DIRECTORY is not listed at all: measured 2026-10-19, the refusal named
+    ``src/okuro/web/node_modules/`` (untracked, not ignored, never loaded) as
+    "uncommitted edits — do NOT restart" while a deploy was in flight.
+
+    Watched suffixes only, so a stray note in the tree does not read as code.
+    Each list is bounded by ``_MAX_SOURCE_DIRTY``; the counts are the real
+    totals. None = git could not say.
+    """
+    porcelain = git("status", "--porcelain", "--", _WATCHED_SUBTREE)
+    if porcelain is None:
+        return None, None, None, None
+    tracked, untracked = [], []
+    for status, path in _porcelain_entries(porcelain):
+        if status == "!!" or path.endswith("/") or not path.endswith(_WATCHED_SUFFIXES):
+            continue
+        (untracked if status == "??" else tracked).append(path)
+    return (tracked[:_MAX_SOURCE_DIRTY], len(tracked),
+            untracked[:_MAX_SOURCE_DIRTY], len(untracked))
+
+
 def _drift_result(started: float, git, dirty: list, behind: int, subjects: list,
-                  since: Optional[str] = None) -> dict:
-    """Assemble the drift dict. ``loaded`` is the sha this process booted on
-    (via --until=boot) when we can date it, else current HEAD."""
-    loaded = (git("log", f"--until={since}", "-1", "--pretty=%h")
-              if since else None) or git("rev-parse", "--short", "HEAD") or "unknown"
+                  since: Optional[str] = None, root: Optional[Path] = None,
+                  boot_head: Optional[str] = None) -> dict:
+    """Assemble the drift dict. ``loaded`` is the commit this process booted on:
+    ``boot_head`` (recorded by prime_baseline) when known, else dated via
+    --until=boot, else current HEAD. ``head_moved`` — HEAD is no longer the
+    commit this process booted on (committed changes it has not loaded: a
+    deploy in flight, or one that did not restart it); None when unknown."""
+    head_now = git("rev-parse", "HEAD") if boot_head else None
+    head_moved = (head_now != boot_head) if (boot_head and head_now) else None
+    loaded = ((git("rev-parse", "--short", boot_head) if boot_head else None)
+              or (git("log", f"--until={since}", "-1", "--pretty=%h") if since else None)
+              or git("rev-parse", "--short", "HEAD") or "unknown")
+    # Which of the drifted files git ALSO calls uncommitted. Drift is decided on
+    # content, so a file committed after boot (a merge) drifts exactly like an
+    # edited one — the warning used to call both "uncommitted", which was false
+    # for every merge. None = git could not say; the warning then claims neither.
+    porcelain = git("status", "--porcelain", "--", *dirty) if dirty else ""
+    uncommitted = None
+    if porcelain is not None:
+        listed = set(_porcelain_paths(porcelain))
+        # an untracked directory collapses to one "dir/" entry
+        uncommitted = [p for p in dirty if p in listed or any(
+            e.endswith("/") and p.startswith(e) for e in listed)]
+    source_dirty, source_dirty_count, untracked, untracked_count = _source_dirty(git)
     return {
         "behind": behind,
         "booted": datetime.fromtimestamp(started).strftime("%Y-%m-%d %H:%M"),
@@ -537,6 +633,15 @@ def _drift_result(started: float, git, dirty: list, behind: int, subjects: list,
         "subjects": subjects,
         "dirty": dirty,
         "dirty_count": len(dirty),
+        "uncommitted": uncommitted,
+        "source_dirty": source_dirty,
+        "source_dirty_count": source_dirty_count,
+        "source_untracked": untracked,
+        "source_untracked_count": untracked_count,
+        "head_moved": head_moved,
+        # The checkout this process imports from — the MAIN tree for the
+        # daemon (editable install). Named in the relay refusal.
+        "root": str(root) if root is not None else None,
     }
 
 
@@ -577,7 +682,8 @@ def detect_code_drift() -> Optional[dict]:
         # Loaded bytes are honestly recorded, so content is the entire question.
         if not dirty:
             return None
-        return _drift_result(started, git, dirty, behind=0, subjects=[])
+        return _drift_result(started, git, dirty, behind=0, subjects=[], root=root,
+                             boot_head=_baseline.get("head_at_boot"))
 
     # Fallback — no boot baseline. Retain the date-based commit backstop.
     # Explicit UTC ISO instant: locale-formatted timestamps silently misparse
@@ -587,7 +693,8 @@ def detect_code_drift() -> Optional[dict]:
     log = git("log", f"--since={since}", "--pretty=%h %s")
     if log is None:
         # git unavailable — content drift still stands on its own.
-        return _drift_result(started, git, dirty, behind=0, subjects=[]) if dirty else None
+        return (_drift_result(started, git, dirty, behind=0, subjects=[], root=root)
+                if dirty else None)
 
     lines = [ln for ln in log.splitlines() if ln.strip()]
     if not lines and not dirty:
@@ -595,7 +702,7 @@ def detect_code_drift() -> Optional[dict]:
     return _drift_result(
         started, git, dirty, behind=len(lines),
         subjects=[ln.split(" ", 1)[-1] for ln in lines[:_MAX_SUBJECTS]],
-        since=since,
+        since=since, root=root,
     )
 
 
@@ -619,6 +726,17 @@ def loaded_code_version() -> Optional[str]:
         return _loaded_version_cache["value"]
 
     value = None
+    # A serving tree has no .git: its marker names the commit outright
+    # (okuro.system.serving). Only a checkout process needs the date proxy.
+    try:
+        from okuro.system.serving import _marker, code_root
+
+        mark = _marker(code_root())
+    except Exception:  # noqa: BLE001 — a version label never breaks a caller
+        mark = None
+    if mark and mark.get("sha"):
+        _loaded_version_cache.update(resolved=True, value=mark["sha"][:9])
+        return _loaded_version_cache["value"]
     root = _repo_root()
     started = _process_start()
     if root is not None and started is not None:
@@ -738,20 +856,145 @@ def cached_drift() -> Optional[dict]:
     return drift
 
 
-def format_drift_warning(drift: dict) -> str:
-    """Render the bootstrap-packet warning block for detected drift."""
+def stale_service_cause(drift: dict) -> str:
+    """Why a SERVICE's loaded code differs from its source tree.
+
+    Under the thin relay the okuro code a session runs lives in okuro-daemon,
+    and the two causes of a stale service need OPPOSITE remedies:
+
+    * ``"deploy"`` — committed changes the service has not loaded
+      (:func:`stale_service_waits_for_deploy`): a deploy in flight, or one
+      that did not finish or did not restart it. This WINS over edits: the
+      deploy restarts the service whatever a refusal says (the post-merge hook
+      does not look at the tree), so the refusal names the deploy and lists
+      any tracked edit beside it. Measured 2026-10-19: with a deploy in flight
+      the refusal blamed an untracked directory as "edits — do NOT restart".
+      Also the answer when git answered and the tree holds no tracked edit.
+    * ``"edits"`` — nothing committed waits, and TRACKED files under src are
+      modified (``source_dirty``). With the editable install a restart would
+      load them into the live service for every session, so the remedy is a
+      worktree, never a restart. Measured 2026-10-18: ``sense/mcp_tools.py``
+      edited in place in the main tree. Untracked files never count.
+    * ``"unknown"`` — git could not say, so neither remedy is safe to state alone.
+    """
+    if stale_service_waits_for_deploy(drift):
+        return "deploy"
+    source = drift.get("source_dirty")
+    if source is None:
+        return "unknown"
+    return "edits" if source else "deploy"
+
+
+def stale_service_waits_for_deploy(drift: dict) -> bool:
+    """True when COMMITTED changes wait: commits landed after boot, HEAD is not
+    the commit the service booted on, or a drifted file is clean in git (its
+    committed bytes are not the loaded ones). False when git could not say."""
+    if drift.get("behind") or drift.get("head_moved"):
+        return True
+    uncommitted = drift.get("uncommitted")
+    if uncommitted is None:
+        return False
+    return any(p not in uncommitted for p in drift.get("dirty") or [])
+
+
+def drift_reverted(drift: dict) -> list[str]:
+    """Drifted files whose disk bytes are HEAD's while HEAD is the boot commit.
+
+    Git calls such a file clean and no commit landed since boot, yet it differs
+    from what this process loaded: it was edited and reverted while the process
+    ran (a lazy import loaded the edit), or the process started while it was
+    edited. Both are TRUE drift — the interpreter runs bytes no longer on disk —
+    so the gate refuses correctly; only "changed since this process loaded
+    them" reads as a claim about the disk, which `git status` then contradicts
+    (todo 64eb78e3). [] when git could not say or HEAD may have moved.
+    """
+    uncommitted = drift.get("uncommitted")
+    if uncommitted is None or drift.get("behind"):
+        return []
+    moved = drift.get("head_moved")
+    if moved is None:
+        loaded, head = drift.get("loaded"), drift.get("head")
+        moved = not loaded or loaded == "unknown" or loaded != head
+    if moved:
+        return []
+    return [p for p in drift.get("dirty") or [] if p not in uncommitted]
+
+
+def _named(files: Optional[list], total: Optional[int]) -> str:
+    """``a, b, c +N more`` for a bounded file list, '' for none."""
+    files = files or []
+    if not files:
+        return ""
+    total = total or len(files)
+    shown = ", ".join(files[:_MAX_DIRTY])
+    return shown + (f" +{total - _MAX_DIRTY} more" if total > _MAX_DIRTY else "")
+
+
+def stale_service_edits(drift: dict) -> str:
+    """The tracked files modified in the service's tree, named (bounded), or ''."""
+    return _named(drift.get("source_dirty"), drift.get("source_dirty_count"))
+
+
+def stale_service_untracked(drift: dict) -> str:
+    """Untracked source files in the service's tree, named (bounded), or ''.
+    A note for the reader, never a cause (:func:`_source_dirty`)."""
+    return _named(drift.get("source_untracked"), drift.get("source_untracked_count"))
+
+
+def _relay_fix_line(drift: dict) -> str:
+    """The banner's remedy for a relay session, by :func:`stale_service_cause`."""
+    cause = stale_service_cause(drift)
+    root = drift.get("root") or "okuro's source tree"
+    edits = stale_service_edits(drift)
+    if cause == "edits":
+        return (
+            f"**Fix: move the uncommitted edits in the main tree ({root}) into a "
+            f"worktree** (`okuro wt add <topic>`): {edits}. Do NOT restart "
+            f"the okuro service onto them — a restart loads them for every "
+            f"session. Reconnecting this session does not help: it reaches "
+            f"the same service."
+        )
+    if cause == "deploy":
+        also = (f" The main tree ({root}) also holds uncommitted edits to tracked "
+                f"files ({edits}): the restart loads them too; if they are not "
+                f"ready, move them into a worktree (`okuro wt add <topic>`) first."
+                if edits else " Every tracked file in the tree is committed.")
+        return (
+            "**Fix: finish the deploy, or run `okuro service restart "
+            f"okuro-daemon`.**{also} Reconnecting "
+            "this session does not help: it reaches the same service."
+        )
+    return (
+        f"**Fix: check `git -C {root} status` first.** Uncommitted edits there "
+        f"belong in a worktree (`okuro wt add <topic>`), never in a restart; a "
+        f"clean tree means the deploy did not finish (`okuro service restart "
+        f"okuro-daemon`). Reconnecting this session does not help."
+    )
+
+
+def format_drift_warning(drift: dict, relay: bool = False) -> str:
+    """Render the bootstrap-packet warning block for detected drift.
+
+    ``relay`` — the session reaches okuro through the thin relay, so the stale
+    process is the SERVICE, not a child of the client: the remedy is the
+    service's (see :func:`stale_service_cause`), and restarting the session
+    changes nothing. Without it the text is exactly the in-process one.
+    """
     n = drift["behind"]
     dirty = drift.get("dirty") or []
 
     lines = [
-        f"## STALE CODE — this session is running okuro from {drift['booted']}",
+        (f"## STALE CODE — the okuro service is running code from {drift['booted']}"
+         if relay else
+         f"## STALE CODE — this session is running okuro from {drift['booted']}"),
         "",
     ]
+    proc = "the okuro service" if relay else "this MCP server"
 
     if n:
         plural = "commit" if n == 1 else "commits"
         lines += [
-            f"**{n} {plural}** landed after this MCP server booted. This process "
+            f"**{n} {plural}** landed after {proc} booted. This process "
             f"cannot have loaded any of them: it is running `{drift['loaded']}`, "
             f"the repo is at `{drift['head']}`.",
             "",
@@ -759,23 +1002,45 @@ def format_drift_warning(drift: dict) -> str:
     if dirty:
         d = len(dirty)
         plural = "file" if d == 1 else "files"
+        # Say what git says about them, never assume: a merge after boot drifts
+        # committed files, an edit drifts uncommitted ones (see _drift_result).
+        uncommitted = drift.get("uncommitted")
+        if uncommitted is None:
+            state = ""
+        elif not uncommitted:
+            state = " (all committed)"
+        elif len(uncommitted) == d:
+            state = " (not committed yet)"
+        else:
+            state = f" ({len(uncommitted)} not committed yet)"
         lines += [
-            f"**{d} uncommitted {plural}** under `{_WATCHED_SUBTREE}` changed on "
-            f"disk after this server booted. The running interpreter holds the "
-            f"older version — editing a file does not reload it.",
+            f"**{d} {plural}** under `{_WATCHED_SUBTREE}` changed on disk since "
+            f"{'the service' if relay else 'this server'} started{state}. The "
+            f"running interpreter holds the older version — changing a file does "
+            f"not reload it.",
             "",
         ]
 
-    lines += [
-        "Python imports once at startup and MCP tool descriptions are sent at "
-        "handshake — so this session's okuro code *and* its tool behaviour are "
-        "frozen at boot. Nothing hot-reloads. Tools may behave differently here "
-        "than their source on disk says, and differently than in a session "
-        "started later.",
-        "",
-        "**Fix: restart this session.** Restarting the okuro daemon does not "
-        "help — this server is a child of your client.",
-    ]
+    if relay:
+        lines += [
+            "This session reaches okuro through the relay, so its okuro code is "
+            "the service's (okuro-daemon), imported once when the service "
+            "started. Nothing hot-reloads. Tools may behave differently than "
+            "their source on disk says.",
+            "",
+            _relay_fix_line(drift),
+        ]
+    else:
+        lines += [
+            "Python imports once at startup and MCP tool descriptions are sent at "
+            "handshake — so this session's okuro code *and* its tool behaviour are "
+            "frozen at boot. Nothing hot-reloads. Tools may behave differently here "
+            "than their source on disk says, and differently than in a session "
+            "started later.",
+            "",
+            "**Fix: restart this session.** Restarting the okuro daemon does not "
+            "help — this server is a child of your client.",
+        ]
 
     if n:
         lines += [

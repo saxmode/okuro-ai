@@ -5,6 +5,7 @@
 # index:
 #   class SecurityHeadersMiddleware
 #   SECURITY_HEADERS (module-level mapping)
+#   DELIVERABLE_CSP · REDLINE_CSP · STAGE_DECK_CSP (per-route overrides)
 # AGENT_HEADER_END -->
 """Security headers middleware for the Okuro orchestrator API.
 
@@ -53,7 +54,19 @@ SECURITY_HEADERS: dict[str, str] = {
     "X-Frame-Options": "SAMEORIGIN",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
-    "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=()",
+    # microphone=(self), NOT microphone=(). The empty allowlist disables the
+    # feature for EVERY origin including okuro's own, and okuro dictates:
+    # notes, the chat composer, the pulse overlay and the gantt all call
+    # getUserMedia through `lib/dictation`. Measured in Chromium against this
+    # server on 2026-09-23 — `document.featurePolicy.allowsFeature('microphone')`
+    # was false and `navigator.permissions.query({name:'microphone'})` read
+    # `denied`, against `true`/`prompt` on a control page served with no header.
+    # It looked fine for a year because the desktop shell (then WebKitGTK) did
+    # not enforce Permissions-Policy: dictation worked in the app and was dead in
+    # every real browser on the LAN. `(self)` grants the mic to okuro's own
+    # origin only — no cross-origin frame gets it, and camera / geolocation /
+    # payment stay fully closed because nothing here asks for them.
+    "Permissions-Policy": "camera=(), microphone=(self), geolocation=(), payment=()",
 }
 
 
@@ -99,6 +112,30 @@ REDLINE_CSP: str = (
     "font-src 'self' data: http://127.0.0.1:* http://localhost:*; "
     "img-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; "
     "media-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; "
+    "connect-src 'none'; "
+    "frame-src 'none'; "
+    "object-src 'none'; "
+    "form-action 'none'; "
+    "frame-ancestors 'self'; "
+    "base-uri 'none'"
+)
+
+
+# CSP for STAGE DECKS only (GET /api/prism-stage/runs/{run}/{reader}/deck). A stage deck is ONE
+# self-contained file: its engine is an inline <script>, fonts and images are data: URIs, and it
+# never fetches anything. The app CSP (no 'unsafe-inline') leaves it a frozen first frame, and a
+# blob: copy opened from the SPA inherits the SPA's CSP, so the deck is always opened by its real
+# URL. Because that URL may carry the bearer as ?token= (desktop-app path), the deck gets NO
+# network at all: nothing to connect, frame, post or load from outside, so its own script cannot
+# carry the token anywhere. Navigation (the presenter / script views open the same URL with a
+# #fragment) is not governed by CSP; Referrer-Policy no-referrer stays from the app headers.
+STAGE_DECK_CSP: str = (
+    "default-src 'none'; "
+    "script-src 'unsafe-inline'; "
+    "style-src 'unsafe-inline'; "
+    "img-src data: blob:; "
+    "font-src data:; "
+    "media-src data: blob:; "
     "connect-src 'none'; "
     "frame-src 'none'; "
     "object-src 'none'; "

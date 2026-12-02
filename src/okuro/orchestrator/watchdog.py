@@ -10,8 +10,6 @@ Okuro Orchestrator Watchdog — Crash Detection via Heartbeat
 Scans task directories for active tasks whose orchestrator has died.
 """
 
-import json
-import os
 import sys
 import time
 from datetime import datetime
@@ -32,12 +30,10 @@ _yload = yload
 
 
 def _is_process_alive(pid: int) -> bool:
-    """Cross-platform check if a process is alive."""
-    try:
-        os.kill(pid, 0)
-        return True
-    except (OSError, ProcessLookupError):
-        return False
+    """Cross-platform check if a process is alive — never signal 0, which kills on Windows."""
+    from okuro.system.pid import pid_exists
+
+    return pid_exists(pid)
 
 
 def check_task(task_dir: Path, verbose: bool = False) -> bool:
@@ -96,56 +92,18 @@ def check_task(task_dir: Path, verbose: bool = False) -> bool:
 
     print(f"  [CRASH DETECTED] {task_id} — orchestrator is dead")
 
+    # B8 (I02) — the one crash door: halted + engine_crash, which the daemon
+    # restarts (this wrote `failed`, which nothing ever resumed, and reset the
+    # parts by hand). The door resets parts in flight with the halt error the
+    # next engine heals and logs ``orchestrator_crashed_detected``.
     try:
-        from okuro.orchestrator.state import atomic_dump_yaml, couple_task_dict
-        task_data["status"] = "failed"
-        # P4.10 — the C8 coupling, applied to a raw dict. A crashed task
-        # written straight to yaml kept any `awaiting` it had, so it came back
-        # as failed-with-a-gate and the UI offered a decision on a dead run.
-        atomic_dump_yaml(
-            task_yaml, couple_task_dict(task_data), default_flow_style=False,
-        )
+        from okuro.orchestrator import lifecycle
+
+        lifecycle.halt_dead_engine(task_dir.name, task_dir.parent, source="watchdog",
+                                   log_type="orchestrator_crashed_detected",
+                                   detail={"detected_by": "watchdog"})
     except Exception as e:
-        print(f"    WARNING: Failed to update task.yaml: {e}")
-
-    plan_yaml = task_dir / "plan.yaml"
-    if plan_yaml.exists():
-        try:
-            with open(plan_yaml) as f:
-                plan_data = _yload(f)
-            reset_count = 0
-            if plan_data and "phases" in plan_data:
-                for phase in plan_data["phases"]:
-                    for st in phase.get("subtasks", []):
-                        if st.get("status") in ("running", "waiting_approval"):
-                            st["status"] = "pending"
-                            st["error"] = ""
-                            reset_count += 1
-            if reset_count:
-                from okuro.orchestrator.state import atomic_dump_yaml
-                atomic_dump_yaml(plan_yaml, plan_data, default_flow_style=False, sort_keys=False)
-                print(f"    Reset {reset_count} orphaned subtask(s) to pending")
-        except Exception as e:
-            print(f"    WARNING: Failed to reset subtasks in plan.yaml: {e}")
-
-    log_path = task_dir / "log.jsonl"
-    try:
-        event = {
-            "type": "orchestrator_crashed_detected",
-            "detected_by": "watchdog",
-            "ts": datetime.utcnow().isoformat(),
-        }
-        with open(log_path, "a") as f:
-            f.write(json.dumps(event) + "\n")
-    except Exception as e:
-        print(f"    WARNING: Failed to write log: {e}")
-
-    for stale_path in (heartbeat_path, pid_path):
-        try:
-            if stale_path.exists():
-                stale_path.unlink()
-        except OSError:
-            pass
+        print(f"    WARNING: Failed to halt the task: {e}")
 
     return True
 

@@ -5,7 +5,7 @@
 #   SourceDocument -> outline_for_recipient -> tokens_to_theme ->
 #   channel.render -> deliveries.insert. Best-effort (HR-C3): failures
 #   produce a delivery row with success=False rather than raising.
-# index: imports | def send | def _resolve_brand_id
+# index: imports | def send | def _refuse_profile_wording | def _resolve_brand_id
 # AGENT_HEADER_END -->
 """Delivery pipeline orchestration.
 
@@ -185,12 +185,33 @@ def send(
     if _empty_marker and output.success:
         log.warning("delivery for %s rendered a self-declaring-empty body (%r)",
                     artifact_id, _empty_marker)
-        output.success = False
+        # ChannelOutput.success is a read-only property (not self.error and a
+        # body); assigning it raised AttributeError out of send(), so the
+        # failure was never filed. Setting the error IS what flips it.
         output.error = (
             f"rendered body declares its own content missing ({_empty_marker!r}) — "
             "the source artifact body likely points at a deliverable instead of "
             "containing it"
         )
+
+    # Stage 4c — the output may not describe its reader (peer.privacy). Only a
+    # delivery to a person consumed a people profile (_cognitive_for), and only
+    # here has every channel's text been produced. Refused under people.strict
+    # like the other two surfaces, and persisted WITHOUT the body: a row is the
+    # thing that gets delivered, so the refused text must not be in it.
+    if person_id:
+        leak = _refuse_profile_wording(outline, output)
+        if leak:
+            # The rendered FILE goes too: the row keeps no body_path, so
+            # nothing would point at an audio or site carrying the refused text.
+            _discard_render(output)
+            return _persist_failure(
+                artifact_id=artifact_id, channel=channel, person_id=person_id,
+                brand_id=resolved_brand_id, title=title or source.title,
+                error=leak, duration_ms=duration_ms,
+                outline=outline.to_json(), theme=theme.to_json(),
+                created_by=created_by,
+            )
 
     # Stage 5 — persist
     from okuro.peer.delivery.store import delivery_write
@@ -233,6 +254,69 @@ def send(
 # ----------------------------------------------------------------------
 # Helpers
 # ----------------------------------------------------------------------
+
+
+def _refuse_profile_wording(outline, output) -> str | None:
+    """The refusal message if what was rendered describes the reader's profile.
+
+    The checker and the strict/lenient switch are people's
+    (``peer.privacy.enforce_no_profile_wording``, the same one prism assemble
+    and person_translate call). What this owns is what counts as shown here:
+
+    * the outline's text — every channel renders from it, a slide, a site
+      page, a narration — including any section kept VERBATIM because its
+      translation failed or was refused (HR-C3 falls back to the source);
+    * the body — for podcast and summary that is text a second model wrote
+      from the outline, which no other guard sees.
+
+    ``audience_metadata`` is left out: it records how the render was shaped,
+    is stored with the row, and is never shown. Returns None when clean or
+    lenient; report-level hits are logged and ship.
+    """
+    from okuro.peer.privacy import ProfileWordingLeak, enforce_no_profile_wording
+
+    shown = {k: v for k, v in outline.to_json().items() if k != "audience_metadata"}
+    try:
+        hits = enforce_no_profile_wording({"outline": shown, "body": output.body or ""},
+                                          surface="delivery.send")
+    except ProfileWordingLeak as exc:
+        return str(exc)
+    if hits:
+        log.warning("delivery: %d profile word(s) ship to the reader, first %r at %s",
+                    len(hits), hits[0]["match"], hits[0]["where"])
+    return None
+
+
+def _discard_render(output) -> None:
+    """Delete the file a refused render left in the delivery store, and its media row.
+
+    Only a file INSIDE the store is removed: ``body_path`` is the renderer's
+    claim about where it wrote, not licence to delete anything elsewhere.
+    podcast and summary index their MP3 into the media bucket as they write
+    it, so that row goes with the file. Never raises (HR-C3).
+    """
+    if not output.body_path:
+        return
+    try:
+        from pathlib import Path
+
+        # The channels' own storage rule (OKURO_DELIVERY_STORAGE, else
+        # ~/.okuro/deliveries) — the place every on-disk render lands.
+        from okuro.peer.delivery.channels.microsite import _delivery_storage_root
+
+        path = Path(output.body_path).expanduser().resolve()
+        if _delivery_storage_root().expanduser().resolve() not in path.parents:
+            log.warning("refused delivery: %s is outside the delivery store; left alone", path)
+            return
+        try:
+            from okuro.assets.store import unregister_delivery_file
+
+            unregister_delivery_file(path)
+        except Exception as exc:  # noqa: BLE001 — the file still goes
+            log.warning("refused delivery: media row for %s not removed: %s", path, exc)
+        path.unlink(missing_ok=True)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("refused delivery: could not remove %s: %s", output.body_path, exc)
 
 
 def _cognitive_for(person_id: str | None) -> dict[str, Any]:

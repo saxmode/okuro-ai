@@ -3,20 +3,27 @@
 # role: code
 # purpose: okuro roles — role framework.
 # index: imports | def roles | def roles_list | def roles_match | def roles_get
-#   | def roles_restore
 # AGENT_HEADER_END -->
 """okuro roles — role framework."""
 
-from pathlib import Path
-
 import click
 
-from .output import console, data_table, heading
+from okuro.roles.structure_cli import structure
+
+from .output import console, data_table
 
 
 @click.group()
 def roles():
     """Browse and match expert roles."""
+
+
+# The structural update pipeline, mounted as `okuro roles structure …`.
+# It lives in the roles package rather than here because its commands are
+# thin wrappers over `roles.structural_update`, and a flow node's prompt
+# names the argv — so the group has to be importable and testable without
+# going through the CLI's own module.
+roles.add_command(structure)
 
 
 @roles.command("list")
@@ -87,60 +94,69 @@ def roles_get(role_id):
     console.print(json.dumps(role, indent=2, default=str))
 
 
-@roles.command("restore")
-@click.option("--action", "action_id", required=True,
-              help="The structure action whose write should be reversed.")
-@click.option("--snapshot", default=None,
-              help="A specific snapshot file. Defaults to the newest one "
-                   "taken for this action.")
-@click.option("--yes", is_flag=True, help="Skip the confirmation.")
-def roles_restore(action_id, snapshot, yes):
-    """Put an action's affected roles back, from its own pre-write snapshot.
+# ── role releases: text is private until the owner releases it ──────────
+# Owner rule 2026-11-03 (okuro.roles.release). There is deliberately NO
+# release verb here: the release is the owner's tap on WORK · Agents. These
+# commands only read, ask, and record what the public repo already ships.
 
-    A COMMAND AND NOT A TOOL, because this is the one step in the update
-    pipeline that overwrites current role bodies with older ones. The MCP
-    surface classifies it destructive and denies it by default; a person at a
-    terminal is the right actor for a rollback.
 
-    Only the roles the action named are touched. The snapshot is a whole-store
-    copy because that is the only consistent thing to take, but restoring the
-    whole file would undo every unrelated thing that happened since.
+@roles.group("release")
+def release_group():
+    """Role text waiting for the owner's release to public."""
+
+
+@release_group.command("status")
+def release_status():
+    """List the role texts waiting for the owner's release."""
+    from okuro.roles import release
+
+    rows = release.pending()
+    if not rows:
+        console.print("Nothing waits for a release.")
+        return
+    for r in rows:
+        kind = "new role" if r["new_role"] else "changed text"
+        words = f" · private words: {', '.join(r['private_words'])}" if r["private_words"] else ""
+        console.print(f"{r['role_id']}  ({kind}) — asked by {r['requested_by']}{words}")
+    console.print("The owner releases or keeps them private on WORK · Agents.")
+
+
+@release_group.command("check")
+@click.option("--tree", "tree", default=".", type=click.Path(exists=True, file_okay=False),
+              help="A checkout whose migrations to check (default: here).")
+def release_check(tree):
+    """Check every role text a tree ships; file a request for each unreleased one."""
+    from pathlib import Path
+
+    from okuro.roles import release
+
+    findings = release.gate_findings(Path(tree))
+    if not findings:
+        console.print("Every role text this tree ships is released.")
+        return
+    for rid, why in findings:
+        console.print(f"{rid}: {why}")
+    raise SystemExit(1)
+
+
+@release_group.command("baseline")
+@click.option("--public-repo", required=True, type=click.Path(exists=True, file_okay=False),
+              help="A clone of the public release repo.")
+@click.option("--ref", default="origin/main", show_default=True)
+def release_baseline(public_repo, ref):
+    """Record the role text the public repo ALREADY ships as released.
+
+    Reads only the given ref of a clone of the public release repo, so it can
+    never release text that is not public yet.
     """
-    from okuro.db import get_db
-    from okuro.roles.structural_update import (
-        UpdateRefused,
-        restore,
-        snapshots_for,
-    )
+    from pathlib import Path
 
-    db = get_db()
-    found = snapshots_for(db, action_id)
-    if not snapshot and not found:
-        console.print(
-            f"[red]No pre-write snapshot for action {action_id}.[/red] "
-            "Nothing to restore from."
-        )
-        raise SystemExit(1)
-    target = snapshot or str(found[-1])
-    heading("Restore role bodies")
-    console.print(f"action   : {action_id}")
-    console.print(f"snapshot : {target}")
-    if not yes:
-        click.confirm("Overwrite the affected roles with the snapshot's "
-                      "versions?", abort=True)
+    from okuro.roles import release
 
     try:
-        result = restore(db, action_id, actor="cli", snapshot=snapshot)
-    except UpdateRefused as exc:
+        res = release.baseline_from_public(Path(public_repo), ref=ref)
+    except release.ReleaseRefused as exc:
         console.print(f"[red]{exc}[/red]")
-        raise SystemExit(1) from exc
-
-    console.print(
-        data_table(["ROLE", "RESTORED FROM"],
-                   [[r, Path(result["snapshot"]).name] for r in result["restored"]])
-    )
-    if result["not_in_snapshot"]:
-        console.print(
-            "[yellow]Not present in the snapshot (created after it was "
-            f"taken): {', '.join(result['not_in_snapshot'])}[/yellow]"
-        )
+        raise SystemExit(1)
+    console.print(f"Public repo at {res['commit']} ships {res['public_roles']} roles; "
+                  f"recorded {res['recorded']} as released.")

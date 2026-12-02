@@ -64,11 +64,17 @@ def _forbidden_project_path(path_str: str) -> str | None:
         return "the user's home directory"
     if p in home.parents:
         return "an ancestor of the user's home directory"
-    try:
-        if p == Path("/tmp").resolve():
-            return "the shared temp directory"
-    except (OSError, RuntimeError):
-        pass
+    import tempfile
+
+    temps = [tempfile.gettempdir()]           # %TEMP% on Windows, $TMPDIR or /tmp here
+    if os.name == "posix":
+        temps.append("/tmp")                  # shared whatever this process's TMPDIR says
+    for temp in temps:
+        try:
+            if p == Path(temp).resolve():
+                return "the shared temp directory"
+        except (OSError, RuntimeError):
+            pass
     for name in _PROVIDER_GLOBAL_DIRS:
         try:
             if p == (home / name).resolve():
@@ -296,7 +302,24 @@ def _project_from_task(task_id: str | None) -> str | None:
             return None
         from okuro.db import get_db
 
-        return _resolve_project(get_db(), data.get("project_path"))
+        slug = _resolve_project(get_db(), data.get("project_path"))
+        if slug:
+            return slug
+        # An onboarding run works in the model store, not a repo: its
+        # request binding names the project (onboarding_binding.PROJECT —
+        # a planned run since P4, and a run of the retired drawn flow alike).
+        from okuro.orchestrator.onboarding_binding import PROJECT, is_onboarding
+
+        if is_onboarding(data):
+            return PROJECT
+        # Any other drawn-workflow run: its workflow declares the project
+        # (graph.project — run_options.workflow_project).
+        wf = str(data.get("workflow_id") or "").strip()
+        if wf:
+            from okuro.orchestrator.run_options import workflow_project
+
+            return workflow_project(wf)
+        return None
     except Exception:
         return None
 
@@ -318,10 +341,15 @@ def resolve_write_project(
     already established. Both only ever fill a blank.
 
     Precedence, and why:
-    1. ``explicit`` — the caller's own argument always wins. An agent that
-       names a project has made a claim; inference must never override it.
-    2. ``task_id`` → the orchestrator task's declared ``project_path``. This is
-       evidence, not a guess: the human or the finalizing agent declared it.
+    1. ``task_id`` → the orchestrator task's project: its declared
+       ``project_path``, else its onboarding binding's project, else its drawn
+       workflow's ``graph.project``. A task-tagged write belongs to the TASK —
+       owner rule 2026-10-04, after an onboarding agent filed its Module report
+       under an unrelated project
+       because its own bootstrap resolved that project from its task hint.
+       The task's project therefore overrides an explicit argument.
+    2. ``explicit`` — the caller's own argument. An agent that names a
+       project has made a claim; inference must never override it.
     3. the current session's ``sessions.project``, itself set at bootstrap from
        ``resolve_project(task_hint)``.
     4. None. There is deliberately no similarity/prose fallback — a row filed
@@ -331,12 +359,15 @@ def resolve_write_project(
     Never raises: every source is wrapped, because failing a write to attribute
     it would trade a tagging gap for data loss.
     """
-    if explicit:
-        return explicit
-
     slug = _project_from_task(task_id)
     if slug:
+        if explicit and explicit != slug:
+            log.info("task %s write: project %r replaced by the task's project %r",
+                     task_id, explicit, slug)
         return slug
+
+    if explicit:
+        return explicit
 
     try:
         sid = _current_session_id()

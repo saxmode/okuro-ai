@@ -193,6 +193,46 @@ def reclaim_cmd(dry_run, no_reconcile, repack, purge_tombstones, tombstone_reten
         )
 
 
+@cortex.command("ids")
+@click.option("--rekey", is_flag=True, help="Move legacy 32-bit ids to full-digest ids (vectors reused, nothing re-embedded).")
+@click.option("--max-seconds", default=0.0, help="Stop re-keying after this long; the next run resumes. 0 = run to completion.")
+@click.option("--victims", is_flag=True, help="Walk every root and list files a legacy id collision kept out of the index.")
+def ids_cmd(rekey, max_seconds, victims):
+    """Doc-id health: legacy (32-bit) vs current ids, collisions, re-key."""
+    import time
+
+    from okuro.cortex.reclaim import legacy_id_victims, measure_doc_ids, rekey_legacy_ids
+    from okuro.db import get_db
+
+    db = get_db()
+    heading("Cortex doc ids")
+    before = measure_doc_ids(db)
+    rows = [[k, str(v)] for k, v in before.items() if k != "shared_examples"]
+    if victims:
+        from okuro.cortex.roots import registered_roots
+        from okuro.cortex.vectorstore import iter_indexable_files
+
+        found = []
+        for r in registered_roots():
+            found += legacy_id_victims(db, iter_indexable_files(r.path))
+        rows.append(["victims (kept out by a collision)", str(len(found))])
+        for v, h in found[:20]:
+            info(f"victim {v}  <- held by {h}")
+    for h, paths in before["shared_examples"].items():
+        info(f"shared prefix {h}: {paths}")
+    if rekey:
+        deadline = time.monotonic() + max_seconds if max_seconds > 0 else None
+        t0 = time.monotonic()
+        res = rekey_legacy_ids(db, deadline=deadline)
+        after = measure_doc_ids(db)
+        rows += [["rekeyed files", str(res["files"])], ["rekeyed rows", str(res["rows"])],
+                 ["pass complete", str(res["done"])],
+                 ["seconds", f"{time.monotonic() - t0:.1f}"],
+                 ["legacy_rows (after)", str(after["legacy_rows"])],
+                 ["mismatched (after)", str(after["mismatched"])]]
+    console.print(data_table(["Metric", "Value"], rows))
+
+
 @cortex.command("discover")
 @click.option("--min-files", default=10, help="Minimum code files for a candidate to qualify.")
 @click.option("--apply", is_flag=True, help="Register every candidate. Without this flag the command only previews.")
@@ -268,6 +308,49 @@ def deactivate(slug):
         info(f"{slug} was already inactive — nothing to do.")
     else:
         warn(f"{slug} not found in projects table.")
+
+
+@cortex.command("retire")
+@click.argument("slug")
+@click.option("--dry-run", is_flag=True, help="Show what would be retired and reclaimed, write nothing.")
+@click.option("--force", is_flag=True, help="Retire even though the project owns memories/progress/artifacts (they disappear from every bootstrap).")
+def retire(slug, dry_run, force):
+    """Retire a project: agents stop seeing it, cortex stops scanning it,
+    and its indexed docs are tombstoned.
+
+    Use for a root that should never have been a project. ``deactivate``
+    only stops scanning — the project stays in bootstraps and its docs keep
+    answering searches. Nothing on disk is touched; ``okuro cortex add
+    <path>`` brings it back.
+    """
+    from okuro.sense.projects import retire_project
+
+    heading(f"Cortex — retire {slug}" + (" (dry-run)" if dry_run else ""))
+    result = retire_project(slug, force=force, dry_run=dry_run)
+    action = result["action"]
+    if action == "not_found":
+        warn(f"{slug} not found in projects table.")
+        raise SystemExit(1)
+    if result.get("tagged"):
+        console.print(data_table(
+            ["Table", "Rows tagged " + slug],
+            [[t, str(n)] for t, n in sorted(result["tagged"].items())],
+        ))
+    if action == "refused":
+        warn(result["reason"])
+        raise SystemExit(1)
+    if action == "dry_run":
+        info(
+            f"Would set active=0, indexed=0 (now active={result['was']['active']}, "
+            f"indexed={result['was']['indexed']}) and tombstone "
+            f"{result['docs_to_tombstone']} doc(s)."
+        )
+        return
+    rec = result["reclaimed"]
+    ok(
+        f"{slug} retired — {rec['tombstoned']} doc(s) tombstoned, "
+        f"{rec['vectors_deleted']} vector(s) deleted."
+    )
 
 
 @cortex.command("ls")

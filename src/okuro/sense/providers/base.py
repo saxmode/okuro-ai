@@ -2,7 +2,7 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: Abstract base for provider adapters.
-# index: class ProviderAdapter
+# index: class ProviderAdapter (footprint, enforcement_capability, event_capabilities, hook_emissions, gate_bodies)
 # AGENT_HEADER_END -->
 """Abstract base for provider adapters."""
 
@@ -39,6 +39,62 @@ class ProviderAdapter(ABC):
 
         Returns empty list if the provider has no hook system.
         """
+
+    def skills_dir(self) -> str | None:
+        """Where this provider reads USER-level skills (`<dir>/<name>/SKILL.md`, the open skills standard).
+
+        None = this provider has no skill surface, and `install_skills()` writes nothing for it.
+        """
+        return None
+
+    def install_skills(self) -> list[str]:
+        """Write okuro's shared skills (today: `closeout`) into this provider's skills folder.
+
+        The content comes from `okuro.sense.closeout`, the same for every provider apart from the tool form and
+        the provider's own frontmatter/policy extras, so a provider gets the trigger and the server keeps the logic.
+        A skill of the same name that okuro did not write (no okuro marker in its SKILL.md) is left alone and
+        logged: the user's own file wins.
+        """
+        import logging
+        import os
+
+        from okuro.sense import closeout
+        from okuro.sense.providers._profile_compliance import atomic_write_text
+
+        root = self.skills_dir()
+        if not root:
+            return []
+        skill_dir = os.path.join(root, closeout.SKILL_NAME)
+        existing = os.path.join(skill_dir, "SKILL.md")
+        if os.path.exists(existing):
+            with open(existing, encoding="utf-8") as fh:
+                if "okuro.sense.closeout" not in fh.read():
+                    logging.getLogger(__name__).warning(
+                        "provider %s: %s exists and was not written by okuro; left untouched", self.name, existing
+                    )
+                    return []
+        written = []
+        for rel, text in closeout.skill_files(self.name).items():
+            path = os.path.join(skill_dir, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            current = None
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as fh:
+                    current = fh.read()
+            if current != text:
+                atomic_write_text(path, text)
+            written.append(path)
+        return written
+
+    def footprint(self) -> list[dict]:
+        """Every file this adapter writes into the provider's home — or okuro's part of a shared file — as
+        ``_footprint`` entries with HOME-relative paths.
+
+        The one list ``okuro uninstall`` and the wipe scripts remove (``okuro.sense.providers._footprint``). Build
+        it from the same names the install code writes from; ``tests/providers/test_footprint.py`` installs every
+        adapter into a temp HOME and fails on a write no entry covers. Default: nothing written, nothing listed.
+        """
+        return []
 
     def enforcement_capability(self) -> dict:
         """Declare what this provider can ENFORCE, versus merely be told.
@@ -80,6 +136,24 @@ class ProviderAdapter(ABC):
             ),
         }
 
+    def event_capabilities(self) -> dict:
+        """Per EVENT KIND, what this provider can do: {kind: EventCapability(native, can_block, contract, provenance)}.
+
+        Extends :meth:`enforcement_capability`, which describes pre-tool only and so cannot say "the event exists
+        but cannot block" (Claude's SubagentStart), "stop is a follow-up only" (Cursor) or "no subagent stop"
+        (Antigravity). Every kind in ``_hook_registry.EVENT_KINDS`` must be present; the parity ratchet checks each
+        emitted hook lands on a seam that can carry it. The default is the SAFE claim: no seam anywhere, not probed.
+        """
+        from ._hook_registry import EVENT_KINDS, EventCapability
+
+        return {kind: EventCapability(None, False, None, "not probed — no adapter override") for kind in EVENT_KINDS}
+
+    def hook_emissions(self) -> dict:
+        """{spec id: Emission | NoSeam} — what this provider emits for each registry spec (``_hook_registry``)."""
+        from ._hook_registry import emissions_for
+
+        return emissions_for(self.name)
+
     def gate_bodies(self) -> dict[str, str]:
         """The gate scripts this provider would emit: {name: rendered source}.
 
@@ -93,10 +167,22 @@ class ProviderAdapter(ABC):
         therefore measured from what an adapter actually emits, and this is the
         seam that exposes it.
 
-        Default is {} — a provider with no gate, honestly reported as covering
-        no rules.
+        Default: every pre-tool script the hook-spec registry emits for this
+        provider, rendered exactly as install_hooks() writes it (each file
+        once). A provider the registry does not know returns {} — no gate,
+        honestly reported as covering no rules.
         """
-        return {}
+        from ._hook_registry import render_emission, scripts_for
+
+        bodies: dict[str, str] = {}
+        for name, em in scripts_for(self.name).items():
+            if em.seam != "pre_tool":
+                continue
+            try:
+                bodies[name] = render_emission(em)
+            except Exception:  # a body that cannot render enforces nothing
+                bodies[name] = ""
+        return bodies
 
     def gate_coverage(self) -> dict[str, bool]:
         """Which contract rules this provider's emitted gates enforce."""

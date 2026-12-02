@@ -118,14 +118,18 @@ export const engineApi = {
       body: JSON.stringify({ id, font_family, brand_colour }),
     }),
 
-  resolve: (brand: BrandJson) =>
+  /* `signal` on the three live-edit calls: a slider emits a value per step, and a
+     superseded request that is not cancelled still costs the server its full
+     emit — the handlers are CPU-bound and queue behind one another. */
+  resolve: (brand: BrandJson, signal?: AbortSignal) =>
     api<ResolvedModel>(`${BASE}/resolve`, {
       method: "POST",
       body: JSON.stringify({ brand }),
+      signal,
     }),
 
   /** The emitted sheet, as text. The preview frame wears this unmodified. */
-  sheet: async (brand: BrandJson): Promise<string> => {
+  sheet: async (brand: BrandJson, signal?: AbortSignal): Promise<string> => {
     const res = await fetch(`${BASE}/sheet`, {
       method: "POST",
       headers: {
@@ -133,6 +137,7 @@ export const engineApi = {
         Authorization: `Bearer ${await (await import("@/lib/api")).getToken()}`,
       },
       body: JSON.stringify({ brand }),
+      signal,
     });
     // THE SERVER ALREADY SAID WHAT IS WRONG; THIS USED TO THROW THE NUMBER.
     // `_brand_of` (api.py) wraps the pydantic message as the HTTPException's
@@ -167,20 +172,23 @@ export const engineApi = {
    * wears is the real emitted CSS rather than a rendering of the placements.
    * The placements beside it say WHICH clause of rule 4 each guest took.
    */
-  nesting: (brand: BrandJson, guests: BrandJson[], ground: string) =>
+  nesting: (brand: BrandJson, guests: BrandJson[], ground: string, signal?: AbortSignal) =>
     api<NestingResult>(`${BASE}/nesting`, {
       method: "POST",
       body: JSON.stringify({ brand, guests, ground }),
+      signal,
     }),
 
   create: (brand: BrandJson) =>
-    api<{ id: string; path: string }>(`${BASE}/kits`, {
+    api<{ id: string; path: string; brand?: BrandJson }>(`${BASE}/kits`, {
       method: "POST",
       body: JSON.stringify({ brand }),
     }),
 
+  /** Answers with the brand AS STORED: the server shades any pole nobody
+      authored (`store.save`), so the stored record can differ from the sent one. */
   save: (brand: BrandJson) =>
-    api<{ id: string; path: string }>(`${BASE}/kits/${encodeURIComponent(brand.id)}`, {
+    api<{ id: string; path: string; brand?: BrandJson }>(`${BASE}/kits/${encodeURIComponent(brand.id)}`, {
       method: "PUT",
       body: JSON.stringify({ brand }),
     }),

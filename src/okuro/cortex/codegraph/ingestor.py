@@ -616,7 +616,7 @@ def _discover(root: Path, include_hidden: bool = False) -> Iterator[Path]:
     for dirpath, dirnames, filenames in os.walk(
         root, topdown=True, followlinks=False, onerror=lambda _e: None
     ):
-        dirnames[:] = [d for d in dirnames if not matcher.is_pruned_dir(d)]
+        dirnames[:] = matcher.prune_dirs(dirpath, dirnames)
         if not include_hidden:
             dirnames[:] = [d for d in dirnames if not d.startswith(".")]
         for fname in filenames:

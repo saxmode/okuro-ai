@@ -1,17 +1,27 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { usePaneInterval } from "@/lib/pane-active";
 import { liveAppearance } from "@/lib/theme";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
 import { useUrlTab } from "@/hooks/use-url-tab";
+import { Dock, DOCK_GRID, DOCK_LIST, dockRow, useDockToast, type DockItem, type DockSelection } from "@/components/ui/dock";
+import { DOCK_SURFACE, DockSurfaceProvider, InSurface, useDockSurfaceRoot, useListSelection } from "@/components/ui/dock-surface";
 import {
   integrationsApi,
   type Integration,
   type Challenge as IntegrationChallenge,
 } from "@/lib/integrations-api";
-import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
+import {
+  Tabs,
+  TabsList,
+  TabsTrigger,
+  TabsContent,
+  TabsRailLabel,
+} from "@/components/ui/tabs";
+import { MasterDetail } from "@/components/ui/master-detail";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Input } from "@/components/ui/input";
+import { PathPicker } from "@/components/ui/path-picker";
 import { Textarea } from "@/components/ui/textarea";
 import { Button } from "@/components/ui/button";
 import {
@@ -23,14 +33,7 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/toast";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+import { toastError } from "@/lib/error-toast";
 import {
   Loader2,
   Globe,
@@ -51,9 +54,14 @@ import {
   Pencil,
   Trash2,
   KeyRound,
+  Check,
+  Ban,
+  Unlink,
 } from "lucide-react";
-import { api, apiText, onboardingApi, sttApi, ttsApi } from "@/lib/api";
+import { ONBOARDING_PROFILE_KEY, api, apiText, onboardingApi } from "@/lib/api";
+import { flattenRuleList } from "@/lib/rule-list";
 import { ConsumersPanel } from "@/components/settings/consumers-panel";
+import { KeysPanel } from "@/components/settings/keys-panel";
 import {
   applyPulseOutlineOverride,
   clearPulseOutlineOverride,
@@ -61,6 +69,13 @@ import {
   type PulseOutlineOverride,
 } from "@/lib/theme";
 import { setActiveKit } from "@/lib/active-kit";
+import type { Flag, SignalInk } from "@/components/design-engine/types";
+import { useAcknowledgedKits } from "@/lib/flags";
+import {
+  DesignKitFlags,
+  KitFlagMark,
+  warningsFor,
+} from "@/components/settings/design-kit-flags";
 import {
   keyringApi,
   setKeyringSession,
@@ -98,28 +113,8 @@ type IdentitySection = {
   [key: string]: unknown;
 };
 
-/**
- * Some profile list fields (patterns, pet_peeves, hates, loves, preferred,
- * avoid, …) were upgraded from `string[]` to `Array<string | {rule,
- * rationale?, evidence?}>` by the Meta-Harness rule-enrichment work. The
- * frontend editor is still string-based, so rows that arrive as objects
- * render as "[object Object]" unless we flatten first.
- *
- * Contract: lossy — rationale/evidence fields are dropped on save. The
- * enrichment daemon regenerates them on the next refresh.
- */
-function flattenRuleList(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value
-    .map((v) => {
-      if (typeof v === "string") return v;
-      if (v && typeof v === "object" && typeof (v as { rule?: unknown }).rule === "string") {
-        return (v as { rule: string }).rule;
-      }
-      return "";
-    })
-    .filter((s): s is string => s.length > 0);
-}
+// flattenRuleList lives in lib/rule-list.ts: the PEOPLE-NG You card reads the
+// same enriched lists (PEOPLE-PORT W3), so the flattening has one home.
 
 type SwearingShape = {
   meaning?: string;
@@ -198,29 +193,45 @@ type DesignSection = {
   [key: string]: unknown;
 };
 
-// NOTE: The backend BearerAuthMiddleware (main.py L155) requires Bearer auth
-// for every mutating method. GET stays open. The shared `api()` helper in
-// lib/api.ts transparently fetches + rotates the token via /api/auth/token,
-// so we route PATCHes through it.
-function getProfile(): Promise<Profile> {
-  return api<Profile>("/api/onboarding/profile");
-}
-
-function patchProfile(body: unknown): Promise<Profile> {
-  return api<Profile>("/api/onboarding/profile", {
-    method: "PATCH",
-    body: JSON.stringify(body),
-  });
-}
+// The owner profile is read and written through ONE home, lib/api.ts
+// `onboardingApi.profile` / `.patchProfile` (bearer, token rotated by `api()`),
+// under ONE query key, ONBOARDING_PROFILE_KEY — the PEOPLE-NG You card reads
+// the same, so a save here refreshes it (PEOPLE-PORT W3).
+const getProfile = onboardingApi.profile;
+const patchProfile = onboardingApi.patchProfile;
 
 import { FeedbackTab } from "@/components/settings/feedback-tab";
+import { PresentationItem } from "@/components/people-ng/profile/PresentationItem";
+import { useProfileMeta } from "@/components/people-ng/profile/queries";
+import {
+  PRESENTATION_WORDS,
+  ownerPresentationPatch,
+  readPresentation,
+} from "@/components/people-ng/profile/words";
+import type { PresentationValue } from "@/lib/profile-v2-api";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
 
 export function SettingsPage() {
   // Controlled Tabs so Decision Style can switch to Principles programmatically
   // ("Edit in Principles tab" link from key_principles chips).
-  const { value: activeTab, onValueChange: setActiveTab } = useUrlTab("identity");
+  const {
+    value: activeTab,
+    onValueChange: setActiveTab,
+    open: tabPicked,
+    back: backToSections,
+  } = useUrlTab("identity");
+  // CO-PRESENCE: the rail tabs okuro can SHOW (ui_point targets).
+  const { ref: coCommRef } = useCopresenceTarget("ui:settings.communication", "How okuro talks to you");
+  const { ref: coKeysRef } = useCopresenceTarget("ui:settings.keys", "API keys");
+  const { ref: coKeyringRef } = useCopresenceTarget("ui:settings.keyring", "Keyring");
+  const { ref: coIntegrationsRef } = useCopresenceTarget("ui:settings.integrations", "Connected services");
+  // ONE selection for every list on the page (components/ui/dock-surface: two hooks on one surface fight)
+  const dockRoot = useDockSurfaceRoot();
   return (
-    <div className="page-shell space-y-8">
+    // the Dock surface of every tab's lists (a secret, a chat, a service, a consumer, a finding):
+    // one pick per page, the bar placed in the page's box (components/ui/dock-surface)
+    <DockSurfaceProvider value={dockRoot.value}>
+    <div ref={dockRoot.ref} className="page-shell relative space-y-8" {...DOCK_SURFACE}>
       {/* R1 (86b8f1f0) — THE LEAF TITLE IS THE SHELL'S. `TopicBar` renders
           `<h1 class="c-title">Settings</h1>` above this pane, so the page's own
           PageHeader h1 is gone. The sentence survives as content because it is
@@ -236,93 +247,98 @@ export function SettingsPage() {
         value={activeTab}
         onValueChange={setActiveTab}
         orientation="vertical"
-        className="flex gap-8"
       >
-        <TabsList>
-          <TabsRailLabel>You</TabsRailLabel>
-          <TabsTrigger value="identity">Identity</TabsTrigger>
-          <TabsTrigger value="expertise">Expertise</TabsTrigger>
-          <TabsRailLabel>How you work</TabsRailLabel>
-          <TabsTrigger value="work_style">Work style</TabsTrigger>
-          <TabsTrigger value="cognitive_style">Cognitive style</TabsTrigger>
-          <TabsTrigger value="decision_style">Decision style</TabsTrigger>
-          <TabsRailLabel>How agents behave</TabsRailLabel>
-          <TabsTrigger value="communication">Communication</TabsTrigger>
-          <TabsTrigger value="boundaries">Boundaries</TabsTrigger>
-          <TabsTrigger value="principles">Principles</TabsTrigger>
-          <TabsRailLabel>System</TabsRailLabel>
-          <TabsTrigger value="design">Design</TabsTrigger>
-          <TabsTrigger value="dictation">Dictation</TabsTrigger>
-          <TabsTrigger value="voices">Voices</TabsTrigger>
-          <TabsTrigger value="feedback">Feedback</TabsTrigger>
-          <TabsTrigger value="keyring">Keyring</TabsTrigger>
-          <TabsTrigger value="consumers">Tools &amp; MCP</TabsTrigger>
-          <TabsTrigger value="integrations">Integrations</TabsTrigger>
-        </TabsList>
+        {/* On a phone the rail and the section are two screens (C3). */}
+        <MasterDetail
+          open={tabPicked}
+          onBack={backToSections}
+          backLabel="All settings"
+          onReselect={() => setActiveTab(activeTab)}
+          master={
+            <TabsList>
+              <TabsRailLabel>You</TabsRailLabel>
+              <TabsTrigger value="identity">Identity</TabsTrigger>
+              <TabsTrigger value="expertise">Expertise</TabsTrigger>
+              <TabsRailLabel>How you work</TabsRailLabel>
+              <TabsTrigger value="work_style">Work style</TabsTrigger>
+              <TabsTrigger value="cognitive_style">Cognitive style</TabsTrigger>
+              <TabsTrigger value="decision_style">Decision style</TabsTrigger>
+              <TabsRailLabel>How agents behave</TabsRailLabel>
+              <TabsTrigger ref={coCommRef} value="communication">Communication</TabsTrigger>
+              <TabsTrigger value="boundaries">Boundaries</TabsTrigger>
+              <TabsTrigger value="principles">Principles</TabsTrigger>
+              <TabsRailLabel>System</TabsRailLabel>
+              <TabsTrigger value="design">Design</TabsTrigger>
+              <TabsTrigger value="feedback">Feedback</TabsTrigger>
+              <TabsTrigger ref={coKeysRef} value="keys">Keys</TabsTrigger>
+              <TabsTrigger ref={coKeyringRef} value="keyring">Keyring</TabsTrigger>
+              <TabsTrigger value="consumers">Tools &amp; MCP</TabsTrigger>
+              <TabsTrigger ref={coIntegrationsRef} value="integrations">Integrations</TabsTrigger>
+            </TabsList>
+          }
+          detail={
+            <div className="min-w-0 flex-1">
+              <TabsContent value="identity">
+                <IdentityTab />
+              </TabsContent>
 
-        <div className="min-w-0 flex-1">
-          <TabsContent value="identity">
-            <IdentityTab />
-          </TabsContent>
+              <TabsContent value="feedback">
+                <FeedbackTab />
+              </TabsContent>
 
-          <TabsContent value="feedback">
-            <FeedbackTab />
-          </TabsContent>
+              <TabsContent value="communication">
+                <CommunicationTab />
+              </TabsContent>
 
-          <TabsContent value="communication">
-            <CommunicationTab />
-          </TabsContent>
+              <TabsContent value="work_style">
+                <WorkStyleTab />
+              </TabsContent>
 
-          <TabsContent value="work_style">
-            <WorkStyleTab />
-          </TabsContent>
+              <TabsContent value="cognitive_style">
+                <CognitiveStyleTab />
+              </TabsContent>
 
-          <TabsContent value="cognitive_style">
-            <CognitiveStyleTab />
-          </TabsContent>
+              <TabsContent value="principles">
+                <PrinciplesTab />
+              </TabsContent>
 
-          <TabsContent value="principles">
-            <PrinciplesTab />
-          </TabsContent>
+              <TabsContent value="boundaries">
+                <BoundariesTab />
+              </TabsContent>
 
-          <TabsContent value="boundaries">
-            <BoundariesTab />
-          </TabsContent>
+              <TabsContent value="decision_style">
+                <DecisionStyleTab onGotoPrinciples={() => setActiveTab("principles")} />
+              </TabsContent>
 
-          <TabsContent value="decision_style">
-            <DecisionStyleTab onGotoPrinciples={() => setActiveTab("principles")} />
-          </TabsContent>
+              <TabsContent value="expertise">
+                <ExpertiseTab />
+              </TabsContent>
 
-          <TabsContent value="expertise">
-            <ExpertiseTab />
-          </TabsContent>
+              <TabsContent value="design">
+                <DesignTab />
+              </TabsContent>
 
-          <TabsContent value="design">
-            <DesignTab />
-          </TabsContent>
+              <TabsContent value="keys">
+                <KeysPanel />
+              </TabsContent>
 
-          <TabsContent value="dictation">
-            <DictationTab />
-          </TabsContent>
+              <TabsContent value="keyring">
+                <KeyringTab />
+              </TabsContent>
 
-          <TabsContent value="voices">
-            <VoicesTab />
-          </TabsContent>
+              <TabsContent value="consumers">
+                <ConsumersPanel />
+              </TabsContent>
 
-          <TabsContent value="keyring">
-            <KeyringTab />
-          </TabsContent>
-
-          <TabsContent value="consumers">
-            <ConsumersPanel />
-          </TabsContent>
-
-          <TabsContent value="integrations">
-            <IntegrationsTab />
-          </TabsContent>
-        </div>
+              <TabsContent value="integrations">
+                <IntegrationsTab />
+              </TabsContent>
+            </div>
+          }
+        />
       </Tabs>
     </div>
+    </DockSurfaceProvider>
   );
 }
 
@@ -341,21 +357,6 @@ function FieldLabel({ children }: { children: React.ReactNode }) {
     <label className="mb-1.5 block text-xs font-medium text-fg-muted">
       {children}
     </label>
-  );
-}
-
-/**
- * Section divider inside the vertical Settings rail. Not interactive —
- * purely a visual grouping cue so the 11 tabs read as 4 clusters.
- */
-function TabsRailLabel({ children }: { children: React.ReactNode }) {
-  return (
-    <span
-      aria-hidden="true"
-      className="mt-4 mb-1 px-3 text-3xs font-semibold case-label tracking-wider text-fg-subtle first:mt-0"
-    >
-      {children}
-    </span>
   );
 }
 
@@ -541,20 +542,27 @@ function ErrorPane({ error }: { error: unknown }) {
   );
 }
 
+/**
+ * THE `seeded` PROP IS GONE, and the reason is structural rather than cosmetic.
+ *
+ * It existed to say "the form has not been filled from the server yet, so do
+ * not let anyone save an empty one". Every tab now MOUNTS ITS FORM ONLY ONCE
+ * THE SECTION IS LOADED (`<XTab>` gates, `<XTabForm>` seeds its `useState` from
+ * the prop), so an unseeded form cannot be rendered and the guard had no state
+ * left to guard.
+ */
 function SaveButton({
   pending,
-  seeded,
   success,
   onClick,
 }: {
   pending: boolean;
-  seeded: boolean;
   success: boolean;
   onClick: () => void;
 }) {
   return (
     <div className="flex items-center gap-3 pt-2">
-      <Button size="sm" onClick={onClick} disabled={pending || !seeded}>
+      <Button size="sm" onClick={onClick} disabled={pending}>
         {pending ? (
           <>
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -571,47 +579,90 @@ function SaveButton({
 
 // ── Identity tab ────────────────────────────────────────────────────
 
+/**
+ * NINE TABS SEEDED THEIR FORMS WITH AN EFFECT, AND THE SPLIT BELOW IS THE FIX
+ * FOR ALL NINE. Named here once; the other eight carry a one-line pointer.
+ *
+ * THE SHAPE THAT WAS WRONG. Each tab declared its fields as `useState("")`,
+ * then ran an effect that copied the loaded profile section into them and
+ * latched a `seeded` flag so it could never run twice:
+ *
+ *     const [name, setName] = useState("");
+ *     const [seeded, setSeeded] = useState(false);
+ *     useEffect(() => {
+ *       if (seeded || !profile.data) return;
+ *       setName(id.name ?? "");  // …and five to fifteen more
+ *       setSeeded(true);
+ *     }, [profile.data, seeded]);
+ *
+ * It is `react-hooks/set-state-in-effect` eleven times over, and the renders it
+ * costs are real: the tab paints empty, the effect fires, every setter in it
+ * queues, React renders again. But the lint finding is the symptom. THE CAUSE
+ * IS THAT ONE COMPONENT OWNED BOTH THE FETCH AND THE FORM — a `useState`
+ * initializer runs at mount, when the query has not resolved, so the only place
+ * left to put the real value was an effect.
+ *
+ * THE SHAPE THAT IS RIGHT, and it is React's own answer: give the fetch and the
+ * form two components. `XTab` holds the query and renders nothing but a gate;
+ * `XTabForm` mounts only once the section EXISTS and seeds each `useState`
+ * straight from the prop. No effect, no `seeded`, no empty first paint.
+ *
+ * SEED-ONCE SURVIVES THE SPLIT, which is the property that mattered: the form
+ * element keeps its position and type across the parent's re-renders, so a
+ * refetch (every save invalidates this query) re-renders the form with fresh
+ * props and does NOT remount it — exactly what the `seeded` latch bought, now a
+ * consequence of where the state lives rather than a flag that has to hold.
+ *
+ * WHAT THE PROP IS FOR AFTERWARDS: the save mutation still has to read the
+ * CURRENT server section to spread fields this form does not know about, and it
+ * reads it from the prop, which is as fresh as the query.
+ *
+ * THE GATE ASKS FOR DATA BEFORE IT ASKS ABOUT ERRORS, and the order is the
+ * difference between keeping a half-typed form and throwing it away. Every save
+ * invalidates this query, and react-query reports a FAILED REFETCH as
+ * `isError` while still holding the last good `data`. Checked error-first, that
+ * blip unmounts the form and takes the user's unsaved edits with it — which the
+ * old single-component version could not do, because an early return hides a
+ * component without unmounting it. Data-first keeps the form on screen for any
+ * failure that still has something to show, and reaches the error pane only
+ * when there is genuinely nothing to render.
+ */
 function IdentityTab() {
-  const qc = useQueryClient();
   const profile = useQuery({
-    queryKey: ["onboarding", "profile"],
+    queryKey: ONBOARDING_PROFILE_KEY,
     queryFn: getProfile,
     staleTime: 10_000,
   });
+  if (!profile.data) {
+    return profile.isError ? <ErrorPane error={profile.error} /> : <LoadingPane />;
+  }
+  return <IdentityTabForm profile={profile.data} />;
+}
 
-  // Form state. Seeded when profile loads. Uses spec field set —
-  // location/profession from onboarding are preserved on save via spread.
-  const [name, setName] = useState("");
-  const [handle, setHandle] = useState("");
-  const [language, setLanguage] = useState("");
-  const [timezone, setTimezone] = useState("");
-  const [role, setRole] = useState("");
-  const [mainGoal, setMainGoal] = useState("");
-  const [seeded, setSeeded] = useState(false);
+function IdentityTabForm({ profile }: { profile: Profile }) {
+  const qc = useQueryClient();
+  const id = (profile.identity as IdentitySection | undefined) ?? {};
+
   const [detectedTz] = useState<string>(detectBrowserTimezone());
 
-  useEffect(() => {
-    if (seeded || !profile.data) return;
-    const id = (profile.data.identity as IdentitySection | undefined) ?? {};
-    setName(id.name ?? "");
-    setHandle(id.handle ?? "");
-    setLanguage(id.language ?? "");
-    // Pre-fill with detected browser tz if identity has none.
-    setTimezone(id.timezone ?? detectedTz);
-    // Fall back to onboarding's `profession` field until users migrate to `role`.
-    setRole(id.role ?? id.profession ?? "");
-    setMainGoal(id.main_goal ?? "");
-    setSeeded(true);
-  }, [profile.data, seeded, detectedTz]);
+  // Form state. Uses spec field set — location/profession from onboarding are
+  // preserved on save via spread.
+  const [name, setName] = useState(id.name ?? "");
+  const [handle, setHandle] = useState(id.handle ?? "");
+  const [language, setLanguage] = useState(id.language ?? "");
+  // Pre-fill with detected browser tz if identity has none.
+  const [timezone, setTimezone] = useState(id.timezone ?? detectedTz);
+  // Fall back to onboarding's `profession` field until users migrate to `role`.
+  const [role, setRole] = useState(id.role ?? id.profession ?? "");
+  const [mainGoal, setMainGoal] = useState(id.main_goal ?? "");
 
   const save = useMutation({
     mutationFn: async () => {
-      const current = (profile.data?.identity as IdentitySection | undefined) ?? {};
       // Merge: preserve any fields this form doesn't know about (e.g.
       // legacy `location`, `profession`). Backend replaces the whole
       // section, so we must spread.
       const identity: IdentitySection = {
-        ...current,
+        ...id,
         name: name.trim(),
         handle: handle.trim(),
         language: language.trim(),
@@ -622,35 +673,13 @@ function IdentityTab() {
       return patchProfile({ identity });
     },
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["onboarding", "profile"] });
+      qc.invalidateQueries({ queryKey: ONBOARDING_PROFILE_KEY });
       toast.success("Identity saved");
     },
     onError: (err) => {
-      toast.error("Save failed", {
-        description: err instanceof Error ? err.message : "unknown error",
-      });
+      toastError("Save failed", err);
     },
   });
-
-  if (profile.isLoading) {
-    return (
-      <div className="flex items-center gap-2 text-sm text-tertiary">
-        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-        Loading profile…
-      </div>
-    );
-  }
-
-  if (profile.isError) {
-    return (
-      <EmptyState
-        title="Could not load profile"
-        description={
-          profile.error instanceof Error ? profile.error.message : "unknown error"
-        }
-      />
-    );
-  }
 
   return (
     <section className="space-y-4 max-w-xl">
@@ -740,7 +769,7 @@ function IdentityTab() {
         <Button
           size="sm"
           onClick={() => save.mutate()}
-          disabled={save.isPending || !seeded}
+          disabled={save.isPending}
         >
           {save.isPending ? (
             <>
@@ -761,57 +790,150 @@ function IdentityTab() {
 
 // ── Communication tab ───────────────────────────────────────────────
 
+// Gate + form, the split `IdentityTab` documents.
 function CommunicationTab() {
-  const qc = useQueryClient();
   const profile = useQuery({
-    queryKey: ["onboarding", "profile"],
+    queryKey: ONBOARDING_PROFILE_KEY,
     queryFn: getProfile,
     staleTime: 10_000,
   });
+  if (!profile.data) {
+    return profile.isError ? <ErrorPane error={profile.error} /> : <LoadingPane />;
+  }
+  return (
+    <div className="space-y-10">
+      <CommunicationTabForm profile={profile.data} />
+      <OwnerPresentationSection profile={profile.data} />
+    </div>
+  );
+}
 
-  const [seeded, setSeeded] = useState(false);
+/**
+ * PRESENTATION — the owner's own (PEOPLE-PORT W3, R3 Q3 = A): how information
+ * is shown to you. The SAME PresentationItem a person's Practical panel uses,
+ * in the same words, so the PEOPLE-NG You card reads you as it reads them.
+ *
+ * Its own Save: it is its own PATCH `{presentation}`, validated by the server
+ * (yu.profile.normalise_profile — the one step both owner saves run). A refusal
+ * answers 400 with the reason, shown here as the server said it, and nothing
+ * is stored. The owner IS the person, so every option is open (the
+ * self-stated-only rule binds what is recorded about someone else).
+ */
+function OwnerPresentationSection({ profile }: { profile: Profile }) {
+  const qc = useQueryClient();
+  const meta = useProfileMeta();
+  const stored = readPresentation(profile.presentation);
+  const [draft, setDraft] = useState<PresentationValue | null>(stored);
+  const dirty = JSON.stringify(draft) !== JSON.stringify(stored);
+  // CO-PRESENCE: "where do I set how things are shown to me?" (Communication tab).
+  const { ref: coShownRef } = useCopresenceTarget("ui:settings.presentation-shown", "Shown");
+  const { ref: coDecideRef } = useCopresenceTarget("ui:settings.presentation-decide", "Decides by seeing");
+  const { ref: coSaveRef } = useCopresenceTarget("ui:settings.presentation-save", "Save presentation");
+  const { ref: coDiscardRef } = useCopresenceTarget("ui:settings.presentation-discard", "Discard");
+  const save = useMutation({
+    mutationFn: () => patchProfile(ownerPresentationPatch(draft)),
+    onSuccess: (next) => {
+      setDraft(readPresentation(next.presentation));
+      qc.invalidateQueries({ queryKey: ONBOARDING_PROFILE_KEY });
+      toast.success("Presentation saved");
+    },
+  });
 
-  const [responseLength, setResponseLength] = useState<string>("concise");
-  const [patterns, setPatterns] = useState<string[]>([]);
-  const [petPeeves, setPetPeeves] = useState<string[]>([]);
-  const [preferred, setPreferred] = useState<string[]>([]);
-  const [avoid, setAvoid] = useState<string[]>([]);
-  const [swearingMeaning, setSwearingMeaning] = useState("");
-  const [swearingResponse, setSwearingResponse] = useState("");
-  const [angerTrigger, setAngerTrigger] = useState("");
-  const [angerResponse, setAngerResponse] = useState("");
-  const [angerDo, setAngerDo] = useState<string[]>([]);
-  const [angerNever, setAngerNever] = useState<string[]>([]);
-  const [angerSelfCheck, setAngerSelfCheck] = useState("");
-  const [dangerLabel, setDangerLabel] = useState("");
-  const [dangerFormat, setDangerFormat] = useState("");
-  const [dangerThreshold, setDangerThreshold] = useState<string[]>([]);
+  return (
+    <section className="space-y-4 max-w-2xl" aria-label={PRESENTATION_WORDS.title} data-testid="owner-presentation">
+      <SubsectionHeading title={PRESENTATION_WORDS.title} hint={PRESENTATION_WORDS.hint} />
+      <PresentationItem
+        mode="edit"
+        value={draft}
+        meta={meta.data}
+        disabled={save.isPending}
+        selfStatedAllowed
+        onChange={(next) => {
+          save.reset();
+          setDraft(next);
+        }}
+        coShown={coShownRef}
+        coDecide={coDecideRef}
+      />
+      {save.isError && (
+        <p role="alert" className="text-xs text-error">
+          Not saved — {save.error instanceof Error ? save.error.message : "the server refused it"}
+        </p>
+      )}
+      <div className="flex items-center gap-3">
+        <Button ref={coSaveRef} size="sm" onClick={() => save.mutate()} disabled={!dirty || save.isPending}>
+          {save.isPending ? (
+            <>
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              Saving…
+            </>
+          ) : (
+            "Save presentation"
+          )}
+        </Button>
+        {dirty && !save.isPending && (
+          <Button ref={coDiscardRef} size="sm" variant="ghost" onClick={() => setDraft(stored)}>
+            Discard
+          </Button>
+        )}
+        {save.isSuccess && !dirty && <span className="text-2xs text-success">Saved.</span>}
+      </div>
+    </section>
+  );
+}
 
-  useEffect(() => {
-    if (seeded || !profile.data) return;
-    const c = (profile.data.communication as CommunicationSection | undefined) ?? {};
-    setResponseLength(c.response_length ?? "concise");
-    setPatterns(flattenRuleList(c.patterns));
-    setPetPeeves(flattenRuleList(c.pet_peeves));
-    setPreferred(flattenRuleList(c.format_preferences?.preferred));
-    setAvoid(flattenRuleList(c.format_preferences?.avoid));
-    setSwearingMeaning(c.swearing?.meaning ?? "");
-    setSwearingResponse(c.swearing?.agent_response ?? "");
-    setAngerTrigger(c.anger_protocol?.trigger ?? "");
-    setAngerResponse(c.anger_protocol?.response ?? "");
-    setAngerDo(c.anger_protocol?.do ?? []);
-    setAngerNever(c.anger_protocol?.never ?? []);
-    setAngerSelfCheck(c.anger_protocol?.self_check ?? "");
-    setDangerLabel(c.danger_protocol?.label ?? "");
-    setDangerFormat(c.danger_protocol?.format ?? "");
-    setDangerThreshold(c.danger_protocol?.threshold ?? []);
-    setSeeded(true);
-  }, [profile.data, seeded]);
+function CommunicationTabForm({ profile }: { profile: Profile }) {
+  const qc = useQueryClient();
+  const current = (profile.communication as CommunicationSection | undefined) ?? {};
+
+  const [responseLength, setResponseLength] = useState<string>(
+    current.response_length ?? "concise",
+  );
+  const [patterns, setPatterns] = useState<string[]>(
+    flattenRuleList(current.patterns),
+  );
+  const [petPeeves, setPetPeeves] = useState<string[]>(
+    flattenRuleList(current.pet_peeves),
+  );
+  const [preferred, setPreferred] = useState<string[]>(
+    flattenRuleList(current.format_preferences?.preferred),
+  );
+  const [avoid, setAvoid] = useState<string[]>(
+    flattenRuleList(current.format_preferences?.avoid),
+  );
+  const [swearingMeaning, setSwearingMeaning] = useState(
+    current.swearing?.meaning ?? "",
+  );
+  const [swearingResponse, setSwearingResponse] = useState(
+    current.swearing?.agent_response ?? "",
+  );
+  const [angerTrigger, setAngerTrigger] = useState(
+    current.anger_protocol?.trigger ?? "",
+  );
+  const [angerResponse, setAngerResponse] = useState(
+    current.anger_protocol?.response ?? "",
+  );
+  const [angerDo, setAngerDo] = useState<string[]>(
+    current.anger_protocol?.do ?? [],
+  );
+  const [angerNever, setAngerNever] = useState<string[]>(
+    current.anger_protocol?.never ?? [],
+  );
+  const [angerSelfCheck, setAngerSelfCheck] = useState(
+    current.anger_protocol?.self_check ?? "",
+  );
+  const [dangerLabel, setDangerLabel] = useState(
+    current.danger_protocol?.label ?? "",
+  );
+  const [dangerFormat, setDangerFormat] = useState(
+    current.danger_protocol?.format ?? "",
+  );
+  const [dangerThreshold, setDangerThreshold] = useState<string[]>(
+    current.danger_protocol?.threshold ?? [],
+  );
 
   const save = useMutation({
     mutationFn: async () => {
-      const current =
-        (profile.data?.communication as CommunicationSection | undefined) ?? {};
       const communication: CommunicationSection = {
         ...current,
         response_length: responseLength.trim(),
@@ -845,18 +967,13 @@ function CommunicationTab() {
       return patchProfile({ communication });
     },
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["onboarding", "profile"] });
+      qc.invalidateQueries({ queryKey: ONBOARDING_PROFILE_KEY });
       toast.success("Communication saved");
     },
     onError: (err) => {
-      toast.error("Save failed", {
-        description: err instanceof Error ? err.message : "unknown error",
-      });
+      toastError("Save failed", err);
     },
   });
-
-  if (profile.isLoading) return <LoadingPane />;
-  if (profile.isError) return <ErrorPane error={profile.error} />;
 
   return (
     <section className="space-y-8 max-w-2xl">
@@ -1057,7 +1174,6 @@ function CommunicationTab() {
 
       <SaveButton
         pending={save.isPending}
-        seeded={seeded}
         success={save.isSuccess}
         onClick={() => save.mutate()}
       />
@@ -1067,62 +1183,56 @@ function CommunicationTab() {
 
 // ── Work Style tab ──────────────────────────────────────────────────
 
+// Gate + form, the split `IdentityTab` documents.
 function WorkStyleTab() {
-  const qc = useQueryClient();
   const profile = useQuery({
-    queryKey: ["onboarding", "profile"],
+    queryKey: ONBOARDING_PROFILE_KEY,
     queryFn: getProfile,
     staleTime: 10_000,
   });
+  if (!profile.data) {
+    return profile.isError ? <ErrorPane error={profile.error} /> : <LoadingPane />;
+  }
+  return <WorkStyleTabForm profile={profile.data} />;
+}
 
-  const [seeded, setSeeded] = useState(false);
+function WorkStyleTabForm({ profile }: { profile: Profile }) {
+  const qc = useQueryClient();
+  const current = (profile.work_style as WorkStyleSection | undefined) ?? {};
 
-  const [hates, setHates] = useState<string[]>([]);
-  const [loves, setLoves] = useState<string[]>([]);
-  const [hoursActive, setHoursActive] = useState<string[]>([]);
-  const [hoursBreaks, setHoursBreaks] = useState<string[]>([]);
-  const [rabbitHoles, setRabbitHoles] = useState("");
-  const [uiApproach, setUiApproach] = useState("");
-  const [uiAutonomy, setUiAutonomy] = useState("");
+  const [hates, setHates] = useState<string[]>(flattenRuleList(current.hates));
+  const [loves, setLoves] = useState<string[]>(flattenRuleList(current.loves));
+  const [hoursActive, setHoursActive] = useState<string[]>(
+    current.hours?.active ?? [],
+  );
+  const [hoursBreaks, setHoursBreaks] = useState<string[]>(
+    current.hours?.breaks ?? [],
+  );
+  const [rabbitHoles, setRabbitHoles] = useState(current.rabbit_holes ?? "");
+  const [uiApproach, setUiApproach] = useState(
+    current.ui_philosophy?.approach ?? "",
+  );
+  const [uiAutonomy, setUiAutonomy] = useState(
+    current.ui_philosophy?.agent_autonomy ?? "",
+  );
 
   // Scalars
-  const [venv, setVenv] = useState("");
-  const [domain, setDomain] = useState("");
-  const [processNaming, setProcessNaming] = useState("");
-  const [gpuAllocation, setGpuAllocation] = useState("");
-  const [database, setDatabase] = useState("");
-  const [secrets, setSecrets] = useState("");
-  const [cleanup, setCleanup] = useState("");
-  const [modules, setModules] = useState("");
-
-  useEffect(() => {
-    if (seeded || !profile.data) return;
-    const w = (profile.data.work_style as WorkStyleSection | undefined) ?? {};
-    setHates(flattenRuleList(w.hates));
-    setLoves(flattenRuleList(w.loves));
-    setHoursActive(w.hours?.active ?? []);
-    setHoursBreaks(w.hours?.breaks ?? []);
-    setRabbitHoles(w.rabbit_holes ?? "");
-    setUiApproach(w.ui_philosophy?.approach ?? "");
-    setUiAutonomy(w.ui_philosophy?.agent_autonomy ?? "");
-    setVenv(w.venv ?? "");
-    setDomain(w.domain ?? "");
-    setProcessNaming(w.process_naming ?? "");
-    setGpuAllocation(w.gpu_allocation ?? "");
-    setDatabase(w.database ?? "");
-    setSecrets(w.secrets ?? "");
-    // cleanup may arrive as boolean — coerce to string for the text input.
-    setCleanup(
-      typeof w.cleanup === "boolean" ? String(w.cleanup) : w.cleanup ?? "",
-    );
-    setModules(w.modules ?? "");
-    setSeeded(true);
-  }, [profile.data, seeded]);
+  const [venv, setVenv] = useState(current.venv ?? "");
+  const [domain, setDomain] = useState(current.domain ?? "");
+  const [processNaming, setProcessNaming] = useState(current.process_naming ?? "");
+  const [gpuAllocation, setGpuAllocation] = useState(current.gpu_allocation ?? "");
+  const [database, setDatabase] = useState(current.database ?? "");
+  const [secrets, setSecrets] = useState(current.secrets ?? "");
+  // cleanup may arrive as boolean — coerce to string for the text input.
+  const [cleanup, setCleanup] = useState(
+    typeof current.cleanup === "boolean"
+      ? String(current.cleanup)
+      : current.cleanup ?? "",
+  );
+  const [modules, setModules] = useState(current.modules ?? "");
 
   const save = useMutation({
     mutationFn: async () => {
-      const current =
-        (profile.data?.work_style as WorkStyleSection | undefined) ?? {};
       const work_style: WorkStyleSection = {
         ...current,
         hates: stripEmpty(hates),
@@ -1150,18 +1260,13 @@ function WorkStyleTab() {
       return patchProfile({ work_style });
     },
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["onboarding", "profile"] });
+      qc.invalidateQueries({ queryKey: ONBOARDING_PROFILE_KEY });
       toast.success("Work style saved");
     },
     onError: (err) => {
-      toast.error("Save failed", {
-        description: err instanceof Error ? err.message : "unknown error",
-      });
+      toastError("Save failed", err);
     },
   });
-
-  if (profile.isLoading) return <LoadingPane />;
-  if (profile.isError) return <ErrorPane error={profile.error} />;
 
   return (
     <section className="space-y-8 max-w-2xl">
@@ -1273,10 +1378,14 @@ function WorkStyleTab() {
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           <div>
             <FieldLabel>Venv</FieldLabel>
-            <Input
+            {/* Free text is still valid here (a rule like "per-project .venv,
+                else …"); Browse fills in one interpreter path. */}
+            <PathPicker
+              mode="file"
               value={venv}
-              onChange={(e) => setVenv(e.target.value)}
+              onChange={setVenv}
               placeholder="/path/to/.venv/bin/python"
+              aria-label="Venv"
             />
           </div>
           <div>
@@ -1340,7 +1449,6 @@ function WorkStyleTab() {
 
       <SaveButton
         pending={save.isPending}
-        seeded={seeded}
         success={save.isSuccess}
         onClick={() => save.mutate()}
       />
@@ -1358,44 +1466,44 @@ type CognitiveStyleSection = {
   [key: string]: unknown;
 };
 
+// Gate + form, the split `IdentityTab` documents.
 function CognitiveStyleTab() {
-  const qc = useQueryClient();
   const profile = useQuery({
-    queryKey: ["onboarding", "profile"],
+    queryKey: ONBOARDING_PROFILE_KEY,
     queryFn: getProfile,
     staleTime: 10_000,
   });
+  if (!profile.data) {
+    return profile.isError ? <ErrorPane error={profile.error} /> : <LoadingPane />;
+  }
+  return <CognitiveStyleTabForm profile={profile.data} />;
+}
 
-  const [seeded, setSeeded] = useState(false);
-  const [neurotype, setNeurotype] = useState<string[]>([]);
-  const [strengths, setStrengths] = useState<string[]>([]);
-  const [implications, setImplications] = useState<string[]>([]);
-  const [ocdTendency, setOcdTendency] = useState<boolean>(false);
+function CognitiveStyleTabForm({ profile }: { profile: Profile }) {
+  const qc = useQueryClient();
+  const current =
+    (profile.cognitive_style as CognitiveStyleSection | undefined) ?? {};
+
+  const [neurotype, setNeurotype] = useState<string[]>(current.neurotype ?? []);
+  const [strengths, setStrengths] = useState<string[]>(
+    flattenRuleList(current.strengths),
+  );
+  const [implications, setImplications] = useState<string[]>(
+    flattenRuleList(current.implications),
+  );
+  const [ocdTendency, setOcdTendency] = useState<boolean>(
+    Boolean(current.ocd_tendency),
+  );
   const [showOverrides, setShowOverrides] = useState(false);
-
-  useEffect(() => {
-    if (seeded || !profile.data) return;
-    const c =
-      (profile.data.cognitive_style as CognitiveStyleSection | undefined) ?? {};
-    setNeurotype(c.neurotype ?? []);
-    setStrengths(flattenRuleList(c.strengths));
-    setImplications(flattenRuleList(c.implications));
-    setOcdTendency(Boolean(c.ocd_tendency));
-    setSeeded(true);
-  }, [profile.data, seeded]);
 
   // behavioral_overrides lives at top-level of the profile (written by the
   // cognitive-traits questionnaire). Read-only display here — the user re-runs
   // the questionnaire via /onboarding?step=cognitive_style to regenerate it.
   const behavioralOverrides =
-    (profile.data?.behavioral_overrides as Record<string, unknown> | undefined) ??
-    null;
+    (profile.behavioral_overrides as Record<string, unknown> | undefined) ?? null;
 
   const save = useMutation({
     mutationFn: async () => {
-      const current =
-        (profile.data?.cognitive_style as CognitiveStyleSection | undefined) ??
-        {};
       const cognitive_style: CognitiveStyleSection = {
         ...current,
         neurotype: stripEmpty(neurotype),
@@ -1406,18 +1514,13 @@ function CognitiveStyleTab() {
       return patchProfile({ cognitive_style });
     },
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["onboarding", "profile"] });
+      qc.invalidateQueries({ queryKey: ONBOARDING_PROFILE_KEY });
       toast.success("Cognitive style saved");
     },
     onError: (err) => {
-      toast.error("Save failed", {
-        description: err instanceof Error ? err.message : "unknown error",
-      });
+      toastError("Save failed", err);
     },
   });
-
-  if (profile.isLoading) return <LoadingPane />;
-  if (profile.isError) return <ErrorPane error={profile.error} />;
 
   return (
     <section className="space-y-8 max-w-2xl">
@@ -1487,7 +1590,6 @@ function CognitiveStyleTab() {
 
       <SaveButton
         pending={save.isPending}
-        seeded={seeded}
         success={save.isSuccess}
         onClick={() => save.mutate()}
       />
@@ -1535,9 +1637,10 @@ function CognitiveStyleTab() {
 
 type Principle = { id: string; name: string; description: string };
 
+// Gate + form, the split `IdentityTab` documents. The gated value here is the
+// principles document rather than the profile, which is why the form takes it
+// by its own type instead of `Profile`.
 function PrinciplesTab() {
-  const qc = useQueryClient();
-
   // /api/onboarding/principles returns {available, selected, custom}. It is
   // the single source of truth — we write back through the same endpoint
   // (POST) rather than the generic profile PATCH.
@@ -1546,10 +1649,25 @@ function PrinciplesTab() {
     queryFn: () => onboardingApi.principles(),
     staleTime: 10_000,
   });
+  if (!principlesQuery.data) {
+    return principlesQuery.isError ? (
+      <ErrorPane error={principlesQuery.error} />
+    ) : (
+      <LoadingPane />
+    );
+  }
+  return <PrinciplesTabForm doc={principlesQuery.data} />;
+}
 
-  const [seeded, setSeeded] = useState(false);
-  const [selected, setSelected] = useState<string[]>([]);
-  const [custom, setCustom] = useState<Principle[]>([]);
+function PrinciplesTabForm({
+  doc,
+}: {
+  doc: Awaited<ReturnType<typeof onboardingApi.principles>>;
+}) {
+  const qc = useQueryClient();
+
+  const [selected, setSelected] = useState<string[]>(doc.selected ?? []);
+  const [custom, setCustom] = useState<Principle[]>(doc.custom ?? []);
 
   // Inline custom-principle editor state
   const [customNeed, setCustomNeed] = useState("");
@@ -1558,32 +1676,20 @@ function PrinciplesTab() {
   const [customName, setCustomName] = useState("");
   const [customDesc, setCustomDesc] = useState("");
 
-  useEffect(() => {
-    if (seeded || !principlesQuery.data) return;
-    setSelected(principlesQuery.data.selected ?? []);
-    setCustom(principlesQuery.data.custom ?? []);
-    setSeeded(true);
-  }, [principlesQuery.data, seeded]);
-
   const save = useMutation({
     mutationFn: async () =>
       onboardingApi.savePrinciples(stripEmpty(selected), custom),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["onboarding", "principles"] });
-      qc.invalidateQueries({ queryKey: ["onboarding", "profile"] });
+      qc.invalidateQueries({ queryKey: ONBOARDING_PROFILE_KEY });
       toast.success("Principles saved");
     },
     onError: (err) => {
-      toast.error("Save failed", {
-        description: err instanceof Error ? err.message : "unknown error",
-      });
+      toastError("Save failed", err);
     },
   });
 
-  if (principlesQuery.isLoading) return <LoadingPane />;
-  if (principlesQuery.isError) return <ErrorPane error={principlesQuery.error} />;
-
-  const available: Principle[] = principlesQuery.data?.available ?? [];
+  const available: Principle[] = doc.available ?? [];
 
   // Merged pool: available (built-in) + custom. Look up by id for display.
   const pool: Record<string, Principle> = {};
@@ -1666,9 +1772,7 @@ function PrinciplesTab() {
       setSelected([...selected, next.id]);
       setCustomNeed("");
     } catch (err) {
-      toast.error("Formulate failed", {
-        description: err instanceof Error ? err.message : "unknown error",
-      });
+      toastError("Formulate failed", err);
     } finally {
       setFormulating(false);
     }
@@ -1896,7 +2000,6 @@ function PrinciplesTab() {
 
       <SaveButton
         pending={save.isPending}
-        seeded={seeded}
         success={save.isSuccess}
         onClick={() => save.mutate()}
       />
@@ -1913,33 +2016,35 @@ type BoundariesSection = {
   [key: string]: unknown;
 };
 
+// Gate + form, the split `IdentityTab` documents.
 function BoundariesTab() {
-  const qc = useQueryClient();
   const profile = useQuery({
-    queryKey: ["onboarding", "profile"],
+    queryKey: ONBOARDING_PROFILE_KEY,
     queryFn: getProfile,
     staleTime: 10_000,
   });
+  if (!profile.data) {
+    return profile.isError ? <ErrorPane error={profile.error} /> : <LoadingPane />;
+  }
+  return <BoundariesTabForm profile={profile.data} />;
+}
 
-  const [seeded, setSeeded] = useState(false);
-  const [okAutonomous, setOkAutonomous] = useState<string[]>([]);
-  const [neverWithoutAsking, setNeverWithoutAsking] = useState<string[]>([]);
-  const [interruptionPolicy, setInterruptionPolicy] = useState("");
+function BoundariesTabForm({ profile }: { profile: Profile }) {
+  const qc = useQueryClient();
+  const current = (profile.boundaries as BoundariesSection | undefined) ?? {};
 
-  useEffect(() => {
-    if (seeded || !profile.data) return;
-    const b =
-      (profile.data.boundaries as BoundariesSection | undefined) ?? {};
-    setOkAutonomous(b.ok_autonomous ?? []);
-    setNeverWithoutAsking(b.never_without_asking ?? []);
-    setInterruptionPolicy(b.interruption_policy ?? "");
-    setSeeded(true);
-  }, [profile.data, seeded]);
+  const [okAutonomous, setOkAutonomous] = useState<string[]>(
+    current.ok_autonomous ?? [],
+  );
+  const [neverWithoutAsking, setNeverWithoutAsking] = useState<string[]>(
+    current.never_without_asking ?? [],
+  );
+  const [interruptionPolicy, setInterruptionPolicy] = useState(
+    current.interruption_policy ?? "",
+  );
 
   const save = useMutation({
     mutationFn: async () => {
-      const current =
-        (profile.data?.boundaries as BoundariesSection | undefined) ?? {};
       const boundaries: BoundariesSection = {
         ...current,
         ok_autonomous: stripEmpty(okAutonomous),
@@ -1949,18 +2054,13 @@ function BoundariesTab() {
       return patchProfile({ boundaries });
     },
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["onboarding", "profile"] });
+      qc.invalidateQueries({ queryKey: ONBOARDING_PROFILE_KEY });
       toast.success("Boundaries saved");
     },
     onError: (err) => {
-      toast.error("Save failed", {
-        description: err instanceof Error ? err.message : "unknown error",
-      });
+      toastError("Save failed", err);
     },
   });
-
-  if (profile.isLoading) return <LoadingPane />;
-  if (profile.isError) return <ErrorPane error={profile.error} />;
 
   return (
     <section className="space-y-8 max-w-3xl">
@@ -2020,7 +2120,6 @@ function BoundariesTab() {
 
       <SaveButton
         pending={save.isPending}
-        seeded={seeded}
         success={save.isSuccess}
         onClick={() => save.mutate()}
       />
@@ -2040,46 +2139,65 @@ type DecisionStyleSection = {
   [key: string]: unknown;
 };
 
+// Gate + form, the split `IdentityTab` documents.
 function DecisionStyleTab({
   onGotoPrinciples,
 }: {
   onGotoPrinciples: () => void;
 }) {
-  const qc = useQueryClient();
   const profile = useQuery({
-    queryKey: ["onboarding", "profile"],
+    queryKey: ONBOARDING_PROFILE_KEY,
     queryFn: getProfile,
     staleTime: 10_000,
   });
+  if (!profile.data) {
+    return profile.isError ? <ErrorPane error={profile.error} /> : <LoadingPane />;
+  }
+  return (
+    <DecisionStyleTabForm
+      profile={profile.data}
+      onGotoPrinciples={onGotoPrinciples}
+    />
+  );
+}
 
-  const [seeded, setSeeded] = useState(false);
-  const [buildVsBuy, setBuildVsBuy] = useState<string>("balanced");
-  const [riskTolerance, setRiskTolerance] = useState<string>("moderate");
-  const [speedVsQuality, setSpeedVsQuality] = useState<string>("systematic");
-  const [researchFirst, setResearchFirst] = useState<boolean>(true);
-  const [evidenceOverAssumptions, setEvidenceOverAssumptions] =
-    useState<boolean>(true);
-  // Read-only mirror of the principles tab — editing lives there.
-  const [keyPrinciples, setKeyPrinciples] = useState<string[]>([]);
+function DecisionStyleTabForm({
+  profile,
+  onGotoPrinciples,
+}: {
+  profile: Profile;
+  onGotoPrinciples: () => void;
+}) {
+  const qc = useQueryClient();
+  const current =
+    (profile.decision_style as DecisionStyleSection | undefined) ?? {};
 
-  useEffect(() => {
-    if (seeded || !profile.data) return;
-    const d =
-      (profile.data.decision_style as DecisionStyleSection | undefined) ?? {};
-    setBuildVsBuy(d.build_vs_buy ?? "balanced");
-    setRiskTolerance(d.risk_tolerance ?? "moderate");
-    setSpeedVsQuality(d.speed_vs_quality ?? "systematic");
-    setResearchFirst(Boolean(d.research_first ?? true));
-    setEvidenceOverAssumptions(Boolean(d.evidence_over_assumptions ?? true));
-    setKeyPrinciples(d.key_principles ?? []);
-    setSeeded(true);
-  }, [profile.data, seeded]);
+  const [buildVsBuy, setBuildVsBuy] = useState<string>(
+    current.build_vs_buy ?? "balanced",
+  );
+  const [riskTolerance, setRiskTolerance] = useState<string>(
+    current.risk_tolerance ?? "moderate",
+  );
+  const [speedVsQuality, setSpeedVsQuality] = useState<string>(
+    current.speed_vs_quality ?? "systematic",
+  );
+  const [researchFirst, setResearchFirst] = useState<boolean>(
+    Boolean(current.research_first ?? true),
+  );
+  const [evidenceOverAssumptions, setEvidenceOverAssumptions] = useState<boolean>(
+    Boolean(current.evidence_over_assumptions ?? true),
+  );
+
+  /* READ-ONLY MIRROR OF THE PRINCIPLES TAB, and it is no longer STATE.
+     It was a `useState` the seeding effect filled, which bought nothing: these
+     chips are never edited here (the save below deliberately writes
+     `current.key_principles` rather than anything local), so holding a copy
+     only meant the list could go stale against the server it is displaying.
+     Derived during render, it follows the query. */
+  const keyPrinciples: string[] = current.key_principles ?? [];
 
   const save = useMutation({
     mutationFn: async () => {
-      const current =
-        (profile.data?.decision_style as DecisionStyleSection | undefined) ??
-        {};
       const decision_style: DecisionStyleSection = {
         ...current,
         build_vs_buy: buildVsBuy,
@@ -2088,24 +2206,19 @@ function DecisionStyleTab({
         research_first: researchFirst,
         evidence_over_assumptions: evidenceOverAssumptions,
         // key_principles is authored via Principles tab — preserve what's
-        // on the server rather than what we seeded locally.
-        key_principles: current.key_principles ?? [],
+        // on the server rather than anything this form holds.
+        key_principles: keyPrinciples,
       };
       return patchProfile({ decision_style });
     },
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["onboarding", "profile"] });
+      qc.invalidateQueries({ queryKey: ONBOARDING_PROFILE_KEY });
       toast.success("Decision style saved");
     },
     onError: (err) => {
-      toast.error("Save failed", {
-        description: err instanceof Error ? err.message : "unknown error",
-      });
+      toastError("Save failed", err);
     },
   });
-
-  if (profile.isLoading) return <LoadingPane />;
-  if (profile.isError) return <ErrorPane error={profile.error} />;
 
   return (
     <section className="space-y-8 max-w-2xl">
@@ -2238,7 +2351,6 @@ function DecisionStyleTab({
 
       <SaveButton
         pending={save.isPending}
-        seeded={seeded}
         success={save.isSuccess}
         onClick={() => save.mutate()}
       />
@@ -2286,30 +2398,28 @@ function unionUnique(a: string[], b: string[]): string[] {
   return out;
 }
 
+// Gate + form, the split `IdentityTab` documents.
 function ExpertiseTab() {
-  const qc = useQueryClient();
   const profile = useQuery({
-    queryKey: ["onboarding", "profile"],
+    queryKey: ONBOARDING_PROFILE_KEY,
     queryFn: getProfile,
     staleTime: 10_000,
   });
+  if (!profile.data) {
+    return profile.isError ? <ErrorPane error={profile.error} /> : <LoadingPane />;
+  }
+  return <ExpertiseTabForm profile={profile.data} />;
+}
 
-  const [seeded, setSeeded] = useState(false);
-  const [strong, setStrong] = useState<string[]>([]);
-  const [working, setWorking] = useState<string[]>([]);
+function ExpertiseTabForm({ profile }: { profile: Profile }) {
+  const qc = useQueryClient();
+  const current = (profile.expertise as ExpertiseSection | undefined) ?? {};
 
-  useEffect(() => {
-    if (seeded || !profile.data) return;
-    const e = (profile.data.expertise as ExpertiseSection | undefined) ?? {};
-    setStrong(e.strong ?? []);
-    setWorking(e.working ?? []);
-    setSeeded(true);
-  }, [profile.data, seeded]);
+  const [strong, setStrong] = useState<string[]>(current.strong ?? []);
+  const [working, setWorking] = useState<string[]>(current.working ?? []);
 
   const save = useMutation({
     mutationFn: async (override?: ExpertiseExtract) => {
-      const current =
-        (profile.data?.expertise as ExpertiseSection | undefined) ?? {};
       const next: ExpertiseSection = {
         ...current,
         strong: stripEmpty(override?.strong ?? strong),
@@ -2318,13 +2428,11 @@ function ExpertiseTab() {
       return patchProfile({ expertise: next });
     },
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["onboarding", "profile"] });
+      qc.invalidateQueries({ queryKey: ONBOARDING_PROFILE_KEY });
       toast.success("Expertise saved");
     },
     onError: (err) => {
-      toast.error("Save failed", {
-        description: err instanceof Error ? err.message : "unknown error",
-      });
+      toastError("Save failed", err);
     },
   });
 
@@ -2349,9 +2457,6 @@ function ExpertiseTab() {
     setWorking(next.working);
     await save.mutateAsync(next);
   };
-
-  if (profile.isLoading) return <LoadingPane />;
-  if (profile.isError) return <ErrorPane error={profile.error} />;
 
   return (
     <section className="space-y-8 max-w-3xl">
@@ -2389,7 +2494,6 @@ function ExpertiseTab() {
 
       <SaveButton
         pending={save.isPending}
-        seeded={seeded}
         success={save.isSuccess}
         onClick={() => save.mutate(undefined)}
       />
@@ -2512,9 +2616,7 @@ function LinkedInCard({
       const raw = await onboardingApi.extractLinkedIn(file);
       setExtract(extractExpertise(raw));
     } catch (err) {
-      toast.error("LinkedIn extraction failed", {
-        description: err instanceof Error ? err.message : "unknown error",
-      });
+      toastError("LinkedIn extraction failed", err);
     } finally {
       setExtracting(false);
     }
@@ -2591,9 +2693,7 @@ function GitHubCard({
       const raw = await onboardingApi.extractGitHub(h);
       setExtract(extractExpertise(raw));
     } catch (err) {
-      toast.error("GitHub extraction failed", {
-        description: err instanceof Error ? err.message : "unknown error",
-      });
+      toastError("GitHub extraction failed", err);
     } finally {
       setFetching(false);
     }
@@ -2674,9 +2774,7 @@ function UrlCard({
           const raw = await onboardingApi.extractUrl(url);
           extracts.push(raw);
         } catch (err) {
-          toast.error(`Scrape failed: ${url}`, {
-            description: err instanceof Error ? err.message : "unknown error",
-          });
+          toastError(`Scrape failed: ${url}`, err);
         }
       }
       if (extracts.length === 0) {
@@ -2766,32 +2864,23 @@ function UrlCard({
 // uses extra="allow" (orchestrator/api/onboarding.py:139) so the `design`
 // section round-trips end-to-end without an explicit field declaration.
 
+/**
+ * Gate + form, the split `IdentityTab` documents — with TWO gated queries,
+ * because the one value this tab seeds is resolved from both.
+ *
+ * The seeding effect here already refused to run until `profile` AND the
+ * resolved kit had both landed (`if (!profile.data || !activeQuery.data)
+ * return;`), so the dependency is not new. What is new is that it is now
+ * VISIBLE: before, a kit query that never answered left the picker sitting on
+ * Radix's placeholder with no way to tell a slow answer from a failed one —
+ * the exact symptom `activeQuery`'s own comment was written about. The gate
+ * shows the spinner while it is in flight and the error pane if it fails.
+ */
 function DesignTab() {
-  const qc = useQueryClient();
   const profile = useQuery({
-    queryKey: ["onboarding", "profile"],
+    queryKey: ONBOARDING_PROFILE_KEY,
     queryFn: getProfile,
     staleTime: 10_000,
-  });
-
-  // THE LIST IS KITS. This listed v0 design profiles, which is the store that
-  // is being retired — and the preset picker it feeds was already measured
-  // INERT for the app's appearance, because /engine.css never read a v0
-  // profile. Listing kits makes the control name things that actually exist in
-  // the one design-system module.
-  const profilesQuery = useQuery({
-    queryKey: ["design", "profiles"],
-    queryFn: async () => {
-      const res = await api<{ kits: Array<{ id: string; origin?: string }> }>(
-        "/api/design-engine/kits",
-      );
-      return res.kits.map((k) => ({
-        id: k.id,
-        name: k.id,
-        description: k.origin === "package" ? "shipped" : "your kit",
-      }));
-    },
-    staleTime: 5_000,
   });
   /**
    * WHICH SYSTEM IS ACTIVE, ASKED OF THE LAYER THAT ANSWERS IT.
@@ -2813,23 +2902,68 @@ function DesignTab() {
     queryFn: () => api<{ active: string }>("/api/design-engine/kits"),
     staleTime: 5_000,
   });
-  const [selectedPreset, setSelectedPreset] = useState<string>("");
-  const [seeded, setSeeded] = useState(false);
+  if (!profile.data || !activeQuery.data) {
+    const failure = profile.error ?? activeQuery.error;
+    return failure ? <ErrorPane error={failure} /> : <LoadingPane />;
+  }
+  return (
+    <DesignTabForm profile={profile.data} active={activeQuery.data.active} />
+  );
+}
 
-  useEffect(() => {
-    if (seeded) return;
-    if (!profile.data || !activeQuery.data) return;
-    const design = (profile.data.design as DesignSection | undefined) ?? {};
-    // The kit the engine RESOLVED wins over the raw profile key: a stored
-    // `design.kit` naming a system that no longer exists falls back to okuro's
-    // own, and the picker has to show what is painting rather than what was
-    // last written.
-    setSelectedPreset(activeQuery.data.active || design.kit || "");
-    setSeeded(true);
-  }, [profile.data, activeQuery.data, seeded]);
+function DesignTabForm({
+  profile,
+  active,
+}: {
+  profile: Profile;
+  active: string;
+}) {
+  const qc = useQueryClient();
 
-  if (profile.isLoading) return <LoadingPane />;
-  if (profile.isError) return <ErrorPane error={profile.error} />;
+  // THE LIST IS KITS. This listed v0 design profiles, which is the store that
+  // is being retired — and the preset picker it feeds was already measured
+  // INERT for the app's appearance, because /engine.css never read a v0
+  // profile. Listing kits makes the control name things that actually exist in
+  // the one design-system module.
+  const profilesQuery = useQuery({
+    queryKey: ["design", "profiles"],
+    queryFn: async () => {
+      const res = await api<{
+        kits: Array<{
+          id: string;
+          origin?: string;
+          flags?: Flag[];
+          signals?: Record<string, SignalInk>;
+        }>;
+      }>("/api/design-engine/kits");
+      return res.kits.map((k) => ({
+        id: k.id,
+        name: k.id,
+        description: k.origin === "package" ? "shipped" : "your kit",
+        // THE ENGINE'S OWN FINDINGS, CARRIED TO THE SCREEN THAT CHOOSES.
+        // `_kit_rows` lints each row; dropping the field here is how they
+        // stayed invisible while sitting in the payload. Left `undefined`
+        // rather than defaulted to `[]` — see `FlaggedKit.flags`.
+        flags: k.flags,
+        // AND THE CANDIDATES BEHIND A SIGNAL FINDING. A contrast flag on a
+        // signal reports the reading of the ink an author SELECTED, out of the
+        // two rule 13 allows; the pair is what stops the number reading as a
+        // broken kit. Same omission, one field over.
+        signals: k.signals,
+      }));
+    },
+    staleTime: 5_000,
+  });
+  const design = (profile.design as DesignSection | undefined) ?? {};
+  // The kit the engine RESOLVED wins over the raw profile key: a stored
+  // `design.kit` naming a system that no longer exists falls back to okuro's
+  // own, and the picker has to show what is painting rather than what was
+  // last written.
+  const [selectedPreset, setSelectedPreset] = useState<string>(
+    active || design.kit || "",
+  );
+
+  const pulse = readPulseOutlineOverride(profile);
 
   return (
     <section className="space-y-8 max-w-3xl">
@@ -2859,25 +2993,32 @@ function DesignTab() {
           // function, so a change to what "set as default" means cannot reach
           // one surface and miss two. See that module's header.
           await setActiveKit(id);
-          qc.invalidateQueries({ queryKey: ["onboarding", "profile"] });
+          qc.invalidateQueries({ queryKey: ONBOARDING_PROFILE_KEY });
           qc.invalidateQueries({ queryKey: ["design", "active"] });
         }}
         refetchProfiles={() => profilesQuery.refetch()}
       />
 
+      {/* THE `key` IS WHAT REPLACED THE SECTION'S RE-SEEDING EFFECT, and React's
+          docs name it for exactly this: "resetting all state when a prop
+          changes". The section seeds its two knobs from `current` at mount and
+          then owns them while the user drags, so when the SERVER's values move
+          — a save landing, a reset, a profile fetched fresh — the honest answer
+          is a new instance with new seeds, not an effect writing over state
+          the component already owns. Keyed on the VALUES, so a save that
+          round-trips what the user just picked changes nothing. */}
       <PulseOutlineSection
-        current={readPulseOutlineOverride(profile.data)}
+        key={`${pulse.outlinesOnly}:${pulse.strength}`}
+        current={pulse}
         onChange={async (next) => {
           applyPulseOutlineOverride(next);
-          const current =
-            (profile.data?.design as DesignSection | undefined) ?? {};
           const dict: Record<string, string> = {
-            ...(current.overrides ?? {}),
+            ...(design.overrides ?? {}),
             "--pulse-outlines-only": next.outlinesOnly ? "1" : "0",
             "--pulse-outline-strength": String(next.strength),
           };
-          await patchProfile({ design: { ...current, overrides: dict } });
-          qc.invalidateQueries({ queryKey: ["onboarding", "profile"] });
+          await patchProfile({ design: { ...design, overrides: dict } });
+          qc.invalidateQueries({ queryKey: ONBOARDING_PROFILE_KEY });
         }}
         onReset={async () => {
           clearPulseOutlineOverride();
@@ -2891,97 +3032,28 @@ function DesignTab() {
               },
             },
           });
-          qc.invalidateQueries({ queryKey: ["onboarding", "profile"] });
+          qc.invalidateQueries({ queryKey: ONBOARDING_PROFILE_KEY });
         }}
       />
     </section>
   );
 }
 
-function DictationTab() {
-  const info = useQuery({ queryKey: ["stt", "tiers"], queryFn: sttApi.tiers });
-  return (
-    <section className="space-y-4 max-w-2xl">
-      <div>
-        <h2 className="text-sm font-semibold text-fg-primary">Dictation (speech-to-text)</h2>
-        <p className="text-xs text-fg-tertiary mt-1">
-          Pick the model okuro uses to transcribe recorded notes. Higher tiers
-          are more accurate; the top tier uses a GPU.
-        </p>
-      </div>
-      <div className="rounded border border-border bg-surface-elevated p-4 text-sm space-y-2">
-        {info.data ? (
-          <>
-            <div className="flex items-center gap-2">
-              <span className="text-xs case-label tracking-wider text-fg-tertiary">Active</span>
-              <span className="font-mono text-fg-primary case-label">{info.data.effective}</span>
-              <span className="text-fg-tertiary text-xs">
-                · this machine runs up to {info.data.recommended.toUpperCase()} ({info.data.recommended_device})
-              </span>
-            </div>
-            <div className="font-mono text-2xs text-fg-tertiary">{info.data.stream_backend}</div>
-          </>
-        ) : (
-          <span className="text-fg-tertiary text-xs">Loading…</span>
-        )}
-      </div>
-      <Link
-        /* THE SHELL ADDRESS, NOT THE LEGACY PATH. `/settings/stt` still
-           resolves (LEGACY_VIEWS maps it), but it costs a redirect hop and it
-           was the last reason this file sat on the canonical-link ratchet. */
-        to="/system/settings?view=stt"
-        className="inline-flex items-center gap-1 text-xs text-accent hover:underline"
-      >
-        Choose dictation tier →
-      </Link>
-    </section>
-  );
-}
-
-function VoicesTab() {
-  const info = useQuery({ queryKey: ["tts", "config"], queryFn: ttsApi.getConfig });
-  const d = info.data;
-  const label = (id: string) => d?.voices.find((v) => v.id === id)?.label ?? id;
-  const okuro = d ? (d.okuro_gender === "female" ? d.female : d.male) : "";
-  const coHost = d ? (d.okuro_gender === "female" ? d.male : d.female) : "";
-  return (
-    <section className="space-y-4 max-w-2xl">
-      <div>
-        <h2 className="text-sm font-semibold text-fg-primary">Voices (podcast &amp; morning brief)</h2>
-        <p className="text-xs text-fg-tertiary mt-1">
-          Pick the voice okuro speaks in, and the voice that co-hosts your
-          podcasts. Preview any voice before choosing.
-        </p>
-      </div>
-      <div className="rounded border border-border bg-surface-elevated p-4 text-sm space-y-2">
-        {d ? (
-          <>
-            <div className="flex items-center gap-2">
-              <span className="text-xs case-label tracking-wider text-fg-tertiary">okuro</span>
-              <span className="text-fg-primary">{label(okuro)}</span>
-              <span className="text-fg-tertiary text-xs">· {d.okuro_gender}</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <span className="text-xs case-label tracking-wider text-fg-tertiary">Co-host</span>
-              <span className="text-fg-primary">{label(coHost)}</span>
-              <span className="text-fg-tertiary text-xs">
-                · {d.speed === 1 ? "normal pace" : `${d.speed}× pace`}
-              </span>
-            </div>
-          </>
-        ) : (
-          <span className="text-fg-tertiary text-xs">Loading…</span>
-        )}
-      </div>
-      <Link
-        /* Same — the direct section address. */
-        to="/system/settings?view=tts"
-        className="inline-flex items-center gap-1 text-xs text-accent hover:underline"
-      >
-        Choose voices →
-      </Link>
-    </section>
-  );
+/**
+ * The `data-appearance` attribute as a store `useSyncExternalStore` can read.
+ *
+ * MODULE SCOPE IS LOAD-BEARING: the hook re-subscribes whenever this function's
+ * identity changes, so a closure created in the component body would tear the
+ * observer down and build a new one on every render.
+ */
+function subscribeAppearance(onChange: () => void): () => void {
+  if (typeof document === "undefined") return () => {};
+  const observer = new MutationObserver(onChange);
+  observer.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["data-appearance"],
+  });
+  return () => observer.disconnect();
 }
 
 function DesignPresetSection({
@@ -2991,13 +3063,29 @@ function DesignPresetSection({
   onPersist,
   refetchProfiles,
 }: {
-  profiles: Array<{ id: string; name: string; description?: string }>;
+  profiles: Array<{
+    id: string;
+    name: string;
+    description?: string;
+    flags?: Flag[];
+  }>;
   selected: string;
   onSelect: (id: string) => void;
   onPersist: (id: string) => Promise<void>;
   refetchProfiles: () => void;
 }) {
   const [saving, setSaving] = useState(false);
+
+  /**
+   * THE READER'S ANSWERS, READ ONCE FOR EVERY KIT ON SCREEN.
+   *
+   * The acknowledgement store has been keyed by KIT since wave 3 — "an
+   * acknowledgement is a statement about a FINDING ON A KIT, not about a page"
+   * — for exactly this surface, which holds every kit at once. Reusing it is
+   * what keeps an answer given while authoring from having to be given again
+   * while choosing.
+   */
+  const { acknowledge, isAcknowledged } = useAcknowledgedKits();
 
   /**
    * WHICH APPEARANCE THE PREVIEW IS FOR, tracked rather than assumed.
@@ -3007,19 +3095,21 @@ function DesignPresetSection({
    * attribute fixes the first paint; observing it is what keeps the strip
    * honest when the user presses the dark/light switch, which changes no URL
    * and fires no query invalidation of its own.
+   *
+   * `useSyncExternalStore` RATHER THAN `useState` + AN EFFECT, and the effect
+   * it replaces is the one legitimately-external member of this file's
+   * set-state-in-effect family: `data-appearance` on `<html>` is a real
+   * external system and subscribing to it is what effects are for. What the
+   * effect could NOT do is read it at the right time. It seeded from
+   * `liveAppearance` at mount and then called it AGAIN in the effect body,
+   * because a toggle landing between render and commit would otherwise be
+   * missed — a synchronous setState whose only job was to close a gap the
+   * subscription model leaves open. `useSyncExternalStore` closes it by
+   * construction: React re-reads the snapshot after subscribing and before
+   * every commit, so there is no window and no extra render. Same primitive
+   * `make-watch.tsx` and `use-orchestrator-state.ts` already use here.
    */
-  const [appearance, setAppearance] = useState<"dark" | "light">(liveAppearance);
-  useEffect(() => {
-    if (typeof document === "undefined") return;
-    const root = document.documentElement;
-    const observer = new MutationObserver(() => setAppearance(liveAppearance()));
-    observer.observe(root, {
-      attributes: true,
-      attributeFilter: ["data-appearance"],
-    });
-    setAppearance(liveAppearance());
-    return () => observer.disconnect();
-  }, []);
+  const appearance = useSyncExternalStore(subscribeAppearance, liveAppearance);
 
   /**
    * THE SWATCHES COME FROM THE KIT'S OWN SHEET, not from the v0 generator.
@@ -3064,9 +3154,7 @@ function DesignPresetSection({
     try {
       await onPersist(id);
     } catch (err) {
-      toast.error("Could not switch design system", {
-        description: err instanceof Error ? err.message : "unknown error",
-      });
+      toastError("Could not switch design system", err);
     } finally {
       setSaving(false);
     }
@@ -3093,7 +3181,13 @@ function DesignPresetSection({
               )}
               {profiles.map((p) => (
                 <SelectItem key={p.id} value={p.id}>
-                  {p.name}
+                  <span className="flex w-full items-center">
+                    <span className="min-w-0 truncate">{p.name}</span>
+                    {/* THE MARK IS IN THE OPTION, not only beside the closed
+                        control, because the question it answers is asked
+                        BEFORE the choice is made. */}
+                    <KitFlagMark warnings={warningsFor(p, isAcknowledged)} />
+                  </span>
                 </SelectItem>
               ))}
             </SelectContent>
@@ -3120,6 +3214,17 @@ function DesignPresetSection({
           Saving…
         </p>
       )}
+
+      {/* WHAT THE ENGINE ALREADY KNOWS, before "what it paints". A swatch
+          strip shows what a system looks like; this says what it has been
+          measured to do wrong, and it sits above the strip because it is the
+          part a reader cannot work out by looking. */}
+      <DesignKitFlags
+        kits={profiles}
+        selected={selected}
+        isAcknowledged={isAcknowledged}
+        onAcknowledge={acknowledge}
+      />
 
       <div className="pt-2">
         <FieldLabel>What it paints</FieldLabel>
@@ -3193,15 +3298,14 @@ function PulseOutlineSection({
   onChange: (next: PulseOutlineOverride) => Promise<void> | void;
   onReset: () => Promise<void> | void;
 }) {
+  // SEEDED AT MOUNT, AND RE-SEEDED BY REMOUNT. The effect that used to copy
+  // `current` back over this state on every upstream change is gone; DesignTab
+  // keys this component on the two values instead, so "the profile changed
+  // upstream" and "this component is new" are the same event. See the comment
+  // at that call site.
   const [outlinesOnly, setOutlinesOnly] = useState(current.outlinesOnly);
   const [strength, setStrength] = useState(current.strength);
   const [saving, setSaving] = useState(false);
-
-  // Re-seed when the profile changes upstream (e.g. fresh fetch / reset).
-  useEffect(() => {
-    setOutlinesOnly(current.outlinesOnly);
-    setStrength(current.strength);
-  }, [current.outlinesOnly, current.strength]);
 
   const commit = async (next: PulseOutlineOverride) => {
     setSaving(true);
@@ -3370,9 +3474,17 @@ function pickPreviewTokens(
 
 /* `liveAppearance` MOVED TO `lib/theme.ts` in the p4-SYSTEM pass — it reads the
    attribute `setAppearance` writes, so it belongs beside it, and SYSTEM/DESIGN
-   needs it too. Re-exported here because this page's own tests import it from
-   this module. */
-export { liveAppearance };
+   needs it too.
+
+   THE RE-EXPORT THAT STOOD HERE WAS DEAD, and it was costing hot reload. It
+   said it existed "because this page's own tests import it from this module";
+   measured 2026-10-01, `liveAppearance` appears in five source files and NOT
+   ONE of them imports it from here — `design-appearance.test.ts` takes it from
+   `@/lib/theme`, which is where it lives. A non-component export turns every
+   edit to this 4,500-line page into a full page reload
+   (`react-refresh/only-export-components`), so a re-export nobody imports was
+   paying that price for nothing. `parseColorTokens` below is the real one:
+   `settings-tokens.test.ts` imports it from `"./settings"`. */
 
 /**
  * THE TYPEFACE THE SHEET SETS, SHOWN IN ITSELF.
@@ -3459,6 +3571,9 @@ export function parseColorTokens(
  * their master password. We also drive a client-side 15-min auto-lock
  * with a visible countdown.
  */
+/** A keyring row's Dock key prefix (`key:<name>`) — a name, never a value. */
+const KEY_ROW = "key:";
+
 function KeyringTab() {
   const qc = useQueryClient();
   // The frontend flips this when it gets an unlock response. The
@@ -3733,30 +3848,93 @@ function KeyringUnlockedPane({
     },
   });
 
+  /* ELEMENT MODE (owner 2026-11-27): a secret's row carries no icons; a click (or right-click /
+     long-press) picks it and the Dock comes to it with Reveal (or Hide) · Edit · Delete. DELETE IS
+     HELD BACK with an Undo instead of a modal: the row leaves at once and DELETE goes only when the
+     toast ends (useDockToast onGone). An open edit keeps its own Save / Cancel — it is a field (Q2). */
+  const [gone, setGone] = useState<ReadonlySet<string>>(new Set());
+  const hide = (name: string, on: boolean) => setGone((g) => {
+    const next = new Set(g);
+    if (on) next.add(name); else next.delete(name);
+    return next;
+  });
   const del = useMutation({
     mutationFn: (name: string) => keyringApi.delete(name),
-    onSuccess: (_data, name) => {
-      toast.success(`Deleted ${name}`);
+    onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["keyring"] });
     },
-    onError: (err) => {
-      toast.error("Delete failed", {
-        description: err instanceof Error ? err.message : "unknown error",
-      });
+    onError: (err, name) => {
+      hide(name, false);
+      toastError("Delete failed", err);
     },
   });
+  const dockToast = useDockToast();
 
-  const secrets: SecretRef[] = listQ.data?.secrets ?? [];
+  const secrets: SecretRef[] = (listQ.data?.secrets ?? []).filter((s) => !gone.has(s.name));
 
   const [adding, setAdding] = useState(false);
-  const [pendingDelete, setPendingDelete] = useState<string | null>(null);
+
+  // one secret shown at a time, masked again after 10 s; one secret edited at a time
+  const [revealed, setRevealed] = useState<{ name: string; value: string } | null>(null);
+  const revealTimer = useRef<number | null>(null);
+  useEffect(() => () => { if (revealTimer.current !== null) window.clearTimeout(revealTimer.current); }, []);
+  const mask = () => {
+    if (revealTimer.current !== null) window.clearTimeout(revealTimer.current);
+    revealTimer.current = null;
+    setRevealed(null);
+  };
+  const reveal = useMutation({
+    mutationFn: (name: string) => keyringApi.reveal(name),
+    onSuccess: (data, name) => {
+      setRevealed({ name, value: data.value });
+      if (revealTimer.current !== null) window.clearTimeout(revealTimer.current);
+      revealTimer.current = window.setTimeout(() => {
+        setRevealed(null);
+        revealTimer.current = null;
+      }, 10_000);
+    },
+    onError: (err) => {
+      toastError("Reveal failed", err);
+    },
+  });
+  const [editingName, setEditingName] = useState<string | null>(null);
+
+  const { ref: coSecretActions } = useCopresenceTarget("ui:settings.secret-actions", "Secret functions");
+  const ownRef = useRef<HTMLElement | null>(null);
+  const { surface, sel } = useListSelection(ownRef);
+  const pickedName = sel.selected?.key.startsWith(KEY_ROW) ? sel.selected.key.slice(KEY_ROW.length) : null;
+  const picked = pickedName ? secrets.find((s) => s.name === pickedName) : undefined;
+  const shown = !!picked && revealed?.name === picked.name;
+  const items: DockItem[] = picked ? [
+    { id: "el:reveal", icon: shown ? EyeOff : Eye, active: shown, busy: reveal.isPending,
+      label: shown ? "Hide the value" : "Reveal the value — masked again after 10 s",
+      member: "ui:settings.secret-actions",
+      onSelect: () => { if (shown) mask(); else reveal.mutate(picked.name); } },
+    { id: "el:edit", icon: Pencil, label: "Edit the value", member: "ui:settings.secret-actions",
+      onSelect: () => { sel.clear("Edit"); mask(); setEditingName(picked.name); } },
+    { id: "el:delete", icon: Trash2, label: "Delete the secret — Undo in the toast", member: "ui:settings.secret-actions",
+      onSelect: () => {
+        sel.clear("Delete");
+        const name = picked.name;
+        if (revealed?.name === name) mask();
+        if (editingName === name) setEditingName(null);
+        hide(name, true);
+        dockToast(`Deleted ${name}`, {
+          action: { label: "Undo", onClick: () => hide(name, false) },
+          onGone: (how) => { if (how === "ended") del.mutate(name); },
+        });
+      } },
+  ] : [];
+  const dockSelection: DockSelection | null = sel.selected && picked
+    ? { key: sel.selected.key, element: sel.selected.element, items, onClear: (how) => sel.clear(how) }
+    : null;
 
   const remaining = sessionExpiresAt
     ? Math.max(0, Math.round(sessionExpiresAt - now))
     : null;
 
   return (
-    <section className="space-y-4">
+    <section ref={ownRef} className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="flex items-center gap-2 text-sm font-semibold text-fg">
@@ -3819,12 +3997,11 @@ function KeyringUnlockedPane({
         />
       ) : (
         <div className="rounded border border-border bg-surface">
-          <table className="w-full text-sm">
+          <table {...DOCK_GRID("Secrets")} className="w-full text-sm">
             <thead>
               <tr className="border-b border-border text-2xs case-label tracking-wider text-tertiary">
                 <th className="px-3 py-2 text-left font-medium">Name</th>
                 <th className="px-3 py-2 text-left font-medium">Value</th>
-                <th className="px-3 py-2 text-right font-medium">Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -3832,54 +4009,23 @@ function KeyringUnlockedPane({
                 <SecretRow
                   key={s.name}
                   name={s.name}
-                  onDeleteRequest={() => setPendingDelete(s.name)}
+                  revealed={revealed?.name === s.name ? revealed.value : null}
+                  editing={editingName === s.name}
+                  onEditDone={(saved) => {
+                    setEditingName(null);
+                    if (saved && revealed?.name === s.name) mask();
+                  }}
                 />
               ))}
             </tbody>
           </table>
         </div>
       )}
+      <InSurface surface={surface}>
+          <Dock id="keyring-secrets" label="Secret functions" containerRef={surface} groups={[]}
+            selection={dockSelection} rootRef={coSecretActions} />
+        </InSurface>
 
-      <Dialog
-        open={pendingDelete !== null}
-        onOpenChange={(v) => !v && setPendingDelete(null)}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Delete secret?</DialogTitle>
-            <DialogDescription>
-              {pendingDelete ? (
-                <>
-                  This will permanently remove <span className="font-mono">{pendingDelete}</span>{" "}
-                  from the vault. Agents and services relying on this key
-                  will break.
-                </>
-              ) : null}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setPendingDelete(null)}
-            >
-              Cancel
-            </Button>
-            <Button
-              variant="destructive"
-              size="sm"
-              onClick={() => {
-                if (pendingDelete) {
-                  del.mutate(pendingDelete);
-                  setPendingDelete(null);
-                }
-              }}
-            >
-              Delete
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </section>
   );
 }
@@ -3897,165 +4043,73 @@ function formatDuration(seconds: number): string {
  *  - inline value edit (name immutable)
  *  - delete (parent owns confirmation)
  */
+/** One secret: a Dock element (`key:<name>`). The value shows masked, revealed (from the Dock,
+ *  the pane holds it and masks it after 10 s) or as an edit field with its own Save / Cancel. */
 function SecretRow({
   name,
-  onDeleteRequest,
+  revealed,
+  editing,
+  onEditDone,
 }: {
   name: string;
-  onDeleteRequest: () => void;
+  revealed: string | null;
+  editing: boolean;
+  onEditDone: (saved: boolean) => void;
 }) {
   const qc = useQueryClient();
-  const [revealed, setRevealed] = useState<string | null>(null);
-  const [editing, setEditing] = useState(false);
   const [editValue, setEditValue] = useState("");
-  const revealTimer = useRef<number | null>(null);
-
-  // Clear any pending re-mask timer on unmount.
-  useEffect(() => {
-    return () => {
-      if (revealTimer.current !== null) {
-        window.clearTimeout(revealTimer.current);
-      }
-    };
-  }, []);
-
-  const reveal = useMutation({
-    mutationFn: () => keyringApi.reveal(name),
-    onSuccess: (data) => {
-      setRevealed(data.value);
-      if (revealTimer.current !== null) window.clearTimeout(revealTimer.current);
-      revealTimer.current = window.setTimeout(() => {
-        setRevealed(null);
-        revealTimer.current = null;
-      }, 10_000);
-    },
-    onError: (err) => {
-      toast.error("Reveal failed", {
-        description: err instanceof Error ? err.message : "unknown error",
-      });
-    },
-  });
+  useEffect(() => { if (!editing) setEditValue(""); }, [editing]);
 
   const save = useMutation({
     mutationFn: () => keyringApi.update(name, editValue),
     onSuccess: () => {
       toast.success(`Updated ${name}`);
-      setEditing(false);
       setEditValue("");
-      // Drop any cached reveal — value has changed.
-      setRevealed(null);
+      onEditDone(true);
       qc.invalidateQueries({ queryKey: ["keyring"] });
     },
     onError: (err) => {
-      toast.error("Save failed", {
-        description: err instanceof Error ? err.message : "unknown error",
-      });
+      toastError("Save failed", err);
     },
   });
 
   return (
-    <tr className="border-b border-border last:border-b-0">
+    <tr {...(editing ? {} : dockRow(`${KEY_ROW}${name}`, { shape: "row" }))} className={`border-b border-border last:border-b-0${editing ? "" : " cursor-pointer"}`}>
       <td className="px-3 py-2 font-mono text-xs">{name}</td>
       <td className="px-3 py-2 font-mono text-xs">
         {editing ? (
-          <Input
-            value={editValue}
-            onChange={(e) => setEditValue(e.target.value)}
-            placeholder="New value"
-            autoFocus
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && editValue) save.mutate();
-              if (e.key === "Escape") {
-                setEditing(false);
-                setEditValue("");
-              }
-            }}
-          />
+          <div className="flex items-center gap-1">
+            <Input
+              value={editValue}
+              onChange={(e) => setEditValue(e.target.value)}
+              placeholder="New value"
+              autoFocus
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && editValue) save.mutate();
+                if (e.key === "Escape") onEditDone(false);
+              }}
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => save.mutate()}
+              disabled={save.isPending || !editValue}
+            >
+              {save.isPending ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                "Save"
+              )}
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => onEditDone(false)}>
+              Cancel
+            </Button>
+          </div>
         ) : revealed !== null ? (
           <span className="break-all text-fg">{revealed}</span>
         ) : (
           <span className="text-tertiary">••••••••••••</span>
         )}
-      </td>
-      <td className="px-3 py-2 text-right">
-        <div className="flex items-center justify-end gap-1">
-          {editing ? (
-            <>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => save.mutate()}
-                disabled={save.isPending || !editValue}
-              >
-                {save.isPending ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  "Save"
-                )}
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => {
-                  setEditing(false);
-                  setEditValue("");
-                }}
-              >
-                Cancel
-              </Button>
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                onClick={() => {
-                  if (revealed !== null) {
-                    if (revealTimer.current !== null) {
-                      window.clearTimeout(revealTimer.current);
-                      revealTimer.current = null;
-                    }
-                    setRevealed(null);
-                  } else {
-                    reveal.mutate();
-                  }
-                }}
-                disabled={reveal.isPending}
-                className="p-1.5 text-tertiary hover:text-fg"
-                aria-label={revealed !== null ? "Hide value" : "Reveal value"}
-                title={revealed !== null ? "Hide value" : "Reveal value (auto-masks after 10s)"}
-              >
-                {reveal.isPending ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : revealed !== null ? (
-                  <EyeOff className="h-3.5 w-3.5" />
-                ) : (
-                  <Eye className="h-3.5 w-3.5" />
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setEditing(true);
-                  setEditValue("");
-                }}
-                className="p-1.5 text-tertiary hover:text-fg"
-                aria-label="Edit value"
-                title="Edit value"
-              >
-                <Pencil className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={onDeleteRequest}
-                className="p-1.5 text-tertiary hover:text-error"
-                aria-label="Delete secret"
-                title="Delete secret"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
-            </>
-          )}
-        </div>
       </td>
     </tr>
   );
@@ -4243,30 +4297,60 @@ function IntegrationCard({
     onError: (e) => toast.error(e instanceof Error ? e.message : "failed"),
   });
 
-  /**
-   * R5 (372ccdb2), REVERSIBLE BRANCH — AN ARM, KEYED PER CHAT.
-   *
-   * Revoking drops a live integration and okuro has no undo button for it, but
-   * it IS recoverable by re-pairing, so Q-S4's ruling sends it to the arm
-   * rather than to a modal. It fired on ONE click, in a list where the rows
-   * are adjacent 8px targets.
-   *
-   * KEYED PER ID, not one flag: with a single flag, arming chat A turns the
-   * next click on chat B into a revoke (`tasks.tsx:188`).
-   */
-  const [armedRevoke, setArmedRevoke] = useState<number | null>(null);
+  /* ELEMENT MODE (owner 2026-11-27): an allowed chat and the pending request carry no buttons; a
+     click (or right-click / long-press) picks one and the Dock comes to it — the pending request's
+     answers Reject · Approve (triage, Q1 A), an allowed chat's Revoke. REVOKE IS HELD BACK with an
+     Undo, not armed (R5's two-click arm, keyed per chat, before): the chat leaves the list at once
+     and the revoke goes only when the toast ends (useDockToast onGone). */
+  const [revoked, setRevoked] = useState<ReadonlySet<number>>(new Set());
+  const hide = (id: number, on: boolean) => setRevoked((g) => {
+    const next = new Set(g);
+    if (on) next.add(id); else next.delete(id);
+    return next;
+  });
   const revoke = useMutation({
     mutationFn: (id: number) => integrationsApi.revoke(integration.channel, id),
     onSuccess: () => {
-      toast.success("Chat revoked");
-      setArmedRevoke(null);
       onMutated();
     },
-    onError: (e) => toast.error(e instanceof Error ? e.message : "failed"),
+    onError: (e, id) => {
+      hide(id, false);
+      toast.error(e instanceof Error ? e.message : "failed");
+    },
   });
+  const dockToast = useDockToast();
+  const allowed = integration.allowed_chat_ids.filter((id) => !revoked.has(id));
+
+  const { ref: coChatActions } = useCopresenceTarget("ui:settings.chat-actions", "Chat functions");
+  const ownRef = useRef<HTMLElement | null>(null);
+  const { surface, sel } = useListSelection(ownRef);
+  const pre = `chat:${integration.channel}:`;
+  const key = sel.selected?.key ?? "";
+  const pickedPending = key === `pending:${integration.channel}` && integration.pending_chat_id !== null;
+  const pickedChat = key.startsWith(pre) ? allowed.find((id) => String(id) === key.slice(pre.length)) : undefined;
+  const items: DockItem[] = pickedPending ? [
+    { id: "el:reject", icon: Ban, label: "Reject the chat", busy: reject.isPending, member: "ui:settings.chat-actions",
+      onSelect: () => { sel.clear("Reject"); reject.mutate(); } },
+    { id: "el:approve", icon: Check, label: "Approve the chat — it may send messages", primary: true, busy: approve.isPending,
+      member: "ui:settings.chat-actions", onSelect: () => { sel.clear("Approve"); approve.mutate(); } },
+  ] : pickedChat !== undefined ? [
+    { id: "el:revoke", icon: Unlink, label: "Revoke the chat — Undo in the toast", member: "ui:settings.chat-actions",
+      onSelect: () => {
+        sel.clear("Revoke");
+        const id = pickedChat;
+        hide(id, true);
+        dockToast(`Revoked chat ${id}`, {
+          action: { label: "Undo", onClick: () => hide(id, false) },
+          onGone: (how) => { if (how === "ended") revoke.mutate(id); },
+        });
+      } },
+  ] : [];
+  const dockSelection: DockSelection | null = sel.selected && items.length
+    ? { key: sel.selected.key, element: sel.selected.element, items, onClear: (how) => sel.clear(how) }
+    : null;
 
   return (
-    <section className="rounded border border-border bg-surface-elevated p-4 space-y-4">
+    <section ref={ownRef} className="rounded border border-border bg-surface-elevated p-4 space-y-4">
       <header className="flex items-center justify-between gap-4">
         <div className="flex items-center gap-3">
           {/* `capitalize` STAYS, and it is not the case ruling's subject.
@@ -4293,65 +4377,27 @@ function IntegrationCard({
       </header>
 
       {integration.pending_chat_id !== null && (
-        <div className="rounded border border-border bg-warning-subtle p-3 space-y-2">
+        <div {...dockRow(`pending:${integration.channel}`, { shape: "tile" })}
+          className="cursor-pointer rounded border border-border bg-warning-subtle p-3 space-y-2">
           <div className="text-2xs text-warning">
             Pending approval — chat_id{" "}
             <code className="font-mono">{integration.pending_chat_id}</code> wants to send messages.
-          </div>
-          <div className="flex gap-2">
-            <Button
-              size="sm"
-              onClick={() => approve.mutate()}
-              disabled={approve.isPending}
-            >
-              Approve
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => reject.mutate()}
-              disabled={reject.isPending}
-            >
-              Reject
-            </Button>
           </div>
         </div>
       )}
 
       <div>
         <div className="text-2xs text-tertiary mb-1">
-          Allowed chats ({integration.allowed_chat_ids.length})
+          Allowed chats ({allowed.length})
         </div>
-        {integration.allowed_chat_ids.length === 0 ? (
+        {allowed.length === 0 ? (
           <div className="text-2xs text-tertiary italic">none</div>
         ) : (
-          <ul className="space-y-1">
-            {integration.allowed_chat_ids.map((id) => (
-              <li key={id} className="flex items-center justify-between text-2xs">
+          <ul {...DOCK_LIST("Allowed chats")} className="space-y-1">
+            {allowed.map((id) => (
+              <li key={id} {...dockRow(`chat:${integration.channel}:${id}`, { shape: "option" })}
+                className="flex cursor-pointer items-center justify-between text-2xs">
                 <code className="font-mono text-fg">{id}</code>
-                <button
-                  type="button"
-                  className={
-                    armedRevoke === id
-                      ? "text-2xs font-medium text-error"
-                      : "text-2xs text-tertiary hover:text-error"
-                  }
-                  onClick={() => {
-                    if (armedRevoke !== id) {
-                      setArmedRevoke(id);
-                      return;
-                    }
-                    revoke.mutate(id);
-                  }}
-                  disabled={revoke.isPending}
-                  aria-label={
-                    armedRevoke === id
-                      ? `Confirm revoke chat ${id}`
-                      : `Revoke chat ${id}`
-                  }
-                >
-                  {armedRevoke === id ? "revoke for good" : "revoke"}
-                </button>
               </li>
             ))}
           </ul>
@@ -4372,6 +4418,10 @@ function IntegrationCard({
       </dl>
 
       <ChallengesSection channel={integration.channel} />
+      <InSurface surface={surface}>
+          <Dock id={`integration-${integration.channel}`} label="Chat functions" containerRef={surface} groups={[]}
+            selection={dockSelection} rootRef={coChatActions} />
+        </InSurface>
     </section>
   );
 }
@@ -4413,29 +4463,52 @@ function ChallengesSection({ channel }: { channel: string }) {
     onError: (e) => toast.error(e instanceof Error ? e.message : "failed"),
   });
 
-  /**
-   * R5 — SAME ARM, AND HERE THE CONSEQUENCE IS SHARPER THAN REVOKE'S. The
-   * panel's own copy says it: "orchestrator dispatches will be refused until
-   * you add one". Removing the last challenge therefore disables the channel,
-   * and it fired on one click.
-   */
-  const [armedRemove, setArmedRemove] = useState<number | null>(null);
+  /* ELEMENT MODE: a challenge carries no button; picked, the Dock holds its Remove. HELD BACK with
+     an Undo (R5's arm before): the consequence is sharp — "orchestrator dispatches will be refused
+     until you add one" when it was the last — so nothing is sent while the toast's Undo is offered,
+     and the toast says when it is the last one. */
+  const [removed, setRemoved] = useState<number | null>(null);
   const remove = useMutation({
     mutationFn: async (idx: number) => {
       if (!session) throw new Error("Keyring locked");
       return integrationsApi.deleteChallenge(channel, session, idx);
     },
     onSuccess: () => {
-      toast.success("Challenge removed");
-      setArmedRemove(null);
       qc.invalidateQueries({ queryKey: ["integrations", channel, "challenges"] });
     },
     onError: (e) => toast.error(e instanceof Error ? e.message : "failed"),
+    onSettled: () => setRemoved(null),
   });
+  const dockToast = useDockToast();
+  const { ref: coChallengeActions } = useCopresenceTarget("ui:settings.challenge-actions", "Challenge functions");
+  const ownRef = useRef<HTMLDivElement | null>(null);
+  const { surface, sel } = useListSelection(ownRef);
+  const all: IntegrationChallenge[] = listQ.data ?? [];
+  const pre = `challenge:${channel}:`;
+  const pickedIdx = sel.selected?.key.startsWith(pre) ? Number(sel.selected.key.slice(pre.length)) : null;
+  const pickedC = pickedIdx != null && pickedIdx !== removed ? all[pickedIdx] : undefined;
+  const items: DockItem[] = pickedC && pickedIdx != null ? [
+    { id: "el:remove", icon: Trash2, label: "Remove the challenge — Undo in the toast", member: "ui:settings.challenge-actions",
+      disabled: removed !== null,
+      onSelect: () => {
+        sel.clear("Remove");
+        const idx = pickedIdx;
+        const last = all.length === 1;
+        setRemoved(idx);
+        dockToast(last ? "Removed the last challenge — dispatches will be refused" : "Removed the challenge", {
+          action: { label: "Undo", onClick: () => setRemoved(null) },
+          onGone: (how) => { if (how === "ended") remove.mutate(idx); },
+        });
+      } },
+  ] : [];
+  const dockSelection: DockSelection | null = sel.selected && items.length
+    ? { key: sel.selected.key, element: sel.selected.element, items, onClear: (how) => sel.clear(how) }
+    : null;
 
   if (!session) {
     return (
-      <div className="border-t border-border pt-3">
+      // the same root on both branches: the Dock selection finds its surface from the first paint
+      <div ref={ownRef} className="border-t border-border pt-3">
         <div className="text-2xs text-tertiary mb-1">Security challenges</div>
         <div className="text-2xs text-tertiary italic">
           Unlock the keyring (Settings → Keyring) to manage challenges.
@@ -4446,54 +4519,27 @@ function ChallengesSection({ channel }: { channel: string }) {
     );
   }
 
-  const items: IntegrationChallenge[] = listQ.data ?? [];
+  const shown = all.map((c, i) => ({ c, i })).filter(({ i }) => i !== removed);
 
   return (
-    <div className="border-t border-border pt-3 space-y-3">
+    <div ref={ownRef} className="border-t border-border pt-3 space-y-3">
       <div className="text-2xs text-tertiary">
-        Security challenges ({items.length})
+        Security challenges ({shown.length})
       </div>
-      {items.length === 0 ? (
+      {shown.length === 0 ? (
         <div className="text-2xs text-warning italic">
           No challenges yet — orchestrator dispatches will be refused until you add one.
         </div>
       ) : (
-        <ul className="space-y-1">
-          {items.map((c, i) => (
-            <li key={i} className="flex items-start justify-between gap-3 text-2xs">
-              <div className="min-w-0 flex-1">
+        <ul {...DOCK_LIST("Security challenges")} className="space-y-1">
+          {shown.map(({ c, i }) => (
+            <li key={i} {...dockRow(`challenge:${channel}:${i}`, { shape: "option" })} className="cursor-pointer text-2xs">
+              <div className="min-w-0">
                 <div className="text-fg">{c.question}</div>
                 <div className="text-tertiary truncate">
                   patterns: {c.accepted_patterns.join(", ")}
                 </div>
               </div>
-              <button
-                type="button"
-                className={
-                  armedRemove === i
-                    ? "shrink-0 text-2xs font-medium text-error"
-                    : "shrink-0 text-2xs text-tertiary hover:text-error"
-                }
-                onClick={() => {
-                  if (armedRemove !== i) {
-                    setArmedRemove(i);
-                    return;
-                  }
-                  remove.mutate(i);
-                }}
-                disabled={remove.isPending}
-                aria-label={
-                  armedRemove === i
-                    ? `Confirm remove challenge ${i + 1}`
-                    : `Remove challenge ${i + 1}`
-                }
-              >
-                {armedRemove === i
-                  ? items.length === 1
-                    ? "remove the last one"
-                    : "remove for good"
-                  : "remove"}
-              </button>
             </li>
           ))}
         </ul>
@@ -4522,6 +4568,10 @@ function ChallengesSection({ channel }: { channel: string }) {
           Patterns are case-insensitive regex (matched as substring of the answer).
         </div>
       </div>
+      <InSurface surface={surface}>
+          <Dock id={`challenges-${channel}`} label="Challenge functions" containerRef={surface} groups={[]}
+            selection={dockSelection} rootRef={coChallengeActions} />
+        </InSurface>
     </div>
   );
 }

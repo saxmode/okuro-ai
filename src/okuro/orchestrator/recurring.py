@@ -19,22 +19,26 @@
 #   def next_cron_after
 #   def compute_next_run
 #   def get_overdue_defs
+#   def blocking_run_for_def
+#   def log_blocked_run_once
 #   def create_recurring_run
 #   def update_recurring_after_run
+#   def record_run_spawned
 #   def _atomic_write
 # AGENT_HEADER_END -->
 """Okuro Orchestrator Recurring Task Engine."""
 
 from __future__ import annotations
 
-import json
 import logging
 import yaml
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
+from okuro.clock import utc_now_naive
 from okuro.fsutil import is_data_entry, rejection_reason
+from okuro.orchestrator.state import TERMINAL_TASK_STATUSES
 from okuro.orchestrator.yamlfast import yload
 
 logger = logging.getLogger("okuro.orchestrator.recurring")
@@ -112,6 +116,18 @@ PAYLOAD_KEYS = ("command", "workflow_id", "description", "description_template")
 #: overdue definition behind it. Ten minutes is generous for the poll it was
 #: written for, whose own whole-run deadline is 60 seconds.
 DEFAULT_COMMAND_TIMEOUT = 600
+
+#: The outcome an entry carries between the moment a run is SPAWNED and the
+#: moment something reports a verdict on it. Written by
+#: ``create_recurring_run``, so the next tick can find the previous run by id
+#: in ONE read of the definition it has already loaded. The alternative is
+#: globbing the tasks directory for ``task-rec-*-<def_id>`` on every tick, for
+#: every definition, to answer a question the definition can answer itself.
+#:
+#: NOT part of ``record_outcome``'s vocabulary (useful | empty | failed):
+#: those are verdicts on a finished run, this is the absence of one. Readers
+#: that want a verdict skip it — see ``_last_reported_outcome``.
+OUTCOME_RUNNING = "running"
 
 
 @dataclass
@@ -247,9 +263,10 @@ def def_problems(data: dict) -> List[str]:
 
 
 #: Paths already reported as ignored, with the mtime they were reported at.
-#: Keyed per process, which is the right scope: the scheduler is a oneshot, so
-#: it reports once and exits, while the API process lives for days and calls
-#: the loader on every ``GET /api/recurring``.
+#: Keyed per process, which is the right scope: the scheduler tick calls the
+#: loader once per tick inside the long-lived daemon (``daemon/registry.py``
+#: id="scheduler"), and the API process lives for days and calls it on every
+#: ``GET /api/recurring``.
 _IGNORED_REPORTED: dict = {}
 
 #: When the map above outgrows this, it is cleared rather than pruned. A
@@ -828,12 +845,115 @@ def get_overdue_defs(defs: List[RecurringTaskDef]) -> List[RecurringTaskDef]:
     return overdue
 
 
+def _last_reported_outcome(def_: RecurringTaskDef) -> Optional[OutcomeEntry]:
+    """The newest history entry that is a VERDICT, skipping spawn markers.
+
+    An adaptive definition feeds the previous run's summary into the next
+    run's prompt. A spawn marker (``OUTCOME_RUNNING``) has no summary, so
+    reading it would hand the next run ``(running)`` where it used to get the
+    last real summary — the whole point of the adaptive template. Skipping
+    the markers is what keeps a definition whose last run is terminal (or
+    which has never run) behaving exactly as it did before spawn markers
+    existed.
+    """
+    for entry in reversed(def_.outcome_history):
+        if entry.outcome != OUTCOME_RUNNING:
+            return entry
+    return None
+
+
+def blocking_run_for_def(def_: RecurringTaskDef, tasks_dir: Path) -> str:
+    """The id of this definition's previous run, while that run is still LIVE.
+
+    Empty string means nothing blocks the next run — which is every case the
+    schedule had before this function existed: no history at all, a history
+    of verdicts only, a run directory that has been deleted, or a run that
+    reached a terminal status.
+
+    WHY IT IS NEEDED. A definition stays overdue until its clock is advanced,
+    and ``update_recurring_after_run`` advances the clock when a run is
+    SPAWNED, not when it finishes. A run that outlives its own interval — a
+    nightly sweep that takes more than a day, a run parked on a review gate —
+    was therefore overtaken by the next one: two engines on one definition,
+    writing the same artifact names and recording competing outcomes into the
+    same history.
+
+    ONE read. The run id comes from the definition, which the caller has
+    already loaded; the verdict comes from that run's own ``task.yaml``, the
+    same file the engine writes its status to, so there is no second source
+    to drift from. ``TERMINAL_TASK_STATUSES`` is imported rather than
+    restated, because a status added to the lifecycle must not silently start
+    wedging schedules.
+
+    A command definition never blocks. It runs INLINE in the scheduler tick
+    (``run_command_def``), so by the time any later tick could ask, it has
+    already returned — and its history entry names ``cmd-<id>``, which is not
+    a task directory at all.
+    """
+    if def_.kind == KIND_COMMAND:
+        return ""
+    if not def_.outcome_history:
+        return ""
+    last = def_.outcome_history[-1]
+    if last.outcome != OUTCOME_RUNNING or not last.run_id:
+        return ""
+    try:
+        with open(Path(tasks_dir) / last.run_id / "task.yaml") as f:
+            data = yload(f) or {}
+    except (OSError, ValueError):
+        # Unreadable or gone. A deleted task directory must NOT wedge a
+        # schedule forever — that is the same class of bug as a recurring run
+        # stuck on a gate nobody will answer, one level up.
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    if str(data.get("status") or "").strip() in TERMINAL_TASK_STATUSES:
+        return ""
+    return last.run_id
+
+
+#: Definitions already reported as blocked: def id -> the run id blocking it.
+#:
+#: Process-scoped, which is the right scope here: the recurring scheduler is a
+#: daemon task (``daemon/registry.py`` id="scheduler", cron ``*/5 * * * *``)
+#: executed IN the daemon process via ``importlib``, so this map lives as long
+#: as the condition it describes. Without it the message would repeat every
+#: five minutes for as long as a long run takes — and a warning that repeats
+#: forever is a warning people configure away, which costs the NEXT real one
+#: its reader. Same reasoning, same shape, as ``_log_ignored_once``.
+_BLOCKED_REPORTED: dict = {}
+
+#: Cleared rather than pruned past this bound, for the reason given at
+#: ``_IGNORED_REPORTED_MAX``: reaching it means this has stopped being a
+#: dedupe table, and clearing costs one repeated line.
+_BLOCKED_REPORTED_MAX = 512
+
+
+def log_blocked_run_once(def_id: str, run_id: str) -> None:
+    """Say once that ``def_id`` is waiting on ``run_id``.
+
+    Keyed on the definition and VALUED on the run, so the message repeats
+    exactly when it is informative again — a different run is now holding the
+    schedule up — and stays silent while the same run keeps going.
+    """
+    if _BLOCKED_REPORTED.get(def_id) == run_id:
+        return
+    if len(_BLOCKED_REPORTED) >= _BLOCKED_REPORTED_MAX:
+        _BLOCKED_REPORTED.clear()
+    _BLOCKED_REPORTED[def_id] = run_id
+    logger.warning(
+        f"Recurring def {def_id} is due but its previous run {run_id} has not "
+        f"reached a terminal status — not spawning a second one. The first "
+        f"tick after that run finishes triggers it."
+    )
+
+
 def _resolve_description(def_: RecurringTaskDef) -> str:
     """Build the run description, incorporating adaptive template if set."""
     if def_.adaptive and def_.description_template:
         last_summary = ""
-        if def_.outcome_history:
-            last = def_.outcome_history[-1]
+        last = _last_reported_outcome(def_)
+        if last is not None:
             last_summary = last.summary or f"({last.outcome})"
         return def_.description_template.replace("{last_run_summary}", last_summary)
     return def_.description
@@ -841,9 +961,6 @@ def _resolve_description(def_: RecurringTaskDef) -> str:
 
 def create_recurring_run(def_: RecurringTaskDef, tasks_dir: Path) -> str:
     task_id = f"task-rec-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{def_.id}"
-    task_dir = tasks_dir / task_id
-    task_dir.mkdir(parents=True, exist_ok=True)
-    (task_dir / "artifacts").mkdir(exist_ok=True)
 
     # The description is resolved the same way whether or not a workflow is
     # bound. It is the human-readable description of the run (title bar, logs,
@@ -853,41 +970,44 @@ def create_recurring_run(def_: RecurringTaskDef, tasks_dir: Path) -> str:
     # workflow_params (flow_compiler._subtask), never from this string.
     description = _resolve_description(def_)
     active_roles = def_.roles if def_.roles else [def_.role]
-    now_iso = datetime.utcnow().isoformat()
 
-    task_data: dict = {
-        "id": task_id,
-        "task_type": "recurring",
-        "recurring_def_id": def_.id,
-        "title": def_.title,
-        "description": description,
-        "status": "pending",
-        "created_at": now_iso,
-        "current_phase": 1,
-    }
-    if def_.roles:
-        task_data["required_roles"] = def_.roles
-    # Written only when set, so an absent key stays the honest "no workflow"
-    # signal all the way down to workflow_run.phases_for_task — the same rule
-    # state.create_task follows for its own task.yaml.
-    if def_.workflow_id:
-        task_data["workflow_id"] = def_.workflow_id
-        if def_.workflow_params:
-            task_data["workflow_params"] = dict(def_.workflow_params)
-    # Tier → the dispatcher's only knob. Before this, create_recurring_run never
-    # set intelligence, so dispatcher_streaming's
-    #   _tier = "strategic" if task.intelligence == "max" else "standard"
-    # pinned EVERY recurring run to standard, permanently and invisibly.
+    # B9 (C01) — THROUGH THE ONE CREATOR. This used to write task.yaml by
+    # hand and re-ask, one by one, the questions state.create_task answers
+    # for every other start (drawn gate, run policy) — and it never asked
+    # the re-plan ones, so a scheduled run of a workflow that declares
+    # invariants / auto_replan ran without them.
     #
-    # Writing intelligence into task.yaml is tier-only here: the engine's
-    # intelligence→gates_enabled coupling lives in its --new CLI path, and this
-    # task is resumed, so no gate is armed. No LLM decomposition is re-run
-    # either — either the plan is pre-written below, or it is compiled from a
-    # drawn graph, which is deterministic. An unattended recurring task
-    # therefore cannot be left blocking on an approval it has no one to ask.
-    if def_.tier == TIER_QUALITY:
-        task_data["intelligence"] = "max"
-    _atomic_write(task_dir / "task.yaml", yaml.dump(task_data, default_flow_style=False))
+    # Gates: a recurring run is UNATTENDED, so it is created like any start
+    # that opts out of the intelligence=max gates (auto_execute) — nobody is
+    # there to answer. A gate the bound workflow DRAWS still arms it
+    # (gates_for, O1): a drawn gate is never speculative. Tier -> the
+    # dispatcher's only knob: dispatcher_streaming pins `strategic` on
+    # intelligence == "max", so a quality def runs at max (it used to pin
+    # every recurring run to standard, permanently and invisibly). No LLM
+    # decomposition is re-run either — the plan is pre-written below or
+    # compiled from the drawn graph.
+    from okuro.orchestrator.run_options import RunOptions
+    from okuro.orchestrator.state import create_task
+
+    opts = RunOptions(
+        intelligence="max" if def_.tier == TIER_QUALITY else "",
+        auto_execute=True,
+        required_roles=list(def_.roles or []),
+        workflow_id=def_.workflow_id or "",
+        workflow_params=dict(def_.workflow_params or {}) if def_.workflow_id else {},
+        source="recurring",
+    ).validated()
+    task = create_task(
+        description, tasks_dir, task_id=task_id,
+        title=def_.title, task_type="recurring", recurring_def_id=def_.id,
+        **opts.create_kwargs(),
+    )
+    if task.gates_enabled:
+        logger.info(
+            "Recurring def %s: its workflow draws a decision gate, so "
+            "this run is armed to ask it", def_.id,
+        )
+    task_dir = tasks_dir / task_id
 
     # The plan. Which of the two shapes we write is load-bearing:
     #
@@ -928,9 +1048,27 @@ def create_recurring_run(def_: RecurringTaskDef, tasks_dir: Path) -> str:
         }
         _atomic_write(task_dir / "plan.yaml", yaml.dump(plan_data, default_flow_style=False))
 
-    with open(task_dir / "log.jsonl", "w") as f:
-        f.write(json.dumps({"timestamp": now_iso, "type": "task_created",
-                            "detail": f"Recurring run for {def_.id}"}) + "\n")
+    # (create_task announced it — the one task_created writer.)
+
+    # Owner decision A (2026-10-12) — what the owner answered to a question
+    # an earlier run's AI put to them rides into this run's brief ("Owner
+    # decided: …"), and the same question is not asked again while it stands.
+    try:
+        from okuro.orchestrator.owner_questions import carry_into_run
+
+        rdir = def_.path.parent if def_.path is not None else None
+        carry_into_run(task_id, def_.id, tasks_dir, recurring_dir=rdir)
+    except Exception as exc:  # noqa: BLE001 — a run without the carry still runs
+        logger.warning("Recurring def %s: carrying owner answers failed: %r", def_.id, exc)
+
+    # THE SPAWNED ID, ON THE DEFINITION.
+    #
+    # So the next tick can ask "is the previous run still going?" with one
+    # read of a file it already opens, instead of walking the tasks directory
+    # for `task-rec-*-<def_id>` — see `blocking_run_for_def`. Best-effort by
+    # construction: a definition built in a test has no `path` and this is a
+    # no-op, exactly as `record_outcome` already is.
+    record_run_spawned(def_, task_id)
 
     logger.info(f"Created recurring run {task_id} for def {def_.id}")
     return task_id
@@ -953,25 +1091,50 @@ def update_recurring_after_run(def_: RecurringTaskDef) -> None:
         logger.error(f"Failed to update recurring def {def_.id}: {e}")
 
 
-def record_outcome(def_: RecurringTaskDef, run_id: str, outcome: str, summary: str = "") -> None:
-    """Record a run outcome in the recurring def's history."""
+def _append_outcome(def_: RecurringTaskDef, entry: dict) -> None:
+    """Append one entry to the def's history — capped, atomic, best-effort.
+
+    One home for the read-modify-write, because two callers append: the
+    verdict on a finished run (``record_outcome``) and the id of a run that
+    has just started (``record_run_spawned``).
+    """
     if def_.path is None:
         return
     try:
         with open(def_.path) as f:
             data = yload(f) or {}
         history = data.get("outcome_history", [])
-        history.append({
-            "run_id": run_id,
-            "outcome": outcome,
-            "summary": summary,
-            "completed_at": datetime.utcnow().isoformat(),
-        })
+        history.append(entry)
         # Keep last 50 entries
         data["outcome_history"] = history[-50:]
         _atomic_write(def_.path, yaml.dump(data, default_flow_style=False))
     except Exception as e:
         logger.error(f"Failed to record outcome for {def_.id}: {e}")
+
+
+def record_outcome(def_: RecurringTaskDef, run_id: str, outcome: str, summary: str = "") -> None:
+    """Record a run outcome in the recurring def's history."""
+    _append_outcome(def_, {
+        "run_id": run_id,
+        "outcome": outcome,
+        "summary": summary,
+        "completed_at": utc_now_naive().isoformat(),
+    })
+
+
+def record_run_spawned(def_: RecurringTaskDef, run_id: str) -> None:
+    """Note in the def's history that ``run_id`` has just been spawned for it.
+
+    ``completed_at`` is deliberately EMPTY: the run has not completed, and a
+    timestamp there would make a spawn indistinguishable from a verdict for
+    every reader that renders or sorts the history.
+    """
+    _append_outcome(def_, {
+        "run_id": run_id,
+        "outcome": OUTCOME_RUNNING,
+        "summary": "",
+        "completed_at": "",
+    })
 
 
 def update_recurring_def(def_: RecurringTaskDef, updates: dict) -> bool:

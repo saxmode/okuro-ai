@@ -1,12 +1,14 @@
 /* ═══════════════════════════════════════════════════════════════════════
    prism · board kit · tokens.css  (STRUCTURAL EXTRAS — brand-independent)
-   The 62 board tokens (colours, fonts, type scale, spacing, widths, radii,
-   motion, shadows) are OWNED by A1's theme-resolver — token_manifest("board")
-   in src/okuro/prism/theme.py — and shipped per-brand in board/theme.css.
+   The board tokens (colours, fonts, type scale, spacing, widths, radii,
+   motion, shadows) are OWNED by the theme resolver — token_manifest("board")
+   in src/okuro/prism/theme.py. A built deck carries them baked from its kit
+   (DeckDoc.theme, injected after this sheet); board/theme.css is the
+   generated default for a deck without one.
    This file adds ONLY what the manifest does NOT provide and the kit still
-   needs: the fixed logical canvas, the ultra doc tier, and typographic
-   relationship tokens (line-heights, tracking, weights) the ramp uses.
-   It must NOT redefine any manifest name (that would shadow the brand value).
+   needs: the fixed logical canvas, the ultra doc tier, typographic
+   relationship tokens (line-heights, tracking, weights) and aliases.
+   It must NOT redefine any manifest name (that would shadow the kit value).
    ═══════════════════════════════════════════════════════════════════════ */
 
 :root {
@@ -17,9 +19,23 @@
   /* ── doc-mode ultra tier (plan 1) — manifest ships reading/wide/slide only ── */
   --ultra-w: 2560px;
 
-  /* NB: --accent-ink, --ok-dim, --persona-a/b/c are DERIVED per-brand in
-     fixtures/gen_theme_css.py and shipped in theme.css — not defined here,
-     so they track the resolved brand rather than being hand-hardcoded. */
+  /* ── categorical persona marks — ALIASES of the manifest's semantic hues,
+     declared on the same element as the kit theme, so they follow whichever
+     kit the deck is baked in. Structural: no kit authors a persona colour. ── */
+  --persona-a: var(--info);
+  --persona-b: var(--gold);
+  --persona-c: var(--violet);
+
+  /* ── composed-slide sizes the manifest does not carry ──
+     --fs-heading: the L2/L3 statement-title strip (gallery/composed.css). It
+     read var(--fs-heading, 30px) with nothing declaring the name, so the
+     fallback was the only value it ever had; 30px sits between --fs-h3 (21)
+     and --fs-h2 (38) on purpose and is kept, since the height model is
+     calibrated against it.
+     --thumb-cols: the thumbnail grid's column count (zoom-stage.css). A page
+     may still override it inline, as the gallery's archetypes page does. */
+  --fs-heading: 30px;
+  --thumb-cols: 4;
 
   /* ── line-heights (kit-spec 1h — not in the manifest) ── */
   --lh-tight: 1.1;      /* display titles */

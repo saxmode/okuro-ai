@@ -1,5 +1,4 @@
-import { useCallback } from "react";
-import { useSearchParams } from "react-router";
+import { useDrillStep } from "@/hooks/use-drill-step";
 
 /**
  * Sync a `<Tabs>` active value with the URL `?tab=` query string so
@@ -7,28 +6,21 @@ import { useSearchParams } from "react-router";
  *
  * `defaultValue` is returned when no `?tab=` is present. Unknown values
  * in the URL are passed through — the `Tabs` component tolerates that.
+ *
+ * A TAB PICK IS A DRILL STEP (`use-drill-step.ts`, phone audit C5 2026-09-27).
+ * It used to REPLACE the URL, and it deleted the param for the default tab.
+ * On a phone the tab list and the tab are two screens, so Back after picking
+ * a section left Settings entirely. Now the first pick pushes and later picks
+ * replace, so Back returns to the list. `open` says whether a tab was picked at
+ * all: a phone shows the list until one is. The default tab is written like
+ * any other, because picking it has to open it too.
  */
 export function useUrlTab(defaultValue: string, paramName: string = "tab") {
-  const [params, setParams] = useSearchParams();
-  const value = params.get(paramName) ?? defaultValue;
-
-  const onValueChange = useCallback(
-    (next: string) => {
-      setParams(
-        (prev) => {
-          const copy = new URLSearchParams(prev);
-          if (next === defaultValue) {
-            copy.delete(paramName);
-          } else {
-            copy.set(paramName, next);
-          }
-          return copy;
-        },
-        { replace: true },
-      );
-    },
-    [setParams, paramName, defaultValue],
-  );
-
-  return { value, onValueChange };
+  const drill = useDrillStep(paramName);
+  return {
+    value: drill.value ?? defaultValue,
+    onValueChange: drill.open,
+    open: drill.value != null,
+    back: drill.back,
+  };
 }

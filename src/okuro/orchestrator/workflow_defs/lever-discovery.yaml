@@ -1,0 +1,145 @@
+# lever-discovery — find, prove and curate the levers of an EXISTING Recipe
+# (Recipe levers plan 74c10a6a §3, wave W2 package 2.6; the W3 backfill path).
+#
+#   okuro recipes discover <recipe_id>
+#     -> harvest (code, before this flow: a tested / live version is copied
+#        into a NEW draft that carries the harvest; a draft is harvested in
+#        place) -> this flow on that draft:
+#   1 research (agent: 4-7 levers mapped to the Module's vocabulary, stored
+#     through `okuro recipes levers --file` = the validator; then the sweep
+#     items via `okuro recipes test-items --sweep`)
+#   2 sweep (job test_batch: Quick, low · default · high per lever, 2 inputs,
+#     1 seed — owner decision D4)
+#   3 decide <- gate-levers: the owner curates the levers with the sweep's
+#     result (untick / rename) and answers keep (levers into the version) |
+#     make live (levers into the version AND Make uses it) | stop.
+#
+# Params: recipe_id, version (the draft `discover` harvested). {task_dir} is
+# builtin. The make-live option carries the owner invariant make-live (only
+# his own answer counts); its Recipe is bound from phase 2's test result.
+id: lever-discovery
+name: Lever discovery
+description: 'Find, prove and curate the levers of an existing Recipe: research 4-7 levers on a harvested
+  draft, prove them with a Quick sweep, the owner curates them and decides whether the version goes live.'
+graph:
+  run_policy:
+    auto_approve_risk: medium
+  project: okuro-produce
+  edges:
+  - id: e-research-sweep
+    source: research
+    target: sweep
+  - id: e-sweep-decide
+    source: sweep
+    target: decide
+  nodes:
+  - id: research
+    type: subtask
+    position:
+      x: 0
+      y: 0
+    data:
+      kind: subtask
+      phase: 1
+      phase_name: Research levers
+      role: comfyui-workflow-designer
+      risk: MED
+      complexity: strategic
+      artifact_name: lever-discovery-research
+      prompt: |
+        Lever discovery for Recipe {recipe_id} v{version}. That version is a DRAFT
+        with the same settings as the version it was harvested from: change
+        nothing in it but its levers.
+
+        1. Run `okuro recipes levers {recipe_id} --version {version}`: the
+           harvested parameters (path, range, default) and the Module's
+           vocabulary terms. No rows: run `okuro recipes harvest {recipe_id}
+           --version {version}` first. Read the Recipe's sources (`okuro recipes
+           show {recipe_id} --version {version} --json`), the model card and the
+           owner's verdicts (`okuro recipes verdicts {recipe_id}`). Adopt
+           model-prompting-expert (roles_get) for prompt / LLM / voice parameters.
+        2. Pick the 4-7 parameters that change the result most, each mapped to
+           ONE vocabulary term: id, term, label (owner words), says (one plain
+           sentence), targets (harvested paths), values (a safe subset inside
+           the harvested range), interacts (other lever ids + why), recommended
+           ({value, source} from the model card / template; leave out when
+           unknown). Write them as a JSON list and run `okuro recipes levers
+           {recipe_id} --version {version} --file <path>` — the store validates
+           them; fix what it refuses. No term fits a strong parameter of a DRAFT
+           Module: propose one with modules_lever_vocab_write.
+        3. Build the proof: `okuro recipes test-items {recipe_id} --versions
+           {version} --sweep --out {task_dir}/discovery/sweep-batch.json`.
+        4. Stream A (handover contract "lever-discovery", kind config): the
+           Recipe id, the version, the lever ids. Your user report says, per
+           lever, in plain words what it changes and its safe range.
+      outputs:
+      - levers on {recipe_id} v{version} and {task_dir}/discovery/sweep-batch.json
+      acceptance_criteria:
+      - The version carries 4-7 levers the store accepted, each mapped to a vocabulary term inside its
+        harvested range; nothing else in the version changed.
+      - sweep-batch.json was written by okuro recipes test-items --sweep for that version.
+  - id: sweep
+    type: subtask
+    position:
+      x: 0
+      y: 100
+    data:
+      kind: subtask
+      phase: 2
+      phase_name: Prove levers
+      risk: LOW
+      complexity: fast
+      artifact_name: lever-discovery-sweep
+      prompt: Run the lever sweep (Quick, low · default · high per lever; owner's own Make jobs first,
+        no runs 03:30-06:30).
+      job:
+        kind: test_batch
+        args: {}
+        args_file: '{task_dir}/discovery/sweep-batch.json'
+  - id: decide
+    type: subtask
+    position:
+      x: 0
+      y: 200
+    data:
+      kind: subtask
+      phase: 3
+      phase_name: Curate levers
+      risk: LOW
+      complexity: fast
+      artifact_name: lever-discovery-done
+      prompt: Record the owner's lever curation.
+      job:
+        kind: shell
+        args:
+          sh: 'echo ''lever-discovery: levers curated'''
+      decision_gate:
+        id: gate-levers
+        invariant: make-live
+        prompt: 'Levers of {recipe_id} v{version}: the sweep above shows what each one changes. Untick or
+          rename levers, then keep = the ticked levers go into the version (Make does not change); make
+          live = the same, and Make uses this version from now on; stop = nothing is kept.'
+        subject_from_phase: 2
+        subject_recipe_id: from_phase
+        options:
+        - id: keep
+          label: keep the levers
+          description: The ticked levers go into the version; the live Recipe does not change.
+          pros: The levers are on record, proven by the sweep.
+          cons: Make keeps using the current live version until it goes live.
+          risk: LOW
+          effect: continue
+        - id: make-live
+          label: keep the levers and make it live
+          description: The ticked levers go into the version and Make uses it.
+          pros: Make shows the levers from now on.
+          cons: Replaces the live Recipe of this model in this Module.
+          risk: MED
+          sets_recipe_live: true
+        - id: stop
+          label: stop — keep nothing
+          description: End the run; the levers stay unproven on the draft record.
+          pros: Nothing changes.
+          cons: The Recipe has no curated levers.
+          risk: LOW
+          effect: stop

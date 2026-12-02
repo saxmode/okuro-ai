@@ -2,7 +2,7 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: Session retros — batch comparative causal analysis over low/high-score sessions.
-# index: imports | LOW_SCORE_MAX | HIGH_SCORE_MIN | _tools_list | _build_summary | _find_cohorts | _build_prompt | _parse | _persist | run_retros
+# index: imports | LOW_SCORE_MAX | HIGH_SCORE_MIN | _tools_list | _build_summary | _find_cohorts | _build_prompt | _parse | _persist | run_retros | run_retros_task
 # AGENT_HEADER_END -->
 """Session retros — causal analysis over low-compliance sessions.
 
@@ -249,7 +249,12 @@ def _persist(
     parsed: dict,
     error: str | None = None,
 ) -> list[str]:
-    """Write batch + per-session rows + gotcha memories. Returns memory ids."""
+    """Write batch + per-session rows + gotcha memories. Returns memory ids.
+
+    A failed batch (``error`` set) writes its batch row only: a per-session row
+    is what takes a session out of ``_find_cohorts`` for good, so writing one
+    for a batch the model never analysed dropped those sessions forever.
+    """
     from okuro.db import get_db
     from okuro.sense.memory import write_memory
 
@@ -307,11 +312,11 @@ def _persist(
             ),
         )
         session_rows = []
-        for s in lows:
+        for s in (() if error else lows):
             session_rows.append((s["session_id"], batch_id, s["score"], "low",
                                  json.dumps(per_session_findings[s["session_id"]], ensure_ascii=False),
                                  None, model))
-        for s in highs:
+        for s in (() if error else highs):
             session_rows.append((s["session_id"], batch_id, s["score"], "high",
                                  json.dumps(per_session_findings[s["session_id"]], ensure_ascii=False),
                                  None, model))
@@ -399,3 +404,21 @@ def run_retros(
         "memories": memory_ids,
         "model": result.get("model"),
     }
+
+
+def run_retros_task() -> dict[str, Any]:
+    """Daemon entry for ``session-retros``: a failed batch is a skip, not ok.
+
+    :func:`run_retros` reports a failed model call or an unreadable reply in
+    its result (the CLI and MCP tool show it); the daemon discarded that
+    dict, so a week of failed batches read as success. Its sessions are left
+    for the next run (no per-session rows, see :func:`_persist`).
+    """
+    from okuro.system.job_status import JobSkipped
+
+    result = run_retros()
+    if result.get("error"):
+        n = (result.get("low") or 0) + (result.get("high") or 0)
+        raise JobSkipped(f"retro batch failed — {n} session(s) left for the next run: "
+                         f"{result['error']}"[:300])
+    return result

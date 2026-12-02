@@ -44,14 +44,20 @@ _model_key: str | None = None
 def _get_model():
     """Lazy-load the batch model resolved by the STT tier authority.
 
-    The tier picks model size + device + compute (Air→small/CPU, Plus→medium,
-    Pro→large-v3/GPU); OKURO_WHISPER_MODEL still pins the size. Cached per
+    The level picks model size + device + compute (Light→small/CPU, Standard→medium,
+    Best→large-v3/GPU); OKURO_WHISPER_MODEL still pins the size. Cached per
     resolved key so a tier change (via Settings) rebuilds on next request.
     """
     global _model, _model_key
     from okuro.voice import tier as _tier
 
     backend = _tier.resolve_stt("batch", language=None)
+    if str(backend.device).startswith("cuda:"):
+        # On a graphics card the recogniser is a governed tenant: one broker
+        # lease while loaded, dropped after the idle limit (voice.stt_gpu).
+        from okuro.voice.stt_gpu import RECOGNISERS
+
+        return RECOGNISERS.load(backend.model_size, backend.device, backend.compute_type)
     key = backend.describe()
     if _model is None or _model_key != key:
         with _lock:

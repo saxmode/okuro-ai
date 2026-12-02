@@ -1,0 +1,377 @@
+{
+ "current": {
+  "edition": "pro",
+  "label": "Pro",
+  "source": "hardware",
+  "hardware_edition": "pro",
+  "override": null,
+  "override_env": "OKURO_EDITION",
+  "usable_vram_gb": 46.0,
+  "vram_ceiling_gb": null,
+  "local_inference": true,
+  "display_servable_min_gb": 32.0,
+  "gpus": [
+   {
+    "index": 0,
+    "name": "Workstation GPU",
+    "vram_gb": 48.0,
+    "is_display": true,
+    "servable": true,
+    "reserve_gb": 2.0,
+    "usable_gb": 46.0,
+    "decides": true
+   },
+   {
+    "index": 1,
+    "name": "Inference GPU",
+    "vram_gb": 24.0,
+    "is_display": false,
+    "servable": true,
+    "reserve_gb": 0.0,
+    "usable_gb": 24.0,
+    "decides": false
+   }
+  ]
+ },
+ "editions": [
+  {
+   "id": "air",
+   "label": "Air",
+   "summary": "No GPU okuro may use. Everything AI runs through cloud providers.",
+   "hardware": "No usable GPU",
+   "min_vram_gb_exclusive": null,
+   "max_vram_gb": 0.0,
+   "ceiling_gb": 0.0,
+   "local_inference": false,
+   "current": false
+  },
+  {
+   "id": "advanced",
+   "label": "Advanced",
+   "summary": "A GPU with up to 16 GB. Local models run, sized to fit 16 GB.",
+   "hardware": "GPU with up to 16 GB",
+   "min_vram_gb_exclusive": 0.0,
+   "max_vram_gb": 16.0,
+   "ceiling_gb": 16.0,
+   "local_inference": true,
+   "current": false
+  },
+  {
+   "id": "pro",
+   "label": "Pro",
+   "summary": "A GPU with more than 16 GB. Local models use the whole card.",
+   "hardware": "GPU with more than 16 GB",
+   "min_vram_gb_exclusive": 16.0,
+   "max_vram_gb": null,
+   "ceiling_gb": null,
+   "local_inference": true,
+   "current": true
+  }
+ ],
+ "capabilities": [
+  {
+   "id": "cloud",
+   "label": "Cloud chat, agents, memory, code search",
+   "axis": "edition",
+   "source": "not gated by edition",
+   "cells": {
+    "air": {
+     "state": "on",
+     "note": "Through your cloud providers"
+    },
+    "advanced": {
+     "state": "on",
+     "note": "Through your cloud providers"
+    },
+    "pro": {
+     "state": "on",
+     "note": "Through your cloud providers"
+    }
+   }
+  },
+  {
+   "id": "local_llm",
+   "label": "Local language models",
+   "axis": "edition",
+   "source": "okuro.inference.engine::EngineRunner.start",
+   "cells": {
+    "air": {
+     "state": "off",
+     "note": "Needs a local GPU"
+    },
+    "advanced": {
+     "state": "limited",
+     "note": "Models up to 16 GB"
+    },
+    "pro": {
+     "state": "on",
+     "note": "Uses the whole GPU"
+    }
+   }
+  },
+  {
+   "id": "local_media",
+   "label": "Local image, video, music and 3D",
+   "axis": "edition",
+   "source": "okuro.inference.comfy::ComfyAdapter._edition_gate",
+   "cells": {
+    "air": {
+     "state": "off",
+     "note": "Needs a local GPU"
+    },
+    "advanced": {
+     "state": "limited",
+     "note": "Through ComfyUI on your GPU"
+    },
+    "pro": {
+     "state": "on",
+     "note": "Through ComfyUI on your GPU"
+    }
+   }
+  },
+  {
+   "id": "models",
+   "label": "Find, download and suggest models",
+   "axis": "edition",
+   "source": "okuro.web.app::api_models_pull",
+   "cells": {
+    "air": {
+     "state": "off",
+     "note": "Needs a local GPU"
+    },
+    "advanced": {
+     "state": "limited",
+     "note": "Ranked to fit 16 GB"
+    },
+    "pro": {
+     "state": "on",
+     "note": "Ranked to fit your GPU"
+    }
+   }
+  },
+  {
+   "id": "gpu",
+   "label": "GPU management \u2014 leases, runtimes, serving",
+   "axis": "edition",
+   "source": "okuro.inference.activation::run_pending_activations",
+   "cells": {
+    "air": {
+     "state": "off",
+     "note": "Needs a local GPU"
+    },
+    "advanced": {
+     "state": "limited",
+     "note": "GPU page, engine start, activation"
+    },
+    "pro": {
+     "state": "on",
+     "note": "GPU page, engine start, activation"
+    }
+   }
+  },
+  {
+   "id": "tts",
+   "label": "Read-aloud voice (podcast, briefs)",
+   "axis": "edition",
+   "source": "okuro.peer.delivery.tts::active_engine",
+   "cells": {
+    "air": {
+     "state": "limited",
+     "note": "Kokoro (CPU voice)",
+     "engines": [
+      "Kokoro"
+     ]
+    },
+    "advanced": {
+     "state": "limited",
+     "note": "Kokoro (CPU voice)",
+     "engines": [
+      "Kokoro"
+     ]
+    },
+    "pro": {
+     "state": "on",
+     "note": "Qwen when installed, else Kokoro",
+     "engines": [
+      "Qwen",
+      "Kokoro"
+     ]
+    }
+   }
+  },
+  {
+   "id": "keys",
+   "label": "API keys offered in Settings",
+   "axis": "edition",
+   "source": "okuro.keys.catalog::relevant_entries",
+   "cells": {
+    "air": {
+     "state": "limited",
+     "note": "Cloud provider keys only",
+     "count": 5
+    },
+    "advanced": {
+     "state": "on",
+     "note": "+ Brave Search API, Tavily, Exa, Hugging Face, Civitai",
+     "count": 10
+    },
+    "pro": {
+     "state": "on",
+     "note": "+ Brave Search API, Tavily, Exa, Hugging Face, Civitai",
+     "count": 10
+    }
+   }
+  },
+  {
+   "id": "stt",
+   "label": "Dictation (speech to text)",
+   "axis": "edition",
+   "source": "okuro.ai_models.model_for::model_for",
+   "ladder": [
+    "light",
+    "standard",
+    "best"
+   ],
+   "cells": {
+    "air": {
+     "state": "limited",
+     "values": [
+      "standard"
+     ],
+     "note": "Standard (Whisper small)"
+    },
+    "advanced": {
+     "state": "varies",
+     "values": [
+      "standard",
+      "best"
+     ],
+     "from_gb": [
+      1.0,
+      8.0
+     ],
+     "note": "Standard (Whisper small); Best (Whisper large-v3) from 8 GB"
+    },
+    "pro": {
+     "state": "on",
+     "values": [
+      "best"
+     ],
+     "note": "Best (Whisper large-v3)"
+    }
+   }
+  },
+  {
+   "id": "embed",
+   "label": "Semantic search embeddings",
+   "axis": "edition",
+   "source": "okuro.ai_models.model_for::model_for",
+   "ladder": [
+    "low",
+    "high"
+   ],
+   "cells": {
+    "air": {
+     "state": "limited",
+     "values": [
+      "low"
+     ],
+     "note": "Standard (gte-modernbert-base)"
+    },
+    "advanced": {
+     "state": "varies",
+     "values": [
+      "low",
+      "high"
+     ],
+     "from_gb": [
+      1.0,
+      8.0
+     ],
+     "note": "Standard (gte-modernbert-base); Best (Qwen3-Embedding-0.6B) from 8 GB"
+    },
+    "pro": {
+     "state": "on",
+     "values": [
+      "high"
+     ],
+     "note": "Best (Qwen3-Embedding-0.6B)"
+    }
+   }
+  },
+  {
+   "id": "repo_depth",
+   "label": "Code retrieval depth (managed repos)",
+   "axis": "per_repo",
+   "source": "okuro.cortex.tier_policy::should_embed",
+   "cells": {
+    "air": {
+     "state": "on",
+     "note": "Chosen per repo: graph \u00b7 semantic"
+    },
+    "advanced": {
+     "state": "on",
+     "note": "Chosen per repo: graph \u00b7 semantic"
+    },
+    "pro": {
+     "state": "on",
+     "note": "Chosen per repo: graph \u00b7 semantic"
+    }
+   }
+  }
+ ],
+ "axes_current": {
+  "stt": {
+   "value": "best",
+   "label": "Best",
+   "reason": "auto",
+   "entitled": "best",
+   "edition_pick": "best"
+  },
+  "embed": {
+   "value": "high",
+   "label": "Best",
+   "reason": "auto",
+   "edition_pick": "high"
+  },
+  "tts": {
+   "value": "qwen"
+  }
+ },
+ "overrides": [
+  {
+   "env": "OKURO_EDITION",
+   "moves": "edition",
+   "effect": "Sets the edition when your plan differs from the hardware. Everything above follows it, dictation and embeddings included; advanced on a bigger card still caps models at the ceiling.",
+   "value": null
+  },
+  {
+   "env": "OKURO_ENTITLEMENT",
+   "moves": "dictation",
+   "effect": "Stub: caps the dictation level (light \u00b7 standard \u00b7 best). No billing exists; unset allows every level.",
+   "value": null
+  },
+  {
+   "env": "OKURO_STT_TIER",
+   "moves": "dictation",
+   "effect": "Forces a dictation level for testing, even above what the edition gives.",
+   "value": null
+  },
+  {
+   "env": "OKURO_TTS_ENGINE",
+   "moves": "read-aloud voice",
+   "effect": "Pins a voice engine instead of the edition pick.",
+   "value": null
+  },
+  {
+   "env": "OKURO_EMBED_DISABLED",
+   "moves": "embeddings",
+   "effect": "Turns neural embeddings off everywhere (search falls back to keyword).",
+   "value": null
+  }
+ ],
+ "entitlement": {
+  "billing": false,
+  "note": "The edition is a hardware fact today. It follows the GPU unless OKURO_EDITION is set; no subscription check exists yet."
+ }
+}

@@ -10,6 +10,8 @@
 #   def detect_all
 #   def invalidate_cache
 #   def _resolve_path_via_shell
+#   def _resolve_in_user_dirs
+#   def _run_version
 #   def _probe_version
 #   _AUTH_PROBES
 #   def _probe_claude_auth
@@ -53,7 +55,10 @@ Two probes, both ground truth, no hardcoded "where things might live":
      already knows about every package manager the user has set up because
      each one writes its init into ``.zshrc`` / ``.bash_profile`` / etc.
      We never maintain a list of install paths — the user's environment is
-     the single source of truth.
+     the single source of truth. Only when the shell AND the inherited PATH
+     both miss do we look in the user-context bin dirs the installer view
+     already uses (``_resolve_in_user_dirs``), so "installed" means the
+     same thing to the wizard row and to this probe.
 
   2. Auth verification delegates to the CLI itself. Each adapter knows the
      CLI's auth-status verb (``claude auth status --json``,
@@ -96,7 +101,7 @@ logger = logging.getLogger(__name__)
 
 
 AuthStateLiteral = Literal[
-    "ok", "missing", "expired", "ineligible", "unknown", "error"
+    "ok", "missing", "expired", "ineligible", "unknown", "error", "off"
 ]
 """ok         — CLI accepts the credentials and is ready to invoke
 missing    — no credentials present (user has not authenticated)
@@ -110,7 +115,12 @@ ineligible — credentials are VALID and the CLI still refuses: the account's
              IneligibleTierError while oauth_creds.json stays perfectly valid.
 unknown    — probe ran but couldn't determine state (no auth verb, parse
              failure, CLI version too old to expose status, etc.)
-error      — probe itself failed (timeout, OSError); indeterminate"""
+error      — probe itself failed (timeout, OSError); indeterminate
+off        — installed, and okuro must not use it: the install has not
+             switched the route on (antigravity — Google's terms, see
+             okuro.system.agy_terms). No auth probe ran, so nothing is known
+             about the login and nothing is claimed. Not ready, so routing
+             passes it over exactly as if it were absent."""
 
 
 @dataclass(frozen=True)
@@ -141,7 +151,18 @@ class CliState:
     on_path: bool        # True iff path is non-None (binary is invokable)
     version: Optional[str]
     auth: AuthState
-    source: str          # "shell" | "fallback-os-path" | "missing"
+    source: str          # "shell" | "fallback-os-path" | "fallback-user-dirs" | "missing"
+    # Did ``<binary> --version`` start at all? False = the file is on PATH but
+    # cannot run (a stale npm install whose vendor binary is gone, measured on
+    # the macOS test device 2026-11-13: `codex --version` → spawn … ENOENT,
+    # exit 1). None = not asked or timed out — no claim either way.
+    runnable: Optional[bool] = None
+    run_error: Optional[str] = None
+
+    @property
+    def broken(self) -> bool:
+        """On PATH but cannot start — signing in cannot help; reinstalling can."""
+        return self.on_path and self.runnable is False
 
     @property
     def ready(self) -> bool:
@@ -180,7 +201,11 @@ _KNOWN_CLIS: dict[str, str] = {
 # (each detect spawns the CLI with a timeout). 10 min keeps the boot path off
 # the probe while staying fresh on real changes via invalidate_cache().
 _CACHE_TTL_SECONDS = 600.0
-_cache: dict[str, tuple[float, CliState]] = {}
+#: name → (probed at, state, the agy switch as it stood then). The switch is
+#: part of the key: it is read fresh per call (config.yaml), so turning it on
+#: or off in ANOTHER process is seen on the very next detect() here, not up
+#: to ten minutes later.
+_cache: dict[str, tuple[float, CliState, bool]] = {}
 
 
 def invalidate_cache() -> None:
@@ -222,8 +247,9 @@ def _resolve_path_via_shell(binary: str) -> tuple[Optional[str], str]:
 
     Returns ``(path | None, source)`` where source is "shell" if we
     successfully consulted the shell, "fallback-os-path" if we used the
-    inherited PATH because the shell probe failed, or "missing" if neither
-    finds the binary.
+    inherited PATH because the shell probe failed, "fallback-user-dirs" if
+    only the user-context bin dirs have it (see ``_resolve_in_user_dirs``),
+    or "missing" if none finds the binary.
 
     The shell is invoked with ``-lic`` (login + interactive) so all rc
     files run — that's the union of where any package manager (volta,
@@ -261,7 +287,39 @@ def _resolve_path_via_shell(binary: str) -> tuple[Optional[str], str]:
     fallback = shutil.which(binary)
     if fallback:
         return fallback, "fallback-os-path"
+    in_user_dirs = _resolve_in_user_dirs(binary)
+    if in_user_dirs:
+        return in_user_dirs, "fallback-user-dirs"
     return None, "missing"
+
+
+def _resolve_in_user_dirs(binary: str) -> Optional[str]:
+    """``binary`` in the user-context bin dirs, or None.
+
+    The last resort after the shell and the inherited PATH both missed. The
+    dirs are ``service_manager._user_path_dirs()`` — the SAME list
+    ``cli_installer._resolve_user_binary`` searches for the wizard's
+    "installed" flag — so the two can no longer disagree. They did: the
+    vendors' native installers (Claude Code, Codex, Antigravity) put the
+    binary in ``~/.local/bin`` and do not all edit PATH, and a systemd user
+    unit's PATH does not carry ``~/.local/bin``. Measured 2026-12-01 as test
+    user okurofresh with a native ``claude`` in ~/.local/bin and the user
+    manager's PATH: whenever the shell probe returned nothing (timeout, or a
+    login shell whose init does not add the dir), this module said "binary
+    not on PATH" while the wizard row said installed — sign-in could never
+    turn it green, and the bridge spawned a bare ``claude`` its PATH lacked.
+    """
+    try:
+        from okuro.system.service_manager import _user_path_dirs
+
+        dirs = _user_path_dirs()
+    except Exception:  # noqa: BLE001 — a last resort never breaks the probe
+        return None
+    for d in dirs:
+        candidate = os.path.join(d, binary)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
 
 
 # ── version probe ─────────────────────────────────────────────────────────
@@ -270,12 +328,13 @@ def _resolve_path_via_shell(binary: str) -> tuple[Optional[str], str]:
 _VERSION_TIMEOUT_SECONDS = 3.0
 
 
-def _probe_version(binary_path: str) -> Optional[str]:
-    """``<binary> --version`` with a tight timeout.
+def _run_version(binary_path: str) -> tuple[Optional[str], Optional[bool], Optional[str]]:
+    """``<binary> --version`` with a tight timeout → (version, runnable, error).
 
-    Versions are advisory — used for telemetry and for the dashboard's
-    "claude-code 2.1.119" tooltip. Failures collapse to None and the
-    caller still gets ready/auth state.
+    ``runnable`` is False only when the binary ran and exited non-zero — the
+    one answer every healthy CLI okuro knows gets right. A timeout or an
+    exec failure says nothing about the CLI itself (slow first start, a
+    racing uninstall) and stays None.
     """
     try:
         r = subprocess.run(
@@ -285,11 +344,18 @@ def _probe_version(binary_path: str) -> Optional[str]:
             timeout=_VERSION_TIMEOUT_SECONDS,
             stdin=subprocess.DEVNULL,
         )
-        if r.returncode == 0:
-            return (r.stdout or r.stderr or "").strip().splitlines()[0] or None
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-        return None
-    return None
+        return None, None, None
+    out = (r.stdout or r.stderr or "").strip()
+    if r.returncode == 0:
+        return (out.splitlines()[0] if out else None), True, None
+    lines = [ln.strip() for ln in ((r.stderr or "") + "\n" + (r.stdout or "")).splitlines() if ln.strip()]
+    return None, False, (lines[0][:200] if lines else f"exit {r.returncode}")
+
+
+def _probe_version(binary_path: str) -> Optional[str]:
+    """``<binary> --version`` — the version string only (advisory)."""
+    return _run_version(binary_path)[0]
 
 
 # ── auth probes ───────────────────────────────────────────────────────────
@@ -498,10 +564,20 @@ def detect(name: str, *, refresh: bool = False) -> CliState:
             "Register new CLIs in cli_probe._KNOWN_CLIS + _AUTH_PROBES."
         )
 
+    # Antigravity: the route is off unless the install switched it on (Google's
+    # terms, okuro.system.agy_terms). Off, an installed agy is reported as
+    # such and its auth probe — `agy models`, a call to Google's service — is
+    # never run; `--version` (no network) still is.
+    switched_on = True
+    if name == "antigravity":
+        from okuro.system import agy_terms
+
+        switched_on = agy_terms.enabled()
+
     now = time.time()
     if not refresh and name in _cache:
-        ts, cached = _cache[name]
-        if now - ts < _CACHE_TTL_SECONDS:
+        ts, cached, cached_switch = _cache[name]
+        if now - ts < _CACHE_TTL_SECONDS and cached_switch == switched_on:
             return cached
 
     binary = _KNOWN_CLIS[name]
@@ -517,11 +593,20 @@ def detect(name: str, *, refresh: bool = False) -> CliState:
             auth=AuthState(state="missing", detail="binary not on PATH"),
             source=source,
         )
-        _cache[name] = (now, state)
+        _cache[name] = (now, state, switched_on)
         return state
 
-    version = _probe_version(path)
-    auth = _AUTH_PROBES[name](path)
+    version, runnable, run_error = _run_version(path)
+    if not switched_on:
+        from okuro.system import agy_terms
+
+        auth = AuthState(state=agy_terms.OFF_STATE, detail=agy_terms.OFF_DETAIL)
+    elif runnable is False:
+        # Its auth verb would fail the same way; saying "not signed in" sends
+        # the user to a sign-in that cannot work.
+        auth = AuthState(state="error", detail=f"installed but cannot start: {run_error}")
+    else:
+        auth = _AUTH_PROBES[name](path)
     state = CliState(
         name=name,
         binary=binary,
@@ -530,8 +615,10 @@ def detect(name: str, *, refresh: bool = False) -> CliState:
         version=version,
         auth=auth,
         source=source,
+        runnable=runnable,
+        run_error=run_error,
     )
-    _cache[name] = (now, state)
+    _cache[name] = (now, state, switched_on)
     return state
 
 

@@ -10,7 +10,8 @@
 #   derivations (surfaces / foreground / accent / semantic / borders / chart /
 #     typography / geometry / motion / shadows)
 #   validation (AA contrast / ramp monotonicity / completeness)
-#   resolve_deck_theme (entry)
+#   resolve_deck_theme (brand entry) / resolve_kit_theme (kit entry)
+#   tokens_css / deck_paint (the DeckDoc bake: one kit per delivery)
 #   __main__ debug CLI
 # AGENT_HEADER_END -->
 """prism deck-theme resolver — the kit ⊕ brand inheritance layer.
@@ -35,6 +36,12 @@ luminance. Forcing a mode opposite the brand's natural polarity (e.g. a dark
 brand with `mode="light"`) keeps the brand's identity tokens (accent, fonts,
 status hues) but derives fresh surfaces/foreground for the requested polarity —
 that is how a light deck is derived from a dark brand.
+
+Two entries, one derivation. ``resolve_deck_theme(brand_id)`` goes through a
+stack brand's design slot; ``resolve_kit_theme(kit_id, appearance)`` names a
+design-engine kit directly, at the ground the deck is painted on — which is
+what a delivery needs (one kit per delivery, decision a16ba9cb) and what
+``deck_paint`` bakes onto every DeckDoc.
 
 Color math (contrast_ratio, _fix_contrast, parsing) is reused from
 okuro.slides.brand_resolver — same package, single source of truth for WCAG.
@@ -123,7 +130,7 @@ _BOARD_MANIFEST: tuple[str, ...] = (
     "--accent-text", "--accent-ink",
     # semantic / status (+ AA-safe text companions)
     "--warn", "--warn-dim", "--info", "--info-dim",
-    "--ok", "--gold", "--rose", "--violet",
+    "--ok", "--ok-dim", "--gold", "--rose", "--violet",
     "--warn-text", "--info-text", "--ok-text", "--gold-text",
     "--violet-text", "--rose-text",
     # borders
@@ -282,6 +289,10 @@ def _semantic(pal: dict, accent: str, mode: str) -> dict[str, str]:
         "--info": info,
         "--info-dim": _rgba(info, 0.12),
         "--ok": ok,
+        # Same 12% rule as --warn-dim / --info-dim. It used to be derived only
+        # by the offline sheet generator, so a theme resolved at runtime lacked
+        # it and every `var(--ok-dim)` in the kit read nothing.
+        "--ok-dim": _rgba(ok, 0.12),
         "--gold": gold,
         "--rose": _KIT_ROSE,
         "--violet": _KIT_VIOLET,
@@ -453,12 +464,16 @@ def _chart_v2(ds: dict, sem: dict[str, str], accent: str) -> dict[str, str]:
     return {f"--chart-{i + 1}": h for i, h in enumerate(hues)}
 
 
-def _typography_v2(ds: dict) -> dict[str, str]:
+def _typography_v2(ds: dict, typo: Optional[dict] = None) -> dict[str, str]:
     """Single brand font → --font-body; --font-mono is the brand font when it is
     itself monospace, else the kit mono fallback (the v2 set has NO mono field —
-    machine-data mono is kit-structural, not brand-declared)."""
+    machine-data mono is kit-structural, not brand-declared).
+
+    The fallback stack is the brand's own when it has one: a design-engine kit
+    authors its stack (``visual.typography.fallback``), and a mono kit whose
+    face is missing should fall back to a mono stack, not to Inter."""
     font = ds.get("font") or ""
-    fallback = ds.get("font_fallback") or _KIT_SANS_STACK
+    fallback = ds.get("font_fallback") or _pget(typo, "fallback") or _KIT_SANS_STACK
     body = f'"{font}", {fallback}' if font else _KIT_SANS_STACK
     mono = body if font and _is_monospace(font, str(fallback)) else _KIT_MONO_STACK
     return {"--font-body": body, "--font-mono": mono, **_TYPE_ROLES}
@@ -656,9 +671,13 @@ class ResolvedTheme:
     tokens: dict[str, str]
     branded: bool
     warnings: list[str] = field(default_factory=list)
+    #: "brand" (a stack brand's design slot) or "kit" (a design-engine kit named
+    #: directly). For a kit, ``brand_id`` holds the kit id.
+    source: str = "brand"
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "source": self.source,
             "brand_id": self.brand_id,
             "kit_family": self.kit_family,
             "mode": self.mode,
@@ -672,10 +691,17 @@ class ResolvedTheme:
         return json.dumps(self.to_dict(), indent=indent, ensure_ascii=False)
 
     def to_css(self, selector: str = ":root") -> str:
-        lines = [f"{selector} {{"]
-        lines += [f"  {k}: {v};" for k, v in self.tokens.items()]
-        lines.append("}")
-        return "\n".join(lines)
+        return tokens_css(self.tokens, selector)
+
+
+def tokens_css(tokens: dict[str, str], selector: str = ":root") -> str:
+    """A flat token dict as one CSS rule — the shape the measure harness
+    (``:root``) and the static default sheet use. The viewer builds the same
+    block client-side as ``:host{}`` from the DeckDoc's ``theme``."""
+    lines = [f"{selector} {{"]
+    lines += [f"  {k}: {v};" for k, v in tokens.items()]
+    lines.append("}")
+    return "\n".join(lines)
 
 
 def resolve_deck_theme(
@@ -700,6 +726,54 @@ def resolve_deck_theme(
 
     resolved = resolve_brand(brand_id)
     design = _pget(resolved, "slots", "design", "data") if resolved else None
+    return _theme_from_design(design, brand_id, kit_family, mode,
+                              source="brand", found=resolved is not None)
+
+
+def resolve_kit_theme(
+    kit_id: str,
+    appearance: Optional[str] = None,
+    kit_family: str = "board",
+) -> ResolvedTheme:
+    """Resolve a design-engine kit into a complete, validated deck theme.
+
+    The kit is projected by ``design_engine.profile_view`` AT THE REQUESTED
+    APPEARANCE — the same projection a stack brand's design slot goes through,
+    minus the stack brand — and then derived exactly as ``resolve_deck_theme``
+    derives. So a light deck gets the kit's own light ground, ramp and accent
+    adaptation, where the brand entry could only force a structural #ffffff.
+
+    ``appearance``: "dark" | "light" | None (None = "dark", the ground okuro
+    renders at). An unknown kit RAISES: a delivery that names a kit and gets a
+    different one is the silent substitution this entry exists to end.
+    """
+    if appearance not in (None, "dark", "light"):
+        raise ResolveError(f"appearance must be 'dark', 'light', or None — got {appearance!r}")
+    token_manifest(kit_family)
+    from okuro.design_engine.profile_view import profile_view
+
+    ground = appearance or "dark"
+    try:
+        design = profile_view(kit_id, appearance=ground)
+    except ValueError as exc:  # an id that is not a slug
+        raise ResolveError(f"kit {kit_id!r} does not resolve: {exc}") from exc
+    if design is None:
+        raise ResolveError(f"kit {kit_id!r} does not resolve — see `okuro design list`")
+    return _theme_from_design(design, kit_id, kit_family, ground, source="kit")
+
+
+def _theme_from_design(
+    design: Any,
+    source_id: str,
+    kit_family: str,
+    mode: Optional[str],
+    *,
+    source: str,
+    found: bool = True,
+) -> ResolvedTheme:
+    """The derivation both entries share (contract §3), from a design-profile
+    dict shaped like ``profile_view`` output — or None for a brand-less theme."""
+    brand_id = source_id
     ds = design.get("design_system") if isinstance(design, dict) else None
     v2 = _is_v2(ds)
     visual = _pget(design, "visual") if isinstance(design, dict) else None
@@ -710,7 +784,7 @@ def resolve_deck_theme(
     layout = visual.get("layout") if has_visual and isinstance(visual.get("layout"), dict) else {}
 
     warnings: list[str] = []
-    if resolved is None:
+    if not found:
         warnings.append(f"brand {brand_id!r} not found — resolving a brand-less kit theme")
     elif not branded:
         warnings.append(f"brand {brand_id!r} has no design slot — surfaces fully derived")
@@ -751,7 +825,7 @@ def resolve_deck_theme(
         tokens.update(sem)
         tokens.update(_borders(pal, base, tokens["--fg-primary"], use_brand_surfaces))
         tokens.update(_chart_v2(ds, sem, acc["--accent"]))
-        tokens.update(_typography_v2(ds))
+        tokens.update(_typography_v2(ds, typo))
     else:
         tokens.update(_surfaces(pal, base, use_brand_surfaces))
         tokens.update(_foreground(pal, base, use_brand_surfaces))
@@ -791,7 +865,34 @@ def resolve_deck_theme(
         tokens=tokens,
         branded=branded,
         warnings=warnings,
+        source=source,
     )
+
+
+# ── the DeckDoc bake ──────────────────────────────────────────────────────────
+
+#: okuro's own shipped kit (``design_engine.kits.KITS``) — the paint of a deck
+#: whose build named no kit.
+DEFAULT_DECK_KIT = "okuro-ds"
+
+
+def deck_paint(kit: Optional[str] = None, appearance: Optional[str] = None) -> dict[str, Any]:
+    """What a DeckDoc carries about its paint: ONE kit per delivery.
+
+    ``{"kit": {"id", "appearance", "explicit"}, "theme": {token: value}}``. The
+    tokens are baked at build time rather than looked up at view time, so a
+    delivered deck keeps the colours it was sent in when the kit is later
+    edited, and the offline export carries them with no server. ``explicit`` is
+    False when the build named no kit and okuro's own was used — recorded, not
+    hidden. An unknown kit raises ``ResolveError``.
+    """
+    named = (kit or "").strip()
+    kit_id = named or DEFAULT_DECK_KIT
+    theme = resolve_kit_theme(kit_id, appearance)
+    return {
+        "kit": {"id": kit_id, "appearance": theme.mode, "explicit": bool(named)},
+        "theme": dict(theme.tokens),
+    }
 
 
 # ── debug CLI:  python -m okuro.prism.theme <brand> [--mode m] [--kit k] [--json] ──

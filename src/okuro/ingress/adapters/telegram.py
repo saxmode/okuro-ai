@@ -39,7 +39,9 @@ from typing import Optional
 
 import httpx
 
-from okuro.keyring.storage import KeyringStorage
+from okuro.keyring.storage import KeyringLockedError, KeyringStorage
+from okuro.keys.catalog import canonical_name
+from okuro.keys.resolver import resolve
 
 from ..adapter import IngressAdapter, IngressMessage, OnMessage, utc_iso
 from .. import storage
@@ -54,6 +56,7 @@ KEYRING_TOKEN_NAME = "integration/telegram/bot_token"
 # or every poll cycle ends in a ReadTimeout.
 LONG_POLL_TIMEOUT = 30
 HTTP_TIMEOUT = LONG_POLL_TIMEOUT + 10
+SECRETS_LOCKED_POLL_SECONDS = 5  # re-check a locked keyring this often
 
 # Voice → STT (Groq Whisper) — chosen because the user already has
 # groq_api_key in the keyring and Whisper-large-v3 on Groq is fast +
@@ -62,7 +65,9 @@ HTTP_TIMEOUT = LONG_POLL_TIMEOUT + 10
 # step-7 design constraint.
 GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 GROQ_STT_MODEL = "whisper-large-v3"
-GROQ_KEYRING_NAME = "groq_api_key"
+# Keyring name comes from the key catalog (okuro/keys/catalog.yaml, id "groq").
+GROQ_KEY_ENTRY = "groq"
+GROQ_KEYRING_NAME = canonical_name(GROQ_KEY_ENTRY)
 VOICE_MAX_DURATION_SECONDS = 60
 STT_HTTP_TIMEOUT = 60
 
@@ -103,7 +108,24 @@ class TelegramAdapter(IngressAdapter):
 
     async def run(self, stop_event: asyncio.Event, on_message: OnMessage) -> None:
         self._state = "starting"
-        self._load_token()
+        # Off the event loop: this adapter shares the daemon's loop with the
+        # MCP HTTP server, and a keyring read that waits (measured
+        # 2026-09-28: a locked OS keyring, forever) stalls every sibling.
+        # While the keyring is locked the adapter waits here and polls —
+        # a crash would burn the supervisor's retry budget and leave the
+        # adapter dead after the user unlocks.
+        while True:
+            try:
+                await asyncio.to_thread(self._load_token)
+                break
+            except KeyringLockedError as exc:
+                if self._state != "secrets_locked":
+                    self._state = "secrets_locked"
+                    self._record_error(str(exc))
+                    log.warning("telegram adapter waiting for the keyring: %s", exc)
+                await self._wait_or_stop(stop_event, SECRETS_LOCKED_POLL_SECONDS)
+                if stop_event.is_set():
+                    return
         if not self._token:
             raise RuntimeError(
                 "Telegram bot token missing — set integration/telegram/bot_token "
@@ -125,7 +147,9 @@ class TelegramAdapter(IngressAdapter):
                 # on the very next poll without a daemon restart.
                 self._load_config()
                 try:
-                    updates = await self._fetch_updates(client)
+                    updates = await self._fetch_or_stop(client, stop_event)
+                    if updates is None:
+                        break
                 except (httpx.TimeoutException, httpx.NetworkError) as exc:
                     log.warning("telegram poll network error: %s", exc)
                     self._record_error(f"network: {exc}")
@@ -206,6 +230,29 @@ class TelegramAdapter(IngressAdapter):
         if not body.get("ok"):
             raise RuntimeError(f"telegram getUpdates not ok: {body}")
         return list(body.get("result") or [])
+
+    async def _fetch_or_stop(
+        self, client: httpx.AsyncClient, stop_event: asyncio.Event
+    ) -> Optional[list[dict]]:
+        """getUpdates, abandoned the moment ``stop_event`` is set; None = stopped.
+
+        The server holds a getUpdates up to LONG_POLL_TIMEOUT (30 s). Checking
+        stop_event only between polls made every daemon stop wait out the
+        ingress supervisor's 10 s grace (measured 2026-10-05). Dropping an
+        in-flight poll loses nothing: the offset only advances after updates
+        are processed, so Telegram re-delivers them on the next poll.
+        """
+        poll = asyncio.ensure_future(self._fetch_updates(client))
+        stop = asyncio.ensure_future(stop_event.wait())
+        try:
+            await asyncio.wait({poll, stop}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            stop.cancel()
+            if not poll.done():
+                poll.cancel()
+        if not poll.done() or poll.cancelled():
+            return None
+        return poll.result()
 
     async def _process_update(
         self,
@@ -331,11 +378,11 @@ class TelegramAdapter(IngressAdapter):
             await self._send_message(client, chat_id, "voice payload missing file_id.")
             return None
 
-        groq_key = KeyringStorage().get_key(GROQ_KEYRING_NAME)
+        groq_key = resolve(GROQ_KEY_ENTRY, KeyringStorage())
         if not groq_key:
             await self._send_message(
                 client, chat_id,
-                "STT unavailable: groq_api_key missing from okuro keyring.",
+                f"STT unavailable: {GROQ_KEYRING_NAME} missing from okuro keyring.",
             )
             return None
 

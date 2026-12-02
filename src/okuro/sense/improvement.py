@@ -9,6 +9,7 @@
 #   def _detect_corrections
 #   def _detect_cross_project_patterns
 #   def run_maintenance
+#   def maintenance_task   (daemon entry: failed steps = partial)
 # AGENT_HEADER_END -->
 """Self-improvement engine — detect patterns, suggest improvements.
 
@@ -19,8 +20,12 @@ Postgres vector ops replaced with okuro.db vec_search + sqlite-vec.
 from datetime import datetime, timezone
 
 
-def run_improvement() -> str:
-    """Detect patterns and generate improvement suggestions."""
+def run_improvement(failures: list | None = None) -> str:
+    """Detect patterns and generate improvement suggestions.
+
+    A step that raised is reported in the text and, when ``failures`` is
+    given, appended to it as ``"<step>: <error>"``.
+    """
     results = []
 
     for name, func in [
@@ -32,6 +37,8 @@ def run_improvement() -> str:
             results.append(func())
         except Exception as e:
             results.append(f"{name}: FAILED ({e})")
+            if failures is not None:
+                failures.append(f"{name}: {e}")
 
     return "## Improvement Report\n\n" + "\n".join(f"- {r}" for r in results)
 
@@ -97,18 +104,23 @@ def _detect_recurring_patterns() -> str:
 
     clusters = []
     seen: set[str] = set()
+    attempted = embed_failed = 0
+    first_error = ""
 
     for mem in memories:
         mid = mem["id"]
         if mid in seen:
             continue
 
+        attempted += 1
         try:
             from okuro.embed.client import embed_one, to_bytes
             vec_bytes = to_bytes(embed_one(mem["content"]))
             matches = db.vec_search("vec_memory", vec_bytes, limit=6)
             similar = [m for m in matches if m["id"] != mid and (1 - m["distance"]) > 0.7]
-        except Exception:
+        except Exception as exc:
+            embed_failed += 1
+            first_error = first_error or f"{type(exc).__name__}: {exc}"
             continue
 
         if len(similar) >= 2:
@@ -143,6 +155,10 @@ def _detect_recurring_patterns() -> str:
             except Exception:
                 pass
 
+    if embed_failed and embed_failed == attempted:
+        # Every memory it tried to look at failed to embed: "no recurring
+        # patterns" would be a claim it never checked.
+        raise RuntimeError(f"could not embed any of {embed_failed} memories ({first_error})")
     return f"Patterns: {len(clusters)} clusters detected" if clusters else "Patterns: no recurring patterns"
 
 
@@ -237,12 +253,17 @@ def _detect_cross_project_patterns() -> str:
     return f"Cross-project: {promoted} promotion candidates" if promoted else "Cross-project: no patterns"
 
 
-def run_maintenance() -> str:
-    """Full maintenance: hygiene + improvement."""
+def run_maintenance(failures: list | None = None) -> str:
+    """Full maintenance: hygiene + improvement.
+
+    Returns the report and never raises (the ``run_maintenance`` MCP tool shows
+    it). ``failures`` collects the steps that failed — see
+    :func:`maintenance_task`.
+    """
     from okuro.sense.maintenance import run_hygiene
 
-    hygiene = run_hygiene()
-    improvement = run_improvement()
+    hygiene = run_hygiene(failures)
+    improvement = run_improvement(failures)
 
     try:
         from okuro.sense.memory import write_memory
@@ -252,3 +273,23 @@ def run_maintenance() -> str:
         pass
 
     return f"{hygiene}\n\n{improvement}"
+
+
+#: Steps in one maintenance run: 9 hygiene + 3 improvement.
+_MAINTENANCE_STEPS = 12
+
+
+def maintenance_task() -> str:
+    """Daemon entry for ``maintenance``: a run with failed steps is not "ok".
+
+    Each step's failure used to be folded into the report as "X: FAILED" and
+    the run recorded ok (2026-10-05 sweep). Now: partial / skipped through
+    okuro.system.job_status.
+    """
+    from okuro.system.job_status import finish
+
+    failures: list[str] = []
+    report = run_maintenance(failures)
+    finish(_MAINTENANCE_STEPS - len(failures), len(failures), "maintenance steps",
+           why="; ".join(failures)[:300])
+    return report

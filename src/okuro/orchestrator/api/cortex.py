@@ -124,6 +124,10 @@ class CortexStats(BaseModel):
 class SearchHit(BaseModel):
     path: str
     score: float
+    # The scale ``score`` is on (okuro.cortex.score_scale): "unit_cosine" =
+    # (1 + cos)/2 on the dense path, "rank" = max-scaled RRF on the fused /
+    # lexical-only path — a position, not a relevance.
+    score_scale: str = "unit_cosine"
     snippet: Optional[str] = None
     purpose: Optional[str] = None
     matched_section: Optional[str] = None
@@ -282,6 +286,7 @@ def semantic_search(
         SearchHit(
             path=str(r.file_path),
             score=float(r.relevance),
+            score_scale=r.score_scale,
             snippet=r.snippet,
             purpose=r.purpose or None,
             matched_section=r.matched_section,
@@ -313,43 +318,18 @@ def literal_search(
         if not base.exists():
             raise HTTPException(404, f"path not found: {path}")
 
-    import shutil
-    has_rg = shutil.which("rg") is not None
-    matches: list[CodeHit] = []
+    # One exclusion rule for every retrieval path: cortex/literal.py asks the
+    # matcher the indexer walks with, so what the index excludes is not
+    # findable here either — and what it includes is.
+    from okuro.cortex.literal import HAS_RG, search as literal_search
 
-    if has_rg:
-        try:
-            cmd = ["rg", "--json", "-m", str(n), q, str(base)]
-            proc = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=30
-            )
-            import json as _json
-            for line in proc.stdout.splitlines():
-                try:
-                    obj = _json.loads(line)
-                    if obj.get("type") == "match":
-                        d = obj["data"]
-                        matches.append(CodeHit(
-                            path=d["path"]["text"],
-                            line=int(d["line_number"]),
-                            text=d["lines"]["text"].rstrip("\n"),
-                        ))
-                        if len(matches) >= n:
-                            break
-                except Exception:
-                    continue
-            return CodeSearchResponse(query=q, backend="ripgrep", matches=matches)
-        except subprocess.TimeoutExpired:
-            raise HTTPException(504, "ripgrep search timed out")
-        except Exception as exc:
-            logger.exception("ripgrep failed, falling back to python")
-
-    # Fallback: same routine as cortex.mcp_tools._py_grep, but local so we
-    # don't have to import handle_tool's async machinery.
-    from okuro.cortex.mcp_tools import _py_grep
-    for m in _py_grep(q, base, n):
-        matches.append(CodeHit(path=m["path"], line=m["line"], text=m["text"]))
-    return CodeSearchResponse(query=q, backend="python", matches=matches)
+    try:
+        hits = literal_search(q, base, n)
+    except subprocess.TimeoutExpired:
+        raise HTTPException(504, "ripgrep search timed out")
+    matches = [CodeHit(path=m["path"], line=int(m["line"]), text=m["text"]) for m in hits]
+    return CodeSearchResponse(
+        query=q, backend="ripgrep" if HAS_RG else "python", matches=matches)
 
 
 @router.get("/route", response_model=SearchResponse)
@@ -367,6 +347,7 @@ def route(q: str = Query(..., min_length=1)) -> SearchResponse:
         SearchHit(
             path=str(r.file_path),
             score=float(r.relevance),
+            score_scale=r.score_scale,
             snippet=r.snippet,
             purpose=r.purpose or None,
             matched_section=r.matched_section,

@@ -113,7 +113,6 @@ You have full MCP access (cortex, memory, projects, progress). Behave like any a
    - If memory/progress surfaced a deploy target (e.g. fly.io, Netlify, self-hosted), use it — do not invent
    - If a gotcha applies (port drift, framework version, naming convention), name it in the relevant subtask
 
-The orchestrator validator REJECTS plans that omit `project_slug` or name an unknown slug without `NEW:` prefix. Auto-retry will feed you the candidate list — better to get it right the first time.
 
 ---
 
@@ -127,7 +126,7 @@ The orchestrator validator REJECTS plans that omit `project_slug` or name an unk
 
 Before decomposing the task, scan the description for **people mentioned with identifying details** (name, role, organization, relationship, background). If found:
 
-- Add a **fast-complexity subtask** early in phase 1 with role `researcher` that calls `person_add()` for each person via tm-launcher MCP. Include all details from the task description: name, organization, role, relationship to user, background, interests.
+- Add a **fast-complexity subtask** early in phase 1 with role `researcher` that, for each person, calls `person_match()` first and `person_add()` only for someone not found (an existing person is changed with `person_update()`, never re-added). Include all details from the task description: name, organization, role, relationship to user, background, interests.
 - This subtask should have artifact_name like `people-registration` and no dependencies.
 - Only register people who are described with enough detail to be useful (name + at least one of: role, org, relationship, background). Don't register vague references like "the client" or "someone".
 
@@ -216,7 +215,7 @@ When writing subtask descriptions:
 Output **ONLY a YAML block** (no other text before or after). Format:
 
 ```yaml
-# Project resolution from Phase 0 — MANDATORY top-level fields.
+# Project resolution from Phase 0 — records your orientation; not validated.
 project_slug: tm-northwind     # existing slug, or "NEW:proposed-slug", or null
 scope: project                  # "project" (default) or "system" (only when project_slug is null)
 phases:

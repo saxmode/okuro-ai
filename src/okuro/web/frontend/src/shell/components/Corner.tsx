@@ -54,11 +54,27 @@
  */
 
 import { createContext, useContext, type ReactNode } from "react";
-import { ChevronLeft, ChevronRight, Maximize2, Moon, Plus, RotateCw, Search, Sun } from "lucide-react";
+import { useLocation } from "react-router";
+import { ChevronLeft, ChevronRight, ChevronUp, Compass, Maximize2, MessageSquare, Moon, Plus, RotateCw, Search, Sun } from "lucide-react";
 import { FeedbackButton } from "@/components/review/feedback-button";
+import { ReadAloudButton } from "@/components/voice/read-aloud-button";
+import { HealthBell } from "@/components/system-health";
 import { OPEN_COMMAND_PALETTE_EVENT } from "@/components/ui/command-palette";
 import { useDisclosure } from "../hooks/useDisclosure";
+import { jumpToTop, useContentScrolled } from "../hooks/useContentScrolled";
 import { hardResetAndReload } from "../lib/hard-reset";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { useChatPanel } from "../chat/panel-context";
+import { useCopresenceTarget } from "../chat/copresence";
+import { tour, useTour } from "../tour/player";
+import type { TourId } from "../tour/script";
+import "../styles/tour.css";
 
 /**
  * THE ACTIONS THE PLATE CANNOT OWN.
@@ -71,6 +87,14 @@ import { hardResetAndReload } from "../lib/hard-reset";
  */
 export interface CornerActions {
   onAddTask?: () => void;
+  /**
+   * THE PLATE'S OPEN STATE, held by `Frame` (owner 2026-11-04). Two reasons it
+   * cannot live in the plate: it persists (`state.ts`, `okuro.shell.corner`),
+   * and closing the plate hides the chat panel, which `Frame` hosts outside
+   * `.app`. Absent = the plate keeps its own state, open.
+   */
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }
 
 const CornerActionsContext = createContext<CornerActions>({});
@@ -83,6 +107,11 @@ export function CornerActionsProvider({
   children: ReactNode;
 }) {
   return <CornerActionsContext.Provider value={value}>{children}</CornerActionsContext.Provider>;
+}
+
+/** The same actions for the phone frame's "more" sheet — one provider, two consumers. */
+export function useCornerActions(): CornerActions {
+  return useContext(CornerActionsContext);
 }
 
 /**
@@ -98,6 +127,55 @@ function openSearch() {
   window.dispatchEvent(new Event(OPEN_COMMAND_PALETTE_EVENT));
 }
 
+/** What the corner's tour entry calls each tour. */
+export const TOUR_WORDS: Readonly<Record<TourId, string>> = {
+  intro: "Getting started",
+  overview: "Overview",
+  full: "All details",
+  whatsnew: "What's new",
+};
+
+/**
+ * "SHOW OKURO" — the guided tour, again (owner spec 2026-11-17: after the
+ * tour is dismissed, an entry stays in this plate, beside the chat button,
+ * offering Overview · All details · What's new). One glyph in a one-glyph
+ * fold of its own, so it folds with the plate like the chat button. Absent
+ * while the install has no tour script (shell/tour/player.ts `entries`).
+ */
+function TourEntry() {
+  const { entries } = useTour();
+  // CO-PRESENCE: "how do I see the tour again?" — okuro points here.
+  const { ref: coTourRef } = useCopresenceTarget("ui:corner.tour", "Show okuro");
+  if (!entries.length) return null;
+  return (
+    <div className="pl-fold sh-tour-fold">
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <button
+            ref={coTourRef}
+            type="button"
+            className="hit sh-ctl"
+            aria-label="Show okuro — a guided tour"
+            title="Show okuro — a guided tour"
+            data-testid="tour-entry"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <Compass aria-hidden="true" />
+          </button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent side="top" align="end" data-testid="tour-entry-menu">
+          <DropdownMenuLabel>Show okuro</DropdownMenuLabel>
+          {entries.map((id) => (
+            <DropdownMenuItem key={id} data-testid={`tour-entry-${id}`} onSelect={() => void tour.start(id)}>
+              {TOUR_WORDS[id]}
+            </DropdownMenuItem>
+          ))}
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </div>
+  );
+}
+
 export function Corner({
   maxed,
   appearance,
@@ -109,11 +187,47 @@ export function Corner({
   onToggleMax(): void;
   onToggleAppearance(): void;
 }) {
-  const { open, plate, toggle } = useDisclosure(true);
-  const { onAddTask } = useContext(CornerActionsContext);
+  const { onAddTask, open: heldOpen, onOpenChange } = useContext(CornerActionsContext);
+  const { open, plate, toggle } = useDisclosure(
+    true,
+    heldOpen !== undefined && onOpenChange ? { open: heldOpen, onOpenChange } : undefined,
+  );
+  const chat = useChatPanel();
+  // CO-PRESENCE: the chat button is a step of okuro's guide ("open the chat beside the page").
+  const { ref: coChatRef } = useCopresenceTarget("ui:chat.toggle", "The chat button");
+  // …and search and a new task (the guided tour v2.1 cues them).
+  const { ref: coSearchRef } = useCopresenceTarget("ui:corner.search", "Search okuro");
+  const { ref: coNewTaskRef } = useCopresenceTarget("ui:corner.new-task", "Create new task");
+  const { pathname, search } = useLocation();
+  const scrolled = useContentScrolled(pathname + search);
 
   return (
-    <div className="genact sh-plate" {...plate}>
+    // it floats over the page's corner: a graph canvas frames around it (graph/canvas canvas-insets)
+    <div className="genact sh-plate" data-screen-overlay {...plate}>
+      {/* JUMP TO TOP — the one glyph the arrow never folds away (owner
+          2026-11-04). It shows while the active page is scrolled and folds away
+          at the top. Its own one-glyph `.pl-fold`, opened by its wrapper's
+          `data-open`, so it reuses the plate's fold motion and its keyboard
+          rule: `visibility:hidden` takes it out of the tab order at the top.
+          FIRST IN THE ROW because it comes and goes on every scroll: the plate
+          is anchored right, so only the plate's left edge moves when it does. */}
+      <div className="sh-jump" {...(scrolled ? { "data-open": "" } : {})}>
+        <div className="pl-fold">
+          <button
+            type="button"
+            className="hit sh-ctl"
+            aria-label="Jump to top"
+            title="Jump to top"
+            onClick={(e) => {
+              e.stopPropagation();
+              jumpToTop();
+            }}
+          >
+            <ChevronUp aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+
       {/* THE FOLD — the shared collapsing wrapper, `.pl-fold`, the same class
           the window controls wear. `--pl-n` is its glyph COUNT, read by the
           one width formula in the stylesheet; three here, four there. A wrapper
@@ -124,7 +238,7 @@ export function Corner({
           here from the window plate on 2026-09-19 — okuro's own controls belong
           with okuro's own actions, and the window plate keeps only what talks
           to the OS. */}
-      <div className="pl-fold" style={{ ["--pl-n" as string]: 6 }}>
+      <div className="pl-fold" style={{ ["--pl-n" as string]: 7 }}>
         <button
           type="button"
           className="hit wc-max sh-ctl"
@@ -157,6 +271,7 @@ export function Corner({
           <RotateCw aria-hidden="true" />
         </button>
         <button
+          ref={coSearchRef}
           type="button"
           className="hit sh-ctl"
           aria-label="Search okuro"
@@ -168,6 +283,8 @@ export function Corner({
         >
           <Search aria-hidden="true" />
         </button>
+
+        <ReadAloudButton variant="glyph" />
 
         {/* FEEDBACK, THE WHOLE COMPONENT, IN GLYPH FORM.
             It is not a copy of the button — it is the same `FeedbackButton`
@@ -182,6 +299,7 @@ export function Corner({
             plate never shows a glyph that does nothing. */}
         {onAddTask && (
           <button
+            ref={coNewTaskRef}
             type="button"
             className="hit sh-ctl"
             aria-label="Create new task"
@@ -195,6 +313,44 @@ export function Corner({
           </button>
         )}
       </div>
+
+      {/* HEALTH — OUTSIDE THE FOLD, ON PURPOSE. The owner, 2026-10-05: okuro's
+          health is a notification glyph in this plate (memory 285dabf2). Inside
+          the fold it would vanish whenever the plate is collapsed, which is
+          exactly when nobody is looking for it — so it sits between the fold
+          and the trigger and shows in both states. Its count and
+          panel are `components/system-health.tsx`'s. */}
+      <HealthBell />
+
+      {/* THE CHAT SIDE PANEL'S TRIGGER — owner ruling D1 (2026-10-13): inside
+          this plate, bottom right; the arrow stays last for the geometry reason
+          below. Absent provider (`?embed=1`, the phone frame) = no glyph.
+          IT FOLDS WITH THE PLATE NOW (owner 2026-11-04): a closed bar hides the
+          chat — this glyph here, the panel in `Frame` — and reopening it brings
+          the chat back as it was. Its own one-glyph fold rather than a seventh
+          glyph in the big one, so its place beside the arrow does not change. */}
+      {/* SHOW OKURO — the guided tour, beside the chat it plays in. */}
+      {chat && <TourEntry />}
+
+      {chat && (
+        <div className="pl-fold sh-chat-fold">
+          <button
+            ref={coChatRef}
+            type="button"
+            className="hit sh-ctl sh-chat-toggle"
+            aria-label={chat.open ? "Close chat panel" : "Open chat panel"}
+            aria-pressed={chat.open}
+            title="Chat with okuro — Cmd/Ctrl + J"
+            {...(chat.open ? { "data-on": "" } : {})}
+            onClick={(e) => {
+              e.stopPropagation();
+              chat.toggle();
+            }}
+          >
+            <MessageSquare aria-hidden="true" />
+          </button>
+        </div>
+      )}
 
       {/* THE TRIGGER IS LAST, AND THAT IS GEOMETRY BEFORE IT IS DESIGN — the
           same argument R9 made for the window controls. `right:0` plus the

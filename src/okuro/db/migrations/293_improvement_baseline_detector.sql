@@ -1,0 +1,21 @@
+-- <!-- AGENT_HEADER
+-- role: code
+-- purpose: 293_improvement_baseline_detector — an interaction improvement's baseline records the detector version it
+--   was measured under, so verification never compares rates from two different rule sets.
+-- index: content
+-- AGENT_HEADER_END -->
+--
+-- THE DEFECT (todo 17ec8659). verify_improvements judges a proposal by the change in its markers' rate per scanned
+-- session. WP4 (2026-11-24) changed what no_closeout fires on — 5,740 sessions under the old rule, 964 under the new
+-- one on the same stored corpus — and 5 of the 14 open proposals carry no_closeout in their markers, with baselines
+-- measured under the old rule. Their first verification (2026-11-30) would report an improvement the detector made,
+-- not the proposal.
+--
+-- A marker-rate baseline is only comparable within one okuro.sense.interaction.detect.DETECTOR_VERSION. The column
+-- records it at proposal time; verify_improvements re-baselines (rate, version, clock) on a mismatch instead of
+-- judging. Rows written before this migration take NULL — the version they were measured under is unknown — and are
+-- re-baselined at their next verification, the conservative direction.
+--
+-- Rollback: ALTER TABLE interaction_improvements DROP COLUMN baseline_detector_version;
+
+ALTER TABLE interaction_improvements ADD COLUMN baseline_detector_version INTEGER;

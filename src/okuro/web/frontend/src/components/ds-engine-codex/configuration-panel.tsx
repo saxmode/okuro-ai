@@ -1,25 +1,34 @@
-import { createContext, useContext, useEffect, useState } from "react";
-import { ChevronDown, Copy, RotateCcw, Save, Sparkles } from "lucide-react";
+import { createContext, useContext, useEffect, useRef } from "react";
+import { ChevronDown } from "lucide-react";
 
-import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
+import { FontPicker } from "@/components/ds-engine-codex/font-picker";
 import type {
   BrandColourModel,
   BrandJson,
+  FamilyChoice,
   Flag,
   FontFamily,
+  FontJson,
   ResolvedModel,
 } from "@/components/design-engine/types";
 import {
-  assignFaceToBand,
+  assignFaceInFamily,
+  bandFacesOf,
   faceOptionsFor,
   facesFor,
-  facesOfBands,
+  familyOf,
+  fontOf,
+  setBandFamily,
+  setSecondFamily,
+  slotsForFamily,
   TYPE_BANDS,
 } from "@/lib/weights";
 import { BrandColourSection } from "@/components/design-authoring/brand-colour";
 import { AdditionalColours } from "@/components/design-authoring/additional-colours";
+import { CategoryColours, ChartBaseChoice } from "@/components/design-authoring/categories";
 import {
   SIGNAL_ROLES,
   SIGNAL_ROLE_OF,
@@ -40,7 +49,9 @@ import {
   type AdviceAction,
   type AdviceScene,
 } from "@/lib/flags";
-import { Note } from "@/components/design-authoring/advice";
+import { Note, noteDockItems } from "@/components/design-authoring/advice";
+import { Dock, type DockSelection } from "@/components/ui/dock";
+import { InSurface, useListSelection } from "@/components/ui/dock-surface";
 import { VerdictBand } from "@/components/design-authoring/verdict";
 import { CODEX_VOCABULARY } from "./vocabulary";
 
@@ -97,16 +108,10 @@ interface ConfigurationPanelProps {
   mobileMaxPx: number | null;
   onViewportRung: (viewport: "desktop" | "mobile", rung: string) => void;
   scaled: boolean;
-  editable: boolean;
-  dirty: boolean;
-  saving: boolean;
   onAppearance: (value: "light" | "dark") => void;
   onRung: (value: string | null) => void;
   onScaled: (value: boolean) => void;
   onChange: (brand: BrandJson) => void;
-  onReset: () => void;
-  onSave: () => void;
-  onDuplicate: (id: string) => void;
 }
 
 /* THE LADDER IS THE ENGINE'S, READ OFF THE MODEL — it was typed here as
@@ -222,11 +227,18 @@ function FieldFlags({
             /* THE SCENES THIS HOST HAS — wave 5. A chip for one it lacks is
                never drawn, rather than drawn and inert. */
             scenes={scenes}
+            /* ELEMENT MODE: the note's answers are the panel's Dock line at it */
+            dockKey={noteKey(flag)}
           />
         </li>
       ))}
     </ul>
   );
+}
+
+/** A field note's Dock key (one flag per code and address). */
+function noteKey(flag: Flag): string {
+  return `note:${flag.code}@${flag.where}`;
 }
 
 function numericWeight(descriptor: string, faces: Record<string, number> | null): number | null {
@@ -308,8 +320,11 @@ function NumberField({ label, value, min, max, step = 1, onChange }: { label: st
 
 export function ConfigurationPanel(props: ConfigurationPanelProps) {
   const { brand, model, flags, families, onAcknowledge, onShow, scenes, onChange } = props;
-  const [copyId, setCopyId] = useState(`${brand.id}-custom`);
   const set = (path: string, value: unknown) => onChange(setPath(brand, path, value));
+  /* The second typeface's two controls, reachable for okuro (ui_manual.json). */
+  const { ref: coTypefaceRef } = useCopresenceTarget("ui:design.typeface", "Typeface");
+  const { ref: coSecondTypefaceRef } = useCopresenceTarget("ui:design.second-typeface", "Second typeface");
+  const { ref: coRoleTypefaceRef } = useCopresenceTarget("ui:design.role-typeface", "Typeface per role");
 
   // EVERY FLAG IS PLACED, AND THE ONES THAT ARE NOT ARE STILL SHOWN. A `where`
   // this panel has no field for must never be dropped silently — that is how a
@@ -371,24 +386,77 @@ export function ConfigurationPanel(props: ConfigurationPanelProps) {
       onAcknowledge(flag.code);
     }
   };
+  /* TRIAGE IN THE DOCK (owner 2026-11-27, Q1 A): a field note carries no chip and no close; picked
+     (a click, a right-click, j / k from note to note) the Dock comes to it with its answers — the
+     close, then its one action as the primary — built from the same `adviceFor` as its words. */
+  const { ref: coNoteActions } = useCopresenceTarget("ui:design.note-actions", "Finding answers");
+  const ownRef = useRef<HTMLDivElement | null>(null);
+  const { surface, sel } = useListSelection(ownRef);
+  // a note sits inside its field's <label>: a press on it picks the note, never the label's control
+  // (the colour field's picker would open) — the press's default is the label's, so it is cancelled
+  useEffect(() => {
+    const root = ownRef.current;
+    if (!root) return undefined;
+    const press = (e: MouseEvent) => {
+      if ((e.target as Element | null)?.closest?.("[data-note][data-dock-key]")) e.preventDefault();
+    };
+    root.addEventListener("click", press);
+    return () => root.removeEventListener("click", press);
+  }, []);
+  const pickedFlag = sel.selected ? flags.find((f) => noteKey(f) === sel.selected!.key) : undefined;
+  const noteItems = pickedFlag
+    ? noteDockItems(pickedFlag, model.brand_colours ?? null, onFlagAction,
+      { scenes, member: "ui:design.note-actions", after: () => sel.clear("answer") })
+    : [];
+  const dockSelection: DockSelection | null = sel.selected && noteItems.length
+    ? { key: sel.selected.key, element: sel.selected.element, items: noteItems, onClear: (how) => sel.clear(how) }
+    : null;
   /* THE SAME FACE RESOLUTION THE OTHER RAIL USES. This read `brand.font.faces`
      alone, so a family this machine measures but the stored kit does not spell
      offered nothing here and a full quad next door. `facesFor` prefers the
      machine's measurement and falls back to the kit's copy. */
-  const faces = facesFor(families, brand.font);
-  const faceOptions = faceOptionsFor(faces);
+  /* TWO TYPEFACES (owner, 2026-11-25): each family resolves its own faces, so a
+     band's picker offers the faces of the family that band wears. */
+  const second = brand.font_second ?? null;
+  const facesOf = (font: FontJson) => facesFor(families, font);
   /* What each band WEARS — derived, never stored. The slot ordinal is the
      model and stays the Figma contract; the face is what a person picks. */
-  const bandFaces = facesOfBands(brand.font, brand.weights);
-  const slotName = (ordinal: number) => {
-    const descriptor = brand.font[`slot_${ordinal}` as keyof typeof brand.font];
-    const weight = numericWeight(String(descriptor), brand.font.faces);
+  const bandFaces = bandFacesOf(brand);
+  const slotName = (font: FontJson, ordinal: number) => {
+    const descriptor = font[`slot_${ordinal}` as keyof FontJson];
+    const weight = numericWeight(String(descriptor), font.faces);
     return `Slot ${ordinal} — ${descriptor}${weight === null ? "" : ` · ${weight}`}`;
   };
+  /* A newly picked family brings its own four slots — its measured quad, or its
+     own faces repeated when it ships fewer than four (`slotsForFamily`). */
+  const pickMain = (family: FontFamily | null) => {
+    if (!family) return;
+    let next = setPath(brand, "font.family", family.family);
+    next = setPath(next, "font.faces", family.faces);
+    if (Object.keys(family.faces).length) {
+      slotsForFamily(family).forEach((face, index) => { next = setPath(next, `font.slot_${index + 1}`, face); });
+    }
+    onChange(next);
+  };
+  const pickSecond = (family: FontFamily | null) => onChange(setSecondFamily(brand, family));
+  const weightSlots = (field: "font" | "font_second", font: FontJson) => {
+    const options = faceOptionsFor(facesOf(font));
+    return <div className="dsc-font-slots" data-family-slots={field}>
+      {FONT_SLOTS.map((slot) => {
+        const descriptor = font[slot.key];
+        const weight = numericWeight(descriptor, font.faces);
+        return <label className="dsc-font-slot" key={slot.key}>
+          <span><b className="ds-n7 ds-leads">Slot {slot.ordinal} — {descriptor}</b><small className="ds-n8 ds-paragraphs">{second ? font.family : "Assigned font face"}{weight === null ? "" : ` · CSS ${weight}`}</small></span>
+          {options
+            ? <select className="ds-n7 ds-paragraphs" aria-label={`${font.family} slot ${slot.ordinal} face`} value={descriptor} onChange={(event) => set(`${field}.${slot.key}`, event.target.value)}>{options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select>
+            : <Input value={descriptor} aria-label={`${font.family} slot ${slot.ordinal} face name`} onChange={(event) => set(`${field}.${slot.key}`, event.target.value)} />}
+        </label>;
+      })}
+    </div>;
+  };
 
-  useEffect(() => setCopyId(`${brand.id}-custom`), [brand.id]);
 
-  return <ScenesContext.Provider value={scenes}><div className="dsc-config-content ds-n7 ds-paragraphs">
+  return <ScenesContext.Provider value={scenes}><div ref={ownRef} className="dsc-config-content ds-n7 ds-paragraphs relative">
     {/* THE VERDICT — matrix row 29, and the first thing this rail says.
         It said `2 findings` beside a green dot, which is a COUNT: it does not
         state how bad, about what, or what to do. The band is
@@ -402,12 +470,8 @@ export function ConfigurationPanel(props: ConfigurationPanelProps) {
       vocabulary={CODEX_VOCABULARY}
       className="dsc-verdict"
     />
-    <div className="dsc-panel-actions">
-      <Button size="sm" variant="ghost" onClick={props.onReset} disabled={!props.dirty}><RotateCcw /> Reset</Button>
-      {props.editable
-        ? <Button size="sm" data-testid="save-kit" data-saving={props.saving} onClick={props.onSave} disabled={!props.dirty || props.saving}><Save />{props.saving ? "Saving…" : "Save system"}</Button>
-        : <span className="dsc-protected ds-n8 ds-leads">Protected source</span>}
-    </div>
+    {/* SAVE, REVERT AND DUPLICATE MOVED TO THE SYSTEM MANAGER above this
+        rail (2026-09-25) — one place for the lifecycle, not three. */}
 
     {/* ── THE VIEWER'S RUNG — the configuration item ────────────────────
         His ruling, 2026-09-17: "The font sizes are everywhere the same. The
@@ -525,16 +589,30 @@ export function ConfigurationPanel(props: ConfigurationPanelProps) {
       </div>
     </PanelSection>
 
-    <PanelSection title="Typography" meta={`${brand.font.family} · 4 roles`}>
-      <Field label="Typeface"><select value={brand.font.family} onChange={(event) => {
-        const family = families.find((item) => item.family === event.target.value);
-        let next = setPath(brand, "font.family", event.target.value);
-        next = setPath(next, "font.faces", family?.faces ?? null);
-        if (family?.quad.length === 4) {
-          family.quad.forEach((face, index) => { next = setPath(next, `font.slot_${index + 1}`, face); });
-        }
-        onChange(next);
-      }}>{families.map((family) => <option key={family.family} value={family.family}>{family.family}</option>)}</select></Field>
+    {/* THE STANDARD CATEGORIES — owner ruling 2026-10-05 (option C). Five
+        named hues every kit inherits and may retune; the swatch carries the
+        engine's own ink and "Standard" writes back the inherited value. */}
+    <PanelSection title="Categories" meta={`${model.categories.filter((row) => row.value.toLowerCase() !== row.standard.toLowerCase()).length} of ${model.categories.length} retuned`}>
+      <CategoryColours entries={brand.categories} resolved={model.categories} vocabulary={CODEX_VOCABULARY} onChange={(next) => set("categories", next)} />
+    </PanelSection>
+
+    {/* THE CHART BASE — same ruling: a chart defaults to shades of the
+        foreground or of the accent, and the kit author picks which. */}
+    <PanelSection title="Charts" meta={`shades of the ${brand.charts.base}`}>
+      <ChartBaseChoice value={brand.charts.base} additionalCount={brand.brand.additional.length} vocabulary={CODEX_VOCABULARY} onChange={(next) => set("charts.base", next)} />
+    </PanelSection>
+
+    <PanelSection title="Typography" meta={`${brand.font.family}${second ? ` + ${second.family}` : ""} · 4 roles`}>
+      {/* THE TYPEFACE PICKERS — owner's option 2, 2026-11-25: grouped (yours ·
+          system · other scripts, folded), each name in its own face with its
+          weight count, searchable regardless of case. `font-picker.tsx`. */}
+      <Field label="Typeface"><FontPicker label="Typeface" value={brand.font.family} families={families} onChange={pickMain} coRef={coTypefaceRef} /></Field>
+      {/* THE SECOND TYPEFACE — owner, 2026-11-25: "If only the main type is
+          set, it goes everywhere the same. if two types are set the main type
+          is auto assigned and the other ones can be overwritten on the role
+          level." So: none by default; picking one changes no band until a role
+          row below moves to it; clearing it returns every band to main. */}
+      <Field label="Second typeface"><FontPicker label="Second typeface" value={second?.family ?? null} families={families.filter((family) => family.family !== brand.font.family)} onChange={pickSecond} allowNone coRef={coSecondTypefaceRef} /></Field>
       {/* THE KIT-LEVEL RUNG PAIR USED TO SIT HERE, and its removal is the other
           half of his 2026-09-17 ruling rather than fallout from it. Two selects
           wrote `defaults.rung.desktop` / `.mobile` onto the BRAND, which is
@@ -543,22 +621,15 @@ export function ConfigurationPanel(props: ConfigurationPanelProps) {
           the "Viewer" section at the top of this rail. `Brand` has no field left
           for a kit to state one with. */}
       <div className="dsc-type-subsection">
-        <div className="dsc-type-subsection-head"><span className="ds-n8 ds-leads">WEIGHT SLOTS</span><small className="ds-n8 ds-paragraphs">Each slot is named by its selected font face.</small></div>
-        <div className="dsc-font-slots">
-          {FONT_SLOTS.map((slot) => {
-            const descriptor = brand.font[slot.key];
-            const weight = numericWeight(descriptor, brand.font.faces);
-            return <label className="dsc-font-slot" key={slot.key}>
-              <span><b className="ds-n7 ds-leads">Slot {slot.ordinal} — {descriptor}</b><small className="ds-n8 ds-paragraphs">Assigned font face{weight === null ? "" : ` · CSS ${weight}`}</small></span>
-              {faceOptions
-                ? <select className="ds-n7 ds-paragraphs" value={descriptor} onChange={(event) => set(`font.${slot.key}`, event.target.value)}>{faceOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select>
-                : <Input value={descriptor} aria-label={`Slot ${slot.ordinal} face name`} onChange={(event) => set(`font.${slot.key}`, event.target.value)} />}
-            </label>;
-          })}
-        </div>
+        <div className="dsc-type-subsection-head"><span className="ds-n8 ds-leads">WEIGHT SLOTS{second ? ` — ${brand.font.family}` : ""}</span><small className="ds-n8 ds-paragraphs">Each slot is named by its selected font face.</small></div>
+        {weightSlots("font", brand.font)}
       </div>
-      <div className="dsc-type-subsection">
-        <div className="dsc-type-subsection-head"><span className="ds-n8 ds-leads">ROLE ASSIGNMENT</span><small className="ds-n8 ds-paragraphs">Each role wears a font face and its case.</small></div>
+      {second && <div className="dsc-type-subsection">
+        <div className="dsc-type-subsection-head"><span className="ds-n8 ds-leads">WEIGHT SLOTS — {second.family}</span><small className="ds-n8 ds-paragraphs">The second typeface keeps its own four slots.</small></div>
+        {weightSlots("font_second", second)}
+      </div>}
+      <div className="dsc-type-subsection" ref={coRoleTypefaceRef}>
+        <div className="dsc-type-subsection-head"><span className="ds-n8 ds-leads">ROLE ASSIGNMENT</span><small className="ds-n8 ds-paragraphs">{second ? "Each role wears a typeface, a font face and its case." : "Each role wears a font face and its case."}</small></div>
         {/* A BAND PICKS A FACE, NOT A SLOT ORDINAL — the owner's model of
             2026-09-06, which this panel did not have. It wrote
             `weights.{role} = <ordinal>`, i.e. it asked a person to know the
@@ -568,13 +639,21 @@ export function ConfigurationPanel(props: ConfigurationPanelProps) {
             because `schema.lint` raises `font.weights-not-monotone` otherwise.
             THE FALLBACK IS THE SAME ONE THE OTHER RAIL KEEPS: a family with no
             measured faces has no honest picker to offer, so the ordinal stays
-            visible rather than inventing descriptors. */}
-        {TYPE_BANDS.map((role) => <div className="dsc-role-row" key={role}><span className="ds-n7 ds-paragraphs">{role}</span>{faceOptions
-          ? <select className="ds-n8 ds-paragraphs" aria-label={`${role} face`} value={bandFaces[role]} onChange={(event) => {
-              const next = assignFaceToBand(brand.font, brand.weights, role, event.target.value, faces);
-              onChange({ ...brand, font: next.font, weights: next.weights });
-            }}>{faceOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select>
-          : <select className="ds-n8 ds-paragraphs" aria-label={`${role} weight slot`} value={String(brand.weights[role])} onChange={(event) => set(`weights.${role}`, Number(event.target.value))}>{FONT_SLOTS.map((slot) => <option key={slot.ordinal} value={slot.ordinal}>{slotName(slot.ordinal)}</option>)}</select>}<Switch checked={brand.case[role]} onCheckedChange={(value) => set(`case.${role}`, value)} aria-label={`${role} uppercase`} /></div>)}
+            visible rather than inventing descriptors.
+            WITH TWO TYPEFACES the row gains a family picker first, and the face
+            picker offers the faces of the family that row wears
+            (`assignFaceInFamily` lays out only that family's slots). */}
+        {TYPE_BANDS.map((role) => {
+          const choice = familyOf(brand, role);
+          const font = fontOf(brand, choice);
+          const options = faceOptionsFor(facesOf(font));
+          return <div className={second ? "dsc-role-row dsc-role-row--families" : "dsc-role-row"} key={role}><span className="ds-n7 ds-paragraphs">{role}</span>
+            {second && <select className="ds-n8 ds-paragraphs" aria-label={`${role} typeface`} data-okuro-member="ui:design.role-typeface" data-okuro-value={role} value={choice} onChange={(event) => onChange(setBandFamily(brand, role, event.target.value as FamilyChoice))}><option value="main">{brand.font.family}</option><option value="second">{second.family}</option></select>}
+            {options
+              ? <select className="ds-n8 ds-paragraphs" aria-label={`${role} face`} value={bandFaces[role]} onChange={(event) => onChange(assignFaceInFamily(brand, role, event.target.value, facesOf(font)))}>{options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select>
+              : <select className="ds-n8 ds-paragraphs" aria-label={`${role} weight slot`} value={String(brand.weights[role])} onChange={(event) => set(`weights.${role}`, Number(event.target.value))}>{FONT_SLOTS.map((slot) => <option key={slot.ordinal} value={slot.ordinal}>{slotName(font, slot.ordinal)}</option>)}</select>}
+            <Switch checked={brand.case[role]} onCheckedChange={(value) => set(`case.${role}`, value)} aria-label={`${role} uppercase`} /></div>;
+        })}
       </div>
       <p className="dsc-panel-note">8 rungs × 21 text roles form the mother table. Components use 9 rungs × 16 roles; frame context selects the row.</p>
     </PanelSection>
@@ -631,6 +710,9 @@ export function ConfigurationPanel(props: ConfigurationPanelProps) {
       <ol className="dsc-stage-list">{["Authored identity", "Measured polarity", "Generated vocabulary", "Inherited frame", "Consumed component"].map((label, index) => <li key={label}><span>{index + 1}</span>{label}</li>)}</ol>
     </PanelSection>
 
-    {!props.editable && <div className="dsc-duplicate" data-duplicate-flow><span><Sparkles />Create an editable branch</span><p>Shipped systems stay immutable. Your current draft can be saved as a user system.</p><Input value={copyId} onChange={(event) => setCopyId(event.target.value)} /><Button onClick={() => props.onDuplicate(copyId)} disabled={!copyId.trim() || props.saving}><Copy />{props.saving ? "Creating…" : "Duplicate draft"}</Button></div>}
+    <InSurface surface={surface}>
+        <Dock id="design-notes" label="Finding answers" containerRef={surface} groups={[]}
+          selection={dockSelection} rootRef={coNoteActions} />
+      </InSurface>
   </div></ScenesContext.Provider>;
 }

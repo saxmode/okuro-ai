@@ -1,47 +1,53 @@
 # SPDX-License-Identifier: Apache-2.0
 # <!-- AGENT_HEADER
 # role: code
-# purpose: The fleet update pipeline — an APPROVED structure action becomes a
-#   snapshot, a generated migration for the roles a migration carries, in-store
-#   writes for the rest, and a verification measured against a baseline the
-#   caller never supplied.
+# purpose: The fleet update pipeline — a PLAN ARTIFACT becomes a diff, a
+#   generated migration for the roles a migration carries, in-store writes for
+#   the rest, and a verification measured against a baseline the caller never
+#   supplied.
 # index:
-#   CARRIER / budgets / def _row / def _affected
-#   def plan
-#   def critique
+#   PLAN_FENCE / def load_plan / def _write_artifact
+#   def plan      (compute -> baseline -> plan artifact)
 #   def dry_run
-#   def implement  (snapshot -> migration half -> database half)
+#   def implement (recompute split -> emit -> write -> receipt)
 #   def verify
 #   def restore
 # AGENT_HEADER_END -->
-"""What happens after the owner says yes.
+"""What happens after somebody says yes — with no state machine of its own.
 
-P4 built the backlog: a finding becomes a row, the row has a state, and every
-arrow names what must already exist before it moves. Nothing in it writes a
-``roles`` row — by design, because the container had to be trustworthy before
-anything was allowed to act on it.
+THE PLAN ARTIFACT IS THE UNIT OF WORK. Every function here is entered with a
+plan artifact id (``restore`` with an implement receipt id), reads the payload
+out of it, and returns a dict. There is no row, no state column and no
+transition: S5 deleted ``roles/actions.py``, the hand-rolled second
+orchestrator this module used to be the back half of. Ordering, approval and
+review are the real orchestrator's job — a flow with a decision gate — and
+this module is the part of the work that is genuinely code.
 
-This module is the acting. It reads an approved row and produces a change, and
-every step below exists because of a specific way this kind of work has gone
-wrong before:
+**The payload travels inside the artifact.** ``artifacts`` stores markdown and
+nothing structured, so ``plan`` appends one fenced ``json`` block under a
+stable heading and ``load_plan`` reads it back. The document a person reads and
+the object the pipeline computes from are therefore the same row, which is the
+property the old ``plan_json`` column was there for and the reason a second
+store for it is not wanted.
+
+Every step still refuses what it refused before:
 
 =============  =========================================================
 step           what it refuses to do
 =============  =========================================================
 ``plan``       compute a change without recording the reading it will
                later be judged against — the baseline is taken HERE,
-               before any write, and stored on the row
-``critique``   send the whole fleet to one reviewer — the plan is
-               chunked, because a subject over the size limit comes
-               back as a timeout, and a timeout reads as "no findings"
+               before any write, and stored in the plan artifact
 ``dry_run``    summarise. Explicit ids grouped by carrier, five FULL
                before/after bodies, budgets, gate audit and a guard
                scan per body. A count is not a diff.
-``implement``  write before it has a way back. The store is snapshotted
-               first, under a name naming this action.
-``verify``     compare against a number the caller chose
-``restore``    guess which snapshot. It takes the newest one recorded
-               for THIS action and copies back only the affected rows.
+``implement``  trust a carrier split computed on another host. It is
+               recomputed here and a disagreement is a refusal.
+``verify``     compare against a number the caller chose, or across a
+               rubric that moved, or while the migration half is still
+               an unapplied file.
+``restore``    guess which snapshot. It is named by the receipt, or by
+               the caller, and never inferred.
 =============  =========================================================
 
 THE SPLIT, AND WHY IT IS COMPUTED TWICE FROM THE SAME TWO FACTS.
@@ -61,22 +67,23 @@ written in the database however it got there, because the migration file is
 read by the release-by-export pipeline and the ruling on names is not a
 preference.
 
-WHAT THIS MODULE DOES NOT DO. It does not approve. ``→ approved`` stays where
-P4 put it: behind a loopback endpoint, an actor derived from the profile, and
-a state the MCP verb cannot name. ``implement`` refuses from any state but
-``approved``, which makes this module the FOURTH fence rather than a way past
-the other three.
+WHAT THIS MODULE DOES NOT DO. It does not approve, and it no longer snapshots.
+Approval is a decision gate in the flow that calls this. The way back is S4's
+per-table store snapshot, taken by the orchestrator around a subtask that
+declares ``mutates_store``; ``implement`` records the path it was given in its
+receipt so ``restore`` can be pointed at it, and refuses nothing on its
+absence because taking one is not this function's job any more.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-from okuro.roles.actions import ActionRefused, _hydrate, _row, transition
 from okuro.roles.repair_plan import (
     CARRIER_DATABASE,
     CARRIER_MIGRATION,
@@ -92,22 +99,16 @@ from okuro.roles.repair_plan import (
 logger = logging.getLogger("okuro.roles.structural_update")
 
 
-class UpdateRefused(ActionRefused):
+class UpdateRefused(RuntimeError):
     """A pipeline gate said no. Nothing was written.
 
-    Subclasses ``ActionRefused`` so every surface P4 already built — the MCP
-    verb's ``{"refused": …}`` shape, the API's 409 — handles it without a
-    second except clause. A new exception family here would be a second way to
-    fail that only some callers know about.
+    A plain exception family now. It used to subclass ``ActionRefused`` so the
+    MCP verb's ``{"refused": …}`` shape and the API's 409 caught both with one
+    clause; S5 removed both surfaces along with the engine behind them, and a
+    base class whose only subclass is this one is a dependency without a
+    reader.
     """
 
-
-#: How large a subject the uninformed critic can actually read. Measured, not
-#: chosen: over roughly this the bridge call times out, and a timed-out
-#: critique returns no findings — which reads identically to a clean one. The
-#: plan is chunked under it rather than truncated, because a truncated plan is
-#: a review of the roles that happened to sort first.
-CRITIQUE_CHARS = 7_500
 
 #: How many full before/after bodies the dry-run diff carries. The owner's
 #: number. Five is enough to see what the change looks like in practice and
@@ -115,19 +116,89 @@ CRITIQUE_CHARS = 7_500
 #: by id with their character deltas, never rolled into an average.
 DIFF_SAMPLES = 5
 
-#: The states each verb may be called from. Written as data so the refusal
-#: message can name the state the row is actually in.
-ENTRY_STATE: dict[str, tuple[str, ...]] = {
-    "plan": ("researched",),
-    "critique": ("planned",),
-    "dry_run": ("planned", "critiqued", "approved", "implemented", "verified"),
-    "implement": ("approved",),
-    "verify": ("implemented",),
-}
+#: The heading the machine-readable payload sits under, in both the plan
+#: artifact and the implement receipt. A HEADING and not a bare fence: the
+#: artifact is read by people too, and an unlabelled wall of JSON at the foot
+#: of a document reads as debris rather than as the thing the next step runs
+#: on.
+PAYLOAD_HEADING = "## Machine payload"
+
+_PAYLOAD_RE = re.compile(
+    re.escape(PAYLOAD_HEADING) + r"\s*\n+```json\n(.*?)\n```",
+    re.DOTALL,
+)
+
+
+def _payload_block(payload: dict) -> str:
+    """The payload, fenced, under its heading. Appended to an artifact body."""
+    return (
+        f"{PAYLOAD_HEADING}\n\n"
+        "```json\n"
+        + json.dumps(payload, indent=2, default=str)
+        + "\n```\n"
+    )
+
+
+def load_payload(artifact_id: str, *, what: str = "payload") -> dict:
+    """Read an artifact and parse the fenced payload out of its body.
+
+    Refuses on a missing artifact and on an artifact that carries no payload,
+    and says which of the two it was. "Nothing happened" with no reason is the
+    failure this pipeline exists to not produce.
+    """
+    from okuro.sense.artifacts import artifact_get
+
+    got = artifact_get(str(artifact_id))
+    if not got:
+        raise UpdateRefused(
+            f"no artifact {artifact_id!r}, so there is no {what} to run on"
+        )
+    match = _PAYLOAD_RE.search(got.get("body") or "")
+    if not match:
+        raise UpdateRefused(
+            f"artifact {artifact_id!r} ({got.get('kind')}: {got.get('title')}) "
+            f"carries no '{PAYLOAD_HEADING}' block, so it is not a {what} this "
+            f"pipeline wrote. Every step reads the computation, never a prose "
+            f"summary of it."
+        )
+    try:
+        return json.loads(match.group(1))
+    except ValueError as exc:
+        raise UpdateRefused(
+            f"the {what} block in artifact {artifact_id!r} is not valid JSON: "
+            f"{exc}"
+        ) from exc
+
+
+def load_plan(plan_artifact_id: str) -> dict:
+    """The plan payload, checked for the keys every later step reads."""
+    payload = load_payload(plan_artifact_id, what="plan")
+    for key in ("roles", "summary", "affected_role_ids", "rubric_version"):
+        if key not in payload:
+            raise UpdateRefused(
+                f"the plan in artifact {plan_artifact_id!r} is missing {key!r}. "
+                f"It was not written by this module's plan(), and the steps "
+                f"after it read that key rather than recomputing it."
+            )
+    if not payload["affected_role_ids"]:
+        raise UpdateRefused(
+            "this plan names no affected roles. 'Some roles need this' is not "
+            "a change that can be diffed, written or reversed — the explicit "
+            "list is what the payload exists to carry."
+        )
+    return payload
+
+
+def _write_artifact(**kwargs) -> str:
+    from okuro.sense.artifacts import artifact_write
+
+    got = artifact_write(project="okuro", **kwargs)
+    if isinstance(got, str) and got.startswith("REJECTED"):
+        raise UpdateRefused(got)
+    return got
 
 
 # ── small helpers ────────────────────────────────────────────────────
-
 
 def _now_stamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -136,35 +207,6 @@ def _now_stamp() -> str:
 def _short(action_id: str) -> str:
     """The action id, short enough for a filename and still unique in practice."""
     return str(action_id).replace("-", "")[:8]
-
-
-def _require_state(row: dict, verb: str) -> None:
-    allowed = ENTRY_STATE[verb]
-    if row["state"] not in allowed:
-        raise UpdateRefused(
-            f"{verb}() runs on an action in {' or '.join(allowed)}; this one is "
-            f"{row['state']!r}. "
-            + (
-                "Approval is the owner's and it is not reachable from here — the "
-                "row has to pass the human gate first."
-                if verb == "implement" else
-                "The state machine is what orders these steps; calling them out "
-                "of order would produce an artifact describing work that has "
-                "not happened."
-            )
-        )
-
-
-def _affected(row: dict) -> list[str]:
-    ids = json.loads(row.get("affected_role_ids") or "[]")
-    if not ids:
-        raise UpdateRefused(
-            "this action names no affected roles. 'Some roles need this' is "
-            "not a change that can be planned, diffed or reversed — the "
-            "explicit list is what the whole container exists to carry."
-        )
-    return ids
-
 
 def _role_rows(db, role_ids: list[str]) -> dict[str, dict]:
     marks = ", ".join("?" for _ in role_ids)
@@ -205,48 +247,19 @@ def _fit_snapshot(db, role_ids: list[str]) -> list[dict]:
     return out
 
 
-def _instructions_of(row: dict):
-    stored = row.get("plan_json")
-    if not stored:
-        return None
-    try:
-        return json.loads(stored).get("instructions")
-    except ValueError:
-        return None
-
-
-def _stored_plan(row: dict) -> dict:
-    if not row.get("plan_json"):
-        raise UpdateRefused(
-            f"action {row['id']} carries no computed plan. Run plan() first — "
-            f"the diff, the write and the verification all read that one "
-            f"computation, which is what makes the approved document and the "
-            f"applied change the same thing."
-        )
-    return json.loads(row["plan_json"])
-
-
-def _write_artifact(**kwargs) -> str:
-    from okuro.sense.artifacts import artifact_write
-
-    got = artifact_write(project="okuro", **kwargs)
-    if isinstance(got, str) and got.startswith("REJECTED"):
-        raise UpdateRefused(got)
-    return got
-
-
 # ── plan ─────────────────────────────────────────────────────────────
 
 
-def plan(db, action_id: str, actor: str, *, instructions=None,
+def plan(db, role_ids, *, instructions, actor: str, title: str,
+         element: str | None = None, evidence_url: str | None = None,
          invoke=None) -> dict:
     """Compute the change, take the baseline, write the plan artifact.
 
-    ``instructions`` is the structural change this action describes, in
-    ``repair_plan``'s operations vocabulary. It may be omitted on a RE-plan:
-    the operations already stored are reused, which is what makes re-planning
-    after a re-anchor a repeat of the same instruction rather than a second
-    chance to write a different one.
+    ``instructions`` is the structural change, in ``repair_plan``'s operations
+    vocabulary. There is nowhere to re-read it from any more: the row that used
+    to remember the last instruction is gone, so a re-plan restates it, which
+    is what makes a re-plan a repeat of the same instruction rather than a
+    second chance to write a different one.
 
     THE BASELINE IS TAKEN HERE AND NOWHERE ELSE. Migration 158's own header
     named the hole this closes: ``→ verified`` compared against a
@@ -254,42 +267,29 @@ def plan(db, action_id: str, actor: str, *, instructions=None,
     the number it was measured against. Taken at plan time, before a single
     body is written, the reading is of the fleet as it actually is.
 
-    REFUSES ON A RUBRIC THAT MOVED, and refuses HERE rather than at
-    verification. A5 forbids comparing scores across rubrics, so an action
-    proposed under an older rubric can never be verified — and discovering
-    that after the human has approved wastes the one decision in this workflow
-    that costs a person's attention. The exit is the re-anchor the state
-    machine already has.
+    RETURNS the plan artifact id. Everything after this step is entered with
+    it and reads the payload back out.
     """
     from okuro.roles.fit import rubric_version
 
-    row = _row(db, action_id)
-    _require_state(row, "plan")
-    role_ids = _affected(row)
-
-    ops = instructions if instructions is not None else _instructions_of(row)
-    if ops is None:
+    role_ids = [str(r) for r in (role_ids or [])]
+    if not role_ids:
         raise UpdateRefused(
-            "plan() needs the operations this action performs. A row that "
-            "says WHAT changed outside okuro does not yet say what okuro "
+            "plan() needs the explicit ids it is planning for. A count, or "
+            "'the stale ones', is not a set a later step can diff or reverse."
+        )
+    if instructions is None:
+        raise UpdateRefused(
+            "plan() needs the operations to perform. A statement that "
+            "something changed outside okuro does not yet say what okuro "
             "would do about it, and the planner will not invent the answer."
         )
 
     current_rubric = rubric_version()
-    if row.get("rubric_version") and row["rubric_version"] != current_rubric:
-        raise UpdateRefused(
-            f"this action was proposed under rubric "
-            f"{row['rubric_version']!r} and the scorer now reads "
-            f"{current_rubric!r}. A baseline taken now could never be compared "
-            f"against it (amendment A5), so verification would refuse after "
-            f"the approval rather than before it. Re-anchor the action "
-            f"(researched → researched with a fresh run) to bring it under the "
-            f"current rubric."
-        )
 
     try:
         computed: Plan = plan_for_roles(
-            db, role_ids, instructions=ops, invoke=invoke)
+            db, role_ids, instructions=instructions, invoke=invoke)
     except PlanRefused as exc:
         raise UpdateRefused(str(exc)) from exc
 
@@ -304,55 +304,54 @@ def plan(db, action_id: str, actor: str, *, instructions=None,
             )[:600]
         )
 
-    baseline = _fit_snapshot(db, role_ids)
     payload = {
-        "instructions": ops if isinstance(ops, dict) else {"operations": ops},
+        "title": title,
+        "okuro_element": element,
+        "evidence_url": evidence_url,
+        "affected_role_ids": role_ids,
+        "instructions": (instructions if isinstance(instructions, dict)
+                         else {"operations": instructions}),
         "summary": computed.summary(),
         "roles": {rid: rp.to_emit_entry() for rid, rp in computed.roles.items()},
+        "fit_baseline": _fit_snapshot(db, role_ids),
         "computed_at": datetime.now(timezone.utc).isoformat(),
         "rubric_version": current_rubric,
+        "planned_by": actor,
     }
 
+    body = _render_plan(payload, computed) + "\n" + _payload_block(payload)
     artifact_id = _write_artifact(
         kind="plan",
-        title=f"Structure action {_short(action_id)} — plan for "
-              f"{len(role_ids)} role(s)",
+        title=f"Structure plan — {title}"[:200],
         summary=(
             f"{computed.summary()['changed']} of {len(role_ids)} roles change; "
             f"{len(computed.by_carrier()[CARRIER_MIGRATION])} carried by a "
             f"migration, "
             f"{len(computed.by_carrier()[CARRIER_DATABASE])} written in the store."
         ),
-        body=_render_plan(row, computed),
+        body=body,
         created_by=actor,
     )
-
-    # Written BEFORE the transition on purpose. A crash between them leaves a
-    # `researched` row with a plan stored, which is harmless; the other order
-    # leaves a `planned` row with no plan, which is the state claiming work
-    # that does not exist.
-    db.execute(
-        "UPDATE role_structure_actions SET plan_json = ?, fit_baseline = ?, "
-        "updated_at = ? WHERE id = ?",
-        (json.dumps(payload), json.dumps(baseline),
-         datetime.now(timezone.utc).isoformat(), action_id),
-    )
-    return transition(db, action_id, "planned", actor=actor,
-                      artifact_id=artifact_id,
-                      reason=f"plan computed over {len(role_ids)} role(s)")
+    logger.info("structure plan %s: %d of %d roles change",
+                artifact_id, computed.summary()["changed"], len(role_ids))
+    return {
+        "plan_artifact_id": artifact_id,
+        "summary": payload["summary"],
+        "affected_role_ids": role_ids,
+        "rubric_version": current_rubric,
+    }
 
 
-def _render_plan(row: dict, computed: Plan) -> str:
+def _render_plan(payload: dict, computed: Plan) -> str:
     split = computed.by_carrier()
     lines = [
-        f"# Structure action {row['id']} — plan",
+        f"# Structure plan — {payload['title']}",
         "",
-        f"**{row['title']}**",
-        "",
-        f"- okuro element: `{row.get('okuro_element') or '—'}`",
+        f"- okuro element: `{payload.get('okuro_element') or '—'}`",
         f"- affected roles: {len(computed.roles)} "
         f"({', '.join(sorted(computed.roles)) or 'none'})",
         f"- guard armed on this host: {computed.guard_armed}",
+        f"- rubric: `{payload['rubric_version']}`",
         "",
         "## Operations",
         "",
@@ -376,14 +375,13 @@ def _render_plan(row: dict, computed: Plan) -> str:
         )
     if computed.unknown_role_ids:
         lines += ["", "## Named but not in the store", "",
-                  "These ids are on the action and the store does not have "
-                  "them. That is a finding about the action.", ""]
+                  "These ids were planned for and the store does not have "
+                  "them. That is a finding about the plan.", ""]
         lines += [f"- `{r}`" for r in computed.unknown_role_ids]
     return "\n".join(lines) + "\n"
 
 
-# ── critique ─────────────────────────────────────────────────────────
-
+# ── the diff ─────────────────────────────────────────────────────────
 
 def changed_sections(before: str, after: str) -> list[tuple[str, str, str]]:
     """``[(heading, before_body, after_body), ...]`` for what actually moved.
@@ -407,245 +405,6 @@ def changed_sections(before: str, after: str) -> list[tuple[str, str, str]]:
         if b.get(heading, "").strip() != a.get(heading, "").strip():
             out.append((heading, b.get(heading, ""), a.get(heading, "")))
     return out
-
-
-def _excerpt(text: str, limit: int) -> str:
-    """``text`` cut to ``limit``, saying so when it cuts."""
-    text = (text or "").strip()
-    if len(text) <= limit:
-        return text or "(empty)"
-    return text[:limit].rstrip() + f"\n… [{len(text) - limit} more characters]"
-
-
-def _role_subject(rid: str, entry: dict, budget: int) -> str:
-    """One role's block for the critic: the counters AND the text.
-
-    THIS USED TO BE METADATA ONLY — character counts, a reasons list, a gate
-    boolean — and a reviewer handed that is reviewing a summary of a change,
-    not the change. It cannot see a section that says the opposite of what it
-    should, a body that repeats itself, or authored prose that reads like a
-    template. Every finding such a reviewer can produce is a finding about the
-    numbers, which is the one part nobody needed a judgement on.
-
-    The budget is split across the changed sections so one long section cannot
-    crowd the others out entirely.
-    """
-    body = entry.get("_body") or {}
-    before = entry.get("_body_before") or {}
-    head = (
-        f"\n--- {rid} ---\n"
-        f"carrier: {'migration' if entry['ships_in_migration'] else 'database'}\n"
-        f"reasons: {'; '.join(entry['reasons']) or '(none)'}\n"
-        f"sizes: full {entry['before']['chars']['full']}->"
-        f"{entry['after']['chars']['full']}, "
-        f"lean {entry['before']['chars']['lean']}->"
-        f"{entry['after']['chars']['lean']}, "
-        f"micro {entry['before']['chars']['micro']}->"
-        f"{entry['after']['chars']['micro']}\n"
-    )
-    blocks: list[str] = []
-    for grade in ("full", "lean", "micro"):
-        for heading, was, now in changed_sections(
-                before.get(grade, ""), body.get(grade, "")):
-            blocks.append((grade, heading, was, now))
-    if not blocks:
-        return head + "(no section-level difference; see the reasons above)\n"
-
-    share = max(300, (budget - len(head)) // (2 * len(blocks)))
-    parts = [head]
-    for grade, heading, was, now in blocks:
-        parts.append(
-            f"\n[{grade}] {heading}\nBEFORE:\n{_excerpt(was, share)}\n"
-            f"AFTER:\n{_excerpt(now, share)}\n"
-        )
-    return "".join(parts)
-
-
-def _chunks(computed: dict, limit: int = CRITIQUE_CHARS) -> list[str]:
-    """The plan, split into subjects the reviewer can actually read.
-
-    Chunked BY ROLE and never mid-role: half a role's before/after is a
-    subject the reviewer will critique as if the missing half were absent.
-    A single role whose rendering is over the limit still goes alone — its
-    text is excerpted to fit, and being that large is itself worth a finding.
-    """
-    head = json.dumps(computed.get("summary", {}), indent=2)
-    preamble = f"PLAN SUMMARY\n{head}\n"
-    out: list[str] = []
-    current = [preamble]
-    size = len(preamble)
-    for rid, entry in sorted((computed.get("roles") or {}).items()):
-        if not entry.get("changed"):
-            continue
-        block = _role_subject(rid, entry, limit - len(preamble))
-        if size + len(block) > limit and len(current) > 1:
-            out.append("".join(current))
-            current, size = [preamble], len(preamble)
-        current.append(block)
-        size += len(block)
-    out.append("".join(current))
-    return out
-
-
-def critique(db, action_id: str, actor: str, *, critic=None) -> dict:
-    """Hand the plan to a model that owns none of it, in readable pieces.
-
-    The findings are stored WHOLE, including the reviewer's verdict on whether
-    the plan fixes the instance or the class. That verdict is the reason this
-    step exists at all: a fleet-wide structural change that turns out to be an
-    instance fix is the failure DP11 names, and it is not one the author of
-    the plan is well placed to notice.
-    """
-    row = _row(db, action_id)
-    _require_state(row, "critique")
-    stored = _stored_plan(row)
-
-    if critic is None:  # pragma: no cover - the real bridge
-        from okuro.critic import critique as critic
-
-    pieces = _chunks(stored)
-    results = []
-    for i, subject in enumerate(pieces, 1):
-        results.append(critic(
-            subject=subject,
-            kind="plan",
-            context=(
-                "This is a plan to change okuro role BODIES across a fleet of "
-                "about 100 roles. Every role keeps three grades (full, lean, "
-                "micro) that must stay consistent; a body may not name a real "
-                "customer, person or host; roles carried by a database "
-                "migration ship as SQL in the repo and the rest are written in "
-                "the store. Judge whether the plan fixes the CLASS or one "
-                "instance of it."
-            ),
-        ))
-
-    failed = [r for r in results if not r.get("ok")]
-    if failed and len(failed) == len(results):
-        raise UpdateRefused(
-            "every critique chunk failed: "
-            + "; ".join(str(r.get("error")) for r in failed)[:400]
-            + ". A plan with no critique behind it must not be presented for "
-              "approval as if it had one."
-        )
-
-    artifact_id = _write_artifact(
-        kind="report",
-        title=f"Structure action {_short(action_id)} — uninformed critique",
-        summary=(
-            f"{sum(len(r.get('findings') or []) for r in results)} finding(s) "
-            f"across {len(pieces)} chunk(s); "
-            f"{len(failed)} chunk(s) failed."
-        ),
-        body=_render_critique(row, pieces, results),
-        created_by=actor,
-    )
-    return transition(db, action_id, "critiqued", actor=actor,
-                      artifact_id=artifact_id,
-                      reason=f"critique over {len(pieces)} chunk(s), "
-                             f"{len(failed)} failed")
-
-
-def _render_critique(row: dict, pieces: list[str], results: list[dict]) -> str:
-    lines = [f"# Structure action {row['id']} — critique", "",
-             f"**{row['title']}**", "",
-             f"The plan was reviewed in {len(pieces)} chunk(s), each under the "
-             f"{CRITIQUE_CHARS}-character limit a single bridge call reliably "
-             f"returns from. A chunk that failed is reported as a failure and "
-             f"never as a clean pass.", ""]
-    for i, res in enumerate(results, 1):
-        lines += [f"## Chunk {i}", ""]
-        if not res.get("ok"):
-            lines += [f"FAILED: {res.get('error')}", ""]
-            continue
-        lines += [
-            f"- scope: **{res.get('scope')}** — {res.get('scope_reason')}",
-            f"- the class: {res.get('the_class')}",
-            f"- verdict: **{res.get('verdict')}**",
-            "",
-        ]
-        # THE KEYS ARE `claim` / `evidence` / `fix`, AND THEY ALWAYS WERE.
-        #
-        # This read `title` and `detail`, which `okuro.critic.critique` has
-        # never emitted — so every finding rendered as "- **blocker**  — "
-        # and the critique artifact, the document a person reads before
-        # approving a fleet-wide body change, carried six severities and not
-        # one word of what they were about. Found by running the pipeline on
-        # a store copy: the severities looked right, which is why nobody
-        # noticed the substance was gone.
-        for f in res.get("findings") or []:
-            if not isinstance(f, dict):
-                lines.append(f"- {f}")
-                continue
-            parts = [f"- **{f.get('severity', '?')}** {f.get('claim', '')}"]
-            if f.get("evidence"):
-                # The marker stays visible in the prose: a claim the critic
-                # could not check must not read like one it could.
-                parts.append(f"  - evidence: {f['evidence']}")
-            if f.get("fix"):
-                parts.append(f"  - fix: {f['fix']}")
-            lines.extend(parts)
-        lines.append("")
-    return "\n".join(lines) + "\n"
-
-
-# ── dry run ──────────────────────────────────────────────────────────
-
-
-def dry_run(db, action_id: str, *, samples: int = DIFF_SAMPLES) -> dict:
-    """The diff the owner approves. Explicit, whole-bodied and never averaged.
-
-    A summary is what this refuses to be. "34 roles affected, structure up 12
-    points" is the shape of claim that started this workstream: it cannot be
-    checked, and every part of it could be wrong without anybody noticing. So
-    the artifact carries the explicit ids grouped by carrier, five complete
-    before AND after bodies, the budget and gate readings on both sides, and
-    the guard's answer for every single body — including the ones that are
-    clean, because "the guard found nothing" and "the guard was not armed" are
-    different facts and only one of them is safe.
-
-    AFTER APPROVAL THE STORED DIFF ID IS NOT REPLACED. `diff_artifact_id` is
-    the document the decision was about, so re-running the dry run on an
-    approved row produces a new artifact and returns it WITHOUT overwriting
-    the old one. Overwriting it would re-label what was approved — the row
-    would point at a document written after the decision, and the panel would
-    present it as the thing that was reviewed.
-    """
-    row = _row(db, action_id)
-    _require_state(row, "dry_run")
-    stored = _stored_plan(row)
-    body = _render_diff(row, stored, samples=samples)
-
-    artifact_id = _write_artifact(
-        kind="evidence",
-        title=f"Structure action {_short(action_id)} — dry-run diff",
-        summary=(
-            f"{stored['summary']['changed']} of {stored['summary']['roles']} "
-            f"roles change. Migration half: "
-            f"{len(stored['summary']['migration_carried'])}; database half: "
-            f"{len(stored['summary']['database_only'])}."
-        ),
-        body=body,
-        created_by="structural-update",
-    )
-
-    frozen = row["state"] not in ("planned", "critiqued")
-    if not frozen:
-        db.execute(
-            "UPDATE role_structure_actions SET diff_artifact_id = ?, "
-            "updated_at = ? WHERE id = ?",
-            (artifact_id, datetime.now(timezone.utc).isoformat(), action_id),
-        )
-    out = _hydrate(_row(db, action_id))
-    return {
-        **out,
-        "diff_artifact_id": out.get("diff_artifact_id") or artifact_id,
-        # Named separately when the row kept its own: the caller asked for a
-        # diff and got one, and it is not the approved one.
-        "rendered_artifact_id": artifact_id,
-        "diff_frozen": frozen,
-    }
-
 
 def _grade_diff_block(grade: str, before: str, after: str) -> list[str]:
     """One grade's changed sections, before beside after.
@@ -675,16 +434,14 @@ def _grade_diff_block(grade: str, before: str, after: str) -> list[str]:
     return lines
 
 
-def _render_diff(row: dict, stored: dict, *, samples: int) -> str:
-    roles = stored.get("roles") or {}
-    summary = stored.get("summary") or {}
+def _render_diff(payload: dict, *, samples: int) -> str:
+    roles = payload.get("roles") or {}
+    summary = payload.get("summary") or {}
     changed = sorted(r for r, e in roles.items() if e["changed"])
     armed = guard_is_armed()
 
     lines = [
-        f"# Structure action {row['id']} — dry run",
-        "",
-        f"**{row['title']}**",
+        f"# Structure plan — {payload['title']} — dry run",
         "",
         "Nothing below has been written. This is what `implement` would do.",
         "",
@@ -762,53 +519,48 @@ def _render_diff(row: dict, stored: dict, *, samples: int) -> str:
     return "\n".join(lines) + "\n"
 
 
-# ── implement ────────────────────────────────────────────────────────
+def dry_run(db, plan_artifact_id: str, *, samples: int = DIFF_SAMPLES) -> dict:
+    """The diff the gate decides on. Explicit, whole-bodied and never averaged.
 
+    A summary is what this refuses to be. "34 roles affected, structure up 12
+    points" is the shape of claim that started this workstream: it cannot be
+    checked, and every part of it could be wrong without anybody noticing. So
+    the artifact carries the explicit ids grouped by carrier, five complete
+    before AND after bodies, the budget and gate readings on both sides, and
+    the guard's answer for every single body — including the ones that are
+    clean, because "the guard found nothing" and "the guard was not armed" are
+    different facts and only one of them is safe.
 
-def _snapshot(db, action_id: str) -> Path:
-    """Copy the whole store before the first write, the runner's way.
-
-    ``sqlite3``'s own backup API, WAL-consistent and needing no checkpoint —
-    the same call ``_snapshot_before_migrate`` makes before applying a
-    migration, for the same reason and into the same directory. A copy taken
-    with ``cp`` while the daemon holds a write lock is a file that opens and
-    is missing the last transaction.
-
-    NOT best-effort here, unlike at boot. The runner proceeds without a backup
-    rather than blocking a service start; this function's entire job is to be
-    the way back, so a snapshot that fails is a refusal.
+    RE-RUNNING PRODUCES A NEW ARTIFACT AND NEVER REPLACES THE OLD ONE. The
+    diff a decision was taken on is the document that decision was about;
+    that used to be protected by freezing a column on an approved row, and it
+    is now protected by artifacts being append-only. The gate cites the id it
+    was posed with.
     """
-    src = Path(db._path)
-    if str(src) == ":memory:":
-        raise UpdateRefused(
-            "this store is in memory, so there is nothing to snapshot and "
-            "therefore no way back from a write"
-        )
-    bdir = src.parent / "backups"
-    bdir.mkdir(parents=True, exist_ok=True)
-    dest_path = bdir / f"okuro-prewrite-structure-{_short(action_id)}-{_now_stamp()}.db"
-    try:
-        dest = sqlite3.connect(str(dest_path))
-        try:
-            with dest:
-                db.conn.backup(dest)
-        finally:
-            dest.close()
-    except Exception as exc:  # noqa: BLE001
-        raise UpdateRefused(
-            f"the pre-write snapshot failed ({exc}); refusing to write role "
-            f"bodies with no way back"
-        ) from exc
-    logger.info("pre-write snapshot for action %s: %s", action_id, dest_path)
-    return dest_path
+    payload = load_plan(plan_artifact_id)
+    summary = payload["summary"]
+    body = _render_diff(payload, samples=samples)
+
+    artifact_id = _write_artifact(
+        kind="evidence",
+        title=f"Structure plan {_short(plan_artifact_id)} — dry-run diff",
+        summary=(
+            f"{summary['changed']} of {summary['roles']} roles change. "
+            f"Migration half: {len(summary['migration_carried'])}; "
+            f"database half: {len(summary['database_only'])}."
+        ),
+        body=body,
+        created_by="structural-update",
+    )
+    return {
+        "plan_artifact_id": plan_artifact_id,
+        "diff_artifact_id": artifact_id,
+        "summary": summary,
+        "affected_role_ids": payload["affected_role_ids"],
+    }
 
 
-def snapshots_for(db, action_id: str) -> list[Path]:
-    """Every snapshot taken for this action, oldest first (names sort)."""
-    bdir = Path(db._path).parent / "backups"
-    if not bdir.is_dir():
-        return []
-    return sorted(bdir.glob(f"okuro-prewrite-structure-{_short(action_id)}-*.db"))
+# ── implement ────────────────────────────────────────────────────────
 
 
 _GENERATED_HEADER = """-- <!-- AGENT_HEADER
@@ -819,8 +571,8 @@ _GENERATED_HEADER = """-- <!-- AGENT_HEADER
 --
 -- GENERATED. Do not edit by hand.
 --
--- Produced by `okuro.roles.structural_update.implement` from structure action
--- {action_id}, which reached `approved` on {decided_at} by {decided_by}.
+-- Produced by `okuro.roles.structural_update.implement` from plan artifact
+-- {plan_artifact}, implemented by {actor} on {implemented_at}.
 --
 --   title    : {title}
 --   element  : {element}
@@ -833,8 +585,8 @@ _GENERATED_HEADER = """-- <!-- AGENT_HEADER
 -- that may not enter this repo. Both halves come from ONE computed plan, so
 -- the bodies are the same bodies either way.
 --
--- The plan is artifact {plan_artifact}; the reviewed diff is artifact
--- {diff_artifact}.
+-- The reviewed diff is artifact {diff_artifact}. Whoever approved the change
+-- approved that document; this file is what the approved plan computes to.
 """
 
 
@@ -895,8 +647,12 @@ def outbox_dir() -> Path:
 
 
 def _running_tree() -> Path:
-    """The checkout this module was imported from — src/okuro/roles → root."""
-    return Path(__file__).resolve().parents[3]
+    """The checkout this module's install runs — src/okuro/roles → root, or,
+    from a serving tree (okuro.system.serving), the checkout it was cut from:
+    the CLI migrates from the checkout, so that is the tree to protect."""
+    from okuro.system.serving import source_checkout
+
+    return source_checkout(Path(__file__).resolve().parents[3])
 
 
 def _resolve_write_target(worktree) -> tuple[Path, str]:
@@ -946,64 +702,51 @@ def _resolve_write_target(worktree) -> tuple[Path, str]:
     return mdir, "worktree"
 
 
-def _record_refusal(db, action_id: str, refusal: str) -> None:
-    """Put a refusal on the row without moving it.
 
-    A refusal the caller sees and the row does not is a refusal that is gone
-    the moment the panel is refreshed — and the panel is where somebody would
-    look to find out why an approved action has not been written.
-    """
-    db.execute(
-        "UPDATE role_structure_actions SET last_refusal = ?, updated_at = ? "
-        "WHERE id = ?",
-        (refusal, datetime.now(timezone.utc).isoformat(), action_id),
-    )
+def implement(db, plan_artifact_id: str, actor: str, *, worktree=None,
+              diff_artifact_id: str | None = None,
+              snapshot: str | None = None) -> dict:
+    """Write the change. Recompute, emit, write, then record a receipt.
 
-
-def implement(db, action_id: str, actor: str, *, worktree=None) -> dict:
-    """Write the change. Recompute, emit, snapshot, write, then move.
-
-    Only from ``approved``, which is the point: this is the fourth fence in
-    front of the human gate, not a way around the other three. An agent that
-    reaches this function on a row the owner has not approved gets a refusal
-    naming the state the row is in.
-
-    THE ORDER OF THE FIRST THREE STEPS IS ITSELF A FIX. The emitter can refuse
+    THE ORDER OF THE FIRST TWO STEPS IS ITSELF A FIX. The emitter can refuse
     — an unarmed guard, or generated SQL assigning a runtime-owned column —
     and it used to be asked AFTER the store had been snapshotted. A refusal
-    then left a multi-gigabyte copy on disk for work that never happened and,
-    while the refusal was still a ``SystemExit``, left it without answering
-    the caller at all. So the SQL is produced in memory FIRST and the snapshot
-    is taken only once there is something to write.
+    then left a multi-gigabyte copy on disk for work that never happened. So
+    the SQL is produced in memory FIRST, and the copy is not this function's
+    business at all any more: S4's ``mutates_store`` sidecar takes it around
+    the subtask that calls this, and ``snapshot`` is simply the path to record
+    in the receipt so ``restore`` can be pointed back at it.
 
-    The generated migration is left in the outbox for the orchestrator to
-    review, commit and merge. It is never written into the running checkout —
-    see :func:`_resolve_write_target`.
+    THIS FUNCTION DOES NOT CHECK THAT ANYBODY APPROVED. It used to refuse from
+    any state but ``approved``, as the fourth fence in front of a human gate
+    it also owned. The gate is now a decision gate in the flow, which does not
+    run the step behind it until it resolves — a fence made of control flow
+    rather than of a column this module both wrote and read.
+
+    The generated migration is left in the outbox for review, commit and
+    merge. It is never written into the running checkout — see
+    :func:`_resolve_write_target`.
     """
     from okuro.roles.repair_plan import EmitRefused, emit_migration_sql
     from okuro.roles.write import update_role_fields
 
-    row = _row(db, action_id)
-    _require_state(row, "implement")
-    stored = _stored_plan(row)
-    roles = stored.get("roles") or {}
+    payload = load_plan(plan_artifact_id)
+    roles = payload.get("roles") or {}
     changed = {rid: e for rid, e in roles.items() if e["changed"]}
     if not changed:
         raise UpdateRefused(
-            "the stored plan changes nothing; there is nothing to implement"
+            "the plan changes nothing; there is nothing to implement"
         )
 
     # ── the split, recomputed HERE ───────────────────────────────────
     recomputed, disagreements = _recompute_split(changed)
     if disagreements:
-        refusal = (
+        raise UpdateRefused(
             "the carrier split computed on this host disagrees with the "
             "approved plan's, so implementing it would apply a split nobody "
             "reviewed. Re-plan here and have the new diff approved. "
             + "; ".join(disagreements)
         )
-        _record_refusal(db, action_id, refusal)
-        raise UpdateRefused(refusal)
 
     migration_half = {
         rid: e for rid, e in changed.items()
@@ -1017,16 +760,14 @@ def implement(db, action_id: str, actor: str, *, worktree=None) -> dict:
     # reads every body as clean. Asked only when something would enter a
     # migration — a database-only change needs no such judgement.
     if migration_half and not guard_is_armed():
-        refusal = (
+        raise UpdateRefused(
             "the CONTENT guard loaded no tokens on this host, so which bodies "
             "may enter the repo cannot be computed. Run implement on the "
             "machine whose ~/.okuro/guard token files define what is private, "
             "or the migration half would ship unchecked."
         )
-        _record_refusal(db, action_id, refusal)
-        raise UpdateRefused(refusal)
 
-    # ── produce the SQL before anything is copied or written ─────────
+    # ── produce the SQL before anything is written ───────────────────
     migration_name = None
     migration_sql = None
     target_dir = None
@@ -1037,45 +778,28 @@ def implement(db, action_id: str, actor: str, *, worktree=None) -> dict:
         # numbering it here would mean guessing the next free number in a
         # checkout this process is deliberately not looking at. The STEM is
         # stable, and `verify` matches the migration ledger on it.
-        migration_name = f"structure_action_{_short(action_id)}.sql"
+        migration_name = f"structure_plan_{_short(plan_artifact_id)}.sql"
         header = _GENERATED_HEADER.format(
             purpose=(
-                f"Structural role update from action {_short(action_id)} — "
-                f"{row['title']}"),
-            action_id=action_id,
-            decided_at=row.get("decided_at") or "—",
-            decided_by=row.get("decided_by") or "—",
-            title=row["title"],
-            element=row.get("okuro_element") or "—",
-            evidence=row.get("evidence_url") or "—",
-            plan_artifact=row.get("plan_artifact_id") or "—",
-            diff_artifact=row.get("diff_artifact_id") or "—",
+                f"Structural role update from plan "
+                f"{_short(plan_artifact_id)} — {payload['title']}"),
+            plan_artifact=plan_artifact_id,
+            actor=actor,
+            implemented_at=datetime.now(timezone.utc).isoformat(),
+            title=payload["title"],
+            element=payload.get("okuro_element") or "—",
+            evidence=payload.get("evidence_url") or "—",
+            diff_artifact=diff_artifact_id or "—",
         )
         try:
             migration_sql = emit_migration_sql(migration_half, header)
         except EmitRefused as exc:
-            # A normal answer to a normal question. The row keeps its state,
-            # the refusal is on it, and no snapshot was taken for work that
-            # did not happen.
-            _record_refusal(db, action_id, str(exc))
+            # A normal answer to a normal question, and nothing has been
+            # written for work that did not happen.
             raise UpdateRefused(str(exc)) from exc
-
-    # ── the way back, before the first write ─────────────────────────
-    snapshot = _snapshot(db, action_id)
 
     before_bodies = {
         rid: dict(_role_rows(db, [rid]).get(rid) or {}) for rid in changed}
-    evidence_id = _write_artifact(
-        kind="evidence",
-        title=f"Structure action {_short(action_id)} — bodies before the write",
-        summary=(
-            f"The {len(changed)} affected role bodies as they were, plus the "
-            f"snapshot path. This is the artifact the `implemented` state is "
-            f"allowed to exist on."
-        ),
-        body=_render_pre_change(row, before_bodies, snapshot),
-        created_by=actor,
-    )
 
     # ── the migration half: a file to review, not a file to apply ────
     outbox_path = None
@@ -1087,10 +811,11 @@ def implement(db, action_id: str, actor: str, *, worktree=None) -> dict:
         # deciding whether this SQL should be committed, and sending them to
         # an artifact id in another system to find out what it changes is how
         # a generated file gets committed unread.
-        (target_dir / f"structure_action_{_short(action_id)}.diff.md").write_text(
-            _render_diff(row, stored, samples=DIFF_SAMPLES), encoding="utf-8")
-        logger.info("action %s left %s in the %s (%d role(s))",
-                    action_id, written_file, target_kind, len(migration_half))
+        (target_dir / f"structure_plan_{_short(plan_artifact_id)}.diff.md").write_text(
+            _render_diff(payload, samples=DIFF_SAMPLES), encoding="utf-8")
+        logger.info("plan %s left %s in the %s (%d role(s))",
+                    plan_artifact_id, written_file, target_kind,
+                    len(migration_half))
 
     # ── the database half ────────────────────────────────────────────
     written: list[str] = []
@@ -1112,49 +837,59 @@ def implement(db, action_id: str, actor: str, *, worktree=None) -> dict:
         # silently, leaving the row half reversed.
         written_columns[rid] = sorted(fields)
 
-    db.execute(
-        "UPDATE role_structure_actions SET written_columns = ?, "
-        "migration_outbox_path = ?, updated_at = ? WHERE id = ?",
-        (json.dumps(written_columns), outbox_path,
-         datetime.now(timezone.utc).isoformat(), action_id),
-    )
-
-    result = transition(
-        db, action_id, "implemented", actor=actor,
-        migration_id=migration_name,
-        artifact_id=evidence_id,
-        reason=(
-            f"snapshot {snapshot.name}; "
-            f"migration half {len(migration_half)} "
-            f"({migration_name or 'none'}"
-            + (f" in the {target_kind}" if migration_name else "")
-            + f"); database half {len(written)}"
-        ),
-    )
-    return {
-        **result,
-        "snapshot": str(snapshot),
+    receipt = {
+        "plan_artifact_id": plan_artifact_id,
+        "diff_artifact_id": diff_artifact_id,
+        "affected_role_ids": payload["affected_role_ids"],
+        "rubric_version": payload["rubric_version"],
+        "fit_baseline": payload.get("fit_baseline") or [],
         "migration": migration_name,
         "migration_outbox_path": outbox_path,
         "database_writes": written,
         "written_columns": written_columns,
-        "evidence_artifact_id": evidence_id,
+        "snapshot": snapshot,
+        "implemented_by": actor,
+        "implemented_at": datetime.now(timezone.utc).isoformat(),
+    }
+    receipt_id = _write_artifact(
+        kind="evidence",
+        title=f"Structure plan {_short(plan_artifact_id)} — implement receipt",
+        summary=(
+            f"{len(changed)} role(s) changed: {len(written)} written in the "
+            f"store, {len(migration_half)} left as "
+            f"{migration_name or 'no migration'}. Carries the bodies as they "
+            f"were and the columns that were written."
+        ),
+        body=_render_pre_change(payload, before_bodies, receipt)
+             + "\n" + _payload_block(receipt),
+        created_by=actor,
+    )
+    return {
+        **receipt,
+        "receipt_artifact_id": receipt_id,
     }
 
 
-
-def _render_pre_change(row: dict, bodies: dict, snapshot: Path) -> str:
-    lines = [f"# Structure action {row['id']} — bodies before the write", "",
-             f"**{row['title']}**", "",
-             f"Store snapshot taken before the first write: `{snapshot}`",
-             "",
-             "`okuro roles restore --action " + row["id"] + "` copies these "
-             "rows back from that file.", ""]
+def _render_pre_change(payload: dict, bodies: dict, receipt: dict) -> str:
+    snap = receipt.get("snapshot")
+    lines = [f"# Structure plan — {payload['title']} — implement receipt", "",
+             f"Plan artifact: `{receipt['plan_artifact_id']}`", ""]
+    if snap:
+        lines += [f"Store snapshot taken around this write: `{snap}`",
+                  "",
+                  "`okuro tasks restore` puts the snapshotted tables back; "
+                  "`structural_update.restore` puts back only the roles this "
+                  "plan named, from the same file.", ""]
+    else:
+        lines += ["**No snapshot path was recorded for this write.** The "
+                  "caller takes it (S4 `mutates_store`); a restore therefore "
+                  "has to be pointed at a file by hand.", ""]
+    lines += ["## Bodies before the write", ""]
     for rid, b in sorted(bodies.items()):
-        lines += [f"## {rid}", ""]
+        lines += [f"### {rid}", ""]
         for col, grade in (("prompt", "full"), ("lean_prompt", "lean"),
                            ("micro_prompt", "micro")):
-            lines += [f"### {grade}", "", "```markdown",
+            lines += [f"#### {grade}", "", "```markdown",
                       (b.get(col) or "").rstrip(), "```", ""]
     return "\n".join(lines) + "\n"
 
@@ -1183,14 +918,97 @@ def migration_applied(db, migration_id: str | None) -> str | None:
     return (row or {}).get("name")
 
 
-def verify(db, action_id: str, actor: str) -> dict:
+
+def _structure_score(fit: dict):
+    """The structure segment out of a ``compute_fit`` result, or None."""
+    segments = (fit or {}).get("segments") or {}
+    return ((segments.get("structure") or {})).get("score")
+
+
+def _check_verified(rubric: str, affected: list[str], fit_before, fit_after) -> str:
+    """The verification gate. Returns the audit line. Raises on a refusal.
+
+    Moved here verbatim in substance from the deleted ``roles/actions.py``,
+    because it is the measurement rather than the state machine. Two
+    conditions, and the first is amendment A5:
+
+    * every snapshot on both sides carries the plan's own ``rubric_version``.
+      A score taken under a different rubric is not a worse or better score,
+      it is a different measurement, and comparing the two would let a rubric
+      edit verify a change that did nothing;
+    * every affected role's ``structure`` segment is no lower after than
+      before.
+
+    The baseline is no longer caller-supplied, which was the limit the old
+    docstring had to state out loud: it comes from the plan artifact, taken
+    before any write.
+    """
+    if not fit_after:
+        raise UpdateRefused(
+            "verification needs a fit snapshot of the affected roles taken "
+            "after the change; without one 'verified' is a word, not a "
+            "measurement"
+        )
+    if not fit_before:
+        raise UpdateRefused(
+            "verification needs the BEFORE snapshot too — 'structure score "
+            "not lower' has no meaning against a single reading"
+        )
+    if not rubric:
+        raise UpdateRefused(
+            "this plan carries no rubric_version, so no fit comparison "
+            "against it is valid"
+        )
+    if not affected:
+        raise UpdateRefused(
+            "this plan names no affected roles, so there is nothing for a "
+            "verification to measure"
+        )
+
+    before = {f.get("role_id"): f for f in fit_before if f.get("role_id")}
+    after = {f.get("role_id"): f for f in fit_after if f.get("role_id")}
+
+    for label, snapshots in (("before", fit_before), ("after", fit_after)):
+        for fit in snapshots:
+            got = fit.get("rubric_version")
+            if got != rubric:
+                raise UpdateRefused(
+                    f"the {label} snapshot for {fit.get('role_id')!r} was taken "
+                    f"under rubric {got!r} and this plan was computed under "
+                    f"{rubric!r}. Scores are only comparable within one rubric; "
+                    f"a rubric change is its own change and verifies nothing."
+                )
+
+    lines = []
+    for role_id in affected:
+        if role_id not in before or role_id not in after:
+            raise UpdateRefused(
+                f"role {role_id!r} is named as affected but is missing from the "
+                f"{'before' if role_id not in before else 'after'} snapshot"
+            )
+        was = _structure_score(before[role_id])
+        now = _structure_score(after[role_id])
+        if was is None or now is None:
+            raise UpdateRefused(
+                f"role {role_id!r} has no structure score on one side of the "
+                f"comparison"
+            )
+        if now < was:
+            raise UpdateRefused(
+                f"role {role_id!r} structure went {was} → {now}. A change that "
+                f"lowers the score it was meant to raise is not verified."
+            )
+        lines.append(f"{role_id} {was}→{now}")
+
+    return "structure " + ", ".join(lines)
+
+
+def verify(db, receipt_artifact_id: str, actor: str) -> dict:
     """Re-score the affected roles and compare against the STORED baseline.
 
-    The caller supplies nothing. That is the whole change from what P4 could
-    do: ``_check_verified`` still performs the comparison and still refuses
-    across rubrics, but both readings now come from this module — the baseline
-    from ``plan``, before any write, and the fresh one from the store as it is
-    now.
+    The caller supplies nothing but the receipt. Both readings come from this
+    module — the baseline from ``plan``, before any write, and the fresh one
+    from the store as it is now.
 
     IT ALSO REFUSES WHILE THE MIGRATION HALF IS STILL A FILE. `implement`
     writes the database half into the store and leaves the migration half in
@@ -1201,25 +1019,30 @@ def verify(db, action_id: str, actor: str) -> dict:
     happened anywhere. So the ledger is consulted first, and a pending
     migration is a refusal naming what is missing.
 
-    A refusal leaves the row in ``implemented`` with the reason recorded,
-    rather than raising into the caller's lap. An implemented change that does
-    not verify is a real state and the row should say so; the write happened,
-    and pretending the call never occurred would lose that.
+    A REFUSAL COMES BACK AS A RESULT, NOT AS AN EXCEPTION. An implemented
+    change that does not verify is a real state and the caller should be able
+    to record it; the write happened, and raising here would make the two
+    outcomes look like a working call and a broken one.
     """
-    row = _row(db, action_id)
-    _require_state(row, "verify")
-    role_ids = _affected(row)
+    receipt = load_payload(receipt_artifact_id, what="implement receipt")
+    role_ids = list(receipt.get("affected_role_ids") or [])
+    baseline = receipt.get("fit_baseline") or []
+    rubric = receipt.get("rubric_version") or ""
 
-    if not row.get("fit_baseline"):
-        raise UpdateRefused(
-            "this action has no stored fit baseline, so there is nothing to "
-            "compare against. It was implemented outside this pipeline — the "
-            "baseline is taken at plan time precisely so the party asking to "
-            "be verified does not choose it."
-        )
+    if not baseline:
+        return {
+            "receipt_artifact_id": receipt_artifact_id,
+            "refused": (
+                "this receipt carries no fit baseline, so there is nothing to "
+                "compare against. It was implemented outside this pipeline — "
+                "the baseline is taken at plan time precisely so the party "
+                "asking to be verified does not choose it."
+            ),
+            "verified_roles": [],
+            "migration_applied": None,
+        }
 
-    # ── is there anything still waiting in the outbox ────────────────
-    migration_id = row.get("migration_id")
+    migration_id = receipt.get("migration")
     if migration_id:
         applied = migration_applied(db, migration_id)
         if not applied:
@@ -1229,32 +1052,40 @@ def verify(db, action_id: str, actor: str) -> dict:
                 f"bodies. Verifying now would compare them against "
                 f"themselves and pass on a change that has not happened. "
                 f"Commit and merge the file"
-                + (f" ({row['migration_outbox_path']})"
-                   if row.get("migration_outbox_path") else "")
+                + (f" ({receipt['migration_outbox_path']})"
+                   if receipt.get("migration_outbox_path") else "")
                 + ", let the migration apply, then verify."
             )
-            _record_refusal(db, action_id, refusal)
-            logger.info("action %s not verified: %s", action_id, refusal)
-            return {**_hydrate(_row(db, action_id)), "refused": refusal,
-                    "verified_roles": [], "migration_applied": None}
+            logger.info("plan %s not verified: %s",
+                        receipt.get("plan_artifact_id"), refusal)
+            return {
+                "receipt_artifact_id": receipt_artifact_id,
+                "refused": refusal,
+                "verified_roles": [],
+                "migration_applied": None,
+            }
 
     after = _fit_snapshot(db, role_ids)
-    baseline = json.loads(row["fit_baseline"])
-
     try:
-        result = transition(db, action_id, "verified", actor=actor,
-                            fit_before=baseline, fit_after=after)
-    except ActionRefused as exc:
-        _record_refusal(db, action_id, str(exc))
-        logger.warning("action %s did not verify: %s", action_id, exc)
-        return {**_hydrate(_row(db, action_id)), "refused": str(exc),
-                "verified_roles": []}
+        audit = _check_verified(rubric, role_ids, baseline, after)
+    except UpdateRefused as exc:
+        logger.warning("plan %s did not verify: %s",
+                       receipt.get("plan_artifact_id"), exc)
+        return {
+            "receipt_artifact_id": receipt_artifact_id,
+            "refused": str(exc),
+            "verified_roles": [],
+            "migration_applied": migration_applied(db, migration_id),
+        }
 
     # WHICH ROLES WERE ACTUALLY RE-SCORED, named rather than counted. A caller
-    # reading "verified" over an action whose roles it cannot list is reading
+    # reading "verified" over a change whose roles it cannot list is reading
     # the same unfalsifiable claim this workstream removed everywhere else.
     return {
-        **result,
+        "receipt_artifact_id": receipt_artifact_id,
+        "verified": True,
+        "audit": audit,
+        "verified_by": actor,
         "verified_roles": [f.get("role_id") for f in after],
         "migration_applied": migration_applied(db, migration_id),
     }
@@ -1263,34 +1094,54 @@ def verify(db, action_id: str, actor: str) -> dict:
 # ── restore ──────────────────────────────────────────────────────────
 
 
-def _restore_columns(row: dict, role_ids: list[str]) -> dict[str, list[str]]:
-    """Which columns to put back, per role.
+def _restore_columns(receipt: dict) -> dict[str, list[str]]:
+    """Which roles to put back, and which columns of each.
 
-    Read from ``written_columns``, which ``implement`` recorded. The fallback
-    is the three bodies plus the tier, and it is a fallback for rows written
-    before that column existed — NOT the rule. As the rule it was wrong the
-    moment an operation touched ``model`` or ``maintenance_schedule``: those
-    columns kept their new values while the bodies went back, leaving a row in
-    neither state and nothing saying so.
+    BOTH HALVES COME FROM ``written_columns``, which ``implement`` recorded.
+
+    The columns first, because that is the older of the two fixes: the set
+    used to be a hard-coded three bodies plus the tier, which was right until
+    an operation touched ``model`` or ``maintenance_schedule`` and then wrong
+    silently — those columns kept their new values while the bodies went
+    back, leaving a row in neither state and nothing saying so.
+
+    THE ROLES, FOR THE SAME REASON ONE LEVEL UP. This used to iterate the
+    plan's ``affected_role_ids``, which includes the migration half — roles
+    ``implement`` deliberately did NOT write, because their new bodies are
+    SQL in an outbox waiting to be reviewed. Putting those back means writing
+    an old body over the current one to reverse a change that never reached
+    the store, and it fails outright on a snapshot row the vocabulary gate
+    refuses. A rollback undoes writes; a role that was not written has
+    nothing to undo.
+
+    The fallback is a receipt with no map at all — then, and only then, the
+    plan's named ids and the four default columns.
     """
-    try:
-        recorded = json.loads(row.get("written_columns") or "{}")
-    except ValueError:
-        recorded = {}
+    recorded = receipt.get("written_columns")
+    if isinstance(recorded, dict) and recorded:
+        return {rid: list(cols) for rid, cols in recorded.items()}
     default = ["prompt", "lean_prompt", "micro_prompt", "tier"]
-    return {rid: list(recorded.get(rid) or default) for rid in role_ids}
+    return {rid: list(default)
+            for rid in (receipt.get("affected_role_ids") or [])}
 
 
-def restore(db, action_id: str, *, actor: str = "restore",
+def restore(db, receipt_artifact_id: str, *, actor: str = "restore",
             snapshot: str | None = None) -> dict:
-    """Put the affected roles back, from this action's own snapshot.
+    """Put the affected roles back, from the snapshot the receipt names.
 
-    ONLY the affected rows, and never the whole file. Restoring the whole
-    store would undo everything else that happened since the write — other
-    sessions' memories, todos, progress — to reverse a change to a dozen role
-    bodies. The snapshot is a whole-store copy because that is the only
-    consistent thing to take; what comes BACK out of it is scoped to the ids
-    this action named and to the columns it actually wrote.
+    ONLY THE ROWS THAT WERE WRITTEN, and never the whole file. Restoring the
+    whole store would undo everything else that happened since the write —
+    other sessions' memories, todos, progress — to reverse a change to a
+    dozen role bodies. The snapshot is a whole-store copy because that is the
+    only consistent thing to take; what comes BACK out of it is scoped by
+    ``implement``'s own record of what it wrote, role and column. See
+    :func:`_restore_columns`.
+
+    THE SNAPSHOT IS NAMED, NEVER INFERRED. This used to glob a backups
+    directory for the newest file whose name carried the action id, which only
+    worked because the same function had taken it. S4 owns the copy now, so
+    the path comes from the receipt or from the caller, and its absence is a
+    refusal rather than a guess at somebody else's file.
 
     Goes through ``update_role_fields`` rather than an UPDATE written here, so
     the restored rows get the same tag derivation, re-embedding and
@@ -1305,30 +1156,30 @@ def restore(db, action_id: str, *, actor: str = "restore",
     not. So the tier goes around the gate, alone, with a warning in the log:
     putting a row back as it was is not the same act as writing a new value,
     and the gate exists for the second.
-
-    The row then moves to ``restored``, which is terminal. A reversal used to
-    leave it reading ``implemented`` or ``verified``, so every later reader saw
-    a change that was in force when it had been taken out.
     """
     from okuro.roles.write import RoleWriteRefused, update_role_fields
 
-    row = _row(db, action_id)
-    role_ids = _affected(row)
-    wanted = _restore_columns(row, role_ids)
+    receipt = load_payload(receipt_artifact_id, what="implement receipt")
+    wanted = _restore_columns(receipt)
+    role_ids = sorted(wanted)
+    if not role_ids:
+        raise UpdateRefused(
+            f"receipt {receipt_artifact_id!r} records no role the store was "
+            f"written for, so there is nothing scoped to restore. A plan "
+            f"whose whole change went into a migration file is reversed by "
+            f"not committing that file."
+        )
 
-    if snapshot:
-        path = Path(snapshot)
-    else:
-        found = snapshots_for(db, action_id)
-        if not found:
-            raise UpdateRefused(
-                f"no pre-write snapshot for action {action_id}. Either it was "
-                f"never implemented through this pipeline, or the snapshot was "
-                f"pruned — there is nothing to restore FROM, and restoring "
-                f"from a different action's snapshot would write bodies this "
-                f"action never touched."
-            )
-        path = found[-1]
+    chosen = snapshot or receipt.get("snapshot")
+    if not chosen:
+        raise UpdateRefused(
+            f"receipt {receipt_artifact_id!r} records no snapshot path and "
+            f"none was given. The copy is taken by the caller (S4 "
+            f"`mutates_store`), so there is nothing here to infer it from — "
+            f"and restoring from another run's snapshot would write bodies "
+            f"this plan never touched."
+        )
+    path = Path(chosen)
     if not path.exists():
         raise UpdateRefused(f"no snapshot file at {path}")
 
@@ -1378,17 +1229,11 @@ def restore(db, action_id: str, *, actor: str = "restore",
                 "new value.", rid, sorted(refused_cols), exc)
         restored.append(rid)
 
-    reason = (
-        f"restored {len(restored)} role(s) from {path.name}"
-        + (f"; {len(missing)} not present in the snapshot" if missing else "")
-        + (f"; gate bypassed for {', '.join(bypassed)}" if bypassed else "")
-    )
-    result = transition(db, action_id, "restored", actor=actor, reason=reason)
-    logger.info("action %s restored %d role(s) from %s",
-                action_id, len(restored), path)
+    logger.info("receipt %s restored %d role(s) from %s",
+                receipt_artifact_id, len(restored), path)
     return {
-        **result,
-        "action_id": action_id,
+        "receipt_artifact_id": receipt_artifact_id,
+        "plan_artifact_id": receipt.get("plan_artifact_id"),
         "snapshot": str(path),
         "restored": restored,
         "restored_columns": wanted,

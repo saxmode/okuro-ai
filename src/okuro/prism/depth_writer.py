@@ -21,7 +21,6 @@ Mirrors the ``prism-depth-writer`` charter (the roles table).
 from __future__ import annotations
 
 import logging
-import os
 from typing import Any, Optional
 
 logger = logging.getLogger("okuro.prism.depth_writer")
@@ -154,21 +153,13 @@ def write_ladder(
         + "Write the ladder. Return ONLY the JSON object."
     )
 
-    from okuro.bridge.invoke import invoke
+    from okuro.bridge.isolated import invoke_isolated
     from okuro.prism.generate import _extract_json_span, _lenient_json_loads
 
-    _prev = os.environ.get("MAX_THINKING_TOKENS")
-    os.environ["MAX_THINKING_TOKENS"] = "0"
-    try:
-        res = invoke(
-            prompt=user, system_prompt=_WRITER_SYSTEM, provider=provider,
-            capability="standard", timeout=240,
-        )
-    finally:
-        if _prev is None:
-            os.environ.pop("MAX_THINKING_TOKENS", None)
-        else:
-            os.environ["MAX_THINKING_TOKENS"] = _prev
+    res = invoke_isolated(
+        user, system_prompt=_WRITER_SYSTEM, provider=provider, thinking_tokens=0,
+        capability="standard", timeout=240,
+    )
 
     if not (isinstance(res, dict) and res.get("success")):
         raise RuntimeError((res or {}).get("error") if isinstance(res, dict) else "invoke failed")

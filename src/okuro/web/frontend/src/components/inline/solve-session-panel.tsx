@@ -12,7 +12,7 @@ interface SolveSessionPanelProps {
 /**
  * Right-anchored slide-over panel that hosts an inline session inside
  * the main okuro window — replaces the legacy ``window.open`` popup so
- * pywebview / WebKitGTK targets don't get blocked.
+ * the pywebview window (which drops `window.open`) doesn't block it.
  *
  * Closing the panel hides it but does NOT cancel the underlying
  * session — the caller may reopen it later. The session-Cancel button
@@ -55,6 +55,7 @@ export function SolveSessionPanel({
             sessionId={sessionId}
             bearer={bearer}
             onClose={() => onOpenChange(false)}
+            calm
           />
         ) : null}
       </SheetContent>

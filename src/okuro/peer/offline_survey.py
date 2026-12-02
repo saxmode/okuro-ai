@@ -9,9 +9,11 @@
 """Offline survey generator (v2 profession-agnostic lens).
 
 Emits ONE self-contained HTML file (vanilla JS, zero network). The recipient
+reads the privacy notice and agrees (or declines, which ends it), then
 self-identifies, declares their knowledge areas + depth, answers a few
 profession-agnostic cognitive/communication questions as forced-choice cards,
-and the page downloads a {identity, survey} JSON. The user imports it
+and the page downloads a {identity, survey, consent, started_at, answered_at}
+JSON. The user imports it
 (POST /api/people/offline/import) where the SAME deterministic scorer
 (peer/survey.py) builds the lens. Scoring is NOT in the page — it only
 collects raw answers.
@@ -28,8 +30,9 @@ okuro.inthemachine.io relay is the optional connected alternative.
 
 from __future__ import annotations
 
-import json
 from typing import Any, Optional
+
+from okuro.peer.blind_check_offline import _script_json
 
 _TEMPLATE = r"""<!doctype html>
 <html lang="__LANG__">
@@ -70,8 +73,15 @@ _TEMPLATE = r"""<!doctype html>
   .card.on { border-color:#fff; background:rgba(255,255,255,.14); color:#e8e8ea; }
   .card .ck { width:14px; flex:0 0 14px; color:transparent; font-weight:700; }
   .card.on .ck { color:#fff; }
-  .card .lbl { font-size:14px; font-weight:500; color:#e8e8ea; }
-  .card .help { font-size:12px; color:#8a8a90; margin-top:2px; }
+  /* Block, not inline: label and helper are two lines, never one run-on. */
+  .card .lbl { display:block; font-size:14px; font-weight:500; color:#e8e8ea; }
+  .card .help { display:block; font-size:12px; color:#8a8a90; margin-top:2px; }
+  /* Privacy notice on the first screen */
+  .notice { border:1px solid #2a2a2e; background:#141416; border-radius:10px; padding:14px; margin-top:4px; }
+  .notice dl { margin:0; display:flex; flex-direction:column; gap:10px; }
+  .notice dt { font-size:11px; letter-spacing:.08em; text-transform:uppercase; color:#8a8a90; }
+  .notice dd { margin:2px 0 0; font-size:13px; line-height:1.45; color:#b6b6bb; }
+  .notice .hint { margin:12px 0 0; }
   /* Segmented pill group (recency / weakness mode) */
   .pills { display:flex; flex-wrap:wrap; gap:8px; }
   .pill { min-height:44px; display:inline-flex; align-items:center; gap:4px; border-radius:999px;
@@ -120,6 +130,21 @@ const META = __META_JSON__;
 // second translation of the whole page.
 const T = FORM.ui || {};
 const t = (k, fallback) => (T[k] !== undefined ? T[k] : (fallback || ""));
+// Who the privacy notice names as asking — chosen per survey when the file
+// was generated. Filled into every "{sender}" in the copy.
+const SENDER = META.sender || "";
+const withSender = (s) => String(s == null ? "" : s).split("{sender}").join(SENDER);
+const NOTICE = FORM.notice || {};
+// Topic chips carry a stable KEY; only the label is translated. A pick
+// stores the key, so the same area is one topic in every language.
+const DOMAIN_LABEL = (FORM.knowledge && FORM.knowledge.starter_domain_labels) || {};
+const areaLabel = (a) => DOMAIN_LABEL[a] || a;
+const keyForTyped = (n) => {
+  const low = n.toLowerCase();
+  for (const k in DOMAIN_LABEL) if (DOMAIN_LABEL[k].toLowerCase() === low || k === low) return k;
+  return n;
+};
+const SENIORITY_LABEL = (FORM.identity && FORM.identity.seniority_labels) || {};
 const AXES = {};
 (FORM.cognitive || []).concat(FORM.angle || []).forEach(a => { AXES[a.id] = a; });
 const cardsOf = (axis) => ((AXES[axis] || {}).cards || []).map(c => [c.value, c.label, c.helper]);
@@ -143,7 +168,12 @@ const S = {
   step: 0,
   wantModules: null,    // null = not asked, false = "I'm done" (skip modules)
   depthIdx: 0,
-  identity: { display_name: META.display_name || "", profession: "", function: "", seniority: "" },
+  // When the page was opened, like started_at on the /q/{token} path; the
+  // fill time is answered_at - started_at. Device clock, UTC.
+  startedAt: new Date().toISOString(),
+  consent: null,        // set by agree() on the first screen
+  declined: false,
+  identity: { display_name: META.display_name || "", email: "", profession: "", function: "", seniority: "" },
   areas: [],            // {area, depth: number|null, recency, detail}
   weaknesses: [],       // {area, mode}
   confidence: null,     // null until the slider is touched
@@ -174,8 +204,11 @@ function walk(from, dir) {
 }
 
 function addArea(name) {
-  const n = (name || "").trim();
-  if (!n || S.areas.some(a => a.area.toLowerCase() === n.toLowerCase())) return;
+  const typed = (name || "").trim();
+  if (!typed) return;
+  // Typing a chip's label is the same as tapping the chip.
+  const n = keyForTyped(typed);
+  if (S.areas.some(a => a.area.toLowerCase() === n.toLowerCase())) return;
   S.areas.push({ area: n, depth: null, recency: "current", detail: "" });
   render();
 }
@@ -210,16 +243,36 @@ function cardLabel(bank, v) {
 function confCaption(v) { return v <= 33 ? sc("confidence", "low") : (v <= 66 ? sc("confidence", "mid") : sc("confidence", "high")); }
 
 // ── per-step body builders ──────────────────────────────────────────────
+function noticeHtml() {
+  // The privacy notice, before any question: who asks, why, what is kept,
+  // for how long, and how to see, correct or delete it. Agreeing is the
+  // consent record that travels back with the answers.
+  const N = (k) => esc(withSender(NOTICE[k] || ""));
+  const row = (k) => '<div><dt>' + N(k + "_label") + '</dt><dd>' + N(k) + '</dd></div>';
+  return '<div class="notice"><div class="glabel">' + N("title") + '</div><dl>' +
+    row("who") + row("why") + row("what") + row("keep") + row("rights") + '</dl>' +
+    '<p class="hint">' + N("voluntary") + '</p></div>' +
+    '<div class="nav" style="margin-top:16px">' +
+    '<button class="btn" onclick="decline()">' + N("decline") + '</button>' +
+    '<button class="btn primary" onclick="agree()">' + N("agree") + '</button></div>';
+}
+
 function stepBody(id) {
-  const H = (k, f) => esc(sc(id, k, f));
+  const H = (k, f) => esc(withSender(sc(id, k, f)));
   const head = () => '<h2>' + H("heading") + '</h2><p class="hint">' + H("hint") + '</p>';
 
   if (id === "intro") {
-    return head() + '<button class="btn primary" onclick="next()">' + esc(t("start", "Start")) + '</button>';
+    return head() + noticeHtml();
   }
   if (id === "you") {
+    // Email only on the blank survey: it is what tells two people with the
+    // same name apart on import. A prefilled file already knows who it is for.
+    const emailField = META.person_id ? '' :
+      '<label class="f"><div class="l">' + H("email_label") + '</div><input type="email" autocomplete="email" value="' + esc(S.identity.email) + '" oninput="setid(\'email\',this.value)">' +
+      '<div class="hint" style="margin:4px 0 0">' + H("email_hint") + '</div></label>';
     return head() +
       '<label class="f"><div class="l">' + esc(t("your_name", "Your name")) + ' *</div><input id="nm" value="' + esc(S.identity.display_name) + '" oninput="setid(\'display_name\',this.value)"></label>' +
+      emailField +
       '<label class="f"><div class="l">' + H("profession_label") + '</div><input value="' + esc(S.identity.profession) + '" placeholder="' + H("profession_placeholder") + '" oninput="setid(\'profession\',this.value)"></label>' +
       '<label class="f sub"><div class="l">' + H("function_label") + '</div><select onchange="setid(\'function\',this.value)"><option value="">—</option>' +
         FORM.identity.function_options.map(v => '<option value="' + esc(v) + '"' + (S.identity.function === v ? ' selected' : '') + '>' + esc(v) + '</option>').join("") + '</select></label>' +
@@ -233,7 +286,7 @@ function stepBody(id) {
     let h = head();
     h += '<div class="chips">' + FORM.knowledge.starter_domains.map(d =>
       '<button class="chip ' + (S.areas.some(a => a.area === d) ? "on" : "") + '" onclick="toggleArea(\'' + d.replace(/'/g, "\\'") + '\')">' +
-      (S.areas.some(a => a.area === d) ? '✓ ' : '') + esc(d) + '</button>').join("") + '</div>';
+      (S.areas.some(a => a.area === d) ? '✓ ' : '') + esc(areaLabel(d)) + '</button>').join("") + '</div>';
     h += '<div class="row" style="margin-top:12px"><input id="na" placeholder="' + esc(t("type_and_enter")) + '" onkeydown="if(event.key===\'Enter\'){addArea(this.value);this.value=\'\'}"><button class="btn" onclick="var e=document.getElementById(\'na\');addArea(e.value);e.value=\'\'">' + esc(t("add", "Add")) + '</button></div>';
     if (!hasAreas()) h += '<p class="hint" style="margin-top:12px">' + esc(t("no_areas")) + '</p>';
     return h;
@@ -243,7 +296,7 @@ function stepBody(id) {
     if (!a) return '';
     const counter = t("of_count", "{i} of {n}").replace("{i}", S.depthIdx + 1).replace("{n}", S.areas.length);
     let h = '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px">' +
-      '<h2>' + esc(sc(id, "heading").replace("{area}", a.area)) + '</h2>' +
+      '<h2>' + esc(sc(id, "heading").replace("{area}", areaLabel(a.area))) + '</h2>' +
       '<span class="hint" style="margin:0;white-space:nowrap">' + esc(counter) + '</span></div>' +
       '<p class="hint">' + H("hint") + '</p>';
     h += '<div class="cards">' + FORM.knowledge.depth_anchors.map((lbl, di) =>
@@ -322,9 +375,10 @@ function recapHtml() {
   const idBits = [];
   if (S.identity.profession.trim()) idBits.push(esc(S.identity.profession.trim()));
   if (S.identity.function) idBits.push(esc(L("closest_to").replace("{fn}", S.identity.function)));
-  if (S.identity.seniority) idBits.push(esc(S.identity.seniority));
+  // The stored value is a key ("manager"); the recap shows its label.
+  if (S.identity.seniority) idBits.push(esc(SENIORITY_LABEL[S.identity.seniority] || S.identity.seniority));
   if (idBits.length) lines.push(esc(L("you_are")).replace("{bits}", idBits.join(", ")));
-  const deep = S.areas.filter(a => a.depth !== null && a.depth >= 3).map(a => esc(a.area));
+  const deep = S.areas.filter(a => a.depth !== null && a.depth >= 3).map(a => esc(areaLabel(a.area)));
   if (deep.length) lines.push(esc(L("deep_in")).replace("{areas}", deep.join(", ")));
   const explain = S.weaknesses.filter(w => w.mode === "explain").map(w => esc(w.area));
   const skip = S.weaknesses.filter(w => w.mode === "skip").map(w => esc(w.area));
@@ -334,7 +388,7 @@ function recapHtml() {
   // One line per measured axis, in step order — a new axis shows up here
   // without anyone remembering to add a line.
   const RECAP_KEY = {
-    need_for_cognition: "reasoning", visual_verbal: "format", density: "density",
+    need_for_cognition: "reasoning", detail: "detail", visual_verbal: "format", density: "density",
     ambiguity: "uncertainty", numeracy: "numbers", graph_literacy: "charts",
     construal: "focus", regulatory_focus: "framing",
   };
@@ -360,15 +414,23 @@ function recapHtml() {
 function render() {
   document.getElementById("eyebrow").textContent = t("eyebrow", "Communication profile");
   document.getElementById("who").textContent = S.identity.display_name || sc("intro", "heading", "");
+  if (S.declined) {
+    app.innerHTML = '<div class="done"><b>' + esc(NOTICE.declined_title || "") + '</b>' +
+      '<div class="hint" style="margin-top:6px">' + esc(NOTICE.declined_body || "") + '</div></div>';
+    return;
+  }
   const cur = ALL_STEPS[S.step];
   if (!cur) { app.innerHTML = '<p class="hint">' + esc(t("unavailable", "This form is unavailable.")) + '</p>'; return; }
   const id = cur.id;
   let h = "";
   if (id !== "intro") {
     // Progress counts only the steps this recipient will see, so declining
-    // the modules shortens the bar instead of stranding it.
-    const shown = shownSteps();
-    const at = Math.max(0, shown.findIndex(s => s.id === id)) + 1;
+    // the modules shortens the bar instead of stranding it. The depth loop
+    // is a sub-page of "areas" and shares its number: counting it on its
+    // own made the total jump (16 -> 17) the moment an area was picked.
+    const shown = shownSteps().filter(s => s.id !== "depth");
+    const here = id === "depth" ? "areas" : id;
+    const at = Math.max(0, shown.findIndex(s => s.id === here)) + 1;
     const pct = Math.round((at / shown.length) * 100);
     h += '<div class="prog"><div class="step">' +
       esc(t("step_of", "Step {n} of {total}").replace("{n}", at).replace("{total}", shown.length)) +
@@ -415,6 +477,20 @@ window.back = function () {
 };
 // The gate answers and advances in one action.
 window.gate = function (want) { S.wantModules = want; window.next(); };
+// The notice's two answers. Agreeing records WHAT was agreed to (the notice
+// version, language and sender shown) and when; declining ends the survey
+// with nothing produced.
+window.agree = function () {
+  S.consent = {
+    agreed: true,
+    notice_version: NOTICE.version || "",
+    given_at: new Date().toISOString(),
+    lang: FORM.lang || "",
+    sender: SENDER,
+  };
+  window.next();
+};
+window.decline = function () { S.declined = true; render(); };
 
 // ── state setters ─────────────────────────────────────────────────────────
 // NEVER re-render on a keystroke. render() rebuilds app.innerHTML wholesale,
@@ -490,6 +566,7 @@ window.finish = function () {
   for (const k in S.identity) {
     identity[k] = typeof S.identity[k] === "string" ? S.identity[k].trim() : S.identity[k];
   }
+  if (!identity.email) delete identity.email;
   const payload = {
     identity: identity,
     survey: {
@@ -498,6 +575,10 @@ window.finish = function () {
       cognitive: dropNulls(S.cognitive),
       angle: dropNulls(S.angle),
     },
+    // The import refuses a file without this record.
+    consent: S.consent,
+    started_at: S.startedAt,
+    answered_at: new Date().toISOString(),
   };
   if (META.person_id) payload.person_id = META.person_id;
   const fname = "okuro-survey-" + (META.person_id || slug(identity.display_name)) + ".json";
@@ -568,27 +649,35 @@ render();
 def build_offline_survey_html(
     form: dict[str, Any],
     person: Optional[dict[str, Any]] = None,
+    sender: Optional[str] = None,
 ) -> str:
     """Return a self-contained v2 offline survey HTML page.
 
     ``form`` is ``okuro.peer.survey.survey_form()``. ``person`` None → blank
-    self-identify (recipient enters name; import creates the person).
-    ``person`` dict (id, display_name) → prefilled name for re-profiling.
+    self-identify (recipient enters name and email; import creates the
+    person). ``person`` dict (id, display_name) → prefilled name for
+    re-profiling. ``sender`` is the name the privacy notice gives as the
+    person asking; the API resolves it (per survey, default the owner) via
+    peer.survey_intake.resolve_sender.
     """
     if person:
         meta = {"person_id": person.get("id"),
                 "display_name": person.get("display_name") or person.get("id")}
     else:
         meta = {"person_id": None, "display_name": None}
+    meta["sender"] = sender or ""
     # The document's own lang attribute, not just the strings. A German
     # survey served as lang="en" makes a screen reader pronounce it in
     # English and breaks hyphenation — the copy would be translated and the
     # document would still be lying about itself.
+    # META's display_name can be self-entered (a blank import): embedded raw,
+    # a "</script>" in it would end the script in every later file for that
+    # person. Same escaping as the blind-check and self-form pages.
     return (
         _TEMPLATE
         .replace("__LANG__", str(form.get("lang") or "en"))
-        .replace("__FORM_JSON__", json.dumps(form))
-        .replace("__META_JSON__", json.dumps(meta))
+        .replace("__FORM_JSON__", _script_json(form))
+        .replace("__META_JSON__", _script_json(meta))
     )
 
 

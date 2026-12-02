@@ -43,40 +43,37 @@
   --fd-radius: var(--radius-md);
   --fd-radius-lg: var(--radius-lg);
   --fd-mono: var(--font-mono);
-  /* functional / semantic (NOT chrome — kept stable across themes) */
-  --fd-t-flow: #9aa0aa;
-  --fd-t-data: #4aa3ff;
-  --fd-t-control: #e7e7ef;
-  --fd-t-value: #46d17a;
-  --fd-t-signal: #ff6fae;
-  --fd-t-asset: #d8b24a;
-  --fd-group: #7d5bff;
+  /* functional / semantic encodings — ALL from the design engine (owner ruling
+     2026-10-05: every colour comes from the engine). Hues are the engine's
+     standard category set (--category-1..5, every kit carries them, a kit may
+     retune them); greys are the engine's foreground ladder. */
+  --fd-t-flow: var(--color-foreground-tertiary);
+  --fd-t-data: var(--category-1);
+  --fd-t-control: var(--color-foreground-secondary);
+  --fd-t-value: var(--category-2);
+  --fd-t-signal: var(--category-4);
+  --fd-t-asset: var(--category-3);
+  --fd-group: var(--category-5);
   --fd-sel: var(--color-accent);
-  /* node-category header hues — canonical source of truth. graph.ts (canvas)
-     and flow-to-mermaid.ts (classDef) both read these instead of re-hardcoding
-     the same hex, so the three views can never drift. Like --fd-t-* above,
-     these are semantic encodings kept stable across themes. */
-  --fd-cat-process: #4aa3ff;
-  --fd-cat-input: #46d17a;
-  --fd-cat-output: #ffc24d;
-  --fd-cat-decision: #ff6fae;
-  --fd-cat-note: #9aa0aa;
-  --fd-cat-title: #e8eaf0;
-  --fd-cat-mdnote: #9aa0aa;
-  --fd-cat-group: #b07cff;
-  /* Ink and washes that PAIR with the hues above, and theme-stable for the
-     same reason they are: they belong to the encoding, not to the chrome.
-     The engine names ink for its OWN grounds — `--color-fg-inverse` is the
-     contrast partner of `--color-accent`, and every site whose ground IS the
-     accent uses that name. It deliberately has no name for ink on an
-     ARBITRARY author-picked hue, and PALETTE is 16 hues at L=63 %, so the
-     partner is a fixed dark. D1 (685cc4b4) permits a local constant exactly
-     here, documented per case; these five replace 21 scattered literals. */
-  --fd-on-hue: #06060a;
-  --fd-on-scrim: #ffffff;
-  --fd-scrim-hue-soft: rgba(0, 0, 0, 0.18);
-  --fd-scrim-hue: rgba(0, 0, 0, 0.32);
-  --fd-scrim-hue-strong: rgba(0, 0, 0, 0.5);
+  /* node-category header hues. graph.ts (canvas) and flow-to-mermaid.ts read the
+     ENGINE names directly (--category-N is declared on :root, so an export that
+     reads the document root finds it — these --fd-cat-* aliases are scoped to
+     the canvas and only serve the stylesheet). */
+  --fd-cat-process: var(--category-1);
+  --fd-cat-input: var(--category-2);
+  --fd-cat-output: var(--category-3);
+  --fd-cat-decision: var(--category-4);
+  --fd-cat-note: var(--color-foreground-tertiary);
+  --fd-cat-title: var(--color-foreground-primary);
+  --fd-cat-mdnote: var(--color-foreground-tertiary);
+  --fd-cat-group: var(--category-5);
+  /* Ink on a coloured ground. Every coloured surface sets `--fd-ink` inline to
+     the ENGINE's answer for its ground (lib/palette inkOf: a slot's computed
+     `--<slot>-foreground`, the accent's `--color-fg-inverse`); this is only the
+     fallback for a surface that forgets, and it is the ground's own body ink.
+     The washes (scrims) are no longer fixed blacks: each use site mixes them
+     from `--fd-ink`, so a wash darkens a light hue and lightens a dark one. */
+  --fd-on-hue: var(--color-foreground-primary);
 }
 
 /* editor shell layout (NOT the gallery) */
@@ -244,6 +241,12 @@
    this strips the chrome (border, padding, scrollbars, resizer) so nothing
    peeks out at the canvas edge. Contents shift right + fade for the fly-in.
    Toggle lives in the top bar. */
+/* Full-frame canvas leaf (shell.css, `data-fills-frame`): the shell no longer
+   reserves the corner-actions strip, so the two things anchored bottom-right
+   clear it here — the inspector's last field and react-flow's zoom controls. */
+.fd-side:not(.fd-side-collapsed) {
+  padding-bottom: calc(30px + var(--sh-canvas-foot, 0px));
+}
 .fd-side-collapsed {
   padding: 0;
   border-left: none;
@@ -702,7 +705,7 @@
   aspect-ratio: 1;
   border-radius: 5px;
   cursor: pointer;
-  border: 1px solid var(--fd-scrim-hue);
+  border: 1px solid color-mix(in srgb, var(--fd-ink, var(--fd-on-hue)) 32%, transparent);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -835,8 +838,8 @@
 .fd-grpbar .fd-tag {
   font-family: var(--fd-mono);
   font-size: 10px;
-  background: var(--fd-scrim-hue);
-  color: var(--fd-on-scrim);
+  background: var(--fd-ink, var(--fd-on-hue));
+  color: var(--fd-hue, var(--fd-bg));
   padding: 1px 6px;
   border-radius: var(--radius-sm);
 }
@@ -846,7 +849,7 @@
   color: var(--fd-ink, var(--fd-on-hue));
   font-weight: 700;
   font-size: 12px;
-  background: var(--fd-scrim-hue-soft);
+  background: color-mix(in srgb, var(--fd-ink, var(--fd-on-hue)) 18%, transparent);
   width: 19px;
   height: 19px;
   border-radius: 50%;
@@ -856,8 +859,8 @@
   line-height: 1;
 }
 .fd-grpclose:hover {
-  background: var(--fd-scrim-hue-strong);
-  color: var(--fd-on-scrim);
+  background: var(--fd-ink, var(--fd-on-hue));
+  color: var(--fd-hue, var(--fd-bg));
 }
 .fd-nd.lr {
   min-width: 244px;
@@ -877,8 +880,8 @@
 .fd-hd .fd-tag {
   font-family: var(--fd-mono);
   font-size: 10px;
-  background: var(--fd-scrim-hue);
-  color: var(--fd-on-scrim);
+  background: var(--fd-ink, var(--fd-on-hue));
+  color: var(--fd-hue, var(--fd-bg));
   padding: 1px 6px;
   border-radius: var(--radius-sm);
   font-weight: 700;
@@ -936,6 +939,32 @@
   overflow: hidden;
   text-overflow: ellipsis;
   max-width: 100%;
+}
+/* A port label a keyboard can reach (NodeViewConfig.portOpen): a button that
+   looks like the label it replaces, plus a focus ring and a pointer. Views
+   that do not opt in never render it. */
+.fd-pbtn {
+  display: inline-block;
+  background: transparent;
+  border: 0;
+  padding: 0 2px;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  text-align: inherit;
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+}
+.fd-pbtn:hover {
+  color: var(--fd-fg);
+  text-decoration: underline;
+}
+.fd-pbtn:focus-visible {
+  outline: 2px solid var(--fd-accent);
+  outline-offset: 1px;
+}
+.fd-pbtn[aria-expanded="true"] {
+  color: var(--fd-accent);
 }
 .fd-ndinner {
   display: flex;
@@ -1022,6 +1051,241 @@
   justify-content: space-between;
   gap: 8px;
   width: 100%;
+}
+/* ---- node media (node-media.tsx; sizes mirrored in flow_designer/layout.py
+   ICON_PX / ICON_GAP / THUMB_H / THUMB_MT — change both together) ---- */
+/* icon decorator: a silhouette of the library icon (CSS mask), painted in the
+   colour the node passes — its hue on a card, the ink on a coloured header */
+.fd-icon {
+  display: inline-block;
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+}
+/* the icon in front of the chip on a standard card */
+.fd-ndhead {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+/* screenshot thumbnail: FIXED height, so an image never resizes a node the
+   server already laid out; full content width, never narrower than a
+   minimum card's content box */
+.fd-shots {
+  position: relative;
+  display: block;
+  align-self: stretch;
+  width: 100%;
+  min-width: 182px;
+  height: 96px;
+  margin-top: 4px;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--fd-line);
+  border-radius: var(--radius-sm);
+  background: var(--fd-input);
+  cursor: zoom-in;
+}
+.fd-shots img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top left;
+  display: block;
+}
+.fd-shots:focus-visible {
+  outline: 2px solid var(--fd-sel);
+  outline-offset: 1px;
+}
+.fd-shots-count {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  padding: 0 5px;
+  border-radius: var(--radius-sm);
+  font-family: var(--fd-mono);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  background: var(--color-surface-elevated);
+  color: var(--color-fg);
+}
+.fd-shots-missing {
+  display: flex;
+  height: 100%;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  color: var(--fd-mut);
+}
+.fd-nd.lr .fd-shots-wrap {
+  padding: 6px 11px 0;
+}
+.fd-nd.lr .fd-shots-wrap .fd-shots {
+  margin-top: 0;
+}
+/* inspector: icon picker + screenshot list (node-media-inspector.tsx) */
+.fd-iconpick {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.fd-icongrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(30px, 1fr));
+  gap: 4px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.fd-icongrid button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--fd-line-2);
+  background: var(--fd-input);
+}
+.fd-icongrid button:hover,
+.fd-icongrid button:focus-visible {
+  border-color: var(--fd-sel);
+}
+.fd-shotlist {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.fd-shotrow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.fd-shotrow img {
+  width: 48px;
+  height: 30px;
+  object-fit: cover;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--fd-line);
+  flex: 0 0 auto;
+}
+.fd-shotdrop {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px dashed var(--fd-line);
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+  color: var(--fd-mut);
+  cursor: pointer;
+}
+.fd-shotdrop:hover,
+.fd-shotdrop:focus-visible {
+  border-color: var(--fd-sel);
+  color: var(--fd-fg);
+  outline: none;
+}
+/* reader: inspector controls (reader-inspector.tsx) */
+.fd-artlinks {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.fd-artsearch {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.fd-arthit {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  padding: 5px 7px;
+  text-align: left;
+  border: 1px solid var(--fd-line-2);
+  border-radius: var(--radius-sm);
+  background: var(--fd-input);
+}
+.fd-arthit:hover:not(:disabled),
+.fd-arthit:focus-visible {
+  border-color: var(--fd-sel);
+}
+.fd-arthit:disabled {
+  opacity: 0.55;
+}
+.fd-arthit-title {
+  font-size: 11.5px;
+  color: var(--fd-fg);
+}
+.fd-arthit-meta {
+  font-size: 10px;
+  color: var(--fd-mut);
+}
+.fd-anchorsel {
+  width: 100%;
+  height: 30px;
+  padding: 0 6px;
+  font-size: 11.5px;
+  color: var(--fd-fg);
+  background: var(--fd-input);
+  border: 1px solid var(--fd-line);
+  border-radius: var(--radius-sm);
+}
+/* nodes of the SECTION IN FOCUS (read or picked): a ring of the same width on
+   screen at every zoom (the canvas sets --fd-zoom; the node layer is scaled by
+   it, so each length is divided by it), a gap in the ground colour so the ring
+   reads on any node colour, and a soft halo. Everything else is dimmed by the
+   flow (SECTION_DIM). */
+.react-flow__node.fd-sec-focus {
+  z-index: 10 !important;
+}
+.react-flow__node.fd-sec-focus .fd-nd,
+.react-flow__node.fd-sec-focus .fd-mdnote,
+.react-flow__node.fd-sec-focus .fd-title {
+  box-shadow:
+    0 0 0 calc(2px / var(--fd-zoom, 1)) var(--color-background-base),
+    0 0 0 calc(5px / var(--fd-zoom, 1)) var(--color-accent),
+    0 0 calc(22px / var(--fd-zoom, 1)) calc(8px / var(--fd-zoom, 1)) color-mix(in srgb, var(--color-accent) 45%, transparent);
+  transition: box-shadow var(--motion-fast) ease-out;
+}
+/* "Follow reading": the canvas frames the section being read */
+.fd-follow {
+  position: absolute;
+  top: var(--spacing-sm);
+  right: var(--spacing-sm);
+  z-index: 6;
+  padding: 2px var(--spacing-xs);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-full);
+  background: var(--color-surface-elevated);
+  color: var(--color-fg-muted);
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-line);
+  cursor: pointer;
+}
+.fd-follow[aria-pressed="true"] {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+}
+.fd-follow:hover,
+.fd-follow:focus-visible {
+  color: var(--color-fg);
+  border-color: var(--color-accent);
+}
+@media (prefers-reduced-motion: reduce) {
+  .react-flow__node.fd-sec-focus .fd-nd,
+  .react-flow__node.fd-sec-focus .fd-mdnote,
+  .react-flow__node.fd-sec-focus .fd-title {
+    transition: none;
+  }
+}
+.fd-flow-report {
+  color: var(--fd-accent);
+}
+.fd-canvas {
+  min-width: 0;
 }
 /* Declarative badge row under the body. The view returns the list; the node
    only renders it — /workflows uses it for risk/tier/criteria/fan-out/issues,
@@ -1331,11 +1595,15 @@
   background: var(--color-scrim);
   z-index: 40;
 }
+/* Rendered in the frame's overlay layer (work-gantt.tsx, FrameOverlay), so it
+   is fixed to the window: placed between the plate and the bottom chrome, at
+   the open leaf's right edge — the frame's published overlay edges. */
 .fd-intake {
   position: fixed;
-  top: 0;
-  right: 0;
-  bottom: 0;
+  top: var(--sh-overlay-top, 0px);
+  right: var(--sh-overlay-right, 0px);
+  bottom: var(--sh-overlay-bottom, 0px);
+  max-width: 100vw;
   width: 380px;
   z-index: 41;
   display: flex;
@@ -1877,8 +2145,14 @@
   flex-direction: column;
   overflow: hidden;
 }
+/* WRAPS, so a narrow pane keeps every control (owner rule 2026-11-17: the
+   docked chat panel never hides what okuro points at). Measured at 1440x900
+   with the panel open: the pane is 429px, `.fd-gallery-main` 205px, and the
+   unwrapped row put New flow at x 1041 — clipped by main's overflow. Where the
+   row fits it lays out as before. */
 .fd-gallery-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 14px 18px;
@@ -1944,6 +2218,36 @@
   gap: 18px;
   padding: 18px 18px 48px;
   overflow-y: auto;
+}
+
+/* THE GALLERY ON A PHONE — owner ruling W6 (2026-09-29): folders become ONE
+   chip row at the top (sideways scroll when there are many), the gallery ONE
+   full-width column. Measured before at 390px: the 224px rail left the grid
+   134px, and its 232px minimum column was clipped at the right edge. The
+   folder tree flattens into chips (depth indent dropped); the hover-only
+   folder actions stay a desktop affordance. */
+@media (max-width: 767px) {
+  .fd-gallery { flex-direction: column; height: auto; }
+  .fd-gallery-rail {
+    width: auto; border-right: 0; border-bottom: 1px solid var(--fd-line);
+    display: flex; align-items: center; gap: 6px;
+    overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain;
+    padding: 8px 0;
+  }
+  .fd-rail-head { flex: none; padding: 0 4px 0 0; }
+  .fd-rail-head > span { display: none; }
+  .fd-rail-head button { min-width: 44px; min-height: 44px; }
+  .fd-rail-tree { display: contents; }
+  .fd-folder-row {
+    flex: none; min-height: 44px; white-space: nowrap;
+    padding: 0 12px !important; /* beats the tree's inline depth indent */
+    border: 1px solid var(--fd-line); border-radius: 999px;
+  }
+  .fd-folder-name { flex: none; }
+  .fd-folder-acts { display: none !important; }
+  .fd-gallery-main { overflow: visible; }
+  .fd-gallery-toolbar { padding: 10px 0; flex-wrap: wrap; }
+  .fd-flow-grid { grid-template-columns: 1fr; padding: 12px 0 48px; overflow: visible; }
 }
 /* flow tile: icon header + name + folder picker footer */
 .fd-flow-card {
@@ -2060,8 +2364,8 @@
   justify-content: center;
   border-radius: 6px;
   border: none;
-  background: var(--fd-scrim-hue-strong);
-  color: var(--fd-on-scrim);
+  background: var(--fd-ink, var(--fd-on-hue));
+  color: var(--fd-hue, var(--fd-bg));
   cursor: pointer;
 }
 .fd-flow-card:hover .fd-flow-del {
@@ -2078,177 +2382,245 @@
   font-weight: 600;
   padding: 2px 7px;
   border-radius: 999px;
-  background: var(--fd-scrim-hue-strong);
-  color: var(--fd-on-scrim);
+  background: var(--fd-ink, var(--fd-on-hue));
+  color: var(--fd-hue, var(--fd-bg));
   max-width: 60%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-/* ── floating touch toolbar (Figma/FigJam-style) ─────────────────────────────
-   Small icon bar over the canvas for iPad use (no keyboard). Drag the grip to
-   re-dock bottom ↔ left; selection-gated buttons disable when nothing's picked. */
-.fd-tb {
-  position: absolute;
-  z-index: 20;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
-  padding: 4px;
-  /* Stay strictly inside the canvas — never spill over the left nav or the
-     inspector, where neighbouring UI would paint on top and swallow taps.
-     When the canvas is narrower than the bar, wrap to extra rows instead. */
-  max-width: calc(100% - 16px);
-  max-height: calc(100% - 16px);
-  box-sizing: border-box;
-  background: var(--fd-elevated);
-  border: 1px solid var(--fd-line);
-  border-radius: var(--fd-radius-lg);
-  box-shadow: var(--shadow-lg);
-  user-select: none;
-  -webkit-user-select: none;
+/* THE EDITOR ON A PHONE — owner ruling W6 (2026-09-29): view-first. The
+   header is name + ⋯ (every `.fd-x` folds behind it). The tools are the
+   editor's instance of the one Dock (components/ui/dock, the okuro-action-bar
+   M3): home bottom-centre, folding into ⋯ Tools by itself — no CSS here. */
+.fd-more { display: none; }
+@media (max-width: 767px) {
+  .fd-topbar { flex-wrap: wrap; row-gap: 6px; }
+  .fd-topbar:not([data-more]) > .fd-x,
+  .fd-topbar:not([data-more]) .fd-x { display: none; }
+  .fd-more {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 44px; min-height: 44px; margin-left: auto;
+    background: none; border: 1px solid var(--fd-line); border-radius: var(--radius-sm);
+    color: var(--fd-fg); font-size: 18px; line-height: 1;
+  }
+  .fd-topbar[data-more] > input { flex: 1 1 100%; max-width: none; order: 10; }
 }
-.fd-tb-bottom {
-  left: 50%;
-  bottom: 16px;
-  transform: translateX(-50%);
-  flex-flow: row wrap;
+
+/* ---- the canvas's bottom-right corner: the minimap ----
+   The bottom band (the Dock's bar 64 + its 20 px edge) is the Dock's home: the
+   minimap stands above it, so a centred Dock never runs under it however narrow
+   the canvas (zoom is the Dock's tool now — no zoom controls in this corner).
+   On a canvas too narrow for it the minimap steps aside. */
+.fd-canvas {
+  container-type: inline-size;
 }
-.fd-tb-left {
-  left: 16px;
-  top: 50%;
-  transform: translateY(-50%);
-  flex-flow: column wrap;
-  align-content: center;
+.fd-canvas-flow .react-flow__panel.bottom.right.fd-minimap {
+  margin: 0 15px calc(15px + 84px + var(--sh-canvas-foot, 0px)) 0;
 }
-.fd-tb-dragging {
-  flex-flow: row wrap;
-  cursor: grabbing;
-  box-shadow: var(--shadow-xl);
+.fd-canvas-flow .react-flow__minimap {
+  --xy-minimap-background-color: var(--color-surface);
+  --xy-minimap-mask-background-color: color-mix(in srgb, var(--color-background-base) 62%, transparent);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  box-shadow: var(--shadow-sm);
 }
-.fd-tb-grip {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  min-height: 40px;
-  border: 0;
-  background: transparent;
-  color: var(--fd-subtle);
-  cursor: grab;
-  border-radius: var(--fd-radius);
-  touch-action: none; /* let pointer-drag own the gesture, not page scroll */
+.fd-canvas-flow .react-flow__minimap svg {
+  display: block;
 }
-.fd-tb-left .fd-tb-grip {
-  width: 40px;
-  min-height: 24px;
+/* a narrower canvas: a smaller minimap (the svg scales by its viewBox) */
+@container (max-width: 760px) {
+  /* the panel carries its size inline (MiniMap style prop) */
+  .fd-canvas-flow .react-flow__minimap {
+    width: 132px !important;
+    height: 87px !important;
+  }
+  .fd-canvas-flow .react-flow__minimap svg {
+    width: 132px;
+    height: 87px;
+  }
 }
-.fd-tb-grip:active {
-  cursor: grabbing;
+/* too narrow for it: the minimap steps aside */
+@container (max-width: 420px) {
+  .fd-canvas-flow .react-flow__panel.fd-minimap {
+    display: none;
+  }
 }
-.fd-tb-btn {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 40px;
-  height: 40px;
-  border: 0;
-  background: transparent;
-  color: var(--fd-fg);
-  border-radius: var(--fd-radius);
-  cursor: pointer;
-  transition: background 0.12s ease, color 0.12s ease;
+
+/* ---------------------------------------------------------------------------
+   THE MEDIA NODE — okuro Studio's one node, three layers (owner 2026-11-19
+   "the medium is the hero. everything else only on demand, or if no medium is
+   there"; 11-21 "close the backside of the node not remove it"; 11-23 "a task
+   takes the node"; his Media Node Canvas, Anatomy):
+   REST  — the medium only. A wired dot is its wire's end; nothing else.
+   FOCUS — one click: the glass bars grow out of the medium (title + ✕ ·
+           model + one icon row) and every port shows, its words BESIDE the
+           edge, outside the node, never over the medium.
+   BACK  — one task takes the node: its title bar and the task. No ports, no
+           words; the other nodes fade (his canvas: .12) and step aside.
+   Engine tokens only: surfaces, ink, radius, shadow, spacing and motion from
+   the kit; port colours from the media set (--media-<kind>); glass over the
+   medium = the engine's over-media case (.ds-blur-background).
+   --------------------------------------------------------------------------- */
+.media-node { position: relative; width: 320px; border-radius: var(--radius-lg); }
+.media-node-body {
+  position: relative; overflow: hidden; border-radius: var(--radius-lg); min-height: var(--media-node-min, 180px);
+  background: var(--color-surface-elevated); border: 1px solid var(--color-border-subtle); box-shadow: var(--shadow-md);
+  transition: transform var(--motion-fast) var(--motion-easing), box-shadow var(--motion-fast) var(--motion-easing),
+    border-color var(--motion-fast) var(--motion-easing);
 }
-.fd-tb-btn:hover {
-  background: var(--fd-accent-subtle);
+/* REST, hover: the medium lifts towards you — nothing else appears */
+.media-node.is-rest:hover .media-node-body { transform: translateY(-3px); box-shadow: var(--shadow-lg); border-color: var(--color-border); }
+.media-node.is-focus .media-node-body { border-color: var(--color-accent); }
+.media-node.is-back .media-node-body { box-shadow: var(--shadow-xl); }
+.media-node.is-running .media-node-body { outline: 2px solid var(--color-accent); outline-offset: 3px; }
+/* the medium keeps its own shape (the Lens rule: the box at rest IS the medium), within a floor and a cap */
+.media-node-medium { display: block; width: 100%; height: auto; min-height: var(--media-node-min, 180px); max-height: 320px; object-fit: cover; }
+/* TEXT: the words are its medium — his line breaks kept; whole lines, then "…" at rest;
+   while editing the box grows with the words and never scrolls */
+.media-node-text {
+  display: flex; flex-direction: column; justify-content: flex-start; width: 100%; min-height: var(--media-node-min, 180px);
+  padding: var(--spacing-md); text-align: left; white-space: pre-wrap; overflow-wrap: anywhere;
+  background: var(--color-surface); color: var(--color-fg); border: 0; resize: none; overflow: hidden;
 }
-.fd-tb-btn:active {
-  background: var(--fd-input);
+.media-node.is-focus .media-node-text { padding-top: 48px; padding-bottom: 52px; }
+.media-node-text-clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 6; overflow: hidden; }
+textarea.media-node-text { display: block; outline: none; }
+.media-node-audio { display: grid; place-items: center; height: var(--media-node-min, 180px); padding: var(--spacing-md); background: var(--color-surface); }
+.media-node-audio audio { width: 100%; }
+/* NO MEDIUM YET: the face explains itself — title, model, one row per input at its dot */
+.media-node-face { display: flex; flex-direction: column; gap: var(--spacing-sm); padding: var(--spacing-md); min-height: var(--media-node-min, 180px); }
+.media-node-head { display: flex; flex-direction: column; gap: 2px; padding-right: 28px; }
+.media-node-explain { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.media-node-close { position: absolute; top: 4px; right: 4px; z-index: 2; animation: media-node-grow var(--motion-fast) var(--motion-easing) both; }
+/* FOCUS: the glass bars grow out of the medium */
+.media-node-bar, .media-node-foot {
+  position: absolute; left: 0; right: 0; z-index: 2; display: flex; align-items: center; gap: 4px; padding: 4px 4px 4px 12px;
+  animation: media-node-grow var(--motion-fast) var(--motion-easing) both;
 }
-.fd-tb-btn:disabled {
-  opacity: 0.3;
-  cursor: default;
-  pointer-events: none;
+.media-node-bar { top: 0; align-items: flex-start; }
+.media-node-foot { bottom: 0; animation-name: media-node-grow-up; }
+/* an empty face has no medium to lie on: its icon row follows its rows */
+.media-node.is-empty .media-node-foot { position: relative; justify-content: flex-end; border-top: 1px solid var(--color-border-subtle); }
+@keyframes media-node-grow { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+@keyframes media-node-grow-up { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.media-node-title { flex: 1; min-width: 0; overflow-wrap: break-word; padding-top: 4px; }
+.media-node-model {
+  flex: 1; min-width: 0; display: inline-flex; align-items: center; gap: 2px; text-align: left; background: none; border: 0; padding: 0;
+  cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: inherit;
 }
-.fd-tb-danger:hover {
-  color: var(--color-error);
-  background: var(--color-status-error-subtle);
+.media-node-model-chev { width: 12px; height: 12px; flex: none; }
+/* the model and, beside it, what it runs at (Studio quality, look 0A): the line takes the model's room */
+.media-node-model-line { flex: 1; min-width: 0; display: inline-flex; align-items: center; gap: 4px; }
+.media-node-model-line > .media-node-model { flex: 0 1 auto; }
+.media-node-quality {
+  flex: none; display: inline-flex; align-items: center; gap: 2px; background: none; border: 0; padding: 0;
+  cursor: pointer; white-space: nowrap; font-family: inherit;
 }
-/* active toggle (e.g. multi-select mode on) */
-.fd-tb-btn.fd-tb-on {
-  background: var(--fd-accent);
-  color: var(--color-fg-inverse);
+.media-node-quality-note { margin: 0; padding: 6px 8px; max-width: 16rem; }
+.media-node-actions { display: flex; gap: 2px; margin-left: auto; flex: none; }
+/* VERSIONS sit on the medium: ‹ 3 / 20 › */
+.media-node-takes {
+  position: absolute; left: 50%; bottom: 48px; z-index: 2; display: inline-flex; align-items: center; padding: 0 2px;
+  border-radius: var(--radius-full); transform: translateX(-50%);
 }
-.fd-tb-btn.fd-tb-on:hover {
-  background: var(--fd-accent);
+.media-node-takes-count { background: none; border: 0; padding: 0 4px; cursor: pointer; font-family: inherit; }
+.media-node-mark { position: absolute; left: 8px; top: 48px; z-index: 2; padding: 2px 6px; border-radius: var(--radius-sm); }
+.media-node-note { position: absolute; left: 0; right: 0; bottom: 44px; z-index: 2; margin: 0; padding: 6px 12px; background: var(--color-surface-elevated); border-top: 1px solid var(--color-border-subtle); }
+/* RUNNING: progress on the medium, at every layer; the result replaces the medium in place */
+.media-node-progress { position: absolute; inset: 0; pointer-events: none; z-index: 1; }
+.media-node-chip { position: absolute; left: 8px; bottom: 12px; padding: 2px 8px; border-radius: var(--radius-full); }
+.media-node.is-focus .media-node-chip { bottom: 48px; }
+.media-node-progress-line { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: var(--color-surface-subtle); }
+.media-node-progress-line i { display: block; height: 100%; background: var(--color-accent); transition: width var(--motion-medium) var(--motion-easing); }
+/* REST: a node that needs him is one dot in the corner; the reason shows in focus */
+.media-node-signal {
+  position: absolute; top: 8px; right: 8px; z-index: 2; width: 10px; height: 10px; border-radius: var(--radius-full);
+  background: var(--color-status-error); box-shadow: 0 0 0 2px var(--color-surface-elevated);
 }
-.fd-tb-sep {
-  flex: none;
-  background: var(--fd-line);
-  align-self: stretch;
+.media-node-signal.is-unavailable { background: var(--color-status-warning); }
+/* DOTS (React Flow handles; they stay in place on every layer, so a wire never moves) */
+.media-node .media-node-dot {
+  width: 12px; height: 12px; border-width: 2px; border-style: solid; z-index: 3;
+  transition: opacity var(--motion-fast) var(--motion-easing), scale var(--motion-fast) var(--motion-easing);
 }
-.fd-tb-bottom .fd-tb-sep,
-.fd-tb-dragging .fd-tb-sep {
-  width: 1px;
-  margin: 4px 2px;
+/* REST and BACK: an open dot is not there; a wired dot shrinks to its wire's end */
+.media-node.is-rest .media-node-dot:not(.is-wired):not(.is-ok),
+.media-node.is-back .media-node-dot:not(.is-wired):not(.is-ok) { opacity: 0; pointer-events: none; }
+.media-node.is-rest .media-node-dot.is-wired:not(.is-ok),
+.media-node.is-back .media-node-dot.is-wired:not(.is-ok) { scale: 0.6; }
+/* an empty face's dots belong to its rows */
+.media-node.is-empty.is-rest .media-node-dot.media-node-dot { opacity: 1; pointer-events: auto; scale: 1; }
+/* CONNECTING: on every node only the dots that take it show, with their words */
+.media-node .media-node-dot.is-ok { opacity: 1; pointer-events: auto; scale: 1.25; box-shadow: 0 0 0 4px var(--color-accent-subtle); }
+.media-node.is-focus .media-node-dot.is-off { opacity: 0.25; }
+.media-node .media-node-dot:focus-visible { outline: 2px solid var(--color-ring); outline-offset: 2px; }
+.media-node .media-node-dot.clickconnecting { outline: 2px solid var(--color-ring); outline-offset: 3px; }
+.react-flow__node:focus-visible { outline: none; }
+.react-flow__node:focus-visible > .media-node .media-node-body { outline: 2px solid var(--color-ring); outline-offset: 3px; }
+.media-node-ports, .media-node-outs { display: contents; }
+/* WORDS beside the edge, outside the node (his canvas, Anatomy 2–4) — focus or a fitting connection only */
+.media-node-port {
+  position: absolute; z-index: 3; transform: translateY(-50%); pointer-events: none; white-space: nowrap;
+  display: block; max-width: 280px; overflow: hidden; text-overflow: ellipsis; padding: 2px 8px; border-radius: var(--radius-full);
+  background: var(--color-surface-elevated); border: 1px solid var(--color-border); box-shadow: var(--shadow-sm);
+  animation: media-node-port-in var(--motion-fast) var(--motion-easing) both;
 }
-.fd-tb-left .fd-tb-sep {
-  height: 1px;
-  margin: 2px 4px;
+.media-node-port::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 6px; vertical-align: middle; border-radius: var(--radius-full); background: var(--port, var(--color-fg-muted)); }
+.media-node-port-in { right: calc(100% + 14px); }
+.media-node-port-out { left: calc(100% + 14px); }
+@keyframes media-node-port-in { from { opacity: 0; } to { opacity: 1; } }
+.media-node .media-node-port.is-ok { outline: 1.5px solid var(--port, var(--color-accent)); }
+.media-node .media-node-port.is-off { opacity: 0.25; }
+.media-node-port-open { cursor: pointer; font-family: inherit; pointer-events: auto; }
+.media-node-port-open:hover, .media-node-port-open:focus-visible { border-color: var(--port, var(--color-accent)); }
+/* BACK: one task takes the node — a solid title bar, the task, nothing else; the others fade */
+.media-node.has-task { width: 560px; }
+.media-node.is-back .media-node-bar { position: relative; animation: none; }
+.media-node.is-dim { opacity: 0.12; transition: opacity var(--motion-medium) var(--motion-easing); }
+.media-node-task { display: flex; flex-direction: column; gap: 8px; padding: 4px 12px 12px; background: var(--color-surface-elevated); }
+.media-node-task-name { display: block; }
+.media-node-models { margin: 0; padding: 4px 8px 12px; list-style: none; background: var(--color-surface-elevated); display: grid; align-content: start; gap: 2px; }
+.media-node-models > .media-node-task-name { padding: 0 8px 4px; }
+.media-node-model-row { width: 100%; text-align: left; padding: 6px 8px; border: 0; background: none; border-radius: var(--radius-sm); cursor: pointer; }
+.media-node-model-row[aria-pressed="true"], .media-node-model-row:hover { background: var(--color-accent-subtle); }
+.media-node-search { width: 100%; padding: 6px 8px; border: 1px solid var(--color-border); border-radius: var(--radius-sm); background: var(--color-surface); }
+.media-node-choices { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.media-node-choice { display: block; width: 100%; aspect-ratio: 1; padding: 0; border: 2px solid transparent; border-radius: var(--radius-sm); overflow: hidden; background: var(--color-surface); cursor: pointer; }
+.media-node-choice[aria-pressed="true"] { border-color: var(--color-accent); }
+.media-node-choice img, .media-node-choice video { width: 100%; height: 100%; object-fit: cover; display: block; }
+.media-node-task-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+.media-node-task-foot > :first-child { margin-right: auto; }
+.media-node-pages { display: inline-flex; gap: 4px; }
+.media-node-pages .media-node-done { display: inline-flex; align-items: center; padding: 2px 6px; }
+.media-node-pages .media-node-done:disabled { opacity: 0.4; cursor: default; }
+.media-node-done { background: none; border: 1px solid var(--color-border); border-radius: var(--radius-sm); padding: 4px 10px; cursor: pointer; }
+.media-node-compare { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.media-node-compare figure { margin: 0; display: grid; gap: 4px; }
+.media-node-compare img, .media-node-compare video { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: var(--radius-sm); }
+.media-node-done[aria-pressed="true"] { border-color: var(--color-accent); }
+.media-node-line { margin: 0; }
+.media-node-write {
+  width: 100%; min-height: 96px; padding: 6px 8px; resize: none; border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm); background: var(--color-surface);
 }
-/* text-alignment mini-grid (3×3) shown when a node is selected */
-.fd-tb-align {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 2px;
-  padding: 2px;
-  align-self: center;
+@media (prefers-reduced-motion: reduce) {
+  .media-node-body, .media-node .media-node-dot { transition: none; }
+  .media-node-bar, .media-node-foot, .media-node-close, .media-node-port { animation: none; }
+  .media-node.is-rest:hover .media-node-body { transform: none; }
 }
-.fd-tb-ag {
-  width: 17px;
-  height: 13px;
-  padding: 0;
-  border: 1px solid var(--fd-line);
-  border-radius: 3px;
-  background: transparent;
-  cursor: pointer;
-  position: relative;
+
+/* THE FLOWING WIRE (owner 2026-11-25, "B"; canvas/wire-state.ts): a wire into a node that is
+   making something flows from its source to its target — dash and pace from the design engine,
+   as the old Studio's wires did. Any mount marks its wires with flowingWires(). */
+.react-flow__edge.fd-wire-flowing .react-flow__edge-path {
+  stroke-dasharray: var(--spacing-sm) var(--spacing-sm);
+  animation: fd-wire-flow var(--motion-slow) linear infinite;
 }
-.fd-tb-ag::after {
-  content: "";
-  position: absolute;
-  height: 2px;
-  width: 8px;
-  border-radius: 1px;
-  background: var(--fd-mut);
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-}
-.fd-tb-ag[data-h="left"]::after {
-  left: 3px;
-  transform: translateY(-50%);
-}
-.fd-tb-ag[data-h="right"]::after {
-  left: auto;
-  right: 3px;
-  transform: translateY(-50%);
-}
-.fd-tb-ag[data-v="top"]::after {
-  top: 31%;
-}
-.fd-tb-ag[data-v="bottom"]::after {
-  top: 69%;
-}
-.fd-tb-ag:hover {
-  border-color: var(--color-border-hover);
-}
-.fd-tb-ag.sel {
-  border-color: var(--fd-accent);
-  background: var(--fd-accent-subtle);
-}
-.fd-tb-ag.sel::after {
-  background: var(--fd-accent);
+/* two dash periods per loop: the pattern ends where it started, so the loop has no seam */
+@keyframes fd-wire-flow { to { stroke-dashoffset: calc(-4 * var(--spacing-sm)); } }
+@media (prefers-reduced-motion: reduce) {
+  .react-flow__edge.fd-wire-flowing .react-flow__edge-path { animation: none; }
 }

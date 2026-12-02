@@ -59,6 +59,7 @@ _DIGEST_SCHEMA: dict[str, Any] = {
                     "heading": {"type": "string", "minLength": 1},
                     "gist": {"type": "string", "minLength": 1},
                     "covers": {"type": "array", "items": {"type": "string"}},
+                    "starts_with": {"type": "string"},
                 },
             },
         },
@@ -92,10 +93,14 @@ own heading when it has one).
 not the topic. "Costs fell 92% after the migration" — not "discusses costs".
 - covers: the concrete things this section deals with (entities, systems, numbers, \
 decisions, people). Bare noun phrases.
+- starts_with: the first 6-12 words of the section, copied EXACTLY as they appear \
+in the text — same words, same order, heading line included if the section opens \
+with one. Code uses it to find the section in the source, so it must be a verbatim \
+copy, never a rewording.
 
 Emit as many sections as the text genuinely contains. Do not merge unrelated \
 material to keep the list short, and do not split one idea to pad it.
-Return ONLY {"sections": [{"heading","gist","covers"}], "entities": [...]}."""
+Return ONLY {"sections": [{"heading","gist","covers","starts_with"}], "entities": [...]}."""
 
 _SYNTH_SYSTEM = """You are the UNDERSTAND node of the prism deck workflow, on its \
 synthesis pass. You are given the complete section map of one document — every \
@@ -208,6 +213,7 @@ def understand(
                 heading=(s.get("heading") or "").strip(),
                 gist=(s.get("gist") or "").strip(),
                 covers=[str(c).strip() for c in (s.get("covers") or []) if str(c).strip()],
+                anchor=(s.get("starts_with") or "").strip(),
             ))
         entities.extend(str(e).strip() for e in (data.get("entities") or []) if str(e).strip())
 

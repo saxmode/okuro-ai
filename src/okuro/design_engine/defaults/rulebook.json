@@ -1,0 +1,1043 @@
+{
+ "format": "okuro-design-rulebook",
+ "version": 1,
+ "rules": [
+  {
+   "id": "role.title",
+   "kind": "role",
+   "value": {
+    "app_role": "title",
+    "ink": "fg",
+    "css": "type-title",
+    "use": "The leaf's one h1 — rendered by the shell band, never by a page."
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "role.stat",
+   "kind": "role",
+   "value": {
+    "app_role": "display",
+    "ink": "fg",
+    "css": "type-display tabular-nums",
+    "use": "A number in the summary strip. Nowhere else."
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "role.section",
+   "kind": "role",
+   "value": {
+    "app_role": "subtitle",
+    "ink": "fg",
+    "css": "type-subtitle",
+    "use": "Heads a block of prose or fields: detail block, form group, report panel, prose h2."
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "role.item",
+   "kind": "role",
+   "value": {
+    "app_role": "lead",
+    "ink": "fg",
+    "css": "type-lead",
+    "use": "What a row or card IS: row title, card title, inspector title, prose h3."
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "role.text",
+   "kind": "role",
+   "value": {
+    "app_role": "body",
+    "ink": "fg",
+    "css": "type-body",
+    "use": "Prose, descriptions, input values. The lead line is text + fg-muted."
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "role.meta",
+   "kind": "role",
+   "value": {
+    "app_role": "small",
+    "ink": "fg-muted",
+    "css": "type-small text-fg-muted",
+    "use": "Ages, counts, ids, table cells, help text, the coverage line."
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "role.tag",
+   "kind": "role",
+   "value": {
+    "app_role": "label",
+    "ink": "fg-muted",
+    "css": "type-label text-fg-muted",
+    "use": "Status words, list group heads, column heads, property and field labels (field labels take fg)."
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.band-h1",
+   "kind": "binding",
+   "value": {
+    "element": "band h1",
+    "role": "title",
+    "ink": null,
+    "note": "shell-rendered; leaf title from shell/ia.ts"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.band-detail-status",
+   "kind": "binding",
+   "value": {
+    "element": "band detail status",
+    "role": "tag",
+    "ink": null,
+    "note": "StatusBadge: the word carries the meaning, tone reinforces"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.band-detail-meta",
+   "kind": "binding",
+   "value": {
+    "element": "band detail meta",
+    "role": "meta",
+    "ink": null,
+    "note": ""
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.lead-line",
+   "kind": "binding",
+   "value": {
+    "element": "lead line",
+    "role": "text",
+    "ink": "fg-muted",
+    "note": "one sentence: the rule of the list or which partition is on screen"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.summary-value",
+   "kind": "binding",
+   "value": {
+    "element": "summary value",
+    "role": "stat",
+    "ink": null,
+    "note": ""
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.summary-label",
+   "kind": "binding",
+   "value": {
+    "element": "summary label",
+    "role": "tag",
+    "ink": null,
+    "note": ""
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.coverage-line",
+   "kind": "binding",
+   "value": {
+    "element": "coverage line",
+    "role": "meta",
+    "ink": null,
+    "note": "N of M · active filters · Clear · sort"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.list-group-head",
+   "kind": "binding",
+   "value": {
+    "element": "list group head",
+    "role": "tag",
+    "ink": null,
+    "note": "+ count as meta, right-aligned"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.row-title",
+   "kind": "binding",
+   "value": {
+    "element": "row title",
+    "role": "item",
+    "ink": null,
+    "note": "one line, ellipsis"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.row-second-line",
+   "kind": "binding",
+   "value": {
+    "element": "row second line",
+    "role": "meta",
+    "ink": null,
+    "note": ""
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.row-cell",
+   "kind": "binding",
+   "value": {
+    "element": "row cell",
+    "role": "meta",
+    "ink": null,
+    "note": "tabular numbers"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.row-state",
+   "kind": "binding",
+   "value": {
+    "element": "row state",
+    "role": "tag",
+    "ink": null,
+    "note": "tone via data-tone / StatusBadge"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.table-column-head",
+   "kind": "binding",
+   "value": {
+    "element": "table column head",
+    "role": "tag",
+    "ink": null,
+    "note": ""
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.table-primary-cell",
+   "kind": "binding",
+   "value": {
+    "element": "table primary cell",
+    "role": "item",
+    "ink": null,
+    "note": ""
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.card-title",
+   "kind": "binding",
+   "value": {
+    "element": "card title",
+    "role": "item",
+    "ink": null,
+    "note": ""
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.card-body",
+   "kind": "binding",
+   "value": {
+    "element": "card body",
+    "role": "text",
+    "ink": null,
+    "note": ""
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.side-nav-group",
+   "kind": "binding",
+   "value": {
+    "element": "side-nav group",
+    "role": "tag",
+    "ink": null,
+    "note": ""
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.side-nav-item",
+   "kind": "binding",
+   "value": {
+    "element": "side-nav item",
+    "role": "text",
+    "ink": null,
+    "note": "selected = fg + accent bar"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.inspector-title",
+   "kind": "binding",
+   "value": {
+    "element": "inspector title",
+    "role": "item",
+    "ink": null,
+    "note": ""
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.inspector-property-label",
+   "kind": "binding",
+   "value": {
+    "element": "inspector property label",
+    "role": "tag",
+    "ink": null,
+    "note": ""
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.inspector-property-value",
+   "kind": "binding",
+   "value": {
+    "element": "inspector property value",
+    "role": "text",
+    "ink": null,
+    "note": ""
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.block-heading",
+   "kind": "binding",
+   "value": {
+    "element": "block heading",
+    "role": "section",
+    "ink": null,
+    "note": "followed by text or fields, never directly by an item"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.form-group-heading",
+   "kind": "binding",
+   "value": {
+    "element": "form group heading",
+    "role": "section",
+    "ink": null,
+    "note": "+ one text line in fg-muted saying why"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.field-label",
+   "kind": "binding",
+   "value": {
+    "element": "field label",
+    "role": "tag",
+    "ink": "fg",
+    "note": ""
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.input-value",
+   "kind": "binding",
+   "value": {
+    "element": "input value",
+    "role": "text",
+    "ink": null,
+    "note": ""
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.help-or-error-text",
+   "kind": "binding",
+   "value": {
+    "element": "help or error text",
+    "role": "meta",
+    "ink": null,
+    "note": "an error adds an icon and aria-invalid; colour only reinforces"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.prose-h2",
+   "kind": "binding",
+   "value": {
+    "element": "prose h2",
+    "role": "section",
+    "ink": null,
+    "note": ""
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.prose-h3",
+   "kind": "binding",
+   "value": {
+    "element": "prose h3",
+    "role": "item",
+    "ink": null,
+    "note": ""
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.prose-paragraph",
+   "kind": "binding",
+   "value": {
+    "element": "prose paragraph",
+    "role": "text",
+    "ink": null,
+    "note": "72ch measure"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.empty-state-title",
+   "kind": "binding",
+   "value": {
+    "element": "empty state title",
+    "role": "item",
+    "ink": null,
+    "note": ""
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.empty-state-text",
+   "kind": "binding",
+   "value": {
+    "element": "empty state text",
+    "role": "text",
+    "ink": "fg-muted",
+    "note": "what it means and what to do"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "binding.footer-note",
+   "kind": "binding",
+   "value": {
+    "element": "footer note",
+    "role": "meta",
+    "ink": null,
+    "note": "what is not shown"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "pair.tag-item",
+   "kind": "pair",
+   "value": {
+    "a": "tag",
+    "b": "item",
+    "where": "list group head above a row title",
+    "kept_apart": false
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "pair.item-meta",
+   "kind": "pair",
+   "value": {
+    "a": "item",
+    "b": "meta",
+    "where": "row title above its second line",
+    "kept_apart": false
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "pair.item-tag",
+   "kind": "pair",
+   "value": {
+    "a": "item",
+    "b": "tag",
+    "where": "row title beside its state",
+    "kept_apart": false
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "pair.item-text",
+   "kind": "pair",
+   "value": {
+    "a": "item",
+    "b": "text",
+    "where": "card title above card body",
+    "kept_apart": false
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "pair.section-text",
+   "kind": "pair",
+   "value": {
+    "a": "section",
+    "b": "text",
+    "where": "block heading above prose",
+    "kept_apart": false
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "pair.text-meta",
+   "kind": "pair",
+   "value": {
+    "a": "text",
+    "b": "meta",
+    "where": "input value above help text",
+    "kept_apart": false
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "pair.tag-text",
+   "kind": "pair",
+   "value": {
+    "a": "tag",
+    "b": "text",
+    "where": "field label above input value",
+    "kept_apart": false
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "pair.stat-tag",
+   "kind": "pair",
+   "value": {
+    "a": "stat",
+    "b": "tag",
+    "where": "summary value above its label",
+    "kept_apart": false
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "pair.section-item",
+   "kind": "pair",
+   "value": {
+    "a": "section",
+    "b": "item",
+    "where": "kept apart by the binding — reported for reference",
+    "kept_apart": true
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "template.collection",
+   "kind": "template",
+   "value": {
+    "question": "What is in this set, and what needs me?",
+    "regions": [
+     "band: sections · search · filter · primary",
+     "lead",
+     "[summary]",
+     "coverage",
+     "body: list | table | grid | board | timeline",
+     "footer note",
+     "[inspector]",
+     "[side nav / facets]"
+    ]
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "template.detail",
+   "kind": "template",
+   "value": {
+    "question": "Everything about one object, and what can I do with it?",
+    "regions": [
+     "detail band: back · title · status · meta · actions",
+     "lead",
+     "[summary]",
+     "[detail tabs ≤5]",
+     "body: blocks",
+     "[inspector = properties]"
+    ]
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "template.form",
+   "kind": "template",
+   "value": {
+    "question": "Configure something, or say what should be made.",
+    "regions": [
+     "band: sections",
+     "[side nav = groups of this form]",
+     "form groups",
+     "save bar only while dirty",
+     "create variant: numbered steps · one primary · results list"
+    ]
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "template.workbench",
+   "kind": "template",
+   "value": {
+    "question": "Make or arrange something spatial.",
+    "regions": [
+     "band: title · sections · one primary",
+     "full-bleed canvas",
+     "[left: one library panel]",
+     "[right: inspector, ≤4 tabs for object facets]",
+     "floating toolbar or dock"
+    ]
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "template.report",
+   "kind": "template",
+   "value": {
+    "question": "Is everything OK, and where is it not?",
+    "regions": [
+     "band: sections",
+     "verdict lead",
+     "summary strip",
+     "panels: heading · one visual · one sentence"
+    ]
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "template.conversation",
+   "kind": "template",
+   "value": {
+    "question": "Talk to an agent with this page as context.",
+    "regions": [
+     "band: primary New",
+     "[thread list]",
+     "thread at 72ch",
+     "composer pinned to the pane bottom"
+    ]
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "template.reader",
+   "kind": "template",
+   "value": {
+    "question": "Read one long text well.",
+    "regions": [
+     "band: actions",
+     "[table of contents when >3 headings]",
+     "prose at 72ch"
+    ]
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "collapse.inspector-overlays",
+   "kind": "collapse",
+   "value": {
+    "rule": "the inspector overlays the body",
+    "below_px": 1100
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "collapse.search-folds",
+   "kind": "collapse",
+   "value": {
+    "rule": "search folds to an icon",
+    "below_px": 900
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "collapse.side-nav-drills",
+   "kind": "collapse",
+   "value": {
+    "rule": "the side nav becomes drill-down and sections a dropdown",
+    "below_px": 720
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "threshold.size_step",
+   "kind": "threshold",
+   "value": 1.2,
+   "reason": "a size step this far apart reads as its own level"
+  },
+  {
+   "id": "threshold.weight_step",
+   "kind": "threshold",
+   "value": 200,
+   "reason": "a weight difference this large reads as another voice"
+  },
+  {
+   "id": "threshold.max_content_roles",
+   "kind": "threshold",
+   "value": 4,
+   "reason": "more roles than this on one view reads as noise"
+  },
+  {
+   "id": "rule.a-page-picks-a-role-never-a-size-weight-case-or",
+   "kind": "rule",
+   "value": {
+    "text": "A page picks a role, never a size, weight, case or tracking."
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "rule.two-ink-levels-only-fg-and-fg-muted",
+   "kind": "rule",
+   "value": {
+    "text": "Two ink levels only: fg and fg-muted."
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "rule.elements-that-touch-differ-on-at-least-two-of-si",
+   "kind": "rule",
+   "value": {
+    "text": "Elements that touch differ on at least two of size, weight, ink and case."
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "rule.the-band-holds-sections-search-filter-and-one-pr",
+   "kind": "rule",
+   "value": {
+    "text": "The band holds sections, search, filter and one primary action, in that order; at most three controls plus the primary."
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "rule.group-before-row-a-capped-list-shows-the-true-to",
+   "kind": "rule",
+   "value": {
+    "text": "Group before row; a capped list shows the true total; say what is not shown."
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.button",
+   "kind": "component",
+   "value": {
+    "name": "Button",
+    "when": "Any action. One primary per view (band or form end); secondary = bordered; ghost in dense rows; destructive only with the verb and the count.",
+    "never": "Hand-rolled buttons; two primaries; a colour on the secondary border.",
+    "tune": "variant · size — never className colours"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.dropdownmenu",
+   "kind": "component",
+   "value": {
+    "name": "DropdownMenu",
+    "when": "Band overflow (More) and row overflow.",
+    "never": "Navigation between leaves.",
+    "tune": "≤7 items, groups split by separators"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.contextmenu",
+   "kind": "component",
+   "value": {
+    "name": "ContextMenu",
+    "when": "Workbench canvases only.",
+    "never": "Lists — use row actions.",
+    "tune": "—"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.sectionswitch",
+   "kind": "component",
+   "value": {
+    "name": "SectionSwitch",
+    "when": "The leaf's sections (different row sets or geometries), in the band, options from sections.ts.",
+    "never": "A hand-typed Segmented; sections inside the Filter; a second tab row in the body.",
+    "tune": "2–6 options; ?view= slug"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20; widened from 2–5 to 2–6 by owner decision 2026-11-28 (batch 1 item 3 B: Produce's Arena became a view of Models, six sections)"
+  },
+  {
+   "id": "component.segmented",
+   "kind": "component",
+   "value": {
+    "name": "Segmented",
+    "when": "Exclusive single-choice facets inside an open Filter.",
+    "never": "Leaf sections (use SectionSwitch); a cap shown as a count.",
+    "tune": "counts tri-state: number · — (unknown) · none"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.bandfilter",
+   "kind": "component",
+   "value": {
+    "name": "BandFilter",
+    "when": "All facet filters of a leaf: one 'Filter' item; open = full band row; collapsed = non-default chips.",
+    "never": "Permanent facet cards in the body.",
+    "tune": "facet params in the URL (replace)"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.facetbar",
+   "kind": "component",
+   "value": {
+    "name": "FacetBar",
+    "when": "Inside an open BandFilter or a left facet panel.",
+    "never": "An always-open card above a list.",
+    "tune": "≤3 groups"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.tabs",
+   "kind": "component",
+   "value": {
+    "name": "Tabs",
+    "when": "Facets of ONE object: Detail template, or an Inspector (≤4).",
+    "never": "Leaf sections.",
+    "tune": "≤5; ?tab="
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.input-textarea",
+   "kind": "component",
+   "value": {
+    "name": "Input / Textarea",
+    "when": "Text. Width tier by expected answer length.",
+    "never": "w-full by default; placeholder as label.",
+    "tune": "w-field-xs 160 · sm 240 · md 360 · lg 100%"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.select",
+   "kind": "component",
+   "value": {
+    "name": "Select",
+    "when": "≤7 known options.",
+    "never": "More options (search instead); 2–3 options (Segmented).",
+    "tune": "—"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.switch",
+   "kind": "component",
+   "value": {
+    "name": "Switch",
+    "when": "Settings that apply immediately.",
+    "never": "Anything that needs Save.",
+    "tune": "label left, switch right, --row-default"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.pathpicker",
+   "kind": "component",
+   "value": {
+    "name": "PathPicker",
+    "when": "Every host path field.",
+    "never": "Free-text paths.",
+    "tune": "—"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.fieldlabel-subsectionheading",
+   "kind": "component",
+   "value": {
+    "name": "FieldLabel / SubsectionHeading",
+    "when": "Form labels and group heads.",
+    "never": "Local copies of these helpers.",
+    "tune": "label = type-label text-fg · group head = type-subtitle"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.row-stackedrow",
+   "kind": "component",
+   "value": {
+    "name": "Row / StackedRow",
+    "when": "Every list item; StackedRow when the pane is narrower than 560px.",
+    "never": "Ad-hoc flex rows; cards for a ranked queue.",
+    "tune": "density: --row-dense 32 · default 44 · spacious 56"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.card",
+   "kind": "component",
+   "value": {
+    "name": "Card",
+    "when": "Grid geometry only: things recognised by look or facts.",
+    "never": "Wrapping sections, stats or forms.",
+    "tune": "—"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.masterdetail",
+   "kind": "component",
+   "value": {
+    "name": "MasterDetail",
+    "when": "Side nav + main (settings groups, notes tree, chat threads); one at a time under 720px.",
+    "never": "Two independent lists.",
+    "tune": "open state in the URL"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.sidepanel",
+   "kind": "component",
+   "value": {
+    "name": "SidePanel",
+    "when": "Left nav panel or right Inspector; a sheet on phones via the config opener.",
+    "never": "A third column.",
+    "tune": "opener='filters' etc. for phones"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.sheet",
+   "kind": "component",
+   "value": {
+    "name": "Sheet",
+    "when": "Drawer: create/edit with >3 fields or that needs the page as context.",
+    "never": "Navigation.",
+    "tune": "portal through FrameOverlay"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.dialog",
+   "kind": "component",
+   "value": {
+    "name": "Dialog",
+    "when": "Confirm a permanent action; ≤3 fields.",
+    "never": "Reading; multi-step flows.",
+    "tune": "destructive verb + count on the button"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.detailmodal",
+   "kind": "component",
+   "value": {
+    "name": "DetailModal",
+    "when": "Read a long record from a list.",
+    "never": "Editing.",
+    "tune": "—"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.statusbadge",
+   "kind": "component",
+   "value": {
+    "name": "StatusBadge",
+    "when": "Every state word; tone from the backend enum via roleOf().",
+    "never": "Choosing a tone locally; colour without the word.",
+    "tune": "tone · showDot"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.badge",
+   "kind": "component",
+   "value": {
+    "name": "Badge",
+    "when": "Static tags (project, kind).",
+    "never": "States.",
+    "tune": "variant"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.metriccard",
+   "kind": "component",
+   "value": {
+    "name": "MetricCard",
+    "when": "Being replaced by a hairline summary strip (value = type-display, label = type-label).",
+    "never": "Grids of boxed stats.",
+    "tune": "—"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.progress-timeline",
+   "kind": "component",
+   "value": {
+    "name": "Progress / Timeline",
+    "when": "Measured progress; chronologies.",
+    "never": "Indeterminate busy states.",
+    "tune": "—"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.emptystate",
+   "kind": "component",
+   "value": {
+    "name": "EmptyState",
+    "when": "Every zero or error state: what it means and what to do.",
+    "never": "Blank areas; 'No data'.",
+    "tune": "bare inside framed areas"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.loadingskeleton",
+   "kind": "component",
+   "value": {
+    "name": "LoadingSkeleton",
+    "when": "Loading, in the body's own geometry.",
+    "never": "Spinners inside a slide.",
+    "tune": "lines"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.toast",
+   "kind": "component",
+   "value": {
+    "name": "Toast",
+    "when": "Confirm that a background action finished.",
+    "never": "Health or alerts (the bell only — owner rule).",
+    "tune": "—"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.tooltip",
+   "kind": "component",
+   "value": {
+    "name": "Tooltip",
+    "when": "Name an icon-only control.",
+    "never": "Information found nowhere else.",
+    "tune": "—"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  },
+  {
+   "id": "component.markdowncontent",
+   "kind": "component",
+   "value": {
+    "name": "MarkdownContent",
+    "when": "Agent-authored text, verbatim.",
+    "never": "Summaries of it.",
+    "tune": "headings map to type-subtitle / type-lead"
+   },
+   "reason": "layout system, owner decision B/A 2026-11-20"
+  }
+ ]
+}

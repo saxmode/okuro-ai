@@ -1,6 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
+import { Link } from "react-router";
 
 import { ABOUT_UNKNOWN, fetchAbout } from "@/lib/about-api";
+import { TERMS_ROUTE, fetchTerms, formatAcceptedAt, isTerms } from "@/lib/terms-api";
 
 /**
  * /about — what okuro is, plus project/license/security facts. Product
@@ -27,6 +29,15 @@ export function AboutPage() {
     queryFn: fetchAbout,
     staleTime: Infinity,
   });
+  // Same rule as the credit: the block's link renders at first paint, the
+  // acceptance line joins it when the fetch lands, and a failure drops only
+  // that line. `isTerms` guards the shape, not just the status.
+  const { data: termsData } = useQuery({
+    queryKey: ["terms"],
+    queryFn: fetchTerms,
+    staleTime: 60_000,
+  });
+  const terms = isTerms(termsData) ? termsData : null;
 
   return (
     <div className="page-shell space-y-10">
@@ -143,6 +154,82 @@ export function AboutPage() {
                 LICENSE
               </a>
               .
+            </p>
+          </section>
+
+          {/* THIRD-PARTY COMPONENTS — DATA, NOT COPY (2026-09-23). This block
+              was hand-written when SearXNG shipped and it listed SearXNG only;
+              ComfyUI (GPL-3.0, cloned and run unmodified since long before)
+              was missing, because nothing connected "okuro bundles software"
+              to "the page that discloses it". The list now comes from
+              `okuro.system.third_party` through GET /api/about, and a test
+              over that declaration refuses a bundled component that is not in
+              it. Adding an entry here is no longer possible, and no longer
+              needed.
+
+              Links use text-fg + underline, not text-accent: the accent token
+              is a FILL colour in some kits (#000000 on a near-black surface,
+              measured 2026-09-22). The exact pinned commit stays in
+              Settings › Keys — this page carries the licence, not the build.
+
+              The block does not render before the fetch lands. That is the
+              same trade the Author block already makes: the aside's other
+              sections are the page at first paint, and a licence line that
+              flickers in is better than a spinner holding the prose. */}
+          {about.third_party.length > 0 && (
+            <section className="space-y-1.5" data-testid="about-third-party">
+              <h2 className="case-label text-2xs tracking-widest">Third-party components</h2>
+              {about.third_party.map((component) => (
+                <p key={component.id} data-testid={`about-third-party-${component.id}`}>
+                  <span className="text-fg">{component.name}</span> — {component.purpose}{" "}
+                  Licensed {component.license}; {component.relationship} Source:{" "}
+                  <a
+                    href={component.source_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-fg underline underline-offset-2 hover:text-fg-muted"
+                  >
+                    {component.source_url.replace(/^https:\/\//, "")}
+                  </a>{" "}
+                  ·{" "}
+                  <a
+                    href={component.license_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-fg underline underline-offset-2 hover:text-fg-muted"
+                  >
+                    licence
+                  </a>
+                  .
+                </p>
+              ))}
+            </section>
+          )}
+
+          {/* TERMS OF USE (owner decision 2026-10-12): accepted at install,
+              shown here with the version and date that were recorded. The
+              full text is About · TERMS; the link is in-app, so it is a
+              router Link, not an external `_blank` anchor. */}
+          <section className="space-y-1.5" data-testid="about-terms">
+            <h2 className="case-label text-2xs tracking-widest">Terms of use</h2>
+            {terms && (
+              <p data-testid="about-terms-status">
+                {terms.accepted ? (
+                  <>
+                    You accepted version {terms.accepted.version} on{" "}
+                    {formatAcceptedAt(terms.accepted.accepted_at)}.
+                    {!terms.current && <> This okuro ships version {terms.version}.</>}
+                  </>
+                ) : (
+                  <>Version {terms.version} — not accepted on this machine.</>
+                )}{" "}
+                Use is at your own risk.
+              </p>
+            )}
+            <p>
+              <Link to={TERMS_ROUTE} className="text-fg underline underline-offset-2 hover:text-fg-muted">
+                Read the full terms
+              </Link>
             </p>
           </section>
 

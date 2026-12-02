@@ -20,9 +20,16 @@ salt
 # Frontend build artifacts: node_modules is huge; dist/ is built locally
 # per-machine by scripts/update.sh (pnpm install + pnpm build) and pinned to
 # HEAD via dist/.commit-sha. No CI artifact distribution. Never commit dist/.
-src/okuro/web/frontend/node_modules/
+# node_modules at ANY depth: a vitest run one folder too high (2026-10-11) left
+# src/okuro/web/node_modules/.vite/ untracked, and the relay stale gate named
+# it "uncommitted edits" during a deploy (2026-10-19). No trailing slash: a
+# worktree's node_modules is a SYMLINK, which `node_modules/` does not match.
+node_modules
 src/okuro/web/frontend/*.tsbuildinfo
 src/okuro/web/dist/
+# okuro-deploy stages the SPA beside dist and swaps it in (scripts/swap-dist.py).
+src/okuro/web/dist.next-*/
+src/okuro/web/dist.prev-*/
 # Prism single-file HTML export template — built by `pnpm build:export`.
 src/okuro/web/export-dist/
 # redline in-frame overlay IIFE — built by `pnpm build:overlay`, served at

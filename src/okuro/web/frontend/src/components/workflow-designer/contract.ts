@@ -61,8 +61,27 @@ export type SubtaskData = {
   /** phase-level; any node in the phase sets it for the whole phase */
   serialize?: boolean;
   fan_out?: FanOut;
+  /** phase-level decision gate (flow_compiler ``_validate_gate``). The
+   *  inspector shows it read-only; it is authored in the graph and MUST
+   *  survive every autosave — see ``normalizeSubtaskData``. */
+  decision_gate?: DecisionGateData;
+  /** S4 — brain tables this subtask may write. */
+  mutates_store?: string[];
   /** canvas-only: the short label drawn on the node. Never read by the compiler. */
   title?: string;
+  /** F2 — present: an engine job step (see ``JobData``), carried whole. */
+  job?: JobData;
+};
+
+/** ``data.decision_gate`` as the compiler reads it. Open on purpose: the
+ *  compiler owns the schema, this editor only carries it. */
+export type DecisionGateData = {
+  id?: string;
+  prompt?: string;
+  options?: { id?: string; label?: string; [key: string]: unknown }[];
+  subject_from_phase?: number | string;
+  subject_artifact_id?: string;
+  [key: string]: unknown;
 };
 
 /** ``node.data`` for ANY node on the canvas, subtask or decoration. Every
@@ -78,6 +97,106 @@ export type NodeData = Partial<Omit<SubtaskData, "kind">> & {
   kind?: string;
   [key: string]: unknown;
 };
+
+// ---- F2: node KINDS ---------------------------------------------------------
+//
+// A subtask node is one of two kinds, decided by ``data.job`` exactly as the
+// compiler decides it (flow_compiler._validate_node):
+//
+//   agent — no ``job``: an AI agent runs it, so a role is REQUIRED.
+//   job   — ``job = {kind, args}``: an engine job step (okuro.jobs). A role
+//           matters only when the job itself runs an agent (research: the
+//           role becomes ``job.args.role``); every other kind runs no agent,
+//           and a role there has no effect — this editor says so as an issue.
+//
+// A gate is not a node kind: it is ``decision_gate`` on whichever node of the
+// phase it guards, agent or job.
+
+/** Job kinds whose job runs an AGENT — the drawn role becomes ``job.args.role``.
+ *  MIRROR of ``okuro.jobs.kinds.Kind.agent``; a Python test parses this list and
+ *  fails when the two disagree (tests/orchestrator/test_job_node_role.py). */
+export const AGENT_JOB_KINDS = ["research"] as const;
+
+/** The label the engine gives a step that runs no agent — not a catalogue role. */
+export const JOB_ROLE = "job";
+
+export type JobData = {
+  kind?: string;
+  args?: Record<string, unknown>;
+  args_file?: string;
+  /** What the owner reads in the activity log ("Downloading the text
+   *  encoder · …"): a short name, no article. Optional — without it the feed
+   *  says the file name. MIRROR of ``job_step.clean_label`` / ``LABEL_MAX``. */
+  label?: string;
+  [key: string]: unknown;
+};
+
+export const JOB_LABEL_MAX = 60;
+
+/** ``job.label`` as the compiler keeps it: one space, trimmed, at most
+ *  JOB_LABEL_MAX; "" when there is nothing to keep. */
+export function cleanJobLabel(value: unknown): string {
+  return typeof value === "string"
+    ? value.split(/\s+/).filter(Boolean).join(" ").slice(0, JOB_LABEL_MAX).trim()
+    : "";
+}
+
+export type NodeKind = "agent" | "job";
+
+/** ``data.job`` when the node is a job step, else null. */
+export function jobOf(data: NodeData | undefined | null): JobData | null {
+  const job = data?.job as JobData | undefined;
+  return job && typeof job === "object" && String(job.kind ?? "").trim() ? job : null;
+}
+
+export function nodeKindOf(data: NodeData | undefined | null): NodeKind {
+  return jobOf(data) ? "job" : "agent";
+}
+
+export function jobRunsAgent(job: JobData | null): boolean {
+  return !!job && (AGENT_JOB_KINDS as readonly string[]).includes(String(job.kind));
+}
+
+/** The role the step will actually RUN as — what the compiler resolves:
+ *  an agent node's role; for an agent-running job the drawn role, else its
+ *  ``args.role``; "" for a job that runs no agent. */
+export function effectiveRole(data: NodeData): string {
+  const role = String(data.role ?? "").trim();
+  const job = jobOf(data);
+  if (!job) return role;
+  if (!jobRunsAgent(job)) return "";
+  return (role && role !== JOB_ROLE ? role : "") || String(job.args?.role ?? "").trim();
+}
+
+function clip(text: string, n: number): string {
+  const one = text.replace(/\s+/g, " ").trim();
+  return one.length > n ? one.slice(0, n - 1) + "…" : one;
+}
+
+function baseName(path: string): string {
+  return path.split("/").filter(Boolean).pop() ?? path;
+}
+
+/** One line saying what the job will be given — the thing an author checks
+ *  on a job node instead of a prompt. Never the whole args object. */
+export function jobArgsSummary(job: JobData): string {
+  const a = job.args ?? {};
+  const parts: string[] = [];
+  if (typeof a.catalog_id === "string" && a.catalog_id) parts.push(a.catalog_id);
+  if (typeof a.file === "string" && a.file) parts.push(baseName(a.file));
+  if (Array.isArray(a.items)) parts.push(`${a.items.length} run${a.items.length === 1 ? "" : "s"}`);
+  if (typeof a.sh === "string" && a.sh) parts.push(clip(a.sh, 48));
+  if (Array.isArray(a.cmd)) parts.push(clip(a.cmd.map(String).join(" "), 48));
+  if (typeof a.prompt === "string" && a.prompt) parts.push(clip(a.prompt.split("\n")[0] ?? "", 48));
+  if (typeof job.args_file === "string" && job.args_file) {
+    parts.push(`args from ${baseName(job.args_file)}`);
+  }
+  if (!parts.length) {
+    const n = Object.keys(a).length;
+    parts.push(n ? `${n} arg${n === 1 ? "" : "s"}` : "no args");
+  }
+  return parts.join(" · ");
+}
 
 export const DEFAULT_RISK: Risk = "MED";
 export const DEFAULT_COMPLEXITY: Complexity = "standard";
@@ -102,8 +221,61 @@ export function newSubtaskData(phase = 1, role = ""): SubtaskData {
  *  rather than the inspector's empty form fields. Optional-and-empty is dropped;
  *  required fields are kept verbatim EVEN WHEN INVALID so the author does not
  *  lose a half-finished node on save — validity is reported, not enforced. */
+/** Keys the inspector EDITS, and so the normalizer rebuilds. Every other key
+ *  on ``node.data`` is carried through verbatim. */
+const OWNED_KEYS: ReadonlySet<string> = new Set([
+  "kind", "phase", "role", "prompt", "acceptance_criteria", "outputs", "risk",
+  "complexity", "artifact_name", "phase_name", "title", "serialize", "fan_out",
+]);
+
+/** Graph keys the designer EDITS (writes from its own state). Every other
+ *  top-level key — ``project``, ``invariants``, ``auto_replan``, ``viewport``,
+ *  any key a later release adds — and every ``settings`` key but
+ *  ``portLayout`` is carried through verbatim (B9, C04). */
+const OWNED_GRAPH_KEYS: ReadonlySet<string> = new Set(["nodes", "edges", "settings", "run_policy"]);
+
+export interface CarriedGraph {
+  keys: Record<string, unknown>;
+  settings: Record<string, unknown>;
+}
+
+/** What a save must write back unchanged — the same rule as
+ *  ``normalizeSubtaskData``, one level up. A PUT replaces the whole graph, so
+ *  a key this editor does not know is a key its first autosave deletes: the
+ *  drawn workflow's invariants and auto_replan (its re-plan safety keys) and
+ *  its project were lost that way, and only bundled ids were masked by the
+ *  shipped fallback in run_options. */
+export function carriedGraphKeys(graph: Record<string, unknown> | null | undefined): CarriedGraph {
+  const keys: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(graph ?? {})) {
+    if (!OWNED_GRAPH_KEYS.has(key) && value !== undefined) keys[key] = value;
+  }
+  const st = graph?.settings;
+  const settings: Record<string, unknown> = {};
+  if (st && typeof st === "object" && !Array.isArray(st)) {
+    for (const [key, value] of Object.entries(st as Record<string, unknown>)) {
+      if (key !== "portLayout" && value !== undefined) settings[key] = value;
+    }
+  }
+  return { keys, settings };
+}
+
 export function normalizeSubtaskData(data: NodeData): SubtaskData {
+  // KEEP WHAT THIS EDITOR DOES NOT OWN (O2). This runs on every autosave, and it
+  // used to rebuild `data` from a whitelist, so `decision_gate`,
+  // `mutates_store`, `quote_verification`, `inputs`, `target_paths`,
+  // `contract_id` — fields the compiler reads but the inspector has no control
+  // for — were deleted the first time anyone moved a node. For a drawn gate
+  // that silently removes the approval from the flow (and, since O1, the
+  // arming of the whole run). Same lesson as fan_out below: a normalizer must
+  // not decide which parts of the contract survive. Only keys it owns are
+  // normalized; the rest pass through unchanged.
+  const carried: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(data)) {
+    if (!OWNED_KEYS.has(key) && value !== undefined) carried[key] = value;
+  }
   const out: SubtaskData = {
+    ...carried,
     kind: SUBTASK_KIND,
     phase: Number(data.phase ?? 1),
     role: String(data.role ?? ""),
@@ -146,6 +318,16 @@ export function normalizeSubtaskData(data: NodeData): SubtaskData {
     out.fan_out = { ...fan, over: String(fan.over ?? "") };
   }
 
+  // A job is carried whole (the compiler owns its schema); only its label is
+  // the inspector's — kept on every autosave, cleaned the way the compiler
+  // keeps it, dropped when blank.
+  const job = jobOf(out as NodeData);
+  if (job && "label" in job) {
+    const { label, ...rest } = job;
+    const clean = cleanJobLabel(label);
+    out.job = clean ? { ...rest, label: clean } : rest;
+  }
+
   return out;
 }
 
@@ -162,8 +344,20 @@ function cleanList(value: unknown): string[] {
 export function nodeIssues(data: NodeData, knownRoles?: readonly string[]): string[] {
   const issues: string[] = [];
   const role = String(data.role ?? "").trim();
-  if (!role) {
-    issues.push("no role — every part needs one");
+  const job = jobOf(data);
+  if (job) {
+    // F2 — a job step needs no role. One that runs an agent may name the
+    // agent's role (catalogue-checked like any role); one that runs none
+    // cannot use a role at all, so a role there is a mistake to show.
+    if (role && role !== JOB_ROLE) {
+      if (!jobRunsAgent(job)) {
+        issues.push(`role '${role}' has no effect — a ${String(job.kind)} job runs no agent`);
+      } else if (knownRoles && knownRoles.length && !knownRoles.includes(role)) {
+        issues.push(`role '${role}' is not in the role catalogue`);
+      }
+    }
+  } else if (!role) {
+    issues.push("no role — an agent part needs one");
   } else if (knownRoles && knownRoles.length && !knownRoles.includes(role)) {
     issues.push(`role '${role}' is not in the role catalogue`);
   }

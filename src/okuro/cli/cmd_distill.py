@@ -51,10 +51,11 @@ def lessons(status: str, limit: int, full: bool):
 
     if not full:
         console.print(data_table(
-            ["id", "class", "surface", "target", "corrob.", "status"],
+            ["id", "class", "surface", "target", "runs", "sessions", "status"],
             [[str(r["id"]), r["lesson_class"] or "-", r["target_surface"] or "-",
               r["target_ref"] or "(surface-wide)",
-              str(r["corroboration_count"]), r["status"]] for r in rows],
+              str(r.get("independent_runs") or 0), str(r["corroboration_count"]),
+              r["status"]] for r in rows],
         ))
         return
 
@@ -64,8 +65,8 @@ def lessons(status: str, limit: int, full: bool):
                       f"-> {r['target_surface']}/{r['target_ref'] or '(surface-wide)'}")
         console.print(f"  {r['lesson_text']}")
         console.print(
-            f"  corroborated by {r['corroboration_count']} distinct sessions "
-            f"(cluster {r['cluster_id']}), markers: "
+            f"  asserted in {r.get('independent_runs') or 0} independent runs "
+            f"({r['corroboration_count']} distinct sessions, cluster {r['cluster_id']}), markers: "
             f"{', '.join(r['markers']) or '(none)'}"
         )
         if r.get("approved_by"):

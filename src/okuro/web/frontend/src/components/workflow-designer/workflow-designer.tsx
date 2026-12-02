@@ -8,11 +8,11 @@ import {
   addEdge,
   applyEdgeChanges,
   applyNodeChanges,
-  MarkerType,
   useReactFlow,
   type Connection,
   type Edge,
   type EdgeChange,
+  type EdgeTypes,
   type Node,
   type NodeChange,
   type NodeProps,
@@ -29,20 +29,35 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { FlowCanvas } from "@/components/graph/canvas";
-import { dagreLayout, reconcileEdgePorts } from "@/components/graph/nodes";
+import { FlowCanvas, useCanvasZoom, useInsetView } from "@/components/graph/canvas";
+import { alignPositions, dagreLayout, reconcileEdgePorts } from "@/components/graph/nodes";
 import { NodeViewContext } from "@/components/graph/nodes";
-import { useGraphEditor } from "@/components/graph/editor";
-import { BridgeContext, FlowNode, NOOP_BRIDGE } from "@/components/graph/nodes";
+import { CopyPlus, Plus, Redo2, Settings2, SquareDashedMousePointer, StickyNote, Trash2, Undo2 } from "lucide-react";
+import { Dock, dockZoomItem, useDockToast, type DockGroup, type DockItem } from "@/components/ui/dock";
+
+import {
+  useEditorSidePanel,
+  useGraphClipboard,
+  useGraphDock,
+  useGraphEditor,
+  useGraphHistory,
+  useGraphKeyboard,
+  useGraphSelection,
+} from "@/components/graph/editor";
+import { usePaneKeyboardArmed } from "@/lib/pane-active";
+import { BridgeContext, FlowNode, LabeledEdge, NOOP_BRIDGE } from "@/components/graph/nodes";
 import {
   roleApi,
   workflowApi,
+  type AutoApproveRisk,
   type CompileResult,
   type WorkflowDetail,
+  type WorkflowRunPolicyView,
 } from "@/lib/api";
 import type { RoleInfo } from "@/types/api";
 
 import {
+  carriedGraphKeys,
   graphIssues,
   isSubtask,
   newSubtaskData,
@@ -52,7 +67,10 @@ import {
   type NodeData,
 } from "./contract";
 import { WorkflowInspector } from "./workflow-inspector";
+import { startTask } from "@/lib/task-start";
+import { RUN_POLICY_LABEL, RUN_POLICY_SOURCE, WorkflowRunDialog } from "./workflow-run-dialog";
 import { useWorkflowNodeView } from "./workflow-node-view";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
 
 /** Both node types render through the SAME component /flow uses. What makes a
  *  subtask look and behave like a subtask is the view config, not a second
@@ -73,15 +91,23 @@ const NEW_NAME = "Untitled workflow";
  *  subtask never lands on top of the one above it. */
 const STACK_GAP = 260;
 const ORIGIN = "web-workflow-designer";
-const EDGE_TYPES = {};
 const ACCENT = "var(--color-accent)";
 
-// Edges are DEPENDENCIES, so they are directed and read as such: an arrowhead,
-// no label, no styling vocabulary borrowed from /flow (where an edge can mean
-// anything the author wants it to).
-const DEFAULT_EDGE = {
-  markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16 },
-};
+// Edges draw through the SAME component /flow uses (owner ruling 2026-10-11:
+// one edge language): a gradient from the source node's colour to the
+// target's, the arrowhead in the target's colour. The colours come from this
+// view's colorOf, so a dependency reads risk → risk.
+//
+// What stays /flow's alone is the edge VOCABULARY. An edge here is a
+// dependency and nothing else, so it carries no label and no path style —
+// serialize() stores only id/source/target, and the type below is applied on
+// load, never saved.
+// nodes.tsx is untyped (its @ts-nocheck header), so the cast sits here, at the
+// one boundary where a typed file meets it.
+const EDGE_TYPES: EdgeTypes = { labeled: LabeledEdge as EdgeTypes[string] };
+const DEFAULT_EDGE = { type: "labeled" };
+/** A part is an element of the Dock's surface: the others dim while one is picked (ui/dock.css). */
+const DOCK_ELEMENT = { "data-dock-element": "" } as Node["domAttributes"];
 
 /** True when a dimensions change came from a NodeResizer drag rather than from
  *  ReactFlow measuring a node it just mounted. Only the former is an edit worth
@@ -106,6 +132,12 @@ const NOOP_SYNC_ID = () => {};
 export function WorkflowDesigner({ workflowId, syncId = NOOP_SYNC_ID }: Props) {
   const navigate = useNavigate();
   const rf = useReactFlow();
+  // fits frame the part the Dock's home slot leaves free (graph/canvas useInsetView, N8)
+  const insetView = useInsetView();
+  // CO-PRESENCE: Compile and Run are steps of okuro's guide (it never presses Run); the tools
+  // are WorkflowDock's.
+  const { ref: coCompile } = useCopresenceTarget("ui:workflows.compile", "Compile");
+  const { ref: coRun } = useCopresenceTarget("ui:workflows.run", "Run");
 
   const [nodes, setNodes] = React.useState<Node[]>([]);
   const [edges, setEdges] = React.useState<Edge[]>([]);
@@ -117,24 +149,61 @@ export function WorkflowDesigner({ workflowId, syncId = NOOP_SYNC_ID }: Props) {
   // Graph-level, exactly like okuro-flow persists its own `portMode`: how a
   // diagram is READ is a property of the diagram, not of any one node.
   const [portLayout, setPortLayout] = React.useState<PortLayout>("tb");
-  const [selectedId, setSelectedId] = React.useState<string | null>(null);
+  // F5 — graph-level too: the run policy THIS workflow declares (null = it
+  // declares none, so a run gets the shipped or default one — `effective`).
+  const [runPolicy, setRunPolicy] = React.useState<AutoApproveRisk | null>(null);
+  const [effectivePolicy, setEffectivePolicy] = React.useState<WorkflowRunPolicyView | undefined>();
+  const [runOpen, setRunOpen] = React.useState(false);
+  const [runParams, setRunParams] = React.useState<string[]>([]);
+  // ONE selection source: the canvas's own node.selected (click, shift-drag
+  // box, ctrl/cmd-click). The inspector edits the single selected part.
+  const selection = useGraphSelection(nodes);
+  const selected = selection.single;
+  const selectedId = selected ? selected.id : null;
+  // The shared editor shell (option A, step 4). "pinned": this panel also
+  // holds the workflow's own settings, so on desktop it stays open; on a
+  // phone it is a drawer behind the frame's opener, closed by default — it
+  // used to have no closed state and covered the whole canvas.
+  const side = useEditorSidePanel({ selCount: selection.count, policy: "pinned", openerLabel: "settings" });
+  // Phone header: the controls behind ⋯ (owner ruling W6). Inert on desktop.
+  const [topMore, setTopMore] = React.useState(false);
+  // Tablet box-select mode: one-finger drag draws a selection box.
+  const [multiSelect, setMultiSelect] = React.useState(false);
   const [roles, setRoles] = React.useState<RoleInfo[]>([]);
   const [compiled, setCompiled] = React.useState<CompileResult | null>(null);
   const [compiling, setCompiling] = React.useState(false);
   const [msg, setMsg] = React.useState("");
 
+  // Live state, reachable from callbacks that must stay IDENTITY-STABLE. A
+  // `serialize` or an `addSubtask` that changed identity on every node mutation
+  // would re-render the canvas mid-gesture, and React Flow reads a re-render
+  // during a pointer interaction as a drag — the click is then dropped and
+  // onNodeClick never fires. So these callbacks read state through a mirror
+  // instead of listing it as a dependency.
+  //
+  // The mirrors are written in ONE layout effect below, never during render.
   const nodesRef = React.useRef(nodes);
-  nodesRef.current = nodes;
   const edgesRef = React.useRef(edges);
-  edgesRef.current = edges;
   const nameRef = React.useRef(name);
-  nameRef.current = name;
   const descRef = React.useRef(description);
-  descRef.current = description;
   const portLayoutRef = React.useRef(portLayout);
-  portLayoutRef.current = portLayout;
+  const runPolicyRef = React.useRef(runPolicy);
+  // The loaded graph's keys this editor does not edit (B9, C04) — written back
+  // verbatim by serialize(). Set only by adoptDoc, so it is not render state.
+  const carriedRef = React.useRef(carriedGraphKeys(null));
 
+  // an act the Dock reports itself (a toast with Undo) runs QUIETLY: no second message here
+  const quiet = React.useRef(false);
+  const quietly = (fn: () => void) => () => {
+    quiet.current = true;
+    try {
+      fn();
+    } finally {
+      quiet.current = false;
+    }
+  };
   const flash = (text: string) => {
+    if (quiet.current) return;
     setMsg(text);
     setTimeout(() => setMsg(""), 2200);
   };
@@ -171,6 +240,13 @@ export function WorkflowDesigner({ workflowId, syncId = NOOP_SYNC_ID }: Props) {
   });
   // 409 adoption, base_rev and the save badge are the coordinator's business
   // now — this editor only says WHEN something changed.
+  // currentIdRef / dirtyRef / loadingRef are plain useRef objects created once
+  // inside the coordinator, so their identity never changes. They are listed in
+  // the dependency arrays below anyway: a ref that arrives through a custom
+  // hook cannot be PROVEN stable at this call site, and listing a value that
+  // never changes costs nothing while an omission is indistinguishable from the
+  // omission that matters. (/flow once autosaved a blank graph over a real one
+  // because a dependency array left out a function that closed over state.)
   const { saveState, markDirty, doSave, adoptMeta, currentIdRef, dirtyRef, loadingRef } = editor;
 
   const roleIds = React.useMemo(() => roles.map((r) => r.id), [roles]);
@@ -189,6 +265,67 @@ export function WorkflowDesigner({ workflowId, syncId = NOOP_SYNC_ID }: Props) {
     };
   }, []);
 
+  // ---- undo / redo ----
+  // The shared graph/editor history (option A). A step is the GRAPH as
+  // serialize() writes it — no selection, no measurement — so a click or a
+  // re-measure is never a step; settings stay out, as in /flow.
+  const { undo, redo, reset: resetHistory, canUndo, canRedo } = useGraphHistory({
+    snapshot: () => {
+      const g = serialize();
+      return JSON.stringify({ nodes: g.nodes, edges: g.edges });
+    },
+    apply: (str) => {
+      const g = JSON.parse(str) as { nodes: Node[]; edges: Edge[] };
+      setNodes(g.nodes);
+      setEdges(g.edges.map((e) => ({ ...e, ...DEFAULT_EDGE })));
+      markDirty();
+    },
+    watch: [nodes, edges],
+    onFlash: flash,
+  });
+
+  // ---- copy / paste / align / keyboard ----
+  // The shared graph/editor behaviours, as /flow has them: ⌘Z / ⌘⇧Z / ⌘Y,
+  // ⌘C / ⌘V, the WASD align chord and the Space-pan guard — armed only while
+  // this pane is the one on screen.
+  const freshId = (prefix: string) =>
+    `${prefix}${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
+  const { copy, paste, duplicate } = useGraphClipboard<Node, Edge>({
+    getNodes: () => nodesRef.current,
+    getEdges: () => edgesRef.current,
+    setNodes,
+    setEdges,
+    newId: (_base, kind) => freshId(kind === "edge" ? "e" : "n"),
+    afterPaste: () => markDirty(),
+    onFlash: flash,
+    noun: "part",
+  });
+  const align = (dir: "left" | "right" | "top" | "bottom") => {
+    const pos = alignPositions(nodesRef.current.filter((n) => n.selected), dir) as Record<
+      string,
+      { x: number; y: number }
+    > | null;
+    if (!pos) return false;
+    setNodes((ns) => ns.map((n) => (pos[n.id] ? { ...n, position: pos[n.id]! } : n)));
+    markDirty();
+    flash("aligned " + dir);
+    return true;
+  };
+  const deleteSelected = () => {
+    const ids = new Set(nodesRef.current.filter((n) => n.selected).map((n) => n.id));
+    if (!ids.size) return;
+    setEdges((es) => es.filter((e) => !ids.has(e.source) && !ids.has(e.target)));
+    setNodes((ns) => ns.filter((n) => !ids.has(n.id)));
+    markDirty();
+    flash("deleted " + ids.size + " part" + (ids.size > 1 ? "s" : ""));
+  };
+  const kbdArmed = usePaneKeyboardArmed();
+  useGraphKeyboard({
+    armed: kbdArmed,
+    actions: () => ({ undo, redo, copy, paste, align }),
+    rootSelector: ".wf-root",
+  });
+
   // ---- load / adopt ----
   const adoptDoc = React.useCallback((d: WorkflowDetail) => {
     loadingRef.current = true;
@@ -200,7 +337,7 @@ export function WorkflowDesigner({ workflowId, syncId = NOOP_SYNC_ID }: Props) {
       ...n,
       type: n.type || (isSubtask(n.data as NodeData) ? "subtask" : "note"),
     }));
-    const es = ((g.edges as Edge[]) || []).map((e) => ({ ...DEFAULT_EDGE, ...e }));
+    const es = ((g.edges as Edge[]) || []).map((e) => ({ ...e, ...DEFAULT_EDGE }));
     // The same reconciliation /flow does, from the same module: React Flow
     // refuses an edge whose handle the node does not declare and silently
     // does not draw it. This store holds two documents today, so the audit
@@ -219,8 +356,14 @@ export function WorkflowDesigner({ workflowId, syncId = NOOP_SYNC_ID }: Props) {
     setDescription(d.description || "");
     const st = (g as { settings?: { portLayout?: string } }).settings;
     setPortLayout(st?.portLayout === "lr" ? "lr" : "tb");
+    carriedRef.current = carriedGraphKeys(g as unknown as Record<string, unknown>);
+    const rp = g.run_policy?.auto_approve_risk;
+    setRunPolicy(rp === "none" || rp === "medium" || rp === "high" ? rp : null);
+    setEffectivePolicy(d.run_policy);
+    // A different document: its history starts here.
+    resetHistory();
     setTimeout(() => (loadingRef.current = false), 60);
-  }, [adoptMeta, loadingRef]);
+  }, [adoptMeta, loadingRef, resetHistory]);
 
   React.useEffect(() => {
     if (!workflowId) {
@@ -238,11 +381,13 @@ export function WorkflowDesigner({ workflowId, syncId = NOOP_SYNC_ID }: Props) {
     return () => {
       live = false;
     };
-  }, [workflowId, adoptDoc]);
+  }, [workflowId, adoptDoc, loadingRef]);
 
   // ---- serialize + autosave ----
   const serialize = React.useCallback(
     () => ({
+      // First, so nothing carried can shadow a key this editor owns.
+      ...carriedRef.current.keys,
       nodes: nodesRef.current.map((n) => ({
         id: n.id,
         type: n.type,
@@ -254,14 +399,35 @@ export function WorkflowDesigner({ workflowId, syncId = NOOP_SYNC_ID }: Props) {
           : (n.data as NodeData),
       })),
       edges: edgesRef.current.map((e) => ({ id: e.id, source: e.source, target: e.target })),
-      settings: { portLayout: portLayoutRef.current },
+      settings: { ...carriedRef.current.settings, portLayout: portLayoutRef.current },
+      // F5 — written only when declared, so an undeclared workflow keeps
+      // inheriting the shipped/default policy instead of pinning "none".
+      ...(runPolicyRef.current ? { run_policy: { auto_approve_risk: runPolicyRef.current } } : {}),
     }),
     [],
   );
 
-  // Late-bind for the coordinator, now that serialize/adoptDoc exist.
-  serializeRef.current = serialize;
-  adoptRef.current = adoptDoc;
+  // ---- the ONE place every ref above is written ----
+  // A ref write during render is invisible to React: the value changes without
+  // a re-render, so anything that DOES render from it silently shows the old
+  // one. Keeping all seven writes here keeps the mirrors a side effect, which
+  // is what they are.
+  //
+  // useLayoutEffect, not useEffect: the autosave debounce is a pending
+  // setTimeout, and a passive effect can be preempted by a timer that has
+  // already come due — the save would then serialize a stale mirror. A layout
+  // effect flushes inside the commit, before the browser can run any timer.
+  React.useLayoutEffect(() => {
+    nodesRef.current = nodes;
+    edgesRef.current = edges;
+    nameRef.current = name;
+    descRef.current = description;
+    portLayoutRef.current = portLayout;
+    runPolicyRef.current = runPolicy;
+    // The late-bind the coordinator was built for — see serializeRef above.
+    serializeRef.current = serialize;
+    adoptRef.current = adoptDoc;
+  }, [nodes, edges, name, description, portLayout, runPolicy, serialize, adoptDoc]);
 
   // ---- graph editing ----
   const onNodesChange = React.useCallback(
@@ -302,7 +468,7 @@ export function WorkflowDesigner({ workflowId, syncId = NOOP_SYNC_ID }: Props) {
     const id = `n${Date.now().toString(36)}${Math.floor(Math.random() * 1e4).toString(36)}`;
     // New nodes land in the phase the author is currently working in, so
     // building a phase does not mean retyping the phase number every time.
-    const sel = nodesRef.current.find((n) => n.id === selectedId);
+    const sel = nodesRef.current.find((n) => n.selected);
     const phase = Number((sel?.data as NodeData | undefined)?.phase) || 1;
     const centre = rf.screenToFlowPosition
       ? rf.screenToFlowPosition({ x: window.innerWidth / 2, y: window.innerHeight / 2 })
@@ -330,9 +496,8 @@ export function WorkflowDesigner({ workflowId, syncId = NOOP_SYNC_ID }: Props) {
         },
       ];
     });
-    setSelectedId(id);
     markDirty();
-  }, [markDirty, rf, selectedId]);
+  }, [markDirty, rf]);
 
   const addNote = React.useCallback(() => {
     const id = `note${Date.now().toString(36)}`;
@@ -356,7 +521,7 @@ export function WorkflowDesigner({ workflowId, syncId = NOOP_SYNC_ID }: Props) {
       dagreLayout(ns, edgesRef.current, portLayoutRef.current === "lr" ? "LR" : "TB"),
     );
     markDirty();
-    setTimeout(() => rf.fitView({ duration: 220, padding: 0.18 }), 40);
+    setTimeout(() => insetView.fit({ duration: 220, padding: 0.18 }), 40);
   }, [markDirty, rf]);
 
   const updateSelected = React.useCallback(
@@ -438,7 +603,7 @@ export function WorkflowDesigner({ workflowId, syncId = NOOP_SYNC_ID }: Props) {
     } catch {
       flash("failed to delete");
     }
-  }, [navigate]);
+  }, [navigate, currentIdRef]);
 
   // ---- compile ----
   const compile = React.useCallback(async () => {
@@ -458,10 +623,29 @@ export function WorkflowDesigner({ workflowId, syncId = NOOP_SYNC_ID }: Props) {
     } finally {
       setCompiling(false);
     }
-  }, [doSave]);
+  }, [doSave, currentIdRef, dirtyRef]);
+
+  // ---- run (F5) ----
+  // Flush, then read the SAVED workflow's declared params and effective
+  // policy: the form asks for exactly what the start will check.
+  const openRun = React.useCallback(async () => {
+    const id = currentIdRef.current;
+    if (!id) {
+      flash("nothing saved to run yet");
+      return;
+    }
+    try {
+      if (dirtyRef.current) await doSave();
+      const d = await workflowApi.get(id);
+      setRunParams(d.declared_params ?? []);
+      setEffectivePolicy(d.run_policy);
+      setRunOpen(true);
+    } catch {
+      flash("failed to prepare the run");
+    }
+  }, [doSave, currentIdRef, dirtyRef]);
 
   // ---- derived ----
-  const selected = nodes.find((n) => n.id === selectedId) || null;
   const selectedIsSubtask = !!selected && isSubtask(selected.data as NodeData);
   const knownPhases = React.useMemo(
     () => phasesOf(nodes as Array<{ id: string; data?: NodeData }>),
@@ -475,11 +659,32 @@ export function WorkflowDesigner({ workflowId, syncId = NOOP_SYNC_ID }: Props) {
   const saveBadge =
     saveState === "saving" ? "saving…" : saveState === "saved" ? "saved" : saveState === "error" ? "save failed" : "";
 
+  // ---- THE DOCK (component.dock, the okuro-action-bar M3) is WorkflowDock below; the editor
+  // hands it the canvas, its acts and the pick. Its own component, so a zoom re-renders the
+  // Dock, never the whole editor mid-gesture.
+  const canvasRef = React.useRef<HTMLDivElement | null>(null);
+  const picked = React.useMemo(() => selection.nodes.map((n) => n.id), [selection]);
+  const deselect = React.useCallback(() => {
+    setNodes((ns) => (ns.some((n) => n.selected) ? ns.map((n) => (n.selected ? { ...n, selected: false } : n)) : ns));
+  }, []);
+  // the other parts dim while one is picked (component.dock: rest of the surface 0.42) — a
+  // projection only: serialize() writes none of it
+  // (one copy per node object, so a node React Flow already has keeps its identity)
+  const shown = React.useRef(new WeakMap<Node, Node>());
+  const shownNodes = React.useMemo(() => nodes.map((n) => {
+    let m = shown.current.get(n);
+    if (!m) { m = { ...n, domAttributes: DOCK_ELEMENT }; shown.current.set(n, m); }
+    return m;
+  }), [nodes]);
+
   return (
     <NodeViewContext.Provider value={nodeView}>
     <BridgeContext.Provider value={nodeBridge}>
       <div className="fd-root wf-root">
-        <div className="fd-topbar">
+        {/* PHONE: back + name + ⋯ (owner ruling W6, as /flow). Every `fd-x`
+            folds behind ⋯ below md; graph.css holds the rule. Part actions
+            live in the tool bar on the canvas, not here. */}
+        <div className="fd-topbar" data-more={topMore || undefined}>
           <button className="fd-tbtn" onClick={() => navigate("/work/workflows")}>
             ‹ Workflows
           </button>
@@ -493,26 +698,33 @@ export function WorkflowDesigner({ workflowId, syncId = NOOP_SYNC_ID }: Props) {
             }}
           />
           <span className={"fd-savebadge " + saveState}>{saveBadge}</span>
-          <button className="fd-tbtn" onClick={addSubtask}>
-            + Part
+          <button
+            type="button"
+            className="fd-more"
+            aria-expanded={topMore}
+            aria-label={topMore ? "Fewer controls" : "More controls"}
+            onClick={() => setTopMore((v) => !v)}
+          >
+            ⋯
           </button>
-          <button className="fd-tbtn" onClick={addNote}>
-            + Note
-          </button>
-          <button className="fd-tbtn" onClick={autoLayout} disabled={nodes.length === 0}>
+          <button className="fd-tbtn fd-x" onClick={autoLayout} disabled={nodes.length === 0}>
             Auto-layout
           </button>
           <button
-            className="fd-tbtn"
+            ref={coCompile}
+            className="fd-tbtn fd-x"
             onClick={compile}
             disabled={compiling}
             data-testid="wf-compile"
           >
             {compiling ? "Compiling…" : "Compile"}
           </button>
-          <span style={{ flex: 1 }} />
+          <button ref={coRun} className="fd-tbtn fd-x" onClick={openRun} data-testid="wf-run">
+            Run
+          </button>
+          <span className="fd-x" style={{ flex: 1 }} />
           {msg && <span className="fd-savebadge">{msg}</span>}
-          <button className="fd-tbtn danger" onClick={() => setPendingDelete(true)}>
+          <button className="fd-tbtn danger fd-x" onClick={() => setPendingDelete(true)}>
             Delete
           </button>
         </div>
@@ -543,6 +755,27 @@ export function WorkflowDesigner({ workflowId, syncId = NOOP_SYNC_ID }: Props) {
           </DialogContent>
         </Dialog>
 
+        <WorkflowRunDialog
+          open={runOpen}
+          onOpenChange={setRunOpen}
+          workflowName={name}
+          params={runParams}
+          policy={effectivePolicy}
+          onRun={(params, title) =>
+            startTask(
+              title || `Workflow run: ${name}`,
+              (headers) =>
+                workflowApi.run(
+                  currentIdRef.current as string,
+                  { params, source: "designer", ...(title ? { title } : {}) },
+                  headers,
+                ),
+              { link: (res) => ({ taskId: res.task_id }) },
+            )
+          }
+          onStarted={(res) => navigate(res.url)}
+        />
+
         {undrawable.dangling + undrawable.portless > 0 && (
           <div className="fd-undrawable" role="status">
             {undrawable.dangling + undrawable.portless} stored{" "}
@@ -554,9 +787,9 @@ export function WorkflowDesigner({ workflowId, syncId = NOOP_SYNC_ID }: Props) {
         )}
 
         <div className="fd-wrap">
-          <div className="fd-canvas">
+          <div ref={canvasRef} className="fd-canvas">
             <FlowCanvas
-              nodes={nodes}
+              nodes={shownNodes}
               edges={edges}
               nodeTypes={WF_NODE_TYPES}
               edgeTypes={EDGE_TYPES}
@@ -566,19 +799,51 @@ export function WorkflowDesigner({ workflowId, syncId = NOOP_SYNC_ID }: Props) {
               onConnect={onConnect}
               onNodesDelete={() => markDirty()}
               onNodeDragStop={() => markDirty()}
-              onNodeClick={(_e, n) => setSelectedId(n.id)}
-              onPaneClick={() => setSelectedId(null)}
-              onEdgeDoubleClick={(_e, edge) => {
-                setEdges((es) => es.filter((x) => x.id !== edge.id));
-                markDirty();
-              }}
-              onNodeDoubleClick={(_e, n) => setSelectedId(n.id)}
+              // Selection is the canvas's own (useGraphSelection) — clicks
+              // need no handler of their own here.
+              onNodeClick={() => {}}
+              onPaneClick={() => {}}
+              // Double-click on an edge does nothing here. It used to DELETE the
+              // edge, with no undo, on the gesture /flow uses to edit an edge's
+              // label. Select the edge and press Backspace/Delete instead.
+              onEdgeDoubleClick={() => {}}
+              onNodeDoubleClick={() => {}}
+              multiSelect={multiSelect}
+              copresence={{ view: "workflow", doc: workflowId }}
+              // zoom is a tool in the Dock (owner K2B): no zoom controls in the canvas corner
+              controls={false}
             />
+            <WorkflowDock containerRef={canvasRef} armed={kbdArmed} picked={picked} onDeselect={deselect}
+              acts={{ addNote, addSubtask, duplicate: quietly(duplicate), remove: quietly(deleteSelected), undo, redo }}
+              titleOf={(nodeId) => String((nodes.find((n) => n.id === nodeId)?.data as NodeData | undefined)?.title || "the part")}
+              canUndo={canUndo} canRedo={canRedo}
+              multiSelect={multiSelect} onToggleMultiSelect={() => setMultiSelect((v) => !v)}
+              settingsOpen={!side.collapsed} onToggleSettings={() => side.setCollapsed((v) => !v)} />
             {compiled && <PlanPanel result={compiled} onClose={() => setCompiled(null)} />}
           </div>
 
-          <div className="fd-side">
-            {selectedIsSubtask && selected ? (
+          <div
+            className={"fd-side" + (side.collapsed ? " fd-side-collapsed" : "")}
+            style={side.collapsed ? { width: 0 } : undefined}
+          >
+            <button
+              type="button"
+              className="fd-inspector-close"
+              title="Close settings"
+              aria-label="Close settings"
+              onClick={() => side.setCollapsed(true)}
+            >
+              ✕
+            </button>
+            {selection.count > 1 ? (
+              <div className="fd-inspector-head">
+                <h2>{selection.count} selected</h2>
+                <div className="fd-sub">
+                  Drag to move them together, Backspace to delete. Select one
+                  part to edit it.
+                </div>
+              </div>
+            ) : selectedIsSubtask && selected ? (
               <>
                 <div className="fd-inspector-head">
                   <h2>Part</h2>
@@ -637,6 +902,32 @@ export function WorkflowDesigner({ workflowId, syncId = NOOP_SYNC_ID }: Props) {
                   dependencies flowing down. Auto-layout follows this setting.
                 </div>
 
+                <h2>Run policy</h2>
+                <select
+                  className="wf-select"
+                  aria-label="Run policy"
+                  data-testid="wf-run-policy-select"
+                  value={runPolicy ?? ""}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setRunPolicy(v === "none" || v === "medium" || v === "high" ? v : null);
+                    markDirty();
+                  }}
+                >
+                  <option value="">
+                    {effectivePolicy?.source && effectivePolicy.source !== "declared"
+                      ? `Not set — ${RUN_POLICY_LABEL[effectivePolicy.auto_approve_risk ?? "none"].toLowerCase()} (${RUN_POLICY_SOURCE[effectivePolicy.source]})`
+                      : "Not set — the shipped or default policy"}
+                  </option>
+                  <option value="none">{RUN_POLICY_LABEL.none}</option>
+                  <option value="medium">{RUN_POLICY_LABEL.medium}</option>
+                  <option value="high">{RUN_POLICY_LABEL.high}</option>
+                </select>
+                <div className="wf-hint">
+                  Every start of this workflow gets this policy — Run here, the
+                  API, MCP, a schedule. Decision gates always stop for you.
+                </div>
+
                 <h2>Steps</h2>
                 {knownPhases.length === 0 ? (
                   <div className="fd-placeholder">
@@ -690,6 +981,82 @@ export function WorkflowDesigner({ workflowId, syncId = NOOP_SYNC_ID }: Props) {
       </div>
     </BridgeContext.Provider>
     </NodeViewContext.Provider>
+  );
+}
+
+interface WorkflowDockProps {
+  containerRef: React.RefObject<HTMLElement | null>;
+  armed: boolean;
+  picked: readonly string[];
+  /** a part's title, for what the toast says */
+  titleOf(id: string): string;
+  onDeselect(how: string): void;
+  /** duplicate / remove run quietly: the Dock says what they did, with Undo */
+  acts: { addNote(): void; addSubtask(): void; duplicate(): void; remove(): void; undo(): void; redo(): void };
+  canUndo: boolean;
+  canRedo: boolean;
+  multiSelect: boolean;
+  onToggleMultiSelect(): void;
+  settingsOpen: boolean;
+  onToggleSettings(): void;
+}
+
+/** /workflows' instance of the one Dock (component.dock, the okuro-action-bar M3). HOME,
+ *  canvas-level only: New note | Multi-select · Undo · Redo | Settings · Zoom, and New part
+ *  last (the one primary); narrow: the tools and the view fold into ⋯ Tools. A PICK (one part,
+ *  or several — graph/editor useGraphDock) sends the whole bar to it: Settings · Duplicate ·
+ *  Delete; Duplicate and Delete say so in a toast with Undo (useDockToast, as Studio). Zoom is
+ *  the Dock's one zoom tool (no canvas-corner controls). */
+function WorkflowDock({ containerRef, armed, picked, titleOf, onDeselect, acts, canUndo, canRedo, multiSelect,
+  onToggleMultiSelect, settingsOpen, onToggleSettings }: WorkflowDockProps) {
+  // CO-PRESENCE: the tools are a step of okuro's guide
+  const { ref: coTools } = useCopresenceTarget("ui:workflows.tools", "The workflow tools");
+  const { ref: coZoom } = useCopresenceTarget("ui:workflows.zoom", "Zoom");
+  const { ref: coPart } = useCopresenceTarget("ui:workflows.part-actions", "Part actions");
+  const zoom = useCanvasZoom();
+  const settingsLabel = settingsOpen ? "Hide settings" : "Show settings";
+  const groups: DockGroup[] = [
+    { id: "act", items: [
+      { id: "note", icon: StickyNote, label: "New note", onSelect: acts.addNote },
+      { id: "new", icon: Plus, label: "New part", primary: true, onSelect: acts.addSubtask },
+    ] },
+    { id: "tools", fold: true, items: [
+      { id: "multi", icon: SquareDashedMousePointer, active: multiSelect,
+        label: multiSelect ? "Multi-select: on (drag = box-select)" : "Multi-select: off (drag = pan)",
+        onSelect: onToggleMultiSelect },
+      { id: "undo", icon: Undo2, label: "Undo (Ctrl+Z)", disabled: !canUndo, onSelect: acts.undo },
+      { id: "redo", icon: Redo2, label: "Redo (Ctrl+Shift+Z)", disabled: !canRedo, onSelect: acts.redo },
+    ] },
+    { id: "view", fold: true, items: [
+      { id: "settings", icon: Settings2, label: settingsLabel, active: settingsOpen, onSelect: onToggleSettings },
+      dockZoomItem({ ...zoom, memberRef: coZoom }),
+    ] },
+  ];
+  // ---- element mode: the picked part(s) (React Flow owns the selection, its clicks and the pan)
+  const target = useGraphDock(containerRef, { nodes: picked }, { onClear: onDeselect, armed });
+  const member = "ui:workflows.part-actions";
+  // Duplicate / Delete say what they did, with Undo (component.toast, as Studio's)
+  const say = useDockToast();
+  const named = (verb: string) => (picked.length === 1 ? `${verb} ${titleOf(picked[0]!)}` : `${verb} ${picked.length} parts`);
+  const undoable = (verb: string, act: () => void) => () => {
+    const text = named(verb);
+    act();
+    say(text, { action: { label: "Undo", onClick: acts.undo } });
+  };
+  const items: DockItem[] = target ? [
+    { id: "el:settings", icon: Settings2, label: settingsLabel, active: settingsOpen, member, onSelect: onToggleSettings },
+    { id: "el:duplicate", icon: CopyPlus, label: "Duplicate", member, onSelect: undoable("Duplicated", acts.duplicate) },
+    { id: "el:delete", icon: Trash2, label: "Delete", member, onSelect: undoable("Deleted", acts.remove) },
+  ] : [];
+  const at = !!target;
+  const dockRoot = React.useCallback((el: HTMLElement | null) => {
+    const a = coTools(el);
+    const b = at ? coPart(el) : undefined;
+    return () => { if (typeof a === "function") a(); if (typeof b === "function") b(); };
+  }, [coTools, coPart, at]);
+  return (
+    <Dock id="workflows" label="Workflow tools" containerRef={containerRef} groups={groups} rootRef={dockRoot} canvasOverlay
+      selection={target ? { key: target.key, element: target.element, items, onClear: onDeselect } : null} />
   );
 }
 

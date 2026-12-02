@@ -2,6 +2,12 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { taskApi, systemApi, recurringApi } from "@/lib/api";
 import { pickFresherSnapshot } from "@/lib/snapshot-seq";
 import { usePaneInterval } from "@/lib/pane-active";
+import { okuroAtWork } from "@/lib/projection";
+
+/** While okuro works on a part, the feed is re-read at the job unit's own
+ *  write cadence (okuro.jobs.progress WRITE_EVERY_S): a download's bytes and a
+ *  test batch's runs move without any event that would push a snapshot. */
+export const LIVE_JOB_POLL_MS = 5_000;
 
 /**
  * List tasks with optional status filter.
@@ -99,7 +105,13 @@ export function useTaskSnapshot(
       return pickFresherSnapshot(prev, fresh);
     },
     enabled: !!taskId,
-    refetchInterval: opts?.paused ? false : (opts?.intervalMs ?? 8_000),
+    // The pause holds while pushes carry every change; a job's progress is the
+    // one figure that moves without one (MEASURED 2026-10-15: a pull's node
+    // read 0.0 GB for the whole download), so it is re-read socket or not.
+    refetchInterval: (query) =>
+      okuroAtWork(query.state.data?.projection)
+        ? LIVE_JOB_POLL_MS
+        : opts?.paused ? false : (opts?.intervalMs ?? 8_000),
   });
 }
 

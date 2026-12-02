@@ -34,6 +34,12 @@ Check taxonomy (extend by adding a generator + a runner):
                         must use a name consistent with the active set
                         from ADRs / contracts (no aliased / typo'd
                         secrets).
+    quote_verification— every ``{source, quote}`` pair a deliverable
+                        declares in a ```citations fence must verify
+                        against a body THIS TASK fetched and stored.
+                        OPT-IN: the kind is absent from every shipped
+                        profile, so no existing review changes until a
+                        profile enables it (see ``profiles.py``).
 
 Each check is a small dict so the runner stays generic. The runner is
 pure too — no I/O outside read-only file access + the M2 event-log
@@ -49,6 +55,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
 from okuro.db.engine import okuro_home
+# The one name for the opt-in citation gate, so the generator, the filter and
+# the profile registry cannot disagree about its spelling. profiles.py imports
+# nothing from here, so this direction is safe.
+from okuro.orchestrator.reviewer.profiles import QUOTE_VERIFICATION
 
 log = logging.getLogger(__name__)
 
@@ -501,6 +511,63 @@ def _gen_numeric_consistency(
             "brain_sources": brain_sources,
         },
         origin="numbers-ledger reconciliation",
+        severity="load_bearing",
+    )]
+
+
+def _gen_quote_verification(
+    task: Any,
+    brain_sources: Optional[list[dict]] = None,
+) -> list[Check]:
+    """One ``quote_verification`` check over every citation the phase declared.
+
+    A deliverable declares where a sentence came from in a ```citations fence
+    (shape and rationale: ``reviewer/evidence.py``). This generator parses
+    every fence in every deliverable body and emits ONE check carrying all the
+    pairs, so the runner does one DB pass rather than one per quote.
+
+    **No fence anywhere → no check → PASS.** Same harmless-when-absent
+    property ``numeric_consistency`` has, and for the same reason: a gate that
+    fires on deliverables that never opted into it would fail every legacy
+    report in the store.
+
+    Scope is ALL brain sources, not deliverables only — unlike
+    ``term_consistency``, which must skip evidence artifacts because proving a
+    term's absence requires naming it. A citation is never in that position: an
+    evidence artifact that quotes a web page is making the same claim the
+    deliverable is, and it is checked the same way.
+
+    On-disk deliverables are deliberately NOT scanned. The reviewer grades the
+    brain artifact body (the disk copy silently diverges on every retry — that
+    is what ``brain_disk_divergence`` exists for), and a fence the reviewer
+    cannot see could not be graded honestly.
+    """
+    task_id = (getattr(task, "id", "") or "") if task is not None else ""
+    if not task_id:
+        return []
+    sources = brain_sources or []
+    if not sources:
+        return []
+
+    from okuro.orchestrator.reviewer.evidence import parse_citations
+
+    citations: list[dict] = []
+    for src in sources:
+        for cit in parse_citations(src.get("text") or ""):
+            citations.append({
+                "url": cit.url,
+                "quote": cit.quote,
+                "index": cit.index,
+                "locus": src.get("locus") or "",
+                "subtask_id": src.get("subtask_id") or "",
+            })
+    if not citations:
+        return []
+
+    return [Check(
+        kind=QUOTE_VERIFICATION,
+        params={"task_id": task_id, "citations": citations},
+        origin="citations fence vs the task's own fetch store",
         severity="load_bearing",
     )]
 
@@ -961,10 +1028,23 @@ def generate_checks(
     checks.extend(_gen_secret_name(deliverables, known_secrets, brain_sources))
     checks.extend(_gen_ac_evidence_shape(subtasks, task=task))
     checks.extend(_gen_brain_disk_divergence(subtasks, task=task, tasks_dir=tasks_dir))
-    if profile is not None:
-        allowed = getattr(profile, "det_checks", None)
-        if allowed is not None:
-            checks = [c for c in checks if c.kind in allowed]
+    # Generated unconditionally, filtered by the profile below like every other
+    # kind. `quote_verification` is in NO shipped profile, so for every
+    # existing caller this call is a parse of the deliverable bodies whose
+    # result is then dropped — and the parse itself is a no-op unless a
+    # ```citations fence is present. Generating it here rather than behind an
+    # `if` keeps one filter as the single place that decides what applies.
+    checks.extend(_gen_quote_verification(task, brain_sources))
+    allowed = getattr(profile, "det_checks", None) if profile is not None else None
+    if allowed is not None:
+        checks = [c for c in checks if c.kind in allowed]
+    else:
+        # `profile=None` means "the legacy check set", and quote_verification
+        # is not in it — it is opt-in, and a caller that names no profile has
+        # opted into nothing. Without this branch every profile-less caller
+        # (direct unit tests) would silently acquire the new gate, which is the
+        # opposite of what opt-in means.
+        checks = [c for c in checks if c.kind != QUOTE_VERIFICATION]
     return checks
 
 
@@ -1076,9 +1156,23 @@ def _replacement_markers(replacement: str) -> list[re.Pattern[str]]:
     return out
 
 
+_NEGATION = r"\b(?:no|not|never|without)\b"
+
+
+def _negates_term(line: str, term_re: "re.Pattern[str]") -> bool:
+    """True when the old term is directly negated: "no code-drawn blob",
+    "not Jinja2", "without the hybrid". At most one word may sit between the
+    negation and the term, so a stray "no" elsewhere on the line does not
+    silence genuine drift."""
+    return re.search(
+        rf"{_NEGATION}\W+(?:\w+\W+)?(?:{term_re.pattern})", line, re.IGNORECASE,
+    ) is not None
+
+
 def _line_documents_change(
     line: str,
     replacement_markers: Iterable[re.Pattern[str]] = (),
+    old_term: "Optional[re.Pattern[str]]" = None,
 ) -> bool:
     """True when the line is ABOUT the supersession rather than drifting into it.
 
@@ -1097,6 +1191,12 @@ def _line_documents_change(
     "replaces" — one line in that corpus uses it about an unrelated subject.
     """
     if _REJECTION_CUE_RE.search(line):
+        return True
+    # R3 — a negated mention already records the rejection. The autofix used
+    # to rewrite it into its own opposite: live 1.1, "no code-drawn blob"
+    # became "no ComfyUI image (local GPU) blob", and the next critic round
+    # failed the subagent for the contradiction the reviewer had written.
+    if old_term is not None and _negates_term(line, old_term):
         return True
     return any(p.search(line) for p in replacement_markers)
 
@@ -1177,7 +1277,7 @@ def _run_term_consistency(check: Check) -> CheckResult:
                 # Skip lines that DESCRIBE the change rather than drift into
                 # using the term as a live choice (false-positive guard):
                 # rejection phrasing, or the new term on the same line.
-                if _line_documents_change(line, markers):
+                if _line_documents_change(line, markers, old_term=pat):
                     continue
                 hits.append({
                     "file": locus,
@@ -1294,7 +1394,8 @@ def autofix_term_consistency(
             subs = [
                 (_term_regex(term), repl)
                 for term, repl in pairs
-                if not _line_documents_change(line, (_term_regex(repl),))
+                if not _line_documents_change(line, (_term_regex(repl),),
+                                              old_term=_term_regex(term))
             ]
             new_line = _sub_in_prose(line, subs) if subs else line
             changed = changed or (new_line != line)
@@ -1726,8 +1827,97 @@ def _run_brain_disk_divergence(check: Check) -> CheckResult:
     }])
 
 
+#: Sentence per refusal reason. The correction differs — "go and fetch the
+#: page" is not the same instruction as "you fetched it, now quote it right" —
+#: so the finding says which, rather than one generic "unverified".
+_QUOTE_FINDING_TEXT = {
+    "no_fetch_for_this_task": (
+        "this task stored no fetched body for {url} — the citation is a claim "
+        "about a page nobody here opened"
+    ),
+    "not_in_stored_body": (
+        "the quoted sentence does not appear in the body this task fetched "
+        "from {url} — it was reworded, or it came from somewhere else"
+    ),
+    "quote_too_short": (
+        "the quote is under the {floor}-word floor, so it was refused before "
+        "any comparison — a short common string appears in every page and "
+        "certifies nothing"
+    ),
+}
+
+_QUOTE_FIX = {
+    "no_fetch_for_this_task": (
+        "call fetch_record(url=...) so okuro fetches and stores the page "
+        "itself, then quote from what it stored. Do not paste a body you "
+        "fetched yourself — a body you supply proves only that you wrote it "
+        "twice."
+    ),
+    "not_in_stored_body": (
+        "copy the sentence verbatim out of the stored body. Whitespace is "
+        "normalised on both sides; nothing else is."
+    ),
+    "quote_too_short": (
+        "quote a whole sentence. The floor is the researcher role's AC2 and it "
+        "is what stops a substring assert from being a rubber stamp."
+    ),
+}
+
+
+def _run_quote_verification(check: Check) -> CheckResult:
+    """Verify every declared citation against this task's own fetch store.
+
+    Not best-effort. The other DB-touching checks degrade to PASS when the
+    brain is unreachable, because their job is to catch a drafting mistake and
+    a silent pass costs one missed finding. This one's job is to catch
+    FABRICATION, and a gate that passes when it cannot look is worse than no
+    gate — it tells an author the citation checked out. A DB failure therefore
+    raises, and ``run_checks`` turns it into a failed result with the error on
+    it.
+    """
+    from okuro.db import get_db
+    from okuro.orchestrator.reviewer.evidence import (
+        MIN_QUOTE_WORDS, verify_quote_for_task,
+    )
+
+    task_id = str(check.params.get("task_id") or "")
+    citations = check.params.get("citations") or []
+    db = get_db()
+
+    findings: list[dict] = []
+    for cit in citations:
+        url = str(cit.get("url") or "")
+        quote = str(cit.get("quote") or "")
+        # Task-wide, not subtask-narrowed: a subtask may legitimately cite a
+        # page a sibling in the same task fetched, and what matters is that
+        # SOMEONE in this run opened it.
+        outcome = verify_quote_for_task(
+            db, task_id=task_id, url=url, quoted_sentence=quote,
+        )
+        if outcome["ok"]:
+            continue
+        reason = outcome["reason"]
+        findings.append({
+            "subtask_id": cit.get("subtask_id") or "",
+            "locus": cit.get("locus") or "",
+            "citation": cit.get("index"),
+            "url": url,
+            "evidence": (
+                f"citation {cit.get('index')} ({url}): "
+                + _QUOTE_FINDING_TEXT[reason].format(
+                    url=url, floor=MIN_QUOTE_WORDS,
+                )
+                + f' — quote: "{quote[:200]}"'
+            ),
+            "suggested_fix": _QUOTE_FIX[reason],
+        })
+
+    return CheckResult(check=check, passed=not findings, findings=findings)
+
+
 _RUNNERS = {
     "term_consistency": _run_term_consistency,
+    QUOTE_VERIFICATION: _run_quote_verification,
     "numeric_consistency": _run_numeric_consistency,
     "file_exists": _run_file_exists,
     "link_integrity": _run_link_integrity,

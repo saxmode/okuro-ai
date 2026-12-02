@@ -5,7 +5,8 @@
 #   agent loop calls, not a pipeline it is dragged through. Run-scoped: the agent
 #   passes a small run_id, the heavy IR lives in the run's cache, and each tool
 #   returns just what the next reasoning step needs.
-# index: _run_dir | _manifest | _workflow | get_tools | handle_tool
+# index: _run_dir | _manifest | _workflow | _BRIEF_VALUE_FIELDS | _reader_lens |
+#   _agent_brief | get_tools | handle_tool
 # AGENT_HEADER_END -->
 """MCP tools for building a prism deck as a continuous agent loop.
 
@@ -21,11 +22,13 @@ These tools expose the SAME node functions so one agent can hold the thread inst
     prism_deck_recipient -> load the reader and what they need from it
     prism_deck_topics    -> the recipient-relevant topic map
     prism_deck_gather    -> material for ONE topic
-    prism_deck_author    -> ONE topic's four levels, written by job
+    prism_deck_author    -> ONE topic's levels, written by job, verified, ladder-repaired
 
 State lives in the run's ``StageCache``, so a tool called twice is a cache hit and
 a crashed loop resumes rather than restarts. The agent's context carries the
-REASONING; the cache carries the data.
+REASONING; the cache carries the data. From gather on the cache holds one entry
+per TOPIC, so ``topic_id`` bounds the work, not only the reply: one topic is
+gathered, authored and verified, never the whole deck to return one.
 
 Component selection is deliberately NOT here. It is the agent's job, done by
 reasoning over ``prism_library`` with the topic and reader still in context.
@@ -39,6 +42,7 @@ from typing import Any
 
 from mcp.types import TextContent, Tool
 from okuro.db.engine import okuro_home
+from okuro.peer.profile_v2.reader_ops import naming_opted_in
 
 _ROOT = okuro_home() / "prism-workflow"
 
@@ -73,6 +77,40 @@ def _workflow(run_id: str):
         m["artifact_id"], m["recipients"], brand=m.get("brand", ""),
         brand_pins=m.get("brand_pins") or {}, cache_dir=_run_dir(run_id),
     )
+
+
+# What the agent sees of the reader brief (PEOPLE-NG review M-4 finding, lead
+# ruling A): the brief's reasoning, never the profile behind it. The audience
+# profile (the compiler's v1 lens text, the slider vector, value usage) and
+# the value fields derived from it stay in the run's cache, where the model
+# nodes read them; per reader the agent gets the agent-level lens instead —
+# v2 registry instruction text (peer.agent_view.agent_lens, R1-D8 = A).
+_BRIEF_VALUE_FIELDS = ("audience", "jargon_tolerance", "depth_ceiling", "depth_ceiling_rung")
+
+
+def _reader_lens(reader: dict[str, Any]) -> list[str]:
+    from okuro.peer.agent_view import agent_lens
+
+    if reader.get("person_id"):
+        lines = agent_lens(reader["person_id"], surface="prism_deck_recipient")
+    elif reader.get("source") == "target-group":
+        from okuro.peer.target_groups import group_by_ref
+
+        group = group_by_ref(reader.get("name") or "")
+        if group is None:
+            return []
+        lines = agent_lens(group_id=group["id"], surface="prism_deck_recipient")
+    else:
+        return []          # an archetype or web reader: no person behind it
+    return [line[2:] if line.startswith("- ") else line for line in lines]
+
+
+def _agent_brief(brief) -> dict[str, Any]:
+    """The RecipientBrief as an agent may see it (see _BRIEF_VALUE_FIELDS)."""
+    out = {k: v for k, v in brief.to_dict().items() if k not in _BRIEF_VALUE_FIELDS}
+    out["readers"] = [{"name": r.get("name"), "lens": _reader_lens(r)}
+                      for r in (brief.audience or {}).get("recipients") or []]
+    return out
 
 
 def _done(run_id: str) -> dict[str, bool]:
@@ -146,8 +184,9 @@ def get_tools() -> list[Tool]:
             description=(
                 "Pull the artifact material that serves ONE topic — facts with their data "
                 "shape, real per-item (label, detail, meta) content, and a verbatim "
-                "evidence span. Omit topic_id to gather every topic. A topic whose "
-                "sections did not resolve is gathered from the full body, not skipped."
+                "evidence span. With topic_id only that topic is gathered; omit it to "
+                "gather every topic. A topic whose sections did not resolve is "
+                "gathered from the full body, not skipped."
             ),
             inputSchema={
                 "type": "object", "required": ["run_id"],
@@ -161,10 +200,21 @@ def get_tools() -> list[Tool]:
                 "Write ONE topic's four depth levels BY JOB — L1 what it is + its key "
                 "elements (hero-short), L2 explains those elements, L3 adds every relevant "
                 "factor while staying readable, L4 full prose as a navigable book-entry. "
-                "All levels always exist; thin material yields short levels, never missing "
-                "ones. Returns blocks with shape and real item data and NO component — "
+                "L1 and L4 always exist; L2/L3 exist only when they show more of the "
+                "source than the level above (a thin topic shows fewer levels, never "
+                "padded ones). Returns blocks with shape and real item data and NO component — "
                 "choosing components is YOUR job, by reasoning over prism_library with this "
-                "topic and reader still in mind. Omit topic_id to author every topic."
+                "topic and reader still in mind. With topic_id only that topic is "
+                "worked (plus any topic that reads the same source table, which the "
+                "ladder judges with it); omit topic_id to author every topic. "
+                "Every statement is checked against the source text (each topic's "
+                "`entailment` holds the verdicts); an unsupported one is repaired, and "
+                "one still unsupported is refused at assemble under prism.strict. Each "
+                "deeper level must keep every fact the level above cites: a level that "
+                "breaks the depth ladder is re-authored with its breaches named (at "
+                "most 2 rounds) and verified again — each topic's `ladder` holds the "
+                "breaches before and after; what still breaks refuses at assemble under "
+                "prism.strict."
             ),
             inputSchema={
                 "type": "object", "required": ["run_id"],
@@ -181,7 +231,11 @@ def get_tools() -> list[Tool]:
                 "accuracy accounting, composes the 37-component kit, and lands the "
                 "deck in the deck2 store at /prism/deck. A wrong component choice or "
                 "a missing focal is REFUSED with a defect list — fix the choices and "
-                "call again; never fall back to any other tool."
+                "call again; never fall back to any other tool. Pass dry_run=true "
+                "FIRST: it saves nothing and returns every breach at once — schema "
+                "defects, blocking quota breaches, kit gaps, unplaceable slides — "
+                "each blocking breach with fixes the solver has already placed, plus "
+                "a repaired component map built from your own choices."
             ),
             inputSchema={
                 "type": "object", "required": ["run_id", "title", "components"],
@@ -196,6 +250,34 @@ def get_tools() -> list[Tool]:
                     },
                     "family": {"type": "string", "enum": ["swiss", "japanese", "bauhaus", "editorial"],
                                "description": "Grid family for the whole deck. Default swiss."},
+                    "arrangements": {
+                        "type": "object",
+                        "description": (
+                            "{topic_id: {L1|L2|L3: arrangement_id}} — the row GRAMMAR "
+                            "for a level, from prism_library's layout_selection_guide "
+                            "(arr-hero-rail, arr-duo, arr-triptych, arr-manuscript, ...). "
+                            "Optional and per level; omit a level to let the solver "
+                            "compose freely inside the family. An arrangement can only "
+                            "RESTRICT the solver to its span tuples intersected with the "
+                            "family's whitelist — it never widens what the family allows, "
+                            "so one the family cannot seat is refused, not silently "
+                            "dropped. Use it to ask for side-by-side: the solver stacks "
+                            "by default and measured 1.02 units per row across every deck "
+                            "in the store."),
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": (
+                            "Check the choices without saving: every breach at once, "
+                            "each with placeable fixes. Render-stage gates (measuring, "
+                            "fidelity, overflow) still run only at save."),
+                    },
+                    "kit": {"type": "string",
+                            "description": ("The design-engine kit the deck CONTENT is painted in "
+                                            "— one per delivery, normally the recipient's. "
+                                            "Omit for okuro-ds. An unknown kit is refused.")},
+                    "appearance": {"type": "string", "enum": ["dark", "light"],
+                                   "description": "Which ground of the kit the deck is painted on. Default dark."},
                     "mention_audience_members": {
                         "type": "boolean",
                         "description": (
@@ -264,7 +346,7 @@ async def _dispatch(name: str, arguments: dict) -> list[TextContent]:
     if name == "prism_deck_recipient":
         u = wf.node_understand()
         b = wf.node_recipient(u)
-        return _text({"run_id": run_id, "recipient": b.to_dict(),
+        return _text({"run_id": run_id, "recipient": _agent_brief(b),
                       "next": "prism_deck_topics"})
 
     if name == "prism_deck_topics":
@@ -282,7 +364,14 @@ async def _dispatch(name: str, arguments: dict) -> list[TextContent]:
         if wanted and wanted not in {t.id for t in tmap.topics}:
             return _text({"error": f"unknown topic_id {wanted!r}",
                           "topic_ids": [t.id for t in tmap.topics]})
-        gatherings = wf.node_gather(u, b, tmap)
+        # topic_id bounds the WORK: the nodes below are cached per topic, so only
+        # the topics in scope are computed. Author's scope is the topic plus any
+        # topic it shares a source table with (the ladder judges those together).
+        scope = None
+        if wanted:
+            scope = ([wanted] if name == "prism_deck_gather"
+                     else wf.author_scope(u, tmap, wanted))
+        gatherings = wf.node_gather(u, b, tmap, topic_ids=scope)
 
         if name == "prism_deck_gather":
             sel = {k: v.to_dict() for k, v in gatherings.items()
@@ -290,7 +379,9 @@ async def _dispatch(name: str, arguments: dict) -> list[TextContent]:
             return _text({"run_id": run_id, "gatherings": sel,
                           "next": "prism_deck_author"})
 
-        authored = wf.node_author(tmap, gatherings, b)
+        # P1.3 + P2.5: the agent chooses components on VERIFIED text, re-authored
+        # where the depth ladder breaks (and verified again).
+        authored = wf.authored(u, b, tmap, gatherings)
         sel = [t.to_dict() for t in authored if not wanted or t.topic_id == wanted]
         return _text({
             "run_id": run_id, "authored": sel,
@@ -309,6 +400,7 @@ async def _dispatch(name: str, arguments: dict) -> list[TextContent]:
         })
 
     if name == "prism_deck_assemble":
+        from okuro.prism.config import PrismStrictError
         from okuro.prism.workflow.assemble import AssembleDefects, assemble_deck
 
         m = _manifest(run_id)
@@ -316,7 +408,19 @@ async def _dispatch(name: str, arguments: dict) -> list[TextContent]:
         b = wf.node_recipient(u)
         tmap = wf.node_topicmap(u, b)
         gatherings = wf.node_gather(u, b, tmap)
-        authored = wf.node_author(tmap, gatherings, b)
+        # Verify and re-author before the dry run: a repair can change a block's
+        # items, and the preflight must place the content assemble will actually
+        # save. Both nodes are stage-cached, so the real save reuses them.
+        authored = wf.authored(u, b, tmap, gatherings)
+        if arguments.get("dry_run"):
+            from okuro.prism.workflow.preflight import preflight
+
+            report = preflight(authored, arguments.get("components") or {},
+                               family=str(arguments.get("family") or ""), brief=b,
+                               gatherings=gatherings,
+                               arrangements=arguments.get("arrangements") or None)
+            return _text({"run_id": run_id, "saved": False, "dry_run": True,
+                          **report, "delivery_envelope": b.project_for_prompt()})
         try:
             result = assemble_deck(
                 authored,
@@ -332,12 +436,18 @@ async def _dispatch(name: str, arguments: dict) -> list[TextContent]:
                 # be dropped here, which is how a deck reached the right store
                 # with the recipient removed.
                 brief=b,
-                mention_audience_members=bool(
-                    arguments.get("mention_audience_members") or False),
+                mention_audience_members=naming_opted_in(
+                    arguments.get("mention_audience_members")),
+                kit=str(arguments.get("kit") or "").strip(),
+                appearance=str(arguments.get("appearance") or "").strip(),
                 # Gather ran behind the cache; its quality signals (defaulted
                 # shapes, low evidence grounding) only reach the deck if the
                 # gatherings come with it.
                 gatherings=gatherings,
+                # P3.3: the agent's row-grammar judgment, which had no parameter
+                # to travel in — prism_library's layout_selection_guide was
+                # advice with no way to act on it.
+                arrangements=arguments.get("arrangements") or None,
             )
         except AssembleDefects as ad:
             return _text({"run_id": run_id, "saved": False, "defects": ad.defects,
@@ -345,6 +455,13 @@ async def _dispatch(name: str, arguments: dict) -> list[TextContent]:
                           "fix": "resolve every defect (re-choose components via "
                                  "prism_library, honouring delivery_envelope) and "
                                  "call prism_deck_assemble again"})
+        except PrismStrictError as pe:
+            # A render-stage refusal (measuring, fidelity, attribution). It used
+            # to fall through to the generic handler as an exception string.
+            return _text({"run_id": run_id, "saved": False,
+                          "refused": pe.code, "detail": str(pe),
+                          "fields": {k: v for k, v in pe.fields.items()
+                                     if isinstance(v, (str, int, float, bool))}})
         return _text({"run_id": run_id, "saved": True, **result})
 
     return _text({"error": f"unknown tool: {name}"})

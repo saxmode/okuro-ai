@@ -38,7 +38,17 @@ from dataclasses import dataclass
 from okuro.prism.solver.candidates import Cell, Placement, cell_area, cell_height
 from okuro.prism.solver.density import ceiling_overflow, slide_density
 from okuro.prism.solver.families import GridFamily
+from okuro.prism.solver.heights import content_w_px
 from okuro.prism.solver.schema import Claim, SlidePlan
+
+#: The canvas the grid sits in, and the padded box the 12 columns actually span
+#: (`kit/board/tokens.css --canvas-w/--canvas-h`, `gallery/composed.css` padding
+#: 64px). The difference is the FRAME: real void the reader sees, off the grid,
+#: and identical for every placement — which is exactly why no placement may earn
+#: credit for it.
+CANVAS_W_PX, CANVAS_H_PX = 1600.0, 900.0
+CANVAS_CONTENT_W_PX = float(content_w_px())          # 1472 = 1600 - 2*64
+CANVAS_CONTENT_H_PX = CANVAS_H_PX - 2 * 64.0         # 772
 
 # One weight per research rule. Sum = 1.0 (documented; tune here, nowhere else).
 WEIGHTS: dict[str, float] = {
@@ -140,15 +150,35 @@ def _whitespace(p: Placement, plan: SlidePlan, claims, brand: str, fam: GridFami
     bands = [(cc, h) for cc, h, _ in _bands(p, plan, claims, brand) if cc > 0 and h > 0]
     if not bands:
         return 1.0
-    max_content = max(cc for cc, _ in bands)
-    margin_cols = 12 - max_content
     total_area = sum(12.0 * h for _, h in bands)
-    margin_area = sum(margin_cols * h for _, h in bands)
     gutters = fam.gutter_px * max(0, len(bands) - 1) * 12
     denom = total_area + gutters
     if denom <= 0:
         return 1.0
-    good = (margin_area + gutters) / denom
+    # P3.3 — THE FRAME IS THE CANVAS PADDING, AND NOTHING A PLACEMENT DOES EARNS IT.
+    # This used to credit `12 - max_content` columns as a "uniform framing margin".
+    # Every split tuple in every family sums to 12 (verified: swiss, japanese,
+    # bauhaus, editorial all {12}), so `max_content < 12` happens ONLY when the
+    # widest band carries a SPACER — the exempted "margin" was always spacer, never
+    # a frame. Two consequences, both measured on the saved strict deck:
+    #
+    #   * it paid for void. Japanese (whitespace_floor 0.30, the highest) hit its
+    #     floor by shrinking every content cell and trailing a spacer: the winning
+    #     placement for t4.L3 is `7|_5 / 7|_5 / 8|_4 / …` — 21% of the grid spent on
+    #     nothing, scored as good notan.
+    #   * it forbade packing. Once every row spends 3-5 columns on spacer, the only
+    #     2-up splits left are the ones whose narrow half (3/4/5) is under the
+    #     min_cols of 14 of the 19 components this deck uses, so the beam returned
+    #     0 of 24 placements with a second content cell in any row.
+    #
+    # `_assign` already normalises every split so the spacer trails right "where the
+    # space-utilisation term can see and penalise it"; exempting those same columns
+    # here and there defeated that outright. The frame the reader actually sees is
+    # `.composed-slide { padding: 64px }` — off the grid, identical for every
+    # placement — so it is counted as the constant it is, and the only void a
+    # placement controls is the hole, which `space_utilization` owns alone.
+    frame = 1.0 - (CANVAS_CONTENT_W_PX * CANVAS_CONTENT_H_PX) / (CANVAS_W_PX * CANVAS_H_PX)
+    good = frame + (gutters / denom) * (1.0 - frame)
     floor = fam.whitespace_floor
     if floor <= 0:
         return 1.0
@@ -254,8 +284,12 @@ def _space_utilization(
     content = [(cc, h) for cc, h, _ in bands if cc > 0 and h > 0]
     if not content:
         return 1.0
-    max_content = max(cc for cc, _ in content)
-    margin_cols = 12 - max_content                          # uniform framing margin (exempt)
+    # P3.3: no column of the 12 is exempt. The exemption was `12 - max_content`,
+    # which — since every family's split tuples sum to 12 — could only ever be
+    # spacer, so it excused exactly the void this term exists to catch. The
+    # framing margin is the canvas padding, off the grid, and `_whitespace` counts
+    # it as the placement-invariant constant it is.
+    margin_cols = 0
     total_bbox = 0.0
     hole = 0.0
     worst = 0.0

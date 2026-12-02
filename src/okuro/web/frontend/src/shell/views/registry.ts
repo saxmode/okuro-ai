@@ -86,7 +86,9 @@ const MODULES: Record<string, Loader> = {
     import("@/pages/knowledge").then((m) => ({ default: m.KnowledgePage })),
   "know/brain": () => import("@/pages/brain").then((m) => ({ default: m.BrainPage })),
   "know/lessons": () => import("@/pages/lessons").then((m) => ({ default: m.LessonsPage })),
-  "know/corpora": () => import("@/pages/corpora").then((m) => ({ default: m.CorporaPage })),
+  // two pages behind one leaf: CORPORA and the FILES section
+  "know/corpora": () => import("../mounts/know-corpora"),
+  "know/sources": () => import("@/pages/sources").then((m) => ({ default: m.SourcesPage })),
 
   // WORK
   "work/bridge": () => import("@/pages/bridge").then((m) => ({ default: m.BridgePage })),
@@ -98,26 +100,30 @@ const MODULES: Record<string, Loader> = {
   "work/tasks": () => import("../mounts/work-tasks"),
   "work/projects": () =>
     import("@/pages/projects").then((m) => ({ default: m.ProjectsPage })),
+  // a list and a conversation — the page reads `:sessionId` from the path
+  "work/chat": () => import("../mounts/work-chat"),
 
   // DELIVER
   "deliver/resonance": () =>
     import("@/pages/resonance").then((m) => ({ default: m.ResonancePage })),
   "deliver/assets": () => import("@/pages/assets").then((m) => ({ default: m.AssetsPage })),
-  // NOT a page — the `?view=media` mode of /assets. See the mount.
-  "deliver/media": () => import("../mounts/deliver-media"),
   // THE NAME TRAP: live PODCAST is at `/media`, and `/media` is pages/media.tsx.
   // Mapping this from the leaf name would have sent it to the MEDIA grid.
   "deliver/podcast": () => import("@/pages/media").then((m) => ({ default: m.MediaPage })),
-  "deliver/studio": () => import("@/pages/studio").then((m) => ({ default: m.StudioPage })),
+  // PRODUCE — Make · Made · Abilities (okuro-ai-abilities p3). The mount
+  // dispatches the three tabs on `?view=`; Studio and MEDIA fold into it.
+  "deliver/produce": () => import("../mounts/deliver-produce"),
   "deliver/slides": () => import("../mounts/deliver-slides"),
-  "deliver/people": () => import("@/pages/people").then((m) => ({ default: m.PeoplePage })),
   "deliver/prism": () => import("../mounts/deliver-prism"),
+  // PEOPLE (was PEOPLE-NG until W5): the page file keeps its old name.
+  "deliver/people": () =>
+    import("@/pages/people-ng").then((m) => ({ default: m.PeopleNgPage })),
 
   // SYSTEM
-  "system/about": () => import("@/pages/about").then((m) => ({ default: m.AboutPage })),
+  // ABOUT · TIERS — the mount dispatches `?view=tiers`.
+  "system/about": () => import("../mounts/system-about"),
   "system/settings": () => import("../mounts/system-settings"),
   "system/stacks": () => import("@/pages/stack").then((m) => ({ default: m.StackPage })),
-  "system/models": () => import("@/pages/models").then((m) => ({ default: m.ModelsPage })),
   "system/scheduled": () =>
     import("@/pages/scheduled").then((m) => ({ default: m.ScheduledPage })),
   "system/health": () => import("@/pages/health").then((m) => ({ default: m.HealthPage })),
@@ -126,8 +132,11 @@ const MODULES: Record<string, Loader> = {
   // DESIGN is ds-engine-codex, which is what NAV_TREE says (`nav-bar.tsx:100`).
   // `/design-engine` is the OLD authoring page; main deleted it in wave 6 and
   // redirects the path here, so LEGACY does the same. See the p2 report, Q6.
-  "system/design": () =>
-    import("@/pages/ds-engine-codex").then((m) => ({ default: m.DsEngineCodexPage })),
+  // KITS · RULES — the mount dispatches `?view=rules` to the design rulebook.
+  "system/design": () => import("../mounts/system-design"),
+  // GPU (P6) — edition-gated in `ia.ts`; on air the leaf, and so this line, is
+  // never reached.
+  "system/gpu": () => import("@/pages/gpu").then((m) => ({ default: m.GpuPage })),
 };
 
 /**

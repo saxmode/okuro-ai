@@ -8,6 +8,7 @@
 # index:
 #   def configured_roots       (feature gate — absent config means feature off)
 #   class ConsumerRoot / Ref / ScannedRef
+#   def strip_prose            (comments + docstrings blanked, lines kept)
 #   def extract_refs           (the per-kind extractors)
 #   class Resolver             (ref -> unit_id, with the token set)
 #   def scan_root / scan_all   (walk + resolve)
@@ -52,6 +53,7 @@ says so.
 from __future__ import annotations
 
 import fnmatch
+import functools
 import json
 import logging
 import os
@@ -347,6 +349,7 @@ def protected_consumers() -> set[str]:
 _SEP_RE = re.compile(r"[-_. ]+")
 
 
+@functools.lru_cache(maxsize=1 << 16)
 def norm(s: str) -> str:
     """Lower-case, with the separators that models disagree about removed.
 
@@ -356,6 +359,10 @@ def norm(s: str) -> str:
     single gap classified a 57 GB unit with 335 live references as movable.
     ``/`` is deliberately KEPT, so path structure survives for segment
     matching.
+
+    A pure function of its string, so it is memoised: the Space page matches
+    every unreferenced unit against every unresolved reference (about
+    400,000 calls in one read of the Abilities page).
     """
     return _SEP_RE.sub("", s.lower())
 
@@ -432,12 +439,24 @@ _DOMAIN_RE = re.compile(r"^[a-z0-9][a-z0-9-]*(\.[a-z0-9-]+)*\.[a-z]{2,}$")
 #: container here, and on one real run it claimed a unit that happens to be a
 #: directory called ``models``. A segment that names a category can never
 #: identify a model on its own, at any length.
+#: ComfyUI's own model folder names are added at run time from the installed
+#: ComfyUI (:func:`_generic_segments`), never listed here.
 _GENERIC_SEGMENTS = frozenset({
-    "models", "model", "checkpoints", "checkpoint", "loras", "lora", "vae",
-    "clip", "clipvision", "textencoders", "textencoder", "diffusionmodels",
-    "unet", "controlnet", "embeddings", "upscalemodels", "weights", "ckpts",
+    "models", "model", "checkpoint", "lora", "textencoder", "weights", "ckpts",
     "data", "cache", "output", "outputs", "input", "inputs", "tmp", "temp",
 })
+
+
+def _generic_segments() -> frozenset:
+    """:data:`_GENERIC_SEGMENTS` plus every ComfyUI model folder name
+    (:func:`okuro.inference.comfy_install.folder_names`), normalised."""
+    from okuro.inference.comfy_install import folder_names
+
+    try:
+        comfy = folder_names()
+    except Exception:  # noqa: BLE001 — an unreadable install never stops matching
+        comfy = frozenset()
+    return _GENERIC_SEGMENTS | {norm(n) for n in comfy}
 
 _PLACEHOLDER_SEGMENTS = frozenset({
     "path", "to", "your", "yourmodel", "yourname", "example", "examples",
@@ -473,6 +492,82 @@ def _plausible(ref: str) -> bool:
     if any(seg in _PLACEHOLDER_SEGMENTS for seg in segs[:-1]):
         return False
     return True
+
+
+_HASH_COMMENT_EXTS = frozenset({".sh", ".bash", ".yaml", ".yml", ".toml", ".ini", ".cfg",
+                                ".env", ".service", ".timer", ".conf"})
+_SLASH_COMMENT_EXTS = frozenset({".ts", ".tsx", ".js", ".jsx"})
+_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.S)
+
+
+def _blank(text: str, start: int, end: int) -> str:
+    """``text`` with ``[start, end)`` replaced by spaces, newlines kept — so
+    every reference after it keeps its ``file:line``."""
+    return text[:start] + re.sub(r"[^\n]", " ", text[start:end]) + text[end:]
+
+
+def _strip_python(text: str) -> str:
+    """Blank ``#`` comments and docstrings (a string that is a whole statement)."""
+    import io
+    import tokenize
+
+    lines = text.splitlines(keepends=True)
+    starts = [0]
+    for ln in lines:
+        starts.append(starts[-1] + len(ln))
+
+    def off(pos: tuple[int, int]) -> int:
+        return starts[pos[0] - 1] + pos[1]
+
+    spans: list[tuple[int, int]] = []
+    try:
+        toks = list(tokenize.generate_tokens(io.StringIO(text).readline))
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return _strip_hash(text)       # unparsable source: full-line comments only
+    statement_start = {tokenize.NEWLINE, tokenize.NL, tokenize.INDENT, tokenize.DEDENT,
+                       tokenize.ENCODING}
+    prev = tokenize.NEWLINE
+    for i, tok in enumerate(toks):
+        if tok.type == tokenize.COMMENT:
+            spans.append((off(tok.start), off(tok.end)))
+        elif tok.type == tokenize.STRING and prev in statement_start:
+            nxt = next((t for t in toks[i + 1:] if t.type not in (tokenize.NL, tokenize.COMMENT)),
+                       None)
+            if nxt is None or nxt.type in (tokenize.NEWLINE, tokenize.ENDMARKER):
+                spans.append((off(tok.start), off(tok.end)))
+        if tok.type not in (tokenize.NL, tokenize.COMMENT):
+            prev = tok.type
+    for a, b in sorted(spans, reverse=True):
+        text = _blank(text, a, b)
+    return text
+
+
+def _strip_hash(text: str) -> str:
+    """Blank whole-line ``#`` comments. Only whole lines: a ``#`` inside a
+    value (a URL fragment, a colour) is data."""
+    return re.sub(r"(?m)^[ \t]*#[^\n]*", lambda m: " " * len(m.group(0)), text)
+
+
+def strip_prose(text: str, suffix: str) -> str:
+    """The file with its comments and docstrings blanked, line numbers intact.
+
+    A path a tool only MENTIONS — a help text saying "you can swap in any
+    model from <store>/text/gguf/", a commented-out alternative — is
+    not a model the tool uses. Measured 2026-10-01: a model-creator tool's
+    docstring line named that folder, the upward directory match gave it the
+    folder's largest model (a 58 GB Nemotron the tool never loads), and the
+    consumer tier made it PROTECTED. Code that names a folder (``HF_HOME=…``)
+    still counts — only prose is removed. JSON has no comments: unchanged.
+    """
+    ext = suffix.lower()
+    if ext == ".py":
+        return _strip_python(text)
+    if ext in _HASH_COMMENT_EXTS:
+        return _strip_hash(text)
+    if ext in _SLASH_COMMENT_EXTS:
+        text = _BLOCK_COMMENT.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
+        return re.sub(r"(?m)^[ \t]*//[^\n]*", lambda m: " " * len(m.group(0)), text)
+    return text
 
 
 def extract_refs(text: str, *, keyed_only: bool = False) -> list[tuple[int, str]]:
@@ -987,7 +1082,7 @@ def _nameable(name: str) -> bool:
     if any(name.lower().endswith("." + e) for e in _REF_EXTS):
         return True
     stem = norm(_strip_exts(name))
-    if stem in _GENERIC_SEGMENTS:
+    if stem in _generic_segments():
         return False
     return len(stem) >= 8
 
@@ -1090,20 +1185,29 @@ def build_file_index(units: list[dict],
 
 
 def _load_units() -> list[dict]:
+    """Units a consumer reference can name: every store's, EXCEPT okuro's
+    bundle store. A bundle dir is okuro's own serving view of a model (mostly
+    symlinks into a store unit); no consumer references it by path, and letting
+    it into the candidates made a consumer's alias resolve to the bundle
+    instead of the file it loads (measured 2026-09-26 on dolphin3)."""
     from okuro.db import get_db
+
+    from .store_scan import BUNDLE_STORE_NAME
 
     return [dict(r) for r in get_db().fetchall(
         "SELECT unit_id, name, store, rel_path, size_bytes, status "
-        "FROM model_units")]
+        "FROM model_units WHERE store != ?", (BUNDLE_STORE_NAME,))]
 
 
 def _load_placements() -> dict[str, list[dict]]:
     from okuro.db import get_db
 
     out: dict[str, list[dict]] = {}
+    from .store_scan import BUNDLE_STORE_NAME
+
     for r in get_db().fetchall(
             "SELECT unit_id, abs_path, is_symlink, link_target, target_resolves "
-            "FROM model_placements"):
+            "FROM model_placements WHERE store != ?", (BUNDLE_STORE_NAME,)):
         out.setdefault(r["unit_id"], []).append(dict(r))
     return out
 
@@ -1337,6 +1441,8 @@ def scan_root(root: ConsumerRoot, resolver: Resolver,
         text = _read(path)
         if text is None:
             continue
+        # Mentioned is not used: comments and docstrings are blanked first.
+        text = strip_prose(text, path.suffix)
         consumer = _consumer_name(root, path)
         firm = extract_refs(text, keyed_only=(root.kind == "python"))
         # Provisional: absolute paths naming a model DIRECTORY or an HF home,

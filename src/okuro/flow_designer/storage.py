@@ -39,6 +39,10 @@ from okuro.graphdoc.store import Folder, GraphConflict, GraphDoc, GraphDocStore,
 logger = logging.getLogger("okuro.flow_designer")
 
 
+#: Graph keys a save keeps when it does not mention them (see save_flow).
+_KEPT_KEYS = ("artifacts", "settings")
+
+
 class FlowConflict(GraphConflict):
     """Raised when a save would destroy a populated canvas without explicit
     intent. Carries the authoritative current doc (``.current``) so the caller can
@@ -89,11 +93,31 @@ def save_flow(
 
     Every overwrite snapshots the PRIOR graph into ``flow_designer_history`` so an
     accepted-but-destructive save stays recoverable.
+
+    WHAT A SAVE DOES NOT MENTION, IT KEEPS. ``graph.artifacts`` (the reader's
+    links, flow_designer/links.py) and ``graph.settings`` (port layout, edge
+    style — the editor's) are written by the doors that know them; a graph with
+    no such key — the draw stream, chat-to-draw, an agent re-saving nodes
+    through flow_designer_save, an older client — keeps what the stored flow
+    has. Measured 2026-11-12: an MCP save of a 44-node flow dropped its
+    ``settings`` (portMode quad), so the canvas re-drew every port. An empty
+    value (``[]`` / ``{}``) is the explicit way to clear one.
     """
-    return _store.save_doc(
+    if isinstance(graph, dict) and (id or "").strip() and any(k not in graph for k in _KEPT_KEYS):
+        current = _store.get_doc(id.strip())
+        stored = (current.graph or {}) if current else {}
+        kept = {k: stored[k] for k in _KEPT_KEYS if k not in graph and stored.get(k)}
+        if kept:
+            graph = {**graph, **kept}
+    saved = _store.save_doc(
         id=id, name=name, description=description, graph=graph,
         origin=origin, base_rev=base_rev, allow_empty=allow_empty,
     )
+    # a new link gets its sync point now; an unlinked one loses it (sync.py)
+    from okuro.flow_designer.sync import on_flow_saved
+
+    on_flow_saved(saved)
+    return saved
 
 
 def delete_flow(flow_id: str, *, origin: str = "") -> bool:

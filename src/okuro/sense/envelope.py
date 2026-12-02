@@ -68,6 +68,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Literal, Sequence
 
+from okuro.clock import sql_instant, to_sql_bound
+
 logger = logging.getLogger(__name__)
 
 
@@ -535,11 +537,15 @@ def _collect_candidates(
             marks = ", ".join("?" * len(from_projects))
             sql += f' AND "{spec.project_col}" IN ({marks})'
             params.extend(from_projects)
-        if created_after and spec.date_col:
-            sql += f' AND "{spec.date_col}" >= ?'
+        # Bounds compare as INSTANTS (okuro.clock): the bound was normalised
+        # by to_sql_bound in project_envelope, the column — whose shape varies
+        # per table and per row — by sql_instant.
+        date_expr = sql_instant(f'"{spec.date_col}"') if spec.date_col else None
+        if created_after and date_expr:
+            sql += f" AND {date_expr} >= ?"
             params.append(created_after)
-        if created_before and spec.date_col:
-            sql += f' AND "{spec.date_col}" < ?'
+        if created_before and date_expr:
+            sql += f" AND {date_expr} < ?"
             params.append(created_before)
         if not include_superseded and sup_sql:
             sql += f" AND NOT {sup_sql}"
@@ -710,6 +716,14 @@ def project_envelope(
                     "tool exists to prevent."
                 )
             }
+        # An unreadable bound is refused, never read as "nothing matched".
+        try:
+            if created_after:
+                created_after = to_sql_bound(created_after, name="created_after")
+            if created_before:
+                created_before = to_sql_bound(created_before, name="created_before")
+        except ValueError as exc:
+            return {"error": str(exc)}
         candidates, already = _collect_candidates(
             db, active_specs, slug, ids, match, match_regex, match_fields,
             from_projects, created_after, created_before, include_superseded,

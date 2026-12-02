@@ -6,20 +6,22 @@
 //   like Figma file thumbnails). Graph fetched lazily on scroll-in + cached, so
 //   a big gallery stays cheap. No ReactFlow boot, no iframe.
 // AGENT_HEADER_END -->
+import { paintOf } from "@/lib/palette";
 import React from "react";
 
+import { SvgNodeMedia } from "@/components/graph/nodes";
 import { flowDesignerApi, type FlowDesignerGraph } from "@/lib/api";
 
 const GRAPH_CACHE = new Map<string, FlowDesignerGraph>();
 
-type NodeBox = { id: string; x: number; y: number; w: number; h: number; color: string };
+type NodeBox = { id: string; x: number; y: number; w: number; h: number; color: string; data: unknown };
 
 function box(n: any, accent: string): NodeBox {
   const x = n?.position?.x ?? 0;
   const y = n?.position?.y ?? 0;
   const w = n?.width ?? n?.measured?.width ?? n?.style?.width ?? 180;
   const h = n?.height ?? n?.measured?.height ?? n?.style?.height ?? 80;
-  return { id: String(n?.id ?? Math.random()), x: +x, y: +y, w: +w || 180, h: +h || 80, color: n?.data?.color || accent };
+  return { id: String(n?.id ?? Math.random()), x: +x, y: +y, w: +w || 180, h: +h || 80, color: paintOf(n?.data?.color) || accent, data: n?.data };
 }
 
 function ThumbSVG({ graph, accent }: { graph: FlowDesignerGraph; accent: string }) {
@@ -52,7 +54,13 @@ function ThumbSVG({ graph, accent }: { graph: FlowDesignerGraph; accent: string 
         return <line key={"e" + i} x1={s.cx} y1={s.cy} x2={t.cx} y2={t.cy} stroke="var(--fd-line)" strokeWidth={stroke} />;
       })}
       {bs.map((b) => (
-        <rect key={b.id} x={b.x} y={b.y} width={b.w} height={b.h} rx={r} ry={r} fill={b.color} opacity={0.9} />
+        <g key={b.id}>
+          <rect x={b.x} y={b.y} width={b.w} height={b.h} rx={r} ry={r} fill={b.color} opacity={0.9} />
+          {/* node icon + first screenshot: still no labels — an icon and a
+              picture are composition, and they are what makes a flow
+              recognisable at thumb size */}
+          <SvgNodeMedia data={b.data} x={b.x} y={b.y} w={b.w} h={b.h} iconColor="var(--color-surface)" />
+        </g>
       ))}
     </svg>
   );

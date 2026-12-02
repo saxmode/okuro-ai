@@ -28,6 +28,7 @@ import {
 import { parseApiDate } from "@/lib/format";
 import { usePaneInterval } from "@/lib/pane-active";
 import { useSectionTitle } from "@/shell/components/PageTitle";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
 
 /**
  * /media — request a podcast on a topic, for a target person, optionally
@@ -51,6 +52,12 @@ const NO_RECIPIENT = "__none__";
 
 export function MediaPage() {
   const queryClient = useQueryClient();
+  // CO-PRESENCE: the form's fields and Generate are steps of okuro's guide; Generate starts a real job
+  // (a model writes the script, a voice reads it) — the user's press, never okuro's.
+  const { ref: coTopicRef } = useCopresenceTarget("ui:podcast.topic", "Topic");
+  const { ref: coWhoRef } = useCopresenceTarget("ui:podcast.recipient", "Recipient");
+  const { ref: coModeRef } = useCopresenceTarget("ui:podcast.mode", "Mode");
+  const { ref: coGenerateRef } = useCopresenceTarget("ui:podcast.generate", "Generate");
 
   const [topic, setTopic] = useState("");
   const [personId, setPersonId] = useState<string>(NO_RECIPIENT);
@@ -216,6 +223,7 @@ export function MediaPage() {
         <div className="space-y-2">
           <FieldLabel>Topic</FieldLabel>
           <Textarea
+            ref={coTopicRef}
             value={topic}
             onChange={(e) => setTopic(e.target.value)}
             placeholder="e.g. last developments of okuro"
@@ -228,7 +236,7 @@ export function MediaPage() {
           <div className="space-y-2">
             <FieldLabel>Recipient</FieldLabel>
             <Select value={personId} onValueChange={setPersonId}>
-              <SelectTrigger className="w-full">
+              <SelectTrigger ref={coWhoRef} className="w-full">
                 <SelectValue placeholder="Choose a recipient" />
               </SelectTrigger>
               <SelectContent>
@@ -245,7 +253,7 @@ export function MediaPage() {
           <div className="space-y-2">
             <FieldLabel>Mode</FieldLabel>
             <Select value={mode} onValueChange={(v) => setMode(v as Mode)}>
-              <SelectTrigger className="w-full">
+              <SelectTrigger ref={coModeRef} className="w-full">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -293,7 +301,7 @@ export function MediaPage() {
         </div>
 
         <div className="flex justify-end">
-          <Button onClick={() => createMutation.mutate()} disabled={!canSubmit}>
+          <Button ref={coGenerateRef} onClick={() => createMutation.mutate()} disabled={!canSubmit}>
             {createMutation.isPending ? (
               <>
                 <Loader2 className="h-4 w-4 animate-spin" />

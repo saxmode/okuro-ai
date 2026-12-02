@@ -5,7 +5,10 @@
 #          stores at UNIT granularity, persist model_units + model_placements,
 #          and answer "what is on this box, where, twinned with what, broken".
 # index:
-#   def configured_stores      (feature gate — absent config means feature off)
+#   def configured_stores      (feature gate; WRITABLE stores hot|cold — what pulls/removes use)
+#   def observe_stores         (read-only tier `observe`: auto-found + declared, ai_models.observe)
+#   def bundle_store / def inventory_stores (bundle store + observe roots are walked too)
+#   def _hf_cache_gaps / _dir_gaps (completeness: ref-only caches, empty dirs -> incomplete)
 #   class ModelStore / ScannedUnit / ScanResult
 #   def scan_store             (the walk; mode 'stat' | 'identity')
 #   def sync_store             (walk + persist deltas)
@@ -140,6 +143,8 @@ _PRUNE_DIRS = frozenset({
     ".git", "__pycache__", "node_modules", "site-packages", "dist-packages",
     "venv", "venvs", ".venv", "lost+found", ".Trash-1000", ".ipynb_checkpoints",
     ".xet", "xet", ".cache", ".no_exist", ".locks",
+    # okuro's model recycle bin (ai_models/recycle.py): a binned model is not a model
+    ".okuro-recycle",
 })
 
 # Content-addressed blob stores. Neither names its weights: an HF cache's blobs
@@ -191,7 +196,12 @@ class ModelStore:
 
     name: str
     path: Path
-    tier: str = "hot"  # hot | cold
+    tier: str = "hot"  # hot | cold | observe (read-only, ai_models.observe)
+
+    @property
+    def read_only(self) -> bool:
+        """An observe store: scanned and identified, never moved, cleaned or written."""
+        return self.tier == "observe"
 
     def free(self) -> tuple[Optional[float], Optional[float]]:
         """``(free GB, total GB)`` of the filesystem holding this store, NOW.
@@ -216,8 +226,8 @@ class ModelStore:
                              if free_gb is not None and total_gb else None)}
 
 
-def configured_stores() -> list[ModelStore]:
-    """Stores declared for this host, or ``[]`` when the feature is off.
+def _declared_stores() -> list[ModelStore]:
+    """Every hand-declared store, observe tier included.
 
     Resolution mirrors :func:`okuro.ai_models.bundle.bundles_root`: the
     ``OKURO_MODEL_STORES`` env var (a JSON list, used by tests and one-off
@@ -252,16 +262,88 @@ def configured_stores() -> list[ModelStore]:
             log.warning("skipping model store without name/path: %r", entry)
             continue
         tier = str(entry.get("tier") or "hot").lower()
-        if tier not in ("hot", "cold"):
-            log.warning("store %s: tier %r is not hot|cold — treating as hot", name, tier)
+        if tier not in ("hot", "cold", "observe"):
+            log.warning("store %s: tier %r is not hot|cold|observe — treating as hot",
+                        name, tier)
             tier = "hot"
         stores.append(ModelStore(str(name), Path(str(path)).expanduser(), tier))
     return stores
 
 
-def resolve_store(name: str) -> Optional[ModelStore]:
-    """One configured store by name, or None."""
+def configured_stores() -> list[ModelStore]:
+    """WRITABLE stores declared for this host (hot | cold), or ``[]`` = feature off.
+
+    This is the list every path that WRITES or REMOVES chooses from — the pull
+    destination, the recycle bin, engine removal. A store declared with tier
+    ``observe`` is deliberately not in it: see :func:`declared_observe_stores`
+    and :mod:`okuro.ai_models.observe`.
+    """
+    return [s for s in _declared_stores() if s.tier != "observe"]
+
+
+def declared_observe_stores() -> list[ModelStore]:
+    """Stores hand-declared with ``tier: observe`` (read-only)."""
+    return [s for s in _declared_stores() if s.tier == "observe"]
+
+
+def observe_stores() -> list[ModelStore]:
+    """Read-only stores: hand-declared ``observe`` + auto-found roots (cached)."""
+    from okuro.ai_models.observe import observe_stores as _obs
+
+    return _obs()
+
+
+#: Name of okuro's own bundle store when it is inventoried beside the declared
+#: stores. Not a pull destination: ``configured_stores`` (what pulls choose
+#: from) never contains it.
+BUNDLE_STORE_NAME = "bundles"
+
+
+def bundle_store() -> Optional[ModelStore]:
+    """okuro's bundle store as an inventory store, or None.
+
+    ONE REGISTRY. Bundles hold real weight copies (43 GB on this machine on
+    2026-09-25) that no declared store contains, so the inventory, the consumer
+    map and any space accounting never saw them. The bundle store is already
+    configured (``ai_models.bundles_root``), so inventorying it assumes
+    nothing. It is skipped when its directory does not exist, and when it lies
+    inside a declared store (then that store's walk already covers it). The
+    walk never follows a symlink, so a bundle that links into a store counts
+    only its manifest here and its weights where they live — no double count.
+    """
+    from okuro.ai_models.bundle import bundles_root
+
+    root = bundles_root()
+    if not root.is_dir():
+        return None
+    real = os.path.realpath(root)
     for s in configured_stores():
+        sp = os.path.realpath(s.path)
+        if real == sp or real.startswith(sp + os.sep):
+            return None
+    return ModelStore(BUNDLE_STORE_NAME, root, "hot")
+
+
+def inventory_stores() -> list[ModelStore]:
+    """Every store the inventory walks: declared, the bundle store, observe roots.
+
+    Observe roots are READ-ONLY (tier ``observe``): they are walked, identified
+    and reconciled like any store, and nothing that writes or removes ever
+    chooses from this list — those paths use :func:`configured_stores`.
+    """
+    stores = configured_stores()
+    extra = bundle_store()
+    if extra is not None and all(s.name != extra.name for s in stores):
+        stores.append(extra)
+    for o in observe_stores():
+        if all(s.name != o.name for s in stores):
+            stores.append(o)
+    return stores
+
+
+def resolve_store(name: str) -> Optional[ModelStore]:
+    """One inventoried store by name (declared, or the bundle store), or None."""
+    for s in inventory_stores():
         if s.name == name:
             return s
     return None
@@ -291,6 +373,9 @@ class ScannedUnit:
     target_resolves: bool = True
     #: Largest model file of the unit — what identity mode fingerprints.
     primary_file: Optional[str] = None
+    #: Newest mtime over the unit's files (lstat). With size, the stat-only
+    #: "did this unit change" signal: a changed unit gets a fresh identity.
+    mtime: Optional[float] = None
 
     @property
     def unit_id(self) -> str:
@@ -315,6 +400,7 @@ class ScannedUnit:
             "is_symlink": self.is_symlink,
             "link_target": self.link_target,
             "target_resolves": self.target_resolves,
+            "mtime": self.mtime,
         }
         return d
 
@@ -407,6 +493,7 @@ class _TreeFacts:
     #: file" contest, or it becomes the thing the unit is fingerprinted by.
     primary_size: int = 0
     incomplete: int = 0
+    mtime: float = 0.0
     errors: list[str] = field(default_factory=list)
 
 
@@ -437,6 +524,8 @@ def _walk_tree(root: str) -> _TreeFacts:
             f.size += st.st_size
             f.alloc += getattr(st, "st_blocks", 0) * 512
             f.files += 1
+            if st.st_mtime > f.mtime:
+                f.mtime = st.st_mtime
             if not _is_model_file(fn):
                 continue
             if len(f.format_names) < _MODEL_SAMPLE_CAP:
@@ -497,7 +586,9 @@ def compute_identity(path: str, unit_size: Optional[int] = None) -> Optional[str
         if size <= 0:
             return None
         h = hashlib.sha256()
-        with open(path, "rb") as fh:
+        from .noatime import open_noatime
+
+        with open_noatime(path) as fh:
             h.update(fh.read(_IDENTITY_CHUNK))
             if size > _IDENTITY_CHUNK:
                 fh.seek(max(0, size - _IDENTITY_CHUNK))
@@ -603,9 +694,144 @@ def _emit_dir_unit(entry_path: str, store: ModelStore, root: str,
         layout=layout,
         primary_file=facts.primary,
         is_symlink=is_symlink,
+        mtime=round(facts.mtime, 3) if facts.mtime else None,
     )
     _classify_health(unit, facts.model_files, facts.incomplete)
+    if unit.status == "ok":
+        gap = (_hf_cache_gaps(entry_path) if layout == "hf-cache"
+               else _dir_gaps(entry_path, facts) if layout == "flat-dir" else None)
+        if gap:
+            unit.status = "broken"
+            unit.note = f"{INCOMPLETE_PREFIX} {gap}"
     return unit
+
+
+#: Every completeness finding's note starts with this, so "incomplete" (a
+#: download that never finished) stays tellable from other "broken" causes
+#: without a schema change to the status vocabulary.
+INCOMPLETE_PREFIX = "incomplete:"
+
+#: Files a dir that holds weights ships to say "these files are one model".
+_WEIGHT_INDEX_SUFFIX = ".index.json"
+
+
+def _rel_names(root: str) -> tuple[list[str], int]:
+    """``(relative file names, dangling links)`` under ``root``, never opening a file."""
+    names: list[str] = []
+    dangling = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in _PRUNE_DIRS]
+        for fn in filenames:
+            p = os.path.join(dirpath, fn)
+            if os.path.islink(p) and not os.path.exists(p):
+                dangling += 1
+                continue
+            names.append(os.path.relpath(p, root))
+    return names, dangling
+
+
+def _hf_cache_gaps(unit_dir: str) -> Optional[str]:
+    """Is an HF cache unit complete? Read from its own manifests, never a weight byte.
+
+    An HF cache is ``refs/<branch>`` (a commit hash) + ``snapshots/<commit>/``
+    (links named like the repo's files) + ``blobs/<sha256>``. A download that
+    fetched the configs and died before the weights leaves refs and snapshots
+    and a few KB of blobs — and read "ok" before, because the weights rules
+    only run when a weights file exists (audit 059a82c4: 9 such units). Rules,
+    first finding wins: no snapshot; snapshot links to missing blobs; no
+    weight file at all; the completeness rules (shards, model_index.json,
+    weight index) over the snapshot; ``.incomplete`` blobs.
+    """
+    from okuro.ai_models.completeness import tree_gaps
+
+    snaps = os.path.join(unit_dir, "snapshots")
+    try:
+        revs = sorted(e.name for e in os.scandir(snaps) if e.is_dir(follow_symlinks=False))
+    except OSError:
+        revs = []
+    if not revs:
+        return "HF cache has refs but no snapshot — nothing was downloaded"
+    ref = None
+    try:
+        with open(os.path.join(unit_dir, "refs", "main"), encoding="utf-8") as fh:
+            ref = fh.read(128).strip()
+    except OSError:
+        pass
+    chosen = [ref] if ref in revs else revs
+    names: list[str] = []
+    dangling = 0
+    weights = 0
+    gaps: list[str] = []
+    for rev in chosen:
+        rdir = os.path.join(snaps, rev)
+        rnames, rdang = _rel_names(rdir)
+        dangling += rdang
+        names += rnames
+        for n in rnames:
+            if _is_model_file(n):
+                try:
+                    if os.stat(os.path.join(rdir, n)).st_size > 0:
+                        weights += 1
+                except OSError:
+                    pass
+        gaps += tree_gaps(rnames, Path(rdir))
+    if dangling:
+        return f"{dangling} snapshot file(s) point at blobs that are not there"
+    if not weights:
+        return (f"HF cache holds refs/snapshots ({len(names)} file(s)) but no "
+                f"weight file — the download stopped before the weights")
+    if gaps:
+        return "; ".join(gaps[:3])
+    try:
+        partial = sum(1 for e in os.scandir(os.path.join(unit_dir, "blobs"))
+                      if e.name.endswith(".incomplete"))
+    except OSError:
+        partial = 0
+    if partial:
+        return f"{partial} .incomplete blob(s) — a download died before finishing"
+    return None
+
+
+def _config_declares_model(path: str) -> bool:
+    """A transformers ``config.json`` with ``architectures`` describes weights."""
+    try:
+        if os.path.getsize(path) > 1024 * 1024:
+            return False
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and bool(data.get("architectures"))
+
+
+def _dir_gaps(unit_dir: str, facts: "_TreeFacts") -> Optional[str]:
+    """Completeness of a flat model dir — only where the dir itself promises weights.
+
+    A dir with weights is checked only when it ships a weight index or a
+    ``model_index.json`` (the files it promises); a dir with NO weights is
+    incomplete only when its manifest says weights belong there
+    (``*.index.json``, ``model_index.json``, or a ``config.json`` naming
+    ``architectures``). A tokenizer or processor dir names none of these and
+    stays ok.
+    """
+    from okuro.ai_models.completeness import tree_gaps
+
+    try:
+        top = {e.name for e in os.scandir(unit_dir) if e.is_file(follow_symlinks=True)}
+    except OSError:
+        return None
+    has_index = any(n.endswith(_WEIGHT_INDEX_SUFFIX) for n in top) \
+        or "model_index.json" in top
+    if not facts.format_names:
+        if has_index or ("config.json" in top and _config_declares_model(
+                os.path.join(unit_dir, "config.json"))):
+            return "the model's manifest is here but no weight file is"
+        return None
+    if not has_index:
+        return None
+    names, _dang = _rel_names(unit_dir)
+    gaps = tree_gaps(names, Path(unit_dir))
+    return "; ".join(gaps[:3]) if gaps else None
 
 
 def _classify_health(unit: ScannedUnit, model_files: list[tuple[str, int]],
@@ -683,6 +909,7 @@ def _emit_file_units(dirpath: str, files: list[os.DirEntry], store: ModelStore,
     units: list[ScannedUnit] = []
     for key, members in groups.items():
         size = alloc = 0
+        newest = 0.0
         sizes: list[tuple[str, int]] = []
         primary: Optional[str] = None
         primary_size = -1
@@ -716,6 +943,7 @@ def _emit_file_units(dirpath: str, files: list[os.DirEntry], store: ModelStore,
                 continue
             size += st.st_size
             alloc += getattr(st, "st_blocks", 0) * 512
+            newest = max(newest, st.st_mtime)
             sizes.append((e.name, st.st_size))
             if st.st_size > primary_size:
                 primary, primary_size = p, st.st_size
@@ -738,6 +966,7 @@ def _emit_file_units(dirpath: str, files: list[os.DirEntry], store: ModelStore,
             is_symlink=symlinked,
             link_target=link_target,
             target_resolves=resolves,
+            mtime=round(newest, 3) if newest else None,
         )
         if symlinked and not resolves:
             unit.status = "broken"
@@ -782,6 +1011,18 @@ def _walk(dirpath: str, root: str, real_root: str, store: ModelStore,
         entries = list(os.scandir(dirpath))
     except OSError as exc:
         result.errors.append(f"{dirpath}: {exc.strerror}")
+        return
+
+    if not entries and depth >= 2 and _is_model_dir_name(os.path.basename(dirpath)):
+        # An EMPTY directory named like a model inside a bucket is a download
+        # that never landed (nvme:image/Qwen-Image-1864281 on this machine).
+        # It used to be invisible; it is surfaced as incomplete, at 0 bytes.
+        result.units.append(ScannedUnit(
+            name=os.path.basename(dirpath), store=store.name,
+            rel_path=os.path.relpath(dirpath, root), abs_path=dirpath,
+            layout="flat-dir", status="broken",
+            note=f"{INCOMPLETE_PREFIX} empty model directory — nothing was "
+                 f"downloaded into it"))
         return
 
     subdirs: list[os.DirEntry] = []
@@ -861,6 +1102,42 @@ def _walk(dirpath: str, root: str, real_root: str, store: ModelStore,
         _walk(sub.path, root, real_root, store, result, depth + 1)
 
 
+#: Bucket and scaffold names: an empty one is an unused slot, not a model.
+#: ComfyUI's model folders are NOT listed here — they come from the installed
+#: ComfyUI (:func:`okuro.inference.comfy_install.folder_names`), so a category
+#: a new release adds (geometry_estimation, frame_interpolation …) is a bucket
+#: without an okuro change. What stays is okuro's own layout words, generic
+#: scaffold, and other tools' buckets (Automatic1111 / Forge, tensorrt).
+_BUCKET_DIRS = _COMPONENT_DIRS | frozenset({
+    "lora", "diffusers", "configs", "custom_nodes", "input", "output", "ipadapter",
+    "split_files", "_dl", "tmp", "temp", "cache", "downloads",
+    "download", "sdxl", "sd15", "flux", "models", "gguf", "audio", "image",
+    "video", "text", "3d", "blobs", "snapshots", "refs",
+    "tensorrt", "vae-approx",
+    # Automatic1111 / Forge model buckets
+    "codeformer", "gfpgan", "deforum", "esrgan", "realesrgan", "swinir", "ldsr",
+    "bsrgan", "scunet", "stable-diffusion", "karlo", "deepbooru",
+    "torch_deepdanbooru", "hypernetwork",
+})
+
+
+def _bucket_dirs() -> frozenset:
+    """:data:`_BUCKET_DIRS` plus every ComfyUI model folder name the installed
+    ComfyUI declares (cached there per ``folder_paths.py`` mtime)."""
+    from okuro.inference.comfy_install import folder_names
+
+    try:
+        comfy = folder_names()
+    except Exception:  # noqa: BLE001 — an unreadable install never stops a scan
+        comfy = frozenset()
+    return _BUCKET_DIRS | {n.lower() for n in comfy}
+
+
+def _is_model_dir_name(name: str) -> bool:
+    n = name.lower()
+    return not (n.startswith((".", "_")) or n in _bucket_dirs())
+
+
 def _dangling_unit(e: os.DirEntry, store: ModelStore, root: str) -> ScannedUnit:
     try:
         target = os.readlink(e.path)
@@ -904,7 +1181,16 @@ def _linked_out_unit(e: os.DirEntry, store: ModelStore, root: str) -> ScannedUni
 # --- Persistence ------------------------------------------------------------
 
 
-def persist_unit(u: ScannedUnit, db=None) -> bool:
+def _has_mtime_column(db) -> bool:
+    """Migration 175 adds ``model_units.content_mtime``; code runs before it too."""
+    try:
+        return any(r["name"] == "content_mtime"
+                   for r in db.fetchall("PRAGMA table_info(model_units)"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def persist_unit(u: ScannedUnit, db=None, *, with_mtime: Optional[bool] = None) -> bool:
     """Upsert ONE scanned unit + its placement. True when the row is new.
 
     Factored out of :func:`sync_store` because P6 pulls one model into one
@@ -912,38 +1198,81 @@ def persist_unit(u: ScannedUnit, db=None) -> bool:
     a whole-store walk after every download — would also run the MISSING sweep,
     and a scoped scan has no business declaring anything missing: it looked at
     one path, so the only thing it can honestly say is what it found there.
+
+    A unit whose size or newest mtime CHANGED loses its stored identity (a
+    stat-mode walk passes none), so the next new-only identity pass reads it
+    again. Unchanged units keep theirs: no re-read, ever, for a unit that kept
+    its bytes.
     """
     if db is None:
         from okuro.db import get_db
 
         db = get_db()
+    if with_mtime is None:
+        with_mtime = _has_mtime_column(db)
     existed = db.fetchone(
         "SELECT unit_id FROM model_units WHERE unit_id = ?", (u.unit_id,))
-    db.execute(
-        """
-        INSERT INTO model_units (
-            unit_id, name, store, rel_path, size_bytes, alloc_bytes,
-            file_count, format, layout, identity, status, note,
-            first_seen, last_seen
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                  datetime('now'), datetime('now'))
-        ON CONFLICT(unit_id) DO UPDATE SET
-            name        = excluded.name,
-            size_bytes  = excluded.size_bytes,
-            alloc_bytes = excluded.alloc_bytes,
-            file_count  = excluded.file_count,
-            format      = excluded.format,
-            layout      = excluded.layout,
-            -- a stat-mode rescan must not erase an identity a previous
-            -- identity pass computed
-            identity    = COALESCE(excluded.identity, model_units.identity),
-            status      = excluded.status,
-            note        = excluded.note,
-            last_seen   = datetime('now')
-        """,
-        (u.unit_id, u.name, u.store, u.rel_path, u.size_bytes, u.alloc_bytes,
-         u.file_count, u.format, u.layout, u.identity, u.status, u.note),
-    )
+    if with_mtime:
+        db.execute(
+            """
+            INSERT INTO model_units (
+                unit_id, name, store, rel_path, size_bytes, alloc_bytes,
+                file_count, format, layout, identity, status, note,
+                first_seen, last_seen, content_mtime
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                      datetime('now'), datetime('now'), ?)
+            ON CONFLICT(unit_id) DO UPDATE SET
+                name        = excluded.name,
+                alloc_bytes = excluded.alloc_bytes,
+                file_count  = excluded.file_count,
+                format      = excluded.format,
+                layout      = excluded.layout,
+                -- changed bytes (size, or newest mtime) = a different unit:
+                -- drop the old fingerprint; otherwise a stat-mode rescan must
+                -- not erase an identity a previous identity pass computed
+                identity    = CASE
+                    WHEN model_units.size_bytes IS NOT excluded.size_bytes
+                      OR (model_units.content_mtime IS NOT NULL
+                          AND excluded.content_mtime IS NOT NULL
+                          AND model_units.content_mtime != excluded.content_mtime)
+                    THEN excluded.identity
+                    ELSE COALESCE(excluded.identity, model_units.identity) END,
+                size_bytes  = excluded.size_bytes,
+                status      = excluded.status,
+                note        = excluded.note,
+                content_mtime = excluded.content_mtime,
+                last_seen   = datetime('now')
+            """,
+            (u.unit_id, u.name, u.store, u.rel_path, u.size_bytes, u.alloc_bytes,
+             u.file_count, u.format, u.layout, u.identity, u.status, u.note, u.mtime),
+        )
+    else:
+        db.execute(
+            """
+            INSERT INTO model_units (
+                unit_id, name, store, rel_path, size_bytes, alloc_bytes,
+                file_count, format, layout, identity, status, note,
+                first_seen, last_seen
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                      datetime('now'), datetime('now'))
+            ON CONFLICT(unit_id) DO UPDATE SET
+                name        = excluded.name,
+                alloc_bytes = excluded.alloc_bytes,
+                file_count  = excluded.file_count,
+                format      = excluded.format,
+                layout      = excluded.layout,
+                identity    = CASE
+                    WHEN model_units.size_bytes IS NOT excluded.size_bytes
+                    THEN excluded.identity
+                    ELSE COALESCE(excluded.identity, model_units.identity) END,
+                size_bytes  = excluded.size_bytes,
+                status      = excluded.status,
+                note        = excluded.note,
+                last_seen   = datetime('now')
+            """,
+            (u.unit_id, u.name, u.store, u.rel_path, u.size_bytes, u.alloc_bytes,
+             u.file_count, u.format, u.layout, u.identity, u.status, u.note),
+        )
     db.execute(
         """
         INSERT INTO model_placements (
@@ -1018,28 +1347,62 @@ def sync_store(store: ModelStore, mode: str = MODE_STAT) -> dict:
     Units that were there and are not any more become ``status='missing'``
     rather than disappearing: a model that vanished is a fact worth keeping,
     and a consumer map (P2) will want to point at it.
+
+    Only a walk that SAW the store may say so. An unreachable store (root
+    gone, or a root that walks empty while units are on record — an unmounted
+    disk leaves its empty mount point behind) returns ``skipped`` and touches
+    nothing; a walk that hit read errors persists what it saw but declares
+    nothing missing (``missing_held``): it cannot tell gone from unreadable.
     """
     from okuro.db import get_db
 
+    import time as _time
+
+    t0 = _time.monotonic()
     res = scan_store(store, mode=mode)
+    walk_s = _time.monotonic() - t0
     db = get_db()
+    on_record = db.fetchone(
+        "SELECT COUNT(*) AS n FROM model_units WHERE store = ? AND status != 'missing'",
+        (store.name,))["n"]
+    unreachable = _unreachable(store, res, on_record)
+    if unreachable:
+        log.warning("store %s skipped: %s", store.name, unreachable)
+        out = res.to_dict()
+        out.update({"skipped": unreachable, "added": 0, "updated": 0, "changed": 0,
+                    "missing": 0, "walk_s": round(walk_s, 2)})
+        return out
     seen: list[str] = []
-    added = updated = 0
+    added = updated = changed = 0
+    with_mtime = _has_mtime_column(db)
+    before = {r["unit_id"]: (r["size_bytes"], r["content_mtime"] if with_mtime else None)
+              for r in db.fetchall(
+                  "SELECT unit_id, size_bytes%s FROM model_units WHERE store = ? "
+                  "AND status != 'missing'" % (", content_mtime" if with_mtime else ""),
+                  (store.name,))}
 
     for u in res.units:
         seen.append(u.unit_id)
-        if persist_unit(u, db=db):
+        prev = before.get(u.unit_id)
+        if prev is not None and (prev[0] != u.size_bytes or (
+                with_mtime and prev[1] is not None and u.mtime is not None
+                and prev[1] != u.mtime)):
+            changed += 1
+        if persist_unit(u, db=db, with_mtime=with_mtime):
             added += 1
         else:
             updated += 1
 
-    missing = 0
+    missing = held = 0
     known = db.fetchall(
         "SELECT unit_id FROM model_units WHERE store = ? AND status != 'missing'",
         (store.name,))
     seen_set = set(seen)
     for row in known:
         if row["unit_id"] not in seen_set:
+            if res.errors:
+                held += 1
+                continue
             db.execute(
                 "UPDATE model_units SET status = 'missing', note = ?, "
                 "last_seen = datetime('now') WHERE unit_id = ?",
@@ -1047,8 +1410,22 @@ def sync_store(store: ModelStore, mode: str = MODE_STAT) -> dict:
             missing += 1
 
     out = res.to_dict()
-    out.update({"added": added, "updated": updated, "missing": missing})
+    out.update({"added": added, "updated": updated, "changed": changed,
+                "missing": missing, "walk_s": round(walk_s, 2)})
+    if held:
+        out["missing_held"] = held
     return out
+
+
+def _unreachable(store: ModelStore, res: ScanResult, on_record: int) -> Optional[str]:
+    """Why this walk did not see the store, or None when it did."""
+    root = str(store.path)
+    if not os.path.isdir(root):
+        return f"store path not reachable: {root}"
+    if not res.units and on_record:
+        return (f"{root} walked empty but {on_record} unit(s) are on record — "
+                "unmounted? nothing marked missing")
+    return None
 
 
 def refresh(mode: str = MODE_STAT, store: Optional[str] = None,
@@ -1059,14 +1436,14 @@ def refresh(mode: str = MODE_STAT, store: Optional[str] = None,
     is the expensive half, and a unit's bytes do not change under it, so only
     units with no identity yet are worth the reads.
     """
-    stores = configured_stores()
+    stores = inventory_stores()
     if not stores:
         return feature_off()
     if store:
         stores = [s for s in stores if s.name == store]
         if not stores:
             return {"configured": True, "error": f"unknown store: {store}",
-                    "stores": [s.name for s in configured_stores()]}
+                    "stores": [s.name for s in inventory_stores()]}
 
     results = []
     for s in stores:
@@ -1321,7 +1698,7 @@ def inventory(*, store: Optional[str] = None, fmt: Optional[str] = None,
     ``refresh_mode`` the cached table is returned with ``last_scanned`` per
     store, so opening the page costs one query.
     """
-    stores = configured_stores()
+    stores = inventory_stores()
     if not stores:
         return feature_off()
 
@@ -1352,29 +1729,49 @@ def inventory(*, store: Optional[str] = None, fmt: Optional[str] = None,
 
 
 def scan_task() -> dict:
-    """Daemon entry point — hot stores stat+identity, cold stores identity.
+    """Daemon entry point — every store, every day: stat walk + identity for new units.
 
-    New units only in both cases: the fingerprint of a unit that already has
-    one does not change, and re-reading 1.5 TB weekly to confirm that would be
-    the most expensive no-op in the system.
+    The walk is stat-only (no file opened), so it is cheap on spinning RAID
+    too; the cold store used to be walked on Mondays only, which left a model
+    added on a Tuesday "absent" for six days (critique S6). Identity reads
+    2 MiB only for units that are new or CHANGED (size or newest mtime —
+    :func:`persist_unit` drops a changed unit's old fingerprint). Never a
+    full-file hash. Observe roots (read-only, :mod:`okuro.ai_models.observe`)
+    are walked the same way: seeing them is the point, touching them is not.
     """
-    stores = configured_stores()
+    from okuro.ai_models import observe as _observe
+
+    _observe.reset_cache()           # a fresh look at docker / ComfyUI / HF each run
+    stores = inventory_stores()
     if not stores:
         return {"status": "skipped", **feature_off()}
 
-    from datetime import datetime
+    import time as _time
 
-    weekly = datetime.now().weekday() == 0  # Monday carries the cold pass
     results = []
+    walked: list[str] = []
+    #: stores this run could not see, or saw with read errors — the run is
+    #: then skipped/partial, never "ok" (okuro.system.job_status).
+    not_seen: list[str] = []
     for s in stores:
-        if s.tier == "hot":
-            results.append(sync_store(s, mode=MODE_STAT))
-            results.append(_identity_pass_new_only(s))
-        elif weekly:
-            results.append(sync_store(s, mode=MODE_STAT))
-            results.append(_identity_pass_new_only(s))
-        else:
-            results.append({"store": s.name, "skipped": "cold store — weekly (Monday) only"})
+        t0 = _time.monotonic()
+        walk = sync_store(s, mode=MODE_STAT)
+        if walk.get("skipped"):
+            # Not walked = not reconciled either: reconcile(index_stores=)
+            # would read its installed releases as gone.
+            results.append(walk)
+            not_seen.append(f"{s.name}: {walk['skipped']}")
+            continue
+        if walk.get("missing_held"):
+            not_seen.append(f"{s.name}: {len(walk.get('errors') or [])} read error(s), "
+                            f"{walk['missing_held']} unit(s) not re-checked")
+        ident = _identity_pass_new_only(s)
+        walk["tier"] = s.tier
+        walk["store_s"] = round(_time.monotonic() - t0, 2)
+        results.append(walk)
+        results.append(ident)
+        walked.append(s.name)
+    observe_report = _observe.discover()
 
     # The consumer scan runs HERE, inside this task and after the store walk —
     # not as a second daemon task. Ordering is the reason: a consumer
@@ -1417,8 +1814,135 @@ def scan_task() -> dict:
         log.exception("fit pass failed")
         fits_result = {"status": "error", "error": str(exc)}
 
-    return {"status": "ok", "stores": results, "consumers": consumers_result,
-            "lineage": lineage_result, "fits": fits_result}
+    # FIFTH: reconcile the discovery list against what this walk found — both
+    # ways (a release now on disk reads installed; an "installed" row whose
+    # files are gone reads gone) and the relation recomputed against TODAY's
+    # units. It runs here, after the walk, because the discovery scan runs at
+    # 04:00 and the store scan at 04:30: a relation computed by the discovery
+    # scan was always half an hour stale, and was never recomputed after.
+    reconcile_result: dict
+    try:
+        from okuro.ai_models.reconcile import reconcile
+
+        rec = reconcile(index_stores=walked)
+        reconcile_result = {k: v for k, v in rec.items() if k != "diff"}
+        reconcile_result["changed"] = len(rec.get("diff") or [])
+    except Exception as exc:  # a reconcile must never fail the store scan
+        log.exception("discovery reconcile failed")
+        reconcile_result = {"status": "error", "error": str(exc)}
+
+    # FIFTH (b): presence per model set and variant (identity slice S1) into
+    # its SHADOW tables, from the file index reconcile just refreshed.
+    # install_state and status stay reconcile's until slice S5 switches over.
+    presence_result: dict
+    try:
+        from okuro.ai_models.presence import presence_pass
+
+        presence_result = presence_pass()
+    except Exception as exc:  # a shadow pass must never fail the store scan
+        log.exception("presence pass failed")
+        presence_result = {"status": "error", "error": str(exc)}
+
+    # SIXTH (a): re-derive discovery modes from their stored evidence (D2d),
+    # so a classifier fix reaches rows the daily feed does not see again —
+    # and the installed pass below inherits the corrected release modes.
+    discovery_modes_result: dict
+    try:
+        from okuro.ai_models.discoveries import reclassify_discoveries
+
+        dm = reclassify_discoveries()
+        discovery_modes_result = {k: v for k, v in dm.items() if k != "changes"}
+    except Exception as exc:  # a mode pass must never fail the store scan
+        log.exception("discovery re-classification failed")
+        discovery_modes_result = {"status": "error", "error": str(exc)}
+
+    # SIXTH: installed modes (D2b) for the stores this walk saw plus okuro's
+    # bundles. After reconcile, because a unit inherits the modes of the
+    # release reconcile just matched it to.
+    modes_result: dict
+    try:
+        from okuro.ai_models.installed_modes import classify_units
+
+        mr = classify_units(stores=sorted(set(walked) | {BUNDLE_STORE_NAME}))
+        modes_result = {k: v for k, v in mr.items() if k != "rows"}
+    except Exception as exc:  # a mode pass must never fail the store scan
+        log.exception("installed-modes pass failed")
+        modes_result = {"status": "error", "error": str(exc)}
+
+    # SEVENTH: chains (D4). What is installed just changed, so every
+    # discovery's unlock list is re-derived against it.
+    chains_result: dict
+    try:
+        from okuro.ai_models.chains import refresh_discovery_chains
+
+        cr = refresh_discovery_chains()
+        chains_result = {k: v for k, v in cr.items() if k != "rows"}
+    except Exception as exc:  # a chain pass must never fail the store scan
+        log.exception("chain pass failed")
+        chains_result = {"status": "error", "error": str(exc)}
+
+    # EIGHTH: the one judgement (D5a). What is installed and live changed, so
+    # every discovery is re-judged (T2 new mode, T3 upgrade, T4 chains move
+    # with it). Verdicts only — notices and offers belong to the daily
+    # discovery run, so a store scan never notifies.
+    judgement_result: dict
+    try:
+        from okuro.ai_models.judgement import judge_discoveries
+
+        jr = judge_discoveries(notify=False, offers=False)
+        judgement_result = {k: v for k, v in jr.items() if k != "verdicts"}
+    except Exception as exc:  # a judgement pass must never fail the store scan
+        log.exception("judgement pass failed")
+        judgement_result = {"status": "error", "error": str(exc)}
+
+    # NINTH: model bytes on cold media (the RAID), judged by the disk each
+    # file's bytes are on — not by the store the path was found in. A full
+    # sweep reads every directory of every model root, so it belongs here and
+    # not on a health poll; the health alert reads the report it keeps.
+    cold_reads_result: dict
+    try:
+        from okuro.ai_models.cold_reads import refresh as cold_reads_refresh
+
+        cold = cold_reads_refresh()
+        cold_reads_result = {"status": "ok", "found": len(cold["findings"]),
+                             "took_s": cold["took_s"]}
+    except Exception as exc:  # a cold-read sweep must never fail the store scan
+        log.exception("cold-read sweep failed")
+        cold_reads_result = {"status": "error", "error": str(exc)}
+
+    report = {"status": "ok", "stores": results, "consumers": consumers_result,
+              "lineage": lineage_result, "fits": fits_result,
+              "reconcile": reconcile_result, "presence": presence_result,
+              "discovery_modes": discovery_modes_result, "modes": modes_result,
+              "chains": chains_result, "judgement": judgement_result,
+              "cold_reads": cold_reads_result,
+              "observe": {"enabled": observe_report.get("enabled"),
+                          "roots": [r["name"] for r in observe_report.get("roots") or []],
+                          "skipped": len(observe_report.get("skipped") or [])}}
+    passes = {"consumers": consumers_result, "lineage": lineage_result,
+              "fits": fits_result, "reconcile": reconcile_result,
+              "presence": presence_result,
+              "discovery_modes": discovery_modes_result, "modes": modes_result,
+              "chains": chains_result, "judgement": judgement_result,
+              "cold_reads": cold_reads_result}
+    failed_passes = [f"{name} pass: {r.get('error')}"
+                     for name, r in passes.items() if r.get("status") == "error"]
+    failed = not_seen + failed_passes
+    if failed:
+        from okuro.system.job_status import JobPartial, JobSkipped
+
+        why = "; ".join(failed)[:400]
+        log.warning("model-store-scan incomplete: %s", why)
+        # The report rides on the exception (``.result``) for callers that
+        # want it; the daemon records the reason.
+        if not walked:
+            exc: JobSkipped = JobSkipped(f"no model store reachable — {why}")
+        else:
+            done = len(stores) - len(not_seen) + len(passes) - len(failed_passes)
+            exc = JobPartial(why, done=done, failed=len(failed))
+        exc.result = report
+        raise exc
+    return report
 
 
 __all__ = [
@@ -1432,7 +1956,12 @@ __all__ = [
     "ScanResult",
     "compute_identity",
     "configured_stores",
+    "declared_observe_stores",
+    "observe_stores",
+    "INCOMPLETE_PREFIX",
+    "bundle_store",
     "inventory",
+    "inventory_stores",
     "list_units",
     "refresh",
     "resolve_store",

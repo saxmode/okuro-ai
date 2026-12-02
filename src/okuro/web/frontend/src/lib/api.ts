@@ -11,6 +11,7 @@ import type {
   TaskState,
   LogEntry,
   ArtifactInfo,
+  ArtifactStatus,
   DeliveryInfo,
   ActivityEvent,
   CreateTaskRequest,
@@ -27,11 +28,6 @@ import type {
   MaintenanceJob,
   MaintenanceBulkResponse,
   StructureSourceList,
-  StructureResearchRun,
-  StructureAction,
-  StructureActionList,
-  StructureActionImplemented,
-  StructureActionVerified,
   ToolCatalog,
   FlowSummary,
   FlowDetail,
@@ -57,6 +53,11 @@ import type {
   PreviewState,
   CapabilityGap,
 } from "@/types/api";
+import { answerTokenHeader } from "./answer-token";
+import type { RecipeComparison } from "@/types/projection";
+import type { JobHandle } from "./jobs-api";
+import { SCOPE_HEADER, noteScope, scopeHeader } from "./isolation-scope";
+import { detachFiles } from "./upload-body";
 
 // -- Auth --
 
@@ -66,7 +67,14 @@ export async function getToken(force = false): Promise<string> {
   if (_token && !force) return _token;
   _token = null;
   const res = await fetch("/api/auth/token");
-  if (!res.ok) throw new ApiError("Failed to fetch auth token", res.status);
+  if (!res.ok) {
+    // 503 = the OS keyring is locked; the body names the fix (see
+    // SecretsLockedBanner). Surface it instead of a generic failure.
+    let detail: unknown;
+    try { detail = await res.json(); } catch { detail = undefined; }
+    const msg = (detail as { detail?: string } | undefined)?.detail;
+    throw new ApiError(msg || "Failed to fetch auth token", res.status, detail);
+  }
   const data = (await res.json()) as { token: string };
   _token = data.token;
   return _token;
@@ -89,7 +97,7 @@ async function authHeaders(): Promise<Record<string, string>> {
  * Open ``url`` in the user's default system browser, working around
  * pywebview.
  *
- * pywebview's GTK / Cocoa / Qt backends silently drop
+ * pywebview's backends (Qt and WebView2 today; GTK and Cocoa did too) silently drop
  * ``window.open(url, "_blank")`` and ``<a target="_blank">`` clicks
  * unless the host wires a backend-specific new-window handler. We
  * route through a Python js_api bridge instead (web_launcher.py
@@ -135,6 +143,9 @@ export async function api<T>(
   opts?: RequestInit,
   _retried = false,
 ): Promise<T> {
+  // isolation-carryover — a write carries the isolated scope its page's state belongs
+  // to, read NOW (before any await): the scope the caller checked its state against
+  const stamp = scopeHeader(opts?.method);
   // All /api/* endpoints (except /api/auth/token and /api/health) require
   // bearer auth — see audit(C7).
   const auth = await authHeaders();
@@ -143,22 +154,32 @@ export async function api<T>(
   // multipart boundary. Same for Blob/ArrayBuffer direct uploads.
   const isFormLike =
     typeof FormData !== "undefined" && opts?.body instanceof FormData;
+  // A file leaves as bytes in memory, never disk-backed: WebKit sends a
+  // disk-backed File's multipart body EMPTY (lib/upload-body.ts). Once — the
+  // 401 retry reuses the copy.
+  if (isFormLike && !_retried) opts = { ...opts, body: await detachFiles(opts!.body as FormData) };
   const res = await fetch(endpoint, {
     ...opts,
     headers: {
       ...(isFormLike ? {} : { "Content-Type": "application/json" }),
       ...auth,
+      // B8 (X01) — an answer carries the state its screen showed.
+      ...answerTokenHeader(endpoint, opts?.method),
+      ...stamp,
       ...opts?.headers,
     },
   });
 
-  // Auto-recover from token rotation
+  // Auto-recover from token rotation (the retry keeps the first stamp)
   if (res.status === 401 && !_retried) {
     await getToken(true);
-    return api<T>(endpoint, opts, true);
+    return api<T>(endpoint, { ...opts, headers: { ...stamp, ...(opts?.headers as Record<string, string> | undefined) } }, true);
   }
 
   if (!res.ok) {
+    // a write refused because the isolated scope changed under this page: learn it now
+    const scopeNow = res.status === 409 ? res.headers?.get?.(SCOPE_HEADER) : null;
+    if (scopeNow) noteScope(scopeNow);
     let detail: unknown;
     try {
       detail = await res.json();
@@ -190,6 +211,21 @@ export async function api<T>(
           })
           .filter(Boolean)
           .join("; ") || res.statusText;
+      } else if (
+        inner && typeof inner === "object" &&
+        typeof (inner as { message?: unknown }).message === "string"
+      ) {
+        // okuro.notify.errors.plain_error: a plain sentence for the owner;
+        // the raw error stays in `details` (shown folded — lib/error-toast).
+        msg = (inner as { message: string }).message;
+      } else if (
+        inner && typeof inner === "object" &&
+        typeof (inner as { error?: unknown }).error === "string"
+      ) {
+        // A structured refusal ({error, ...facts}) — the closed-task 409 (F3)
+        // and the workflow-run refusals. Its sentence is the message; the
+        // facts stay on `details` for a caller that wants them.
+        msg = (inner as { error: string }).error;
       } else if (inner !== undefined) {
         msg = JSON.stringify(inner);
       }
@@ -209,6 +245,56 @@ export async function apiText(endpoint: string): Promise<string> {
   const res = await fetch(endpoint, { headers: auth });
   if (!res.ok) throw new ApiError(res.statusText, res.status);
   return res.text();
+}
+
+/**
+ * POST a multipart form with upload progress. `fetch` reports no upload
+ * progress, so this is XHR — the same send / 401-retry / detail shape as the
+ * two inline copies in `taskApi.create` and `taskApi.continue`.
+ */
+export async function uploadForm<T>(
+  endpoint: string,
+  form: FormData,
+  onProgress?: (loaded: number, total: number) => void,
+): Promise<T> {
+  // bytes in memory, never a disk-backed File (lib/upload-body.ts)
+  const upload = await detachFiles(form);
+  const send = (token: string) =>
+    new Promise<{ status: number; body: unknown }>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", endpoint);
+      xhr.responseType = "json";
+      xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable) onProgress?.(e.loaded, e.total);
+      };
+      xhr.onload = () => resolve({ status: xhr.status, body: xhr.response });
+      xhr.onerror = () => reject(new ApiError("Network error", 0));
+      xhr.onabort = () => reject(new ApiError("Upload aborted", 0));
+      xhr.send(upload);
+    });
+
+  let { status, body } = await send(await getToken());
+  if (status === 401) ({ status, body } = await send(await getToken(true)));
+  if (status < 200 || status >= 300) {
+    const detail =
+      body && typeof body === "object" && "detail" in body
+        ? String((body as Record<string, unknown>).detail)
+        : `HTTP ${status}`;
+    throw new ApiError(detail, status, body);
+  }
+  return body as T;
+}
+
+/** GET a bearer-gated route as a Blob — for anything a native `<a href>` /
+ *  `<img src>` would load, which cannot carry the Authorization header. */
+export async function apiBlob(endpoint: string): Promise<Blob> {
+  const send = async (token: string) =>
+    fetch(endpoint, { headers: { Authorization: `Bearer ${token}` } });
+  let res = await send(await getToken());
+  if (res.status === 401) res = await send(await getToken(true));
+  if (!res.ok) throw new ApiError(res.statusText, res.status);
+  return res.blob();
 }
 
 function qs(params?: Record<string, string | number | boolean | undefined>): string {
@@ -312,6 +398,8 @@ export const taskApi = {
     opts?: {
       files?: File[];
       onProgress?: (loaded: number, total: number) => void;
+      /** lib/task-start.ts — the click's start id header. */
+      headers?: Record<string, string>;
     },
   ): Promise<CreateTaskResponse> => {
     const files = opts?.files ?? [];
@@ -319,6 +407,7 @@ export const taskApi = {
       return api<CreateTaskResponse>("/api/tasks", {
         method: "POST",
         body: JSON.stringify(data),
+        headers: opts?.headers,
       });
     }
     // Multipart path — files present. Switch to XHR so we get upload progress.
@@ -354,6 +443,8 @@ export const taskApi = {
       if (data.autopilot != null)
         form.append("autopilot", String(data.autopilot));
       files.forEach((f, i) => form.append(`file_${i}`, f, f.name));
+      // bytes in memory, never a disk-backed File (lib/upload-body.ts)
+      const upload = await detachFiles(form);
 
       const send = (token: string) =>
         new Promise<{ status: number; body: unknown }>((resolve, reject) => {
@@ -361,13 +452,14 @@ export const taskApi = {
           xhr.open("POST", "/api/tasks");
           xhr.responseType = "json";
           xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+          for (const [k, v] of Object.entries(opts?.headers ?? {})) xhr.setRequestHeader(k, v);
           xhr.upload.onprogress = (e) => {
             if (e.lengthComputable) opts?.onProgress?.(e.loaded, e.total);
           };
           xhr.onload = () => resolve({ status: xhr.status, body: xhr.response });
           xhr.onerror = () => reject(new ApiError("Network error", 0));
           xhr.onabort = () => reject(new ApiError("Upload aborted", 0));
-          xhr.send(form);
+          xhr.send(upload);
         });
 
       let token = await getToken();
@@ -425,6 +517,8 @@ export const taskApi = {
       if (data.review_trigger)
         form.append("review_trigger", data.review_trigger);
       files.forEach((f, i) => form.append(`file_${i}`, f, f.name));
+      // bytes in memory, never a disk-backed File (lib/upload-body.ts)
+      const upload = await detachFiles(form);
 
       const send = (token: string) =>
         new Promise<{ status: number; body: unknown }>((resolve, reject) => {
@@ -438,7 +532,7 @@ export const taskApi = {
           xhr.onload = () => resolve({ status: xhr.status, body: xhr.response });
           xhr.onerror = () => reject(new ApiError("Network error", 0));
           xhr.onabort = () => reject(new ApiError("Upload aborted", 0));
-          xhr.send(form);
+          xhr.send(upload);
         });
 
       let token = await getToken();
@@ -491,6 +585,13 @@ export const taskApi = {
       { method: "DELETE" },
     ),
 
+  /** Re-plan primitive — apply valid plan changes on their own (true) or
+   *  ask the owner first (false). */
+  setAutoReplan: (id: string, autoReplan: boolean) =>
+    api<{ status: string; task_id: string; auto_replan: boolean }>(
+      `/api/tasks/${id}/auto-replan`,
+      { method: "PUT", body: JSON.stringify({ auto_replan: autoReplan }) },
+    ),
   setIntelligence: (id: string, intelligence: string) =>
     api<{ status: string; task_id: string; intelligence: string }>(
       `/api/tasks/${id}/intelligence`,
@@ -523,6 +624,13 @@ export const taskApi = {
     api<{ status: string; task_id: string; subtask_id: string; model: string }>(
       `/api/tasks/${id}/subtasks/${subtaskId}/model`,
       { method: "PATCH", body: JSON.stringify({ model }) },
+    ),
+
+  /** Owner decision A — answer a question a part's AI put to you. */
+  answerOwnerQuestion: (id: string, questionId: string, body: { option_id?: string; text?: string }) =>
+    api<{ status: string; task_id: string; question_id: string; effect: string; follow_up?: string }>(
+      `/api/tasks/${id}/owner-questions/${encodeURIComponent(questionId)}/answer`,
+      { method: "POST", body: JSON.stringify(body) },
     ),
 
   approve: (
@@ -683,13 +791,48 @@ export interface GateOption {
   cons: string;
   risk: string;
   recommended: boolean;
+  /** O7 — "" / "continue" | "stop" | "skip_rounds_until:<phase>". */
+  effect?: string;
+  /** True for the option that makes the Recipe version live. */
+  sets_recipe_live?: boolean;
+  /** O9 = A — "gb": the answer carries a number of GB the owner enters. */
+  amount?: string;
+  /** Go-live per Recipe — "improve it": the answer needs the owner's note. */
+  needs_note?: boolean;
+}
+
+/** Levers W2 — one lever a tested version proposes, with what the sweep measured. */
+export interface GateLeverRow {
+  id: string;
+  term: string;
+  label: string;
+  says: string;
+  kind?: string;
+  values?: unknown;
+  default?: unknown;
+  /** selected (unproven) | proven | no_effect | curated */
+  status: string;
+  effect?: { measured?: { verdict?: string; cost_s?: number | null } } & Record<string, unknown>;
+}
+
+export interface GateLeversView {
+  variants: { variant: number; recipe_id: string; version: number; levers: GateLeverRow[] }[];
+}
+
+/** The owner's curation sent with a keep / make-live answer. */
+export interface LeverCuration {
+  keep?: string[];
+  drop?: string[];
+  rename?: Record<string, string>;
 }
 
 export interface DecisionGateInfo {
   gate_id: string;
   phase_id: number;
   phase_name: string;
-  status: "pending" | "resolved" | "skipped";
+  /** B3 — "retired": its step was replaced before it was asked (no longer
+   *  needed); "void": answered, then its step was replaced (no longer valid). */
+  status: "pending" | "resolved" | "skipped" | "retired" | "void";
   prompt: string;
   options: GateOption[];
   selected_option_id: string;
@@ -712,19 +855,158 @@ export interface DecisionGateInfo {
    * back 409 even when this is false.
    */
   basis_moved: boolean;
+  /**
+   * F1 — true only for the gate the run is waiting on. Every other pending
+   * gate is a future question: the backend refuses to resolve or skip it.
+   */
+  current?: boolean;
+  /** F1 — what Skip does here: "stop" (resolves as skip_option_id) or
+   *  "continue" (the gated step runs without a decision). */
+  skip_effect?: "stop" | "continue";
+  skip_option_id?: string;
+  /** B3 (D3 = B) — false on a plan-change question: it has no Skip (the
+   *  resolver refuses one). Absent on older backends = may be skipped. */
+  skippable?: boolean;
+  /** The subject artifact's own summary, capped server-side — the
+   *  evidence line under its title. "" when it has none. */
+  subject_summary?: string;
+  /** The phase whose deliverable a late-bound gate rests on ("" = none),
+   *  so a future gate can say what it will be decided against. */
+  subject_from_phase?: string;
+  /** The Recipe version(s) a review / go-live gate judges: the pinned
+   *  version, or every version its basis phase tested (keep variant K =
+   *  the K-th). Null for a gate about no Recipe or before the test ran. */
+  subject_recipe?: GateRecipe | null;
+  /** The automatic REVIEW AID of a review gate (owner decision 13677e0b):
+   *  comparison sheet(s), the kind's checks with measured values, and a
+   *  recommendation mapped to one option. Null when the basis ran no test. */
+  review_aid?: ReviewAidView | null;
+  /** Levers W2 — the levers each tested version proposes (null = none). */
+  levers?: GateLeversView | null;
+  /** Who locked the ADR: "owner" | "autopilot" | "policy"; "" unanswered. */
+  resolved_by?: string;
+  /** "skip" when the owner pressed Skip and it resolved as the stop. */
+  resolved_via?: string;
+  /** Go-live per Recipe (owner, 2026-10-15) — the Recipe this question asks
+   *  about NOW (one at a time), null once every Recipe has its answer;
+   *  absent on every other gate. */
+  recipe_question?: GateRecipeQuestion | null;
+  /** Go-live per Recipe — every Recipe of the question and its answer so far. */
+  recipe_answers?: GateRecipeAnswer[];
+}
+
+export interface GateRecipeQuestion {
+  id: string;
+  recipe_id: string;
+  version: number;
+  /** "Draw · flux-2-klein-4b v2" */
+  name: string;
+  /** Recipe n of `of`. */
+  n: number;
+  of: number;
+  /** The test sheets (owner documents) of the tests this question rests on. */
+  test_sheets: { artifact_id: string; part_id: string; label: string }[];
+}
+
+export interface GateRecipeAnswer {
+  id: string;
+  recipe_id: string;
+  version: number;
+  name: string;
+  /** "live" | "improve" | "drop" | "" (not answered yet) */
+  answer: string;
+  note: string;
+  actor: string;
+  surface: string;
+  at: string;
+}
+
+/** One swept lever of a lever-sweep review aid (Recipe levers W2 — the
+ *  effect strip): low · default · high per input, measured per kind. */
+export interface LeverEffect {
+  id: string;
+  term: string;
+  label: string;
+  says: string;
+  status: "proven" | "no_effect";
+  visible: boolean;
+  direction: "matches" | "opposite" | "flat" | "unchecked" | "unmeasured";
+  claim: { metric: string; sign: number; source: string } | null;
+  cost_s: number | null;
+  verdict: string;
+  why: string[];
+  /** the strip sheet (input + low/default/high per input row) */
+  image: string | null;
+  positions: { position: string; value: unknown }[];
+  metric_keys: string[];
+  metric_words: Record<string, string>;
+  /** position -> metric -> mean over the inputs */
+  metrics: Record<string, Record<string, number | null>>;
+  time_s: Record<string, number | null>;
+  /** `input` is 0-based */
+  cells: { input: number; position: string; value: unknown; asset_id: string | null; failed: string | null }[];
+}
+
+export interface ReviewAidView {
+  kind: string;
+  kind_words: string;
+  /** "sweep" = a lever sweep: `effects` replaces variants/checks */
+  mode?: "sweep";
+  effects?: LeverEffect[];
+  not_swept?: { id: string; reason: string }[];
+  recommendation: {
+    /** "none" — nothing to rank: one version of a Recipe, or a sheet of
+     *  several Recipes, each judged on its own. */
+    action: "keep" | "fix" | "sweep" | "none";
+    variant: number | null;
+    problem: string;
+    settings?: string;
+    reasons: string[];
+    headline: string;
+  };
+  images: { url: string; caption: string }[];
+  variants: {
+    k: number;
+    recipe_id: string;
+    version: number;
+    settings: string;
+    time_s: number | null;
+    failed: number;
+    runs: number;
+    flags: string[];
+  }[];
+  /** values: variant number (as string) -> measured value. Empty = by eye. */
+  checks: { check: string; look: string; metric: string; values: Record<string, number | null> }[];
+  auto: { name: string; failed: number }[];
+  /** The gate option the recommendation maps to ("" = none fits). */
+  option_id: string;
+  /** The REAL assets behind the sheet, for the compare lightbox. `image` =
+   *  the input picture's asset id (null for a words-only input). */
+  inputs?: { n: number; image: string | null; words: string; format_label?: string | null }[];
+  /** One per (input, variant): `input` is 0-based, `k` the variant (1-based). */
+  cells?: { input: number; k: number; asset_id: string | null; failed: string | null }[];
+}
+
+export interface GateRecipe {
+  variants: { recipe_id: string; version: number }[];
+  source: "pinned" | "test_result";
 }
 
 export interface GatesListResponse {
   task_id: string;
   gates_enabled: boolean;
+  /** F1 — the gate the run is waiting on, "" when none. */
+  current_gate_id?: string;
   gates: DecisionGateInfo[];
 }
 
 export interface GateResolveResponse {
-  status: "resolved" | "skipped";
+  /** "stopped" = a skip resolved as the gate's stop option (F1). */
+  status: "resolved" | "skipped" | "stopped";
   task_id: string;
   gate_id: string;
   phase_id: number;
+  selected_option_id?: string;
   adr: Record<string, unknown>;
 }
 
@@ -739,11 +1021,42 @@ export const gatesApi = {
       selected_option_id?: string;
       rationale?: string;
       skipped?: boolean;
+      levers?: LeverCuration;
+      /** O9 = A — with an "allow up to M GB more" answer. */
+      amount_gb?: number;
+      /** Go-live per Recipe — the Recipe the answer is about. */
+      recipe_id?: string;
+      recipe_version?: number;
     },
   ) =>
     api<GateResolveResponse>(
       `/api/tasks/${taskId}/gates/${gateId}/resolve`,
       { method: "POST", body: JSON.stringify(body) },
+    ),
+
+  /** The rating deck of one Recipe question, read for THIS request — a Try
+   *  made inside an isolation is never in the (broadcast) projection
+   *  (isolated-try-deck-2): comparisons, or `locked` with the sentence why. */
+  deck: (taskId: string, gateId: string, recipeId: string, version: number) =>
+    api<{
+      comparisons?: RecipeComparison[];
+      qualify?: Record<string, { rating: string; comment: string }>;
+      ratings?: string[];
+      locked?: string;
+    }>(
+      `/api/tasks/${taskId}/gates/${gateId}/comparisons?recipe_id=${encodeURIComponent(recipeId)}`
+      + `&version=${version}`,
+    ),
+
+  /** The owner's rating + comment of one comparison of okuro's test. */
+  qualify: (
+    taskId: string,
+    gateId: string,
+    body: { recipe_id: string; version: number; key: string; rating: string; comment: string },
+  ) =>
+    api<{ qualify: Record<string, { rating: string; comment: string }> }>(
+      `/api/tasks/${taskId}/gates/${gateId}/qualify`,
+      { method: "PUT", body: JSON.stringify(body) },
     ),
 };
 
@@ -944,46 +1257,11 @@ export const roleApi = {
       { method: "DELETE" },
     ),
 
-  // -- Structural maintenance (source registry + the research dispatch) --
-  // POST polls the registry INLINE and then spawns, so it is slower than a
-  // normal mutation by however long nine HTTP fetches take. That ordering is
-  // the point: the bodies are stored before the agent starts, so every quote
-  // it makes is checkable against something it did not fetch.
+  // -- The source registry, read-only --
+  // S5 (2026-09-30) removed the dispatch and the whole structure-actions
+  // surface with the engine behind them; this read has no writer left.
   structureSources: () =>
     api<StructureSourceList>("/api/roles/structure-sources"),
-  runStructureResearch: () =>
-    api<StructureResearchRun>("/api/roles/structure-research", {
-      method: "POST",
-    }),
-
-  structureActions: () =>
-    api<StructureActionList>("/api/roles/structure-actions"),
-  approveStructureAction: (id: string, reason?: string) =>
-    api<StructureAction>(`/api/roles/structure-actions/${id}/approve`, {
-      method: "POST",
-      body: JSON.stringify({ reason: reason ?? null }),
-    }),
-  rejectStructureAction: (id: string, reason: string) =>
-    api<StructureAction>(`/api/roles/structure-actions/${id}/reject`, {
-      method: "POST",
-      body: JSON.stringify({ reason }),
-    }),
-
-  // -- The update pipeline. `implement` carries out a decision that has
-  // already been made; the row must be `approved` or the server refuses with
-  // a 409 naming the state it is actually in. `verify` answers 200 even when
-  // the measurement says no — the write happened, and a refusal to verify is
-  // a finding rather than a failed request.
-  implementStructureAction: (id: string) =>
-    api<StructureActionImplemented>(
-      `/api/roles/structure-actions/${id}/implement`,
-      { method: "POST", body: JSON.stringify({}) },
-    ),
-  verifyStructureAction: (id: string) =>
-    api<StructureActionVerified>(
-      `/api/roles/structure-actions/${id}/verify`,
-      { method: "POST", body: JSON.stringify({}) },
-    ),
 
   // -- Maintenance --
   maintenanceAll: () =>
@@ -1066,6 +1344,8 @@ export interface FlowDesignerSummary {
   folder_id: string | null;
   created_at: string;
   updated_at: string;
+  /** how many okuro artifacts the flow links for its reader (list only) */
+  artifact_count?: number;
 }
 export interface FlowFolder {
   id: string;
@@ -1079,6 +1359,108 @@ export interface FlowDesignerGraph {
   edges: unknown[];
   viewport?: unknown;
   settings?: unknown;
+  /** okuro artifact ids the reader shows beside the canvas (flow_designer/links.py) */
+  artifacts?: string[];
+}
+/** One heading of a linked artifact (backend parse; the reader derives its own ids). */
+export interface ReaderHeading {
+  level: number;
+  text: string;
+  slug: string;
+}
+/** An anchorable block of a section's own text (flow_designer/links.py
+ *  parse_blocks): `ref` = "<heading slug>/<row|item|p>:<key>", `line` 0-based. */
+export interface ReaderBlock {
+  ref: string;
+  slug: string;
+  kind: "row" | "item" | "p";
+  key: string;
+  text: string;
+  line: number;
+}
+/** What the reader shows for one artifact (GET /api/flow-designer/reader/{id}). */
+export interface ReaderArtifact {
+  artifact: {
+    id: string;
+    kind: string | null;
+    title: string | null;
+    summary: string | null;
+    project: string | null;
+    created_at: string | null;
+    updated_at: string | null;
+    media_type: string | null;
+    body: string;
+  };
+  headings: ReaderHeading[];
+  /** rows, list items and paragraphs a node can anchor to */
+  blocks?: ReaderBlock[];
+  /** the id the flow links */
+  linked_id?: string;
+  /** the newer version SHOWN (the report changed since it was linked), else null */
+  successor: string | null;
+  /** which design system paints it: the project's brand kit, else the active kit */
+  brand: {
+    source: "project" | "active";
+    kit: string;
+    brand_id: string | null;
+    brand_name: string | null;
+    /** true = the kit is not the app's; load its guest sheet, mark data-brand */
+    scoped: boolean;
+    /** the engine's contrast flags for this brand on the app's grounds */
+    flags: string[];
+  };
+}
+/** A flow <-> linked artifact pair against its sync point (flow_designer/sync.py). */
+export interface SyncFlowDiff {
+  added: { id: string; title: string }[];
+  removed: { id: string; title: string }[];
+  edited: { id: string; title: string; fields: string[]; was: Record<string, string | null>; now: Record<string, string | null> }[];
+  edges_added: number;
+  edges_removed: number;
+}
+export interface SyncReportDiff {
+  added: { slug: string; text: string }[];
+  removed: { slug: string; text: string }[];
+  edited: { slug: string; text: string }[];
+}
+export type SyncState = "in-sync" | "flow-changed" | "report-changed" | "both" | "anchors-broken" | "missing";
+/** A node whose section is not a heading of the report's newest version. */
+export interface BrokenAnchor {
+  node_id: string;
+  title: string;
+  anchor: string;
+  slug: string;
+  artifact_id: string;
+  /** the one heading of that version with the same section number, if any */
+  suggest: { slug: string; text: string } | null;
+}
+export interface SyncPair {
+  artifact_id: string;
+  state: SyncState;
+  synced_at?: string;
+  synced_by?: string;
+  flow_rev_at_sync?: number;
+  flow_rev?: number;
+  artifact_version_at_sync?: string;
+  artifact_version?: string;
+  flow?: SyncFlowDiff | null;
+  report?: SyncReportDiff | null;
+  anchors_broken?: BrokenAnchor[];
+}
+export interface SyncStatus {
+  flow_id: string;
+  rev: number;
+  pairs: SyncPair[];
+}
+export interface ArtifactHit {
+  id: string;
+  kind: string | null;
+  title: string | null;
+  summary: string | null;
+  project: string | null;
+  created_at: string | null;
+  /** partial — still being written — or final; absent from an older API. */
+  status?: ArtifactStatus | null;
 }
 export interface FlowDesignerDetail extends FlowDesignerSummary {
   graph: FlowDesignerGraph;
@@ -1123,6 +1505,36 @@ export const flowDesignerApi = {
     api<{ history: FlowDesignerHistoryEntry[] }>(
       `/api/flow-designer/${id}/history`,
     ),
+  /** Where each linked artifact stands against the flow (sync point). */
+  syncStatus: (flowId: string) => api<SyncStatus>(`/api/flow-designer/${encodeURIComponent(flowId)}/sync`),
+  /** "They match": record the pair(s) as agreeing now. */
+  syncMark: (flowId: string, artifactId?: string | null, origin?: string) =>
+    api<SyncStatus>(`/api/flow-designer/${encodeURIComponent(flowId)}/sync`, {
+      method: "POST",
+      body: JSON.stringify({ artifact_id: artifactId || undefined, origin }),
+    }),
+  /** The reader's view of one linked artifact. */
+  readerArtifact: (artifactId: string) =>
+    api<ReaderArtifact>(`/api/flow-designer/reader/${encodeURIComponent(artifactId)}`),
+  /** A brand kit's guest sheet, scoped to [data-brand="<kit>"]. */
+  readerSheet: (kit: string) =>
+    api<{ kit: string; css: string; flags: string[] }>(`/api/flow-designer/reader-sheet/${encodeURIComponent(kit)}`),
+  /** Artifacts a flow can link: a query (meaning or exact id), else the newest. */
+  searchArtifacts: (q: string, limit = 20) =>
+    api<{ artifacts: ArtifactHit[] }>(
+      `/api/flow-designer/artifacts?${new URLSearchParams({ q, limit: String(limit) }).toString()}`,
+    ),
+  /** Store a node screenshot (inspector upload / paste) in okuro's image
+   *  store. The node then keeps only `{id, caption}` (node-media.tsx). */
+  uploadImage: (file: Blob, flowId?: string | null, filename = "screenshot.png") => {
+    const form = new FormData();
+    form.append("file", file, (file as File).name || filename);
+    if (flowId) form.append("flow_id", flowId);
+    return api<{ id: string; url: string; width: number | null; height: number | null }>(
+      "/api/flow-designer/images",
+      { method: "POST", body: form },
+    );
+  },
   restore: (id: string, seq: number, origin?: string) =>
     api<FlowDesignerDetail>(`/api/flow-designer/${id}/restore`, {
       method: "POST",
@@ -1214,9 +1626,44 @@ export interface WorkflowGraph {
   edges: unknown[];
   viewport?: unknown;
   settings?: unknown;
+  /** F5 — the run policy this workflow declares (absent = not declared). */
+  run_policy?: WorkflowRunPolicy;
 }
 export interface WorkflowDetail extends WorkflowSummary {
   graph: WorkflowGraph;
+  /** F5 — the {placeholders} a run must fill (the start's own check). */
+  declared_params?: string[];
+  /** F5 — the policy a run of this workflow gets, and where it came from. */
+  run_policy?: WorkflowRunPolicyView;
+}
+/** F5 — how a run treats per-step approvals. Drawn gates always stop. */
+export type AutoApproveRisk = "none" | "medium" | "high";
+export interface WorkflowRunPolicy {
+  auto_approve_risk: AutoApproveRisk;
+}
+export interface WorkflowRunPolicyView {
+  auto_approve_risk?: AutoApproveRisk;
+  /** declared = this workflow's graph; shipped = the bundled definition;
+   *  default = neither declares one. */
+  source?: "declared" | "shipped" | "default";
+  /** A malformed declared policy — Compile and Run refuse it. */
+  error?: string;
+}
+export interface WorkflowRunRequest {
+  params: Record<string, string>;
+  title?: string;
+  /** B9 — who started it, recorded on the task (run_options.SOURCES). */
+  source?: "designer";
+}
+export interface WorkflowRunResponse {
+  status: string;
+  task_id: string;
+  url: string;
+  workflow_id: string;
+  workflow_rev: number;
+  gates_armed: boolean;
+  auto_approve_risk?: AutoApproveRisk;
+  pid: number;
 }
 export interface WorkflowSavePayload {
   name: string;
@@ -1314,6 +1761,15 @@ export const workflowApi = {
       throw e;
     }
   },
+  /** F5 — start a run (POST /api/workflows/{id}/run, the same start the MCP
+   *  tool and the onboarding consumer use). Refusals (404 / 400 missing /
+   *  422 reasons) throw an ApiError whose `details.detail` carries them. */
+  run: (id: string, body: WorkflowRunRequest, headers?: Record<string, string>) =>
+    api<WorkflowRunResponse>(`/api/workflows/${id}/run`, {
+      method: "POST",
+      body: JSON.stringify(body),
+      headers,
+    }),
   // --- folders (gallery organisation) ---
   folders: () => api<{ folders: FlowFolder[] }>("/api/workflows/folders"),
   createFolder: (name: string, parent_id?: string | null) =>
@@ -1335,32 +1791,6 @@ export const workflowApi = {
     }),
 };
 
-export interface ChatTurn {
-  role: "user" | "assistant";
-  text: string;
-}
-
-export interface ChatPage {
-  path: string;
-  title: string;
-  sections: string[];
-  capabilities?: Array<{ name: string; describe: string }>;
-}
-
-export interface ChatActionEvent {
-  name: string;
-  target: string;
-}
-
-interface ChatHandlers {
-  onActivity?: (msg: string) => void;
-  onAction?: (action: ChatActionEvent) => void;
-  onForm?: (form: { name: string; context: string }) => void;
-}
-
-/** General chat — streams NDJSON activity, resolves with the answer text.
- *  Mirrors flowDesignerApi.chat: `onActivity` fires per status line,
- *  `onAction` fires per UI action the agent emits (scroll/highlight). */
 export interface NoteSummary {
   id: string;
   title: string;
@@ -1368,8 +1798,10 @@ export interface NoteSummary {
   /** owning folder, or null when at the vault root */
   folder_id: string | null;
   /** 1 once someone renamed the note; 0 while the title tracks the first body
-   *  line. Only `get` returns it — the list query does not select the column. */
+   *  line. The list carries it too (a rename's Undo reads it). */
   title_explicit?: number;
+  /** the body's length in characters — the list's "Longest" order (never the body) */
+  chars?: number;
   pinned: number;
   archived: number;
   created_at: string;
@@ -1503,71 +1935,6 @@ export const notesApi = {
   },
 };
 
-export const chatApi = {
-  send: async (
-    body: {
-      prompt: string;
-      history?: ChatTurn[];
-      provider?: string;
-      page?: ChatPage;
-      conversation_id?: string;
-    },
-    handlers?: ChatHandlers,
-  ): Promise<{ text: string; provider?: string; model?: string }> => {
-    const token = await getToken();
-    const res = await fetch("/api/chat", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify(body),
-    });
-    if (!res.ok || !res.body) throw new Error(`chat ${res.status}`);
-    const reader = res.body.getReader();
-    const dec = new TextDecoder();
-    let buf = "";
-    let answer: { text: string; provider?: string; model?: string } | null = null;
-    for (;;) {
-      const { done: fin, value } = await reader.read();
-      if (fin) break;
-      buf += dec.decode(value, { stream: true });
-      let nl: number;
-      while ((nl = buf.indexOf("\n")) >= 0) {
-        const lineStr = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if (!lineStr) continue;
-        let ev: {
-          type?: string;
-          msg?: string;
-          text?: string;
-          provider?: string;
-          model?: string;
-          error?: string;
-          name?: string;
-          target?: string;
-          context?: string;
-        };
-        try {
-          ev = JSON.parse(lineStr);
-        } catch {
-          continue;
-        }
-        if (ev.type === "activity" && ev.msg) handlers?.onActivity?.(ev.msg);
-        else if (ev.type === "action" && ev.name && ev.target)
-          handlers?.onAction?.({ name: ev.name, target: ev.target });
-        else if (ev.type === "form" && ev.name)
-          handlers?.onForm?.({ name: ev.name, context: ev.context ?? "" });
-        else if (ev.type === "answer")
-          answer = { text: ev.text ?? "", provider: ev.provider, model: ev.model };
-        else if (ev.type === "error") throw new Error(ev.error ?? "chat failed");
-      }
-    }
-    if (!answer) throw new Error("chat ended without an answer");
-    return answer;
-  },
-};
-
 export interface SuggestedEpic {
   id: string;
   title: string;
@@ -1627,7 +1994,9 @@ export async function transcribeAudio(blob: Blob): Promise<string> {
   const ext = ((blob.type.split("/")[1] || "webm").split(";")[0]) || "webm";
   const fd = new FormData();
   fd.append("file", blob, `clip.${ext}`);
-  const res = await fetch("/api/stt", { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: fd });
+  // bytes in memory, never a disk-backed File (lib/upload-body.ts)
+  const upload = await detachFiles(fd);
+  const res = await fetch("/api/stt", { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: upload });
   if (!res.ok) {
     let detail = "";
     try {
@@ -1646,8 +2015,157 @@ export async function flowDesignerEventsUrl(): Promise<string> {
   return `/api/flow-designer/events?token=${encodeURIComponent(token)}`;
 }
 
+/** POST /api/onboarding/keyring. A FRESH vault also opens a keyring session
+ *  (`session_token`) so the wizard's Keys step can store keys right away —
+ *  a generated master password is never shown to the user. */
+export type KeyringInitResponse = {
+  status: string;
+  storage?: string;
+  generated?: boolean;
+  session_token?: string;
+  expires_at?: number;
+};
+
+/** One directory okuro could write its backups to (GET /api/onboarding/backup). */
+export interface BackupDirCheck {
+  path: string;
+  exists: boolean;
+  writable: boolean;
+  free_bytes: number | null;
+  error: string | null;
+  mountpoint?: string;
+  home_volume?: boolean;
+  /** Candidates only: the dir backups go to now. */
+  in_use?: boolean;
+  /** Candidates only: the default dir (~/.okuro/backups). */
+  is_default?: boolean;
+  /** Candidates only: okuro backups already in this dir. */
+  items?: number;
+}
+
+export interface BackupLocation {
+  current: string;
+  chosen: string | null;
+  default: string;
+  existing_items: number;
+  candidates: BackupDirCheck[];
+}
+
+export interface BackupDirSet {
+  dir: string;
+  previous: string;
+  moved: string[];
+  left_behind: string[];
+  env_override: string | null;
+}
+
+/** A folder new models could land in (GET /api/onboarding/model-store/check). */
+export interface ModelStoreCheck {
+  path: string;
+  exists: boolean;
+  writable: boolean;
+  free_bytes: number | null;
+  total_bytes: number | null;
+  /** Folders the picture/video runtime (ComfyUI) reads inside this path. */
+  runtime_dirs: number;
+  error: string | null;
+}
+
+/** One declared model store. */
+export interface ModelStoreRow {
+  name: string;
+  path: string;
+  tier: string;
+  exists: boolean;
+  free_bytes: number | null;
+  total_bytes: number | null;
+  used_pct: number | null;
+  runtime_dirs: number;
+  /** New models land here now. */
+  in_use: boolean;
+}
+
+/** Where new models land (GET /api/onboarding/model-store). */
+export interface ModelStoreLocation {
+  configured: boolean;
+  /** True when the owner chose it; false = the default (first hot store). */
+  chosen: boolean;
+  why: string;
+  current: ModelStoreRow | null;
+  candidates: ModelStoreRow[];
+  /** One new-store folder per volume that holds no model store yet. */
+  suggestions: (ModelStoreCheck & { mountpoint: string; home_volume: boolean })[];
+  /** okuro's own models (its bundle store): they follow the chosen store. */
+  bundles: ModelStoreBundles;
+  /** A `model_store_move` job still running (the picker follows it), or null. */
+  move_job: { id: string; status: string | null } | null;
+}
+
+export interface ModelStoreBundles {
+  root: string;
+  /** env | config | store | default */
+  source: string;
+  why: string;
+  /** True when they live in the chosen store's okuro folder. */
+  follows_store: boolean;
+  /** What holds them in place regardless of the pick (env / config.yaml). */
+  pinned: string | null;
+  /** okuro items a move would carry (bundles + okuro's state files). */
+  items: number;
+  /** Model folders an earlier move left behind (in use then): a move to the
+   *  current store carries them. */
+  leftovers: { path: string; store: string; bundles: string[]; why: string | null }[];
+}
+
+export interface ModelStoreSet {
+  /** false: the move was refused or undone — nothing changed, `error` says why. */
+  ok: boolean;
+  error: string | null;
+  store: string | null;
+  path: string | null;
+  why: string;
+  previous: string | null;
+  declared: { name: string; path: string; tier: string } | null;
+  env_override: string | null;
+  bundles_root: string;
+  bundles_why: string;
+  previous_bundles_root: string;
+  bundles_pinned: string | null;
+  moved: string[];
+  /** Model folders okuro downloaded that moved with it. */
+  moved_files: { rel: string; from: string; to: string; bundles: string[] }[];
+  not_moved: { name: string; why: string; bundles?: string[] }[];
+  warnings: string[];
+  left_behind: string[];
+}
+
+/**
+ * The owner's own profile (yu `user_profile`, GET/PATCH /api/onboarding/profile —
+ * bearer auth, not the PEOPLE-NG owner session). ONE query key for every reader
+ * of it, so a Settings save refreshes the PEOPLE-NG You card too.
+ */
+export const ONBOARDING_PROFILE_KEY = ["onboarding", "profile"] as const;
+
 export const onboardingApi = {
   state: () => api<OnboardingState>("/api/onboarding/state"),
+  modelStore: () => api<ModelStoreLocation>("/api/onboarding/model-store"),
+  checkModelStore: (path: string) =>
+    api<ModelStoreCheck>(`/api/onboarding/model-store/check?path=${encodeURIComponent(path)}`),
+  /** The set's result — or, for a move with something to carry, the 202
+   *  handle of its `model_store_move` job (follow it with useJob). */
+  setModelStore: (target: string, move = false) =>
+    api<ModelStoreSet | JobHandle>("/api/onboarding/model-store", {
+      method: "POST",
+      body: JSON.stringify({ target, move }),
+    }),
+  backup: () => api<BackupLocation>("/api/onboarding/backup"),
+  checkBackupDir: (path: string) =>
+    api<BackupDirCheck>(`/api/onboarding/backup/check?path=${encodeURIComponent(path)}`),
+  setBackupDir: (dir: string, move = false) =>
+    api<BackupDirSet>("/api/onboarding/backup", {
+      method: "POST",
+      body: JSON.stringify({ dir, move }),
+    }),
   detect: () => api<DetectionResult>("/api/onboarding/detect"),
   listClis: () => api<InferenceCli[]>("/api/onboarding/clis"),
   cliState: (toolId: string) =>
@@ -1698,7 +2216,7 @@ export const onboardingApi = {
       body: JSON.stringify({ answers, neurodivergence }),
     }),
   initKeyring: (password: string) =>
-    api<{ status: string; storage?: string; generated?: boolean }>(
+    api<KeyringInitResponse>(
       "/api/onboarding/keyring",
       {
         method: "POST",
@@ -1706,7 +2224,7 @@ export const onboardingApi = {
       },
     ),
   initKeyringGenerated: () =>
-    api<{ status: string; storage?: string; generated?: boolean }>(
+    api<KeyringInitResponse>(
       "/api/onboarding/keyring",
       {
         method: "POST",
@@ -1745,10 +2263,12 @@ export const onboardingApi = {
     const token = await getToken();
     const form = new FormData();
     form.append("file", file);
+    // bytes in memory, never a disk-backed File (lib/upload-body.ts)
+    const upload = await detachFiles(form);
     const res = await fetch("/api/onboarding/sources/linkedin", {
       method: "POST",
       headers: { Authorization: `Bearer ${token}` },
-      body: form,
+      body: upload,
     });
     if (!res.ok) throw new ApiError(await res.text(), res.status);
     return res.json() as Promise<Record<string, unknown>>;
@@ -1934,7 +2454,8 @@ export const embedApi = {
 };
 
 // ── Voice / dictation STT tier ────────────────────────────────────────
-export type SttTier = "air" | "plus" | "pro";
+/** Dictation levels. okuro's tier is the edition; it picks the level (model_for). */
+export type SttTier = "light" | "standard" | "best";
 
 export type SttTierOption = {
   tier: SttTier;
@@ -1948,9 +2469,9 @@ export type SttTierOption = {
 
 export type SttTiersResponse = {
   tiers: SttTierOption[];
-  recommended: SttTier; // highest tier this hardware can run
+  recommended: SttTier; // the level this host's edition gives
   recommended_device: string; // "cuda:1" | "cpu" | "mps"
-  entitled: SttTier; // subscription ceiling
+  entitled: SttTier; // OKURO_ENTITLEMENT stub ceiling (no billing exists)
   effective: SttTier; // what dictation uses right now
   reason: "env-override" | "settings" | "auto";
   selected: SttTier | null; // saved choice, or null (= auto)
@@ -2040,6 +2561,79 @@ export const ttsApi = {
     if (!res.ok) throw new ApiError(`preview ${engine}/${voice} failed`, res.status);
     return URL.createObjectURL(await res.blob());
   },
+  // Read one passage aloud in okuro's OWN configured voice. No voice/engine
+  // argument by design — those are settings, and a second place to choose them
+  // is a second place for them to drift. The server reports what it actually
+  // rendered in headers, so a caller can say "qwen · sohee" without a second
+  // request. A 503 carries a readable reason (no engine installed) — surface
+  // it, don't swallow it: silence with no explanation is the failure mode this
+  // endpoint exists to avoid.
+  speak: async (text: string): Promise<SpokenClip> => {
+    const auth = await authHeaders();
+    const res = await fetch("/api/voice/tts/speak", {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    if (!res.ok) {
+      let detail = "";
+      try {
+        detail = (await res.json())?.detail ?? "";
+      } catch {
+        /* a non-JSON error body is still an error */
+      }
+      throw new ApiError(detail || `speak failed (${res.status})`, res.status);
+    }
+    const blob = await res.blob();
+    return {
+      url: URL.createObjectURL(blob),
+      engine: res.headers.get("X-TTS-Engine") ?? "",
+      voice: res.headers.get("X-TTS-Voice") ?? "",
+      seconds: Number(res.headers.get("X-TTS-Seconds") ?? 0),
+      truncated: res.headers.get("X-TTS-Truncated") === "1",
+      bytes: blob.size,
+    };
+  },
+  // Read a picked DOM container aloud via the audio-summary chain ("summary" or "full").
+  readContainer: async (
+    text: string,
+    mode: "summary" | "full",
+  ): Promise<SpokenClip> => {
+    const auth = await authHeaders();
+    const res = await fetch("/api/voice/tts/read", {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ text, mode }),
+    });
+    if (!res.ok) {
+      let detail = "";
+      try {
+        detail = (await res.json())?.detail ?? "";
+      } catch {
+        /* a non-JSON error body is still an error */
+      }
+      throw new ApiError(detail || `read failed (${res.status})`, res.status);
+    }
+    const blob = await res.blob();
+    return {
+      url: URL.createObjectURL(blob),
+      engine: res.headers.get("X-TTS-Engine") ?? "",
+      voice: res.headers.get("X-TTS-Voice") ?? "",
+      seconds: Number(res.headers.get("X-TTS-Seconds") ?? 0),
+      truncated: res.headers.get("X-TTS-Truncated") === "1",
+      bytes: blob.size,
+    };
+  },
+};
+
+export type SpokenClip = {
+  /** Object URL for the rendered mp3 — the caller revokes it. */
+  url: string;
+  engine: string;
+  voice: string;
+  seconds: number;
+  truncated: boolean;
+  bytes: number;
 };
 
 // ---------------------------------------------------------------------------

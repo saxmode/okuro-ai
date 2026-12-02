@@ -52,7 +52,6 @@ import {
   Archive,
   Bot,
   BookOpen,
-  Box,
   Brain,
   Cable,
   CalendarClock,
@@ -66,18 +65,21 @@ import {
   GraduationCap,
   Hammer,
   HeartPulse,
-  Image,
   Inbox,
   Info,
   Layers,
   Library,
   Lightbulb,
   ListChecks,
+  MemoryStick,
+  MessagesSquare,
   Mic,
   Newspaper,
   NotebookPen,
+  Orbit,
   Palette,
   Presentation,
+  Radar,
   ScanSearch,
   Send,
   Server,
@@ -87,7 +89,6 @@ import {
   Sparkles,
   Sunrise,
   TrendingUp,
-  Users,
   Waves,
   Workflow,
   Zap,
@@ -113,7 +114,7 @@ export const TOPIC_ICONS: Readonly<Record<TopicId, LucideIcon>> = {
 /**
  * THE LEAF GLYPHS, parallel to `Topic.kids`.
  *
- * Chosen so no glyph repeats anywhere in the set — 41 slots, 41 distinct
+ * Chosen so no glyph repeats anywhere in the set — 42 slots, 42 distinct
  * pictograms — because a repeated icon in a rail of 8 is worse than a generic
  * one. Two near-collisions were resolved deliberately: KNOW's topic glyph moved
  * to `BookOpen` so `Brain` could belong to the BRAIN leaf, and PRISM took `Gem`
@@ -122,14 +123,19 @@ export const TOPIC_ICONS: Readonly<Record<TopicId, LucideIcon>> = {
 export const LEAF_ICONS: Readonly<Record<TopicId, readonly LucideIcon[]>> = {
   // INBOX, NOW
   start: [Inbox, Zap],
-  // REPOS, CORTEX, NOTES, KNOWLEDGE, BRAIN, LESSONS, CORPORA
-  know: [GitBranch, ScanSearch, NotebookPen, Library, Brain, GraduationCap, Archive],
-  // BRIDGE, WORKFLOWS, FLOW, AGENTS, TASKS, PROJECTS
-  work: [Cable, Workflow, Share2, Bot, ListChecks, FolderKanban],
-  // RESONANCE, ASSETS, MEDIA, PODCAST, STUDIO, SLIDES, PEOPLE, PRISM
-  deliver: [Waves, Shapes, Image, Mic, Sparkles, Presentation, Users, Gem],
-  // ABOUT, SETTINGS, STACKS, MODELS, SCHEDULED, HEALTH, SERVICES, DESIGN
-  system: [Info, Settings, Layers, Box, CalendarClock, HeartPulse, Server, Palette],
+  // REPOS, CORTEX, NOTES, KNOWLEDGE, BRAIN, LESSONS, CORPORA, SOURCES
+  know: [GitBranch, ScanSearch, NotebookPen, Library, Brain, GraduationCap, Archive, Radar],
+  // BRIDGE, WORKFLOWS, FLOW, AGENTS, TASKS, PROJECTS, CHAT
+  work: [Cable, Workflow, Share2, Bot, ListChecks, FolderKanban, MessagesSquare],
+  // RESONANCE, ASSETS, PODCAST, PRODUCE, SLIDES, PRISM, PEOPLE
+  // (PEOPLE takes `Orbit`: its MAP is the owner at the centre, hats on the
+  // first ring and people on the second. It took `Orbit` as PEOPLE-NG and kept
+  // it through the rename (W5); the old PEOPLE's `Users` left with it, N7.)
+  deliver: [Waves, Shapes, Mic, Sparkles, Presentation, Gem, Orbit],
+  // ABOUT, SETTINGS, STACKS, SCHEDULED, HEALTH, SERVICES, DESIGN, GPU
+  // (MODELS retired into PRODUCE · Abilities, okuro-ai-abilities B12; GPU is
+  // edition-gated and last — on air the rail never reaches its glyph)
+  system: [Info, Settings, Layers, CalendarClock, HeartPulse, Server, Palette, MemoryStick],
 };
 
 /**

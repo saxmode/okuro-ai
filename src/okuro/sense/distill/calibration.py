@@ -350,62 +350,20 @@ def session_digest(db, session_id: str, max_lines: int = DIGEST_MAX_LINES) -> li
     return lines[:max_lines]
 
 
-# Item kinds that carry visible message text, across every ingester. codex uses
-# input_text/output_text (trace/codex.py::_flatten_content_items), claude_code
-# uses text, gemini emits items with no type key at all.
-#
-# summary_text is deliberately ABSENT. That is codex's chain of thought, parked
-# under payload.summary — the same private reasoning this module refuses to take
-# from agent_events.text.
-_TEXT_ITEM_KINDS = frozenset({"text", "input_text", "output_text"})
-
-
 def _content_text(payload: object) -> str:
     """Visible message text from one ``content_json`` envelope, whoever wrote it.
 
     Shape-driven, not provider-driven, because the draw has no provider filter:
     ``select_calibration_sample`` gates on triage and stage only, so this reader
-    meets every envelope in the corpus and will meet the next one too. Keying on
-    a provider column would leave that next ingester rendering blank pages until
-    somebody noticed.
+    meets every envelope in the corpus and will meet the next one too.
 
-    Three live shapes, one descent:
-
-    * ``{"content": …}``                       — claude_code, gemini
-    * ``{"payload": {"content": …}}``          — codex stores the WHOLE raw
-      envelope (``trace/codex.py`` dumps ``raw``), so the message sits one level
-      down and there is no top-level ``content`` key at all
-    * items as bare strings, or dicts whose ``type`` is a text kind, or dicts
-      with no ``type`` at all but a ``text`` string — the gemini case
+    The shape rule lives in :func:`.facets.message_blocks` — the facet reader
+    needs the same descent, and two copies of it are how the facet extractor
+    went blind to codex and gemini while this digest could read them.
     """
-    if isinstance(payload, str):
-        return payload
-    if not isinstance(payload, dict):
-        return ""
+    from .facets import message_blocks
 
-    content = payload.get("content")
-    if content is None:
-        inner = payload.get("payload")
-        if isinstance(inner, dict):
-            content = inner.get("content")
-
-    if isinstance(content, str):
-        blocks = [content]
-    elif isinstance(content, list):
-        blocks = []
-        for item in content:
-            if isinstance(item, str):
-                blocks.append(item)
-            elif isinstance(item, dict):
-                kind = item.get("type")
-                if kind is not None and kind not in _TEXT_ITEM_KINDS:
-                    continue
-                text = item.get("text")
-                if isinstance(text, str):
-                    blocks.append(text)
-    else:
-        return ""
-    return "\n".join(b for b in blocks if b and b.strip())
+    return "\n".join(message_blocks(payload))
 
 
 def _text_turns(db, session_id: str, budget: int) -> tuple[list[str], bool]:

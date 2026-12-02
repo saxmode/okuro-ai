@@ -7,26 +7,14 @@ import React from "react";
 import { useNavigate } from "react-router";
 
 import { Button } from "@/components/ui/button";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
 import { workflowApi, type WorkflowSummary } from "@/lib/api";
-import { parseApiDate } from "@/lib/format";
-
-function relTime(iso: string): string {
-  if (!iso) return "";
-  const t = parseApiDate(iso).getTime();
-  if (Number.isNaN(t)) return "";
-  const s = Math.max(0, (Date.now() - t) / 1000);
-  if (s < 60) return "just now";
-  const m = s / 60;
-  if (m < 60) return `${Math.floor(m)}m ago`;
-  const h = m / 60;
-  if (h < 24) return `${Math.floor(h)}h ago`;
-  const d = h / 24;
-  if (d < 30) return `${Math.floor(d)}d ago`;
-  return `${Math.floor(d / 30)}mo ago`;
-}
+import { formatAge } from "@/lib/format";
 
 export function WorkflowGallery() {
   const navigate = useNavigate();
+  // CO-PRESENCE: New workflow is a step of okuro's guide.
+  const { ref: coNew } = useCopresenceTarget("ui:workflows.new", "New workflow");
   const [items, setItems] = React.useState<WorkflowSummary[]>([]);
   const [search, setSearch] = React.useState("");
   const [loading, setLoading] = React.useState(true);
@@ -74,7 +62,7 @@ export function WorkflowGallery() {
             onChange={(e) => setSearch(e.target.value)}
           />
         </div>
-        <Button onClick={() => navigate("/work/workflows?view=new")}>
+        <Button ref={coNew} onClick={() => navigate("/work/workflows?view=new")}>
           <Plus className="h-4 w-4" />
           New workflow
         </Button>
@@ -101,7 +89,7 @@ export function WorkflowGallery() {
               <span className="wf-card-meta">
                 <span>{w.node_count} nodes</span>
                 <span>{w.edge_count} edges</span>
-                <span>{relTime(w.updated_at)}</span>
+                <span>{formatAge(w.updated_at)}</span>
               </span>
             </button>
           ))}

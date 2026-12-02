@@ -1,0 +1,185 @@
+/* STUDIO'S LIBRARY CONTENT — studio-library.tsx (slice S4, 2026-11-22).
+ *
+ * The Items tab FILLS the Library panel: its bar (search, kind chips, a folder)
+ * stays put and only the list scrolls. The list is a fixed geometry: every row
+ * is placed absolutely at the top its day runs give it (lib/made-library), so
+ * nothing moves when a page of items arrives — a tile not read yet is a frame of
+ * the same size. A count sits in a slot of fixed width: a count that arrives
+ * never widens its chip, and the chips never re-wrap.
+ *
+ * Every value is the design engine's (tokens, .type-* roles); Studio decides
+ * only the layout. */
+
+/* ---- the Items tab fills the panel (only its list scrolls) ------------------- */
+.sws-panel-body:has(> .sws-tab[data-state="active"] > .slib[data-fill]) {
+  display: flex;
+  flex-direction: column;
+}
+.sws-tab[data-state="active"]:has(> .slib[data-fill]) {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.sws-tab > .slib[data-fill] { flex: 1 1 auto; min-height: 0; }
+.sws-tab > .slib[data-fill] + * { flex: none; }
+
+.slib {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-xs);
+  min-height: 0;
+  min-width: 0;
+}
+.slib-bar { flex: none; display: flex; flex-direction: column; gap: var(--spacing-xs); }
+
+.slib-find { display: flex; align-items: center; gap: var(--spacing-xs); min-width: 0; }
+.slib-readers { display: flex; flex: none; gap: var(--spacing-xs); }
+.slib-search { position: relative; display: block; flex: 1 1 auto; min-width: 0; }
+.slib-search-icon {
+  position: absolute;
+  top: 50%;
+  left: var(--spacing-xs);
+  translate: 0 -50%;
+  pointer-events: none;
+  color: var(--color-fg-subtle);
+}
+.slib-search > input {
+  width: 100%;
+  height: var(--row-dense);
+  padding-inline: calc(var(--spacing-xs) * 2 + var(--row-dense) / 2) var(--spacing-xs);
+}
+.slib-search > svg { width: calc(var(--row-dense) / 2); height: calc(var(--row-dense) / 2); }
+
+/* the kind chips and the folder flow as ONE wrapping row of filters (the folder last) */
+.slib-filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-xs); }
+.slib-kinds { display: contents; }
+.slib-kinds > .slib-kind { height: var(--row-dense); padding-inline: var(--spacing-xs); gap: var(--spacing-xs); }
+/* a count's slot: one width whatever the number (a late count never widens its chip) */
+.slib-n {
+  display: inline-block;
+  min-inline-size: 4ch;
+  text-align: start;
+  font-variant-numeric: tabular-nums;
+}
+/* its width never follows its options (a late folder list never widens it, never
+   re-wraps the row): it takes the rest of the row, at least a small field */
+.slib-folder { flex: 1 1 0; width: 0; min-width: min(100%, var(--field-xs)); max-width: 100%; height: var(--row-dense); }
+
+/* ---- the list ---------------------------------------------------------------- */
+.slib-list {
+  position: relative;
+  flex: 1 1 auto;
+  /* never less than a few rows: on a short panel (a phone's pane) the panel scrolls to
+     it, and the list scrolls in it */
+  min-height: calc(var(--row-default) * 5);
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+}
+/* a picker inside a node or a card: a few rows tall */
+.slib-list.slib-compact {
+  flex: none;
+  height: calc(var(--row-default) * 6);
+}
+.slib-sizer { position: relative; width: 100%; }
+.slib-row { position: absolute; left: 0; right: 0; }
+.slib-tiles {
+  display: grid;
+  grid-template-columns: repeat(var(--slib-cols, 3), minmax(0, 1fr));
+  gap: var(--spacing-xs);
+  align-items: start;
+}
+.slib-head {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--spacing-xs);
+  padding-block: var(--spacing-sm) var(--spacing-xs);
+}
+.slib-tile {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-xs);
+  min-width: 0;
+  text-align: start;
+  color: var(--color-fg-primary);
+  border-radius: var(--radius-md);
+}
+.slib-tile[data-drag] { cursor: grab; touch-action: pan-y; }
+.slib-tile:focus-visible { outline: var(--border-width-thin) solid var(--color-accent); outline-offset: var(--border-width-thin); }
+.slib-tile[aria-selected="true"] { outline: var(--border-width-thin) solid var(--color-accent); }
+.slib-name {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+/* a tile not read yet: a frame of the tile's size, so nothing moves when it is */
+.slib-wait-box {
+  display: block;
+  aspect-ratio: 1;
+  border: var(--border-width-hair) solid var(--color-border-subtle);
+  border-radius: var(--radius-md);
+}
+.slib-empty { padding-block: var(--spacing-sm); }
+
+/* the probes the list measures its geometry on (engine sizes, never typed in TS) */
+.slib-probe {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  visibility: hidden;
+  pointer-events: none;
+  height: 0;
+  overflow: visible;
+}
+.slib-probe > * { position: absolute; top: 0; left: 0; }
+.slib-probe-tile { display: block; width: calc(var(--row-default) * 2); height: 1px; }
+.slib-probe-gap { display: block; width: var(--spacing-xs); height: 1px; }
+
+/* ---- the step catalogue -------------------------------------------------------- */
+.slib-steps { display: flex; flex-direction: column; gap: var(--spacing-xs); }
+.slib-step-group { display: flex; flex-direction: column; gap: var(--spacing-xs); }
+.slib-group-head { padding-top: var(--spacing-sm); display: flex; gap: var(--spacing-xs); }
+.slib-step {
+  display: flex;
+  flex-direction: column;
+  gap: var(--border-width-thin);
+  min-width: 0;
+  padding: var(--spacing-xs);
+  text-align: start;
+  border: var(--border-width-hair) solid var(--color-border-subtle);
+  border-radius: var(--radius-md);
+  cursor: grab;
+  touch-action: pan-y;
+}
+.slib-step:hover { border-color: var(--color-fg-subtle); }
+.slib-step:focus-visible { outline: var(--border-width-thin) solid var(--color-accent); outline-offset: var(--border-width-thin); }
+.slib-step-top { display: flex; justify-content: space-between; align-items: baseline; gap: var(--spacing-xs); min-width: 0; }
+/* the step's name is never cut; a long state word shortens (its whole sentence is the title) */
+.slib-step-top > :first-child { flex: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.slib-step-top > :last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.slib-step-facts { display: flex; justify-content: space-between; gap: var(--spacing-xs); min-width: 0; }
+.slib-step-facts > :last-child { flex: none; white-space: nowrap; }
+.slib-step-models { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---- the cast tab: its tiles on the same grid as the items --------------------- */
+.slib-cast-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(calc(var(--row-default) * 2), 1fr));
+  gap: var(--spacing-xs);
+}
+
+/* a phone-wide pane: the hint gives its line to the list */
+@container sws (max-width: 719px) {
+  .slib-hint { display: none; }
+}
+
+/* A DRAG FROM THE LIBRARY ON A PHONE-WIDE PANE: the open panel is the whole pane, so
+   while something is dragged it steps aside and the canvas under it takes the drop */
+@container sws (max-width: 719px) {
+  .sws[data-dragging] > .sws-lib { visibility: hidden; }
+  .sws[data-lib][data-dragging] > :is(.sws-canvas, .sws-guide) { visibility: visible; }
+}

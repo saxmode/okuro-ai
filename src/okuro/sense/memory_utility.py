@@ -249,10 +249,13 @@ def auto_decay(
     for c in candidates:
         mid = c["memory_id"]
         row = db.fetchone(
-            "SELECT confidence, last_utility_decayed_at FROM agent_memory WHERE id = ?",
+            "SELECT confidence, last_utility_decayed_at, authority FROM agent_memory WHERE id = ?",
             (mid,),
         )
         if not row:
+            continue
+        # Never what the owner endorsed: only his words retire it (okuro.sense.provenance).
+        if row.get("authority") == "owner_decision":
             continue
         last = row.get("last_utility_decayed_at")
         if last:

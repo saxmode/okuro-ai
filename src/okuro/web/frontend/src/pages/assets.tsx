@@ -1,20 +1,28 @@
 // <!-- AGENT_HEADER
 // role: code
-// purpose: /assets/icons — pro icon manager: sidebar+set CRUD, fg grid, multi-select, inspector (favorite/tags), search/browse, paging.
+// purpose: /assets/icons — pro icon manager: sidebar+set CRUD, fg grid, multi-select, inspector (favorite/tags), search/browse, paging
+//   (the next page APPENDS under the icons shown — components/ui/load-more; owner rule 2026-11-04: loading more never jumps to the top).
+//   ELEMENT MODE (owner 2026-11-27): an icon card and a set row carry no icons of their own. A click
+//   still does what it did (a card opens the inspector, a set row filters) and picks the item; the
+//   Dock comes to it — a card: Favorite · Copy · Pick several; a set: Rename · Delete (Undo). While
+//   an icon is open its inspector's actions are the page Dock's home line (Q4 A; on a phone the
+//   inspector sheet hosts its own Dock instance with the same line).
 // index: AssetsPage
 // AGENT_HEADER_END -->
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Search, Copy, Check, Star, LayoutGrid, Boxes, X, Plus, Pencil, Trash2, Upload, Download } from "lucide-react";
+import { Search, Copy, Check, Star, LayoutGrid, Boxes, X, Plus, Pencil, Trash2, Upload, Download, ListChecks } from "lucide-react";
 import { useNavigate } from "react-router";
-import { leafSlugs, pathFor } from "@/shell/routes";
+import { leafSlugs, pathWithView } from "@/shell/routes";
+import { sectionSlugs } from "@/shell/views/sections";
 import { useSectionTitle } from "@/shell/components/PageTitle";
 import { useInView } from "@/hooks/use-in-view";
 import { SectionLabel } from "@/components/ui/section-label";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
+import { LoadMore } from "@/components/ui/load-more";
 import {
   Dialog,
   DialogContent,
@@ -26,7 +34,13 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { iconsApi, type IconResult, type IconSet } from "@/lib/assets-api";
 import { toCurrentColor, combineSvgs } from "@/lib/icon-color";
-import { SidePanel, MobilePanelTrigger } from "@/components/ui/side-panel";
+import { SidePanel } from "@/components/ui/side-panel";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
+import { Dock, dockRow, useDockToast, type DockGroup, type DockItem } from "@/components/ui/dock";
+import { useElementDock } from "@/hooks/use-element-dock";
+import { useDeferredRemove } from "@/hooks/use-deferred-remove";
+import { useIsMobile } from "@/hooks/use-is-mobile";
+import { LEAF_SCOPES, usePublishViewContext } from "@/shell/chat/view-context";
 
 const PERMISSIVE = new Set(["lucide", "tabler", "tabler-outline", "tabler-filled"]);
 const licenseOf = (sets: string[]) =>
@@ -48,79 +62,76 @@ function useDebounced<T>(value: T, ms: number): T {
 }
 
 function IconCard({
-  icon, inspected, selected, iconPx, scrollRoot, onSelect, onToggleFav, onToggleSelect,
+  icon, inspected, selected, iconPx, scrollRoot, onSelect,
 }: {
   icon: IconResult; inspected: boolean; selected: boolean; iconPx: number; scrollRoot: Element | null;
-  onSelect: (e: React.MouseEvent) => void; onToggleFav: () => void; onToggleSelect: () => void;
+  onSelect: (e: React.MouseEvent) => void;
 }) {
-  const [copied, setCopied] = useState(false);
   // Lazy: only parse/inject the SVG once the card scrolls into view (keeps a
   // 35k-icon grid responsive). `once` keeps it mounted after the first reveal.
   // root MUST be the inner scroll container, not the viewport.
   const [boxRef, inView] = useInView<HTMLDivElement>({ once: true, root: scrollRoot });
   const tinted = useMemo(() => (inView ? toCurrentColor(icon.svg) : ""), [inView, icon.svg]);
-  const copy = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    navigator.clipboard.writeText(icon.svg ?? icon.kebab_name).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1200);
-    });
-  };
+  // ONE object per SVG: React 19 re-sets innerHTML whenever the dangerouslySetInnerHTML object is a
+  // new one, even with the same string — every re-render of the grid replaced every card's <svg>,
+  // and a click whose target was that <svg> was dropped (measured: the pick's re-render, which runs
+  // between the press and React's own click dispatch, detached 24 of 24 targets)
+  const html = useMemo(() => ({ __html: tinted }), [tinted]);
+  // no buttons of its own (element mode): the corner marks only SAY picked / favourite
   return (
-    <button onClick={onSelect} title={`${icon.name}\n${icon.sets.join(", ")}`}
+    <button {...dockRow(`icon:${icon.id}`, { shape: "native" })} onClick={onSelect} title={`${icon.name}\n${icon.sets.join(", ")}`}
+      aria-label={icon.name} aria-pressed={selected || undefined}
       className={
-        "group relative flex select-none flex-col items-center gap-2 rounded-md border bg-surface p-3 text-fg transition-colors hover:bg-surface-subtle " +
+        "relative flex select-none flex-col items-center gap-2 rounded-md border bg-surface p-3 text-fg transition-colors hover:bg-surface-subtle " +
         (inspected ? "border-accent" : selected ? "border-accent/40" : "border-border hover:border-accent")
       }>
-      <span onClick={(e) => { e.stopPropagation(); onToggleSelect(); }}
-        className={"absolute left-1 top-1 transition-opacity " + (selected ? "opacity-100 text-accent" : "text-fg-muted opacity-0 group-hover:opacity-100")}>
-        {selected ? <Check className="h-3 w-3" /> : <span className="block h-3 w-3 rounded-[3px] border border-current" />}
-      </span>
-      <span onClick={(e) => { e.stopPropagation(); onToggleFav(); }}
-        className={"absolute right-5 top-1 transition-opacity " + (icon.favorite ? "text-accent opacity-100" : "text-fg-muted opacity-0 group-hover:opacity-100")}>
-        <Star className="h-3 w-3" fill={icon.favorite ? "currentColor" : "none"} />
-      </span>
-      <span onClick={copy} className="absolute right-1 top-1 text-fg-muted opacity-0 transition-opacity group-hover:opacity-100">
-        {copied ? <Check className="h-3 w-3 text-accent" /> : <Copy className="h-3 w-3" />}
-      </span>
+      {selected ? <span aria-hidden="true" className="absolute left-1 top-1 text-accent"><Check className="h-3 w-3" /></span> : null}
+      {icon.favorite ? (
+        <span aria-hidden="true" className="absolute right-1 top-1 text-accent"><Star className="h-3 w-3" fill="currentColor" /></span>
+      ) : null}
       <div ref={boxRef} style={{ width: iconPx, height: iconPx }}
         className="flex items-center justify-center text-fg [&>svg]:h-full [&>svg]:w-full"
-        dangerouslySetInnerHTML={{ __html: tinted }} />
+        dangerouslySetInnerHTML={html} />
       <span className="line-clamp-1 max-w-full text-2xs text-fg-muted" title={icon.kebab_name}>{icon.kebab_name}</span>
     </button>
   );
 }
 
-function SidebarRow({ active, onClick, icon, label, count, indent, actions }: {
-  active: boolean; onClick: () => void; icon?: React.ReactNode; label: string; count?: number; indent?: boolean; actions?: React.ReactNode;
+function SidebarRow({ active, onClick, icon, label, count, indent, dockKey }: {
+  active: boolean; onClick: () => void; icon?: React.ReactNode; label: string; count?: number; indent?: boolean;
+  /** a set row is a Dock element (Rename · Delete in the library's Dock); All / Favorites are not */
+  dockKey?: string;
 }) {
   return (
-    <div className={"group/row flex items-center " + (indent ? "pl-4" : "")}>
-      <button onClick={onClick}
+    <div className={"flex items-center " + (indent ? "pl-4" : "")}>
+      <button {...(dockKey ? dockRow(dockKey, { shape: "native" }) : {})} onClick={onClick}
+        data-okuro-member="ui:assets.library" data-okuro-value={label}
         className={"flex flex-1 items-center gap-2 rounded px-2 py-1 text-left text-xs transition-colors " +
           (active ? "bg-accent-subtle text-accent" : "text-fg-muted hover:bg-surface-subtle hover:text-fg")}>
         {icon}
         <span className="line-clamp-1 flex-1">{label}</span>
         {count != null ? <span className="text-2xs text-fg-muted">{count.toLocaleString()}</span> : null}
       </button>
-      {actions ? <span className="opacity-0 transition-opacity group-hover/row:opacity-100">{actions}</span> : null}
     </div>
   );
 }
 
-function Inspector({ icon, onClose, onToggleFav, onTagsChanged, onDelete }: {
-  icon: IconResult; onClose: () => void; onToggleFav: () => void;
-  onTagsChanged: (tags: string[]) => void; onDelete: () => void;
+/** Save one icon's SVG as a file. */
+function downloadSvg(icon: IconResult) {
+  const url = URL.createObjectURL(new Blob([icon.svg ?? ""], { type: "image/svg+xml" }));
+  const a = document.createElement("a");
+  a.href = url; a.download = `${icon.kebab_name}.svg`; a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/** The open icon: what it is, its sets and its tags (a form: the tag chips keep their own remove).
+ *  Its actions — Favorite · Download · Delete · Copy SVG — are the Dock's line while it is open. */
+function Inspector({ icon, onClose, onTagsChanged }: {
+  icon: IconResult; onClose: () => void; onTagsChanged: (tags: string[]) => void;
 }) {
   const [draft, setDraft] = useState("");
   const tinted = useMemo(() => toCurrentColor(icon.svg), [icon.svg]);
   const license = licenseOf(icon.sets);
-  const download = () => {
-    const url = URL.createObjectURL(new Blob([icon.svg ?? ""], { type: "image/svg+xml" }));
-    const a = document.createElement("a");
-    a.href = url; a.download = `${icon.kebab_name}.svg`; a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  };
   const addTag = async () => {
     const name = draft.trim();
     if (!name) return;
@@ -145,19 +156,7 @@ function Inspector({ icon, onClose, onToggleFav, onTagsChanged, onDelete }: {
         <div className="mt-0.5 break-words text-2xs text-fg-muted">{icon.kebab_name}</div>
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        <Button variant="outline" size="sm" onClick={onToggleFav}>
-          <Star className="mr-1 h-3.5 w-3.5" fill={icon.favorite ? "currentColor" : "none"} />
-          {icon.favorite ? "Favorited" : "Favorite"}
-        </Button>
-        <Button variant="outline" size="sm" onClick={() => navigator.clipboard.writeText(icon.svg ?? "")}>
-          <Copy className="mr-1 h-3.5 w-3.5" /> Copy SVG
-        </Button>
-        <Button variant="outline" size="sm" onClick={download}>
-          <Download className="mr-1 h-3.5 w-3.5" /> Download
-        </Button>
-        <Button variant="outline" size="sm" onClick={onDelete}>
-          <Trash2 className="mr-1 h-3.5 w-3.5" /> Delete
-        </Button>
+        {icon.favorite ? <Badge variant="outline" className="text-accent">favorite</Badge> : null}
         <Badge variant="outline" className={license === "MIT" ? "" : "text-accent"}>{license}</Badge>
       </div>
       <div>
@@ -184,11 +183,15 @@ function Inspector({ icon, onClose, onToggleFav, onTagsChanged, onDelete }: {
   );
 }
 
-/** Resolved from the IA by slug, never pinned (3417a932's mount rule). */
-const MEDIA_LEAF = leafSlugs("deliver").indexOf("media");
+/** Resolved from the IA by slug, never pinned (3417a932's mount rule).
+ *  MEDIA folded into PRODUCE's Made (okuro-ai-abilities D4). */
+const PRODUCE_LEAF = leafSlugs("deliver").indexOf("produce");
 
 export function AssetsPage() {
   const navigate = useNavigate();
+  // CO-PRESENCE: the search and the library rail (a set or a tag is what the user picks) are steps of okuro's guide.
+  const { ref: coSearchRef } = useCopresenceTarget("ui:assets.search", "Search icons");
+  const { ref: coLibraryRef } = useCopresenceTarget("ui:assets.library", "The icon library");
   /**
    * R5 (372ccdb2), PERMANENT BRANCH — ONE MODAL, THREE ACTIONS, AND
    * `window.confirm` IS GONE FROM THIS LEAF.
@@ -203,13 +206,13 @@ export function AssetsPage() {
    *
    * ONE piece of state rather than three: a discriminated pending action, so
    * the three sentences live beside each other and cannot drift apart.
+   *
+   * 2026-11-27 (owner, element mode): deleting a SET or ONE icon moved into the
+   * Dock and takes the Undo toast instead (destructive = Undo, never a confirm):
+   * the item leaves at once and the permanent delete is sent when the toast
+   * ends. The modal is left for the selection row's bulk delete only.
    */
-  const [pending, setPending] = useState<
-    | { kind: "set"; id: string; name: string }
-    | { kind: "bulk"; count: number }
-    | { kind: "one"; id: string }
-    | null
-  >(null);
+  const [pending, setPending] = useState<{ kind: "bulk"; count: number } | null>(null);
   const qc = useQueryClient();
   // Open straight into the Media browser when linked as /assets?view=media (the
   // "MEDIA" nav) — otherwise the icon manager. Read once on mount.
@@ -247,6 +250,16 @@ export function AssetsPage() {
   const [loading, setLoading] = useState(false);
   const [total, setTotal] = useState<number | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  // THE CHAT'S VIEW (packet v2): the icon in the detail pane and the library
+  // filter — ids and names only.
+  const selectedIcon = selectedId ? items.find((i) => i.id === selectedId) : undefined;
+  usePublishViewContext(LEAF_SCOPES.assets, {
+    assets: {
+      ...(selectedId ? { asset: { id: selectedId, title: selectedIcon?.name } } : {}),
+      ...(filter.kind === "set" || filter.kind === "tag" ? { library: filter.label } : {}),
+    },
+    ...(rawQuery ? { query: { search: rawQuery } } : {}),
+  });
   const [sel, setSel] = useState<Set<string>>(new Set());
   const [anchor, setAnchor] = useState<number | null>(null); // range-select anchor index
   const [copiedToast, setCopiedToast] = useState<string | null>(null);
@@ -260,7 +273,8 @@ export function AssetsPage() {
   // The grid scrolls inside an inner overflow container, NOT the viewport — the
   // observers must use it as their root or they never fire on scroll.
   const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
-  const [sentinelRef, sentinelInView] = useInView<HTMLDivElement>({ root: scrollEl });
+  const pageScroller = useRef<(el: HTMLElement | null) => void>(() => undefined);
+  const setScroller = useCallback((el: HTMLDivElement | null) => { setScrollEl(el); pageScroller.current(el); }, []);
   const [reloadKey, setReloadKey] = useState(0); // bump to refetch the current view
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -294,11 +308,8 @@ export function AssetsPage() {
     } finally { setLoading(false); }
   };
 
-  // Infinite scroll: auto-load the next page when the sentinel scrolls in.
-  useEffect(() => {
-    if (sentinelInView && mode === "browse" && cursor && !loading) void loadMore();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sentinelInView, cursor, loading, mode]);
+  // Infinite scroll: LoadMore asks for the next page as its sentinel scrolls in
+  // (observed against the grid's own scroller).
 
   const patchItem = (id: string, patch: Partial<IconResult>) =>
     setItems((prev) => prev.map((it) => (it.id === id ? { ...it, ...patch } : it)));
@@ -312,7 +323,8 @@ export function AssetsPage() {
   };
 
   const toggleSel = (id: string) =>
-    setSel((prev) => { const n = new Set(prev); n.has(id) ? n.delete(id) : n.add(id); return n; });
+    // `if`, not a ternary read for its side effects — see `prism/graph-block`.
+    setSel((prev) => { const n = new Set(prev); if (n.has(id)) n.delete(id); else n.add(id); return n; });
   const clearSel = () => setSel(new Set());
 
   // Card click: plain = open inspector; ⇧ = range-select; ⌘/Ctrl = toggle-select.
@@ -382,17 +394,17 @@ export function AssetsPage() {
     await iconsApi.containers.create("set", name.trim());
     qc.invalidateQueries({ queryKey: ["icon-sets"] });
   };
-  const renameSet = async (id: string, current: string) => {
-    const name = window.prompt("Rename set", current);
-    if (!name?.trim() || name === current) return;
+  const renameSet = async (id: string, current: string, name: string) => {
+    if (!name.trim() || name.trim() === current) return;
     await iconsApi.containers.rename("set", id, name.trim());
+    if (filter.kind === "set" && filter.value === current) setFilter({ kind: "set", value: name.trim(), label: name.trim() });
     qc.invalidateQueries({ queryKey: ["icon-sets"] });
   };
-  const deleteSet = async (id: string, name: string) => {
-    await iconsApi.containers.remove("set", id);
-    if (filter.kind === "set" && filter.value === name) setFilter({ kind: "all" });
+  // DELETE WITH UNDO: the set leaves the rail at once, the delete is sent when the toast ends
+  const goneSets = useDeferredRemove(async (ids) => {
+    for (const id of ids) await iconsApi.containers.remove("set", id);
     qc.invalidateQueries({ queryKey: ["icon-sets"] });
-  };
+  }, "The set could not be deleted — it is back");
 
   const downloadBlob = (blob: Blob, name: string) => {
     const url = URL.createObjectURL(blob);
@@ -427,12 +439,12 @@ export function AssetsPage() {
     qc.invalidateQueries({ queryKey: ["icon-stats"] });
   };
 
-  const deleteOne = async (id: string) => {
-    await iconsApi.deleteIcons([id]);
-    setItems((prev) => prev.filter((it) => it.id !== id));
-    setSelectedId(null);
+  // DELETE WITH UNDO: the icon leaves the grid at once, the delete is sent when the toast ends
+  const goneIcons = useDeferredRemove(async (ids) => {
+    await iconsApi.deleteIcons(ids);
+    setItems((prev) => prev.filter((it) => !ids.includes(it.id)));
     qc.invalidateQueries({ queryKey: ["icon-stats"] });
-  };
+  }, "The icon could not be deleted — it is back");
 
   // E — export selection as a zip.
   const bulkExport = async () => {
@@ -441,14 +453,80 @@ export function AssetsPage() {
   };
 
   const tree = useMemo(() => {
-    const all = (sets.data?.sets ?? []).filter((s) => s.icon_count > 0 || true);
+    const all = (sets.data?.sets ?? []).filter((s) => !goneSets.hidden.has(s.id));
     const byParent = new Map<string, IconSet[]>();
     for (const s of all) if (s.parent_set_id) byParent.set(s.parent_set_id, [...(byParent.get(s.parent_set_id) ?? []), s]);
     return all.filter((s) => !s.parent_set_id).sort((a, b) => b.icon_count - a.icon_count)
       .map((t) => ({ set: t, children: (byParent.get(t.id) ?? []).sort((a, b) => a.name.localeCompare(b.name)) }));
-  }, [sets.data]);
+  }, [sets.data, goneSets.hidden]);
 
-  const selected = items.find((it) => it.id === selectedId) ?? null;
+  const shownItems = items.filter((it) => !goneIcons.hidden.has(it.id));
+  const selected = shownItems.find((it) => it.id === selectedId) ?? null;
+
+  // ── ELEMENT MODE: the Dock at the picked card / set, and the open icon's actions ──
+  const isMobile = useIsMobile();
+  const dockToast = useDockToast();
+  const { ref: coIconActions } = useCopresenceTarget("ui:assets.icon-actions", "Icon functions");
+  const { ref: coSetActions } = useCopresenceTarget("ui:assets.set-actions", "Set functions");
+  const { ref: coInspectorActions } = useCopresenceTarget("ui:assets.inspector-actions", "Open icon actions");
+  const copySvg = useCallback((icon: IconResult) => {
+    void navigator.clipboard.writeText(icon.svg ?? icon.kebab_name)
+      .then(() => dockToast(`Copied the SVG of “${icon.name}”`))
+      .catch(() => dockToast("The SVG could not be copied"));
+  }, [dockToast]);
+  const deleteIcon = (icon: IconResult) => {
+    if (selectedId === icon.id) setSelectedId(null);
+    setSel((prev) => { if (!prev.has(icon.id)) return prev; const n = new Set(prev); n.delete(icon.id); return n; });
+    goneIcons.remove([icon.id], `Deleted “${icon.name}”`);
+  };
+  const page = useElementDock((key): DockItem[] | null => {
+    const icon = key.startsWith("icon:") ? shownItems.find((it) => `icon:${it.id}` === key) : undefined;
+    if (!icon) return null;
+    const picked = sel.has(icon.id);
+    return [
+      { id: "el:favorite", icon: Star, active: icon.favorite, member: "ui:assets.icon-actions",
+        label: icon.favorite ? "Favorite — set; tap to take it off" : "Favorite", onSelect: () => void toggleFav(icon) },
+      { id: "el:copy", icon: Copy, label: "Copy SVG", member: "ui:assets.icon-actions", onSelect: () => copySvg(icon) },
+      { id: "el:pick", icon: ListChecks, primary: true, active: picked, member: "ui:assets.icon-actions",
+        label: picked ? "Picked — tap to take it out of the selection" : "Pick several — add it to the selection (⇧ / ⌘-click too)",
+        onSelect: () => { toggleSel(icon.id); setAnchor(shownItems.indexOf(icon)); } },
+    ];
+  });
+  // the open icon's actions (Q4 A): the page Dock's home line on a desktop, the inspector sheet's own Dock on a phone
+  const inspectorGroups: DockGroup[] = selected ? [
+    { id: "act", items: [
+      { id: "insp:favorite", icon: Star, active: selected.favorite, memberRef: coInspectorActions, member: "ui:assets.inspector-actions",
+        label: selected.favorite ? "Favorite — set; tap to take it off" : "Favorite", onSelect: () => void toggleFav(selected) },
+      { id: "insp:download", icon: Download, label: "Download SVG", member: "ui:assets.inspector-actions", onSelect: () => downloadSvg(selected) },
+      { id: "insp:delete", icon: Trash2, label: "Delete icon — Undo in the toast", member: "ui:assets.inspector-actions",
+        onSelect: () => deleteIcon(selected) },
+      { id: "insp:copy", icon: Copy, label: "Copy SVG", primary: true, member: "ui:assets.inspector-actions", onSelect: () => copySvg(selected) },
+    ] },
+  ] : [];
+  const pageGroups = isMobile ? [] : inspectorGroups;
+  // the library rail's own Dock (it is a sheet on a phone): a set row → Rename · Delete
+  const [renameText, setRenameText] = useState("");
+  const allSets = sets.data?.sets ?? [];
+  const rail = useElementDock((key): DockItem[] | null => {
+    const set = key.startsWith("set:") ? allSets.find((x) => `set:${x.id}` === key && !goneSets.hidden.has(x.id)) : undefined;
+    if (!set) return null;
+    return [
+      { id: "el:rename", icon: Pencil, label: "Rename set", primary: true, member: "ui:assets.set-actions",
+        onSelect: () => setRenameText(set.name),
+        open: () => ({ kind: "search", value: renameText, placeholder: "Set name", label: "Rename set", onChange: setRenameText,
+          onSubmit: (v) => void renameSet(set.id, set.name, v) }) },
+      { id: "el:delete", icon: Trash2, label: "Delete set — the icons stay; Undo in the toast", member: "ui:assets.set-actions",
+        onSelect: () => {
+          rail.sel.clear("Delete");
+          if (filter.kind === "set" && filter.value === set.name) setFilter({ kind: "all" });
+          goneSets.remove([set.id], `Deleted the set “${set.name}”`);
+        } },
+    ];
+  });
+  // one bar at a time: the Dock's selection keeps one pick per page (a pick in the library sends the
+  // grid's home and back)
+  // the mobile inspector sheet's own Dock
+  const inspectorRef = useRef<HTMLDivElement | null>(null);
   const [libOpen, setLibOpen] = useState(false);
   const noLibrary = stats.data?.error || sets.data?.error;
   const activeLabel = filter.kind === "all" ? "All icons" : filter.kind === "favorites" ? "Favorites" : filter.label;
@@ -465,6 +543,7 @@ export function AssetsPage() {
         <div className="relative w-56">
           <Search className="c-band-pin pointer-events-none absolute left-3 text-fg-muted" />
           <Input
+            ref={coSearchRef}
             value={rawQuery}
             onChange={(e) => setRawQuery(e.target.value)}
             placeholder="search icons…"
@@ -474,9 +553,18 @@ export function AssetsPage() {
         </div>
       ),
     }),
-    [rawQuery],
+    [rawQuery, coSearchRef],
   );
   useSectionTitle(header);
+
+  const dockRootPage = page.key ? coIconActions : undefined;
+  const { surface: railSurface } = rail;
+  const setRail = useCallback((el: HTMLDivElement | null) => {
+    railSurface(el);
+    const off = coLibraryRef(el);
+    return () => { railSurface(null); if (typeof off === "function") off(); };
+  }, [coLibraryRef, railSurface]);
+  pageScroller.current = page.scroller;
 
   return (
     <div className="flex h-full">
@@ -499,7 +587,9 @@ export function AssetsPage() {
         open={libOpen}
         onOpenChange={setLibOpen}
         title="Library"
+        opener="library"
       >
+        <div ref={setRail} className="relative min-h-full pb-20">
         <SectionLabel className="mb-1 text-fg-muted">Library</SectionLabel>
         <SidebarRow active={filter.kind === "all"} onClick={() => setFilter({ kind: "all" })}
           icon={<LayoutGrid className="h-3.5 w-3.5" />} label="All Icons" count={stats.data?.icons_total} />
@@ -514,23 +604,11 @@ export function AssetsPage() {
           <div key={set.id}>
             <SidebarRow active={filter.kind === "set" && filter.value === set.name}
               onClick={() => setFilter({ kind: "set", value: set.name, label: set.name })}
-              icon={<Boxes className="h-3.5 w-3.5" />} label={set.name} count={set.icon_count}
-              actions={
-                <span className="flex gap-1 pr-1">
-                  <button onClick={() => renameSet(set.id, set.name)} className="text-fg-muted hover:text-fg"><Pencil className="h-3 w-3" /></button>
-                  <button onClick={() => setPending({ kind: "set", id: set.id, name: set.name })} aria-label={`Delete set ${set.name}`} className="text-fg-muted hover:text-error"><Trash2 className="h-3 w-3" /></button>
-                </span>
-              } />
+              icon={<Boxes className="h-3.5 w-3.5" />} label={set.name} count={set.icon_count} dockKey={`set:${set.id}`} />
             {children.map((c) => (
               <SidebarRow key={c.id} indent active={filter.kind === "set" && filter.value === c.name}
                 onClick={() => setFilter({ kind: "set", value: c.name, label: c.name })}
-                label={c.name} count={c.icon_count}
-                actions={
-                  <span className="flex gap-1 pr-1">
-                    <button onClick={() => renameSet(c.id, c.name)} className="text-fg-muted hover:text-fg"><Pencil className="h-3 w-3" /></button>
-                    <button onClick={() => setPending({ kind: "set", id: c.id, name: c.name })} aria-label={`Delete set ${c.name}`} className="text-fg-muted hover:text-error"><Trash2 className="h-3 w-3" /></button>
-                  </span>
-                } />
+                label={c.name} count={c.icon_count} dockKey={`set:${c.id}`} />
             ))}
           </div>
         ))}
@@ -539,26 +617,25 @@ export function AssetsPage() {
         <div className="flex flex-wrap gap-1">
           {(tags.data?.tags ?? []).map((t) => (
             <button key={t.name} onClick={() => setFilter({ kind: "tag", value: t.name, label: `#${t.name}` })}
+              data-okuro-member="ui:assets.library" data-okuro-value={`#${t.name}`}
               className={"rounded border px-1.5 py-0.5 text-2xs transition-colors " +
                 (filter.kind === "tag" && filter.value === t.name ? "border-accent text-accent" : "border-border text-fg-muted hover:border-border-hover hover:text-fg")}>
               {t.name}
             </button>
           ))}
         </div>
+        <Dock id="assets-library" label="Set functions" containerRef={rail.containerRef} groups={[]} selection={rail.selection}
+          rootRef={rail.key ? coSetActions : undefined} />
+        </div>
       </SidePanel>
 
-      <div ref={setScrollEl} className="flex-1 overflow-y-auto px-4 py-6 md:px-8">
-        <MobilePanelTrigger
-          icon={<LayoutGrid className="h-3.5 w-3.5" />}
-          label="Library"
-          onClick={() => setLibOpen(true)}
-          className="mb-3"
-        />
+      <div ref={page.surface} className="relative flex min-w-0 flex-1">
+      <div ref={setScroller} className="flex-1 overflow-y-auto px-4 py-6 md:px-8">
         <div className="mb-3 flex gap-1">
           <button className="rounded-md border border-accent bg-accent-subtle px-2.5 py-1 text-xs text-accent">Icons</button>
           {/* NAVIGATES, rather than flipping local state — see D1 above. The
               index is resolved from the IA by slug, never pinned (3417a932). */}
-          <button onClick={() => navigate(pathFor("deliver", MEDIA_LEAF < 0 ? 2 : MEDIA_LEAF))} className="rounded-md border border-border px-2.5 py-1 text-xs text-fg hover:border-accent hover:text-accent">Media</button>
+          <button onClick={() => navigate(pathWithView("deliver", PRODUCE_LEAF < 0 ? 3 : PRODUCE_LEAF, sectionSlugs("deliver", "produce").indexOf("made")))} className="rounded-md border border-border px-2.5 py-1 text-xs text-fg hover:border-accent hover:text-accent">Made</button>
         </div>
         {/* R1 (86b8f1f0) — THE LEAF TITLE IS THE SHELL'S. `TopicBar` renders
             `<h1 class="c-title">Assets</h1>` above this pane, so the page's own
@@ -640,17 +717,15 @@ export function AssetsPage() {
               <>
                 <div className="grid gap-2"
                   style={{ gridTemplateColumns: `repeat(auto-fill,minmax(${dims.tile}px,1fr))` }}>
-                  {items.map((icon, idx) => (
+                  {shownItems.map((icon) => (
                     <IconCard key={icon.id} icon={icon} inspected={icon.id === selectedId} selected={sel.has(icon.id)}
                       iconPx={dims.icon} scrollRoot={scrollEl}
-                      onSelect={(e) => onCardActivate(icon, idx, e)} onToggleFav={() => toggleFav(icon)} onToggleSelect={() => toggleSel(icon.id)} />
+                      onSelect={(e) => onCardActivate(icon, items.indexOf(icon), e)} />
                   ))}
                 </div>
-                {mode === "browse" && cursor ? (
-                  <div ref={sentinelRef} className="mt-6 flex justify-center">
-                    <Button variant="outline" onClick={loadMore} disabled={loading}>{loading ? "loading…" : "Load more"}</Button>
-                  </div>
-                ) : null}
+                <LoadMore hasMore={mode === "browse" && !!cursor} loading={loading}
+                  onMore={() => void loadMore()} count={items.length} root={scrollEl} rootMargin="200px"
+                  label="Load more" loadingLabel="loading…" size="default" className="mt-6" />
               </>
             )}
           </>
@@ -665,11 +740,18 @@ export function AssetsPage() {
           onOpenChange={(o) => { if (!o) setSelectedId(null); }}
           title="Icon details"
         >
-          <Inspector icon={selected} onClose={() => setSelectedId(null)}
-            onToggleFav={() => toggleFav(selected)} onTagsChanged={(tags) => patchItem(selected.id, { tags })}
-            onDelete={() => setPending({ kind: "one", id: selected.id })} />
+          <div ref={inspectorRef} className={isMobile ? "relative min-h-full pb-20" : undefined}>
+            <Inspector icon={selected} onClose={() => setSelectedId(null)}
+              onTagsChanged={(tags) => patchItem(selected.id, { tags })} />
+            {isMobile && (
+              <Dock id="assets-inspector" label="Open icon actions" containerRef={inspectorRef} groups={inspectorGroups} />
+            )}
+          </div>
         </SidePanel>
       ) : null}
+      <Dock id="assets" label="Icon functions" containerRef={page.containerRef} groups={pageGroups} selection={page.selection}
+        rootRef={dockRootPage} />
+      </div>
 
       {/* R5 (372ccdb2), PERMANENT BRANCH — ONE MODAL FOR ALL THREE DELETES.
           Each sentence names what is lost; "this cannot be undone" on its own
@@ -682,16 +764,10 @@ export function AssetsPage() {
             <>
               <DialogHeader>
                 <DialogTitle>
-                  {pending.kind === "set"
-                    ? `Delete the set \u201c${pending.name}\u201d?`
-                    : pending.kind === "bulk"
-                      ? `Delete ${pending.count} icon${pending.count === 1 ? "" : "s"} permanently?`
-                      : "Delete this icon permanently?"}
+                  {`Delete ${pending.count} icon${pending.count === 1 ? "" : "s"} permanently?`}
                 </DialogTitle>
                 <DialogDescription>
-                  {pending.kind === "set"
-                    ? "The set goes; the icons in it stay in the library. Only the membership is removed, so nothing you imported is lost — but the grouping is, and okuro cannot reconstruct which icons were in it."
-                    : "The SVG leaves the library for good. Anything that referenced it by id — a deck, a note, a generated page — will render nothing there, and re-importing gives it a new id."}
+                  The SVG leaves the library for good. Anything that referenced it by id — a deck, a note, a generated page — will render nothing there, and re-importing gives it a new id.
                 </DialogDescription>
               </DialogHeader>
               <DialogFooter>
@@ -703,15 +779,12 @@ export function AssetsPage() {
                   size="sm"
                   className="text-error"
                   onClick={() => {
-                    const p = pending;
                     setPending(null);
-                    if (p.kind === "set") void deleteSet(p.id, p.name);
-                    else if (p.kind === "bulk") void bulkDelete();
-                    else void deleteOne(p.id);
+                    void bulkDelete();
                   }}
                 >
                   <Trash2 className="h-3.5 w-3.5" />
-                  {pending.kind === "set" ? "Delete the set" : "Delete permanently"}
+                  Delete permanently
                 </Button>
               </DialogFooter>
             </>

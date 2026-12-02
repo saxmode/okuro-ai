@@ -114,6 +114,13 @@ READ_ONLY_CONSUMERS: dict[str, str] = {
         "simply stops contributing anchors — a quieter answer, not a lost one. "
         "The docstring already warns that it breaks on compacted tiers."
     ),
+    "okuro.files.delete": (
+        "_blob_users matches content_json against a deleted file's sha256 "
+        "only to decide whether the blob must stay on disk. Nothing is "
+        "derived or persisted from the match. A compacted session that no "
+        "longer carries the sha no longer refers to the bytes, so letting "
+        "the blob go is then correct, not a loss."
+    ),
 }
 
 
@@ -199,7 +206,9 @@ def session_positions(db, session_ids) -> dict[str, int]:
             """,
             tuple(batch),
         ):
-            out[row["session_id"]] = int(row["max_ord"] or -1)
+            # `is None`, never `or -1`: ord is 0-based, and `0 or -1` recorded a
+            # one-event session as never scanned — stale to every reader forever.
+            out[row["session_id"]] = -1 if row["max_ord"] is None else int(row["max_ord"])
     return out
 
 

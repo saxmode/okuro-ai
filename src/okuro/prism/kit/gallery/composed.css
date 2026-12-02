@@ -73,7 +73,7 @@
 }
 /* L1 — hero */
 .composed-slide[data-level="L1"] .composed-cell[data-component="statement-title"] .slide-title {
-  font-size: var(--fs-display, 56px); line-height: var(--lh-tight);
+  font-size: var(--fs-title); line-height: var(--lh-tight);
 }
 .composed-slide[data-level="L1"] .composed-cell[data-component="statement-title"] .slide-title::after {
   content: ""; display: block; width: 84px; height: 4px; margin-top: 22px;
@@ -86,7 +86,7 @@
 }
 .composed-slide[data-level="L2"] .composed-cell[data-component="statement-title"] .slide-title,
 .composed-slide[data-level="L3"] .composed-cell[data-component="statement-title"] .slide-title {
-  font-size: var(--fs-heading, 30px); line-height: var(--lh-title, 1.15);
+  font-size: var(--fs-heading); line-height: var(--lh-title, 1.15);
   padding-bottom: 14px; border-bottom: 2px solid var(--accent);
 }
 
@@ -100,7 +100,7 @@
 .proportion-bars { display: flex; flex-direction: column; gap: 12px; }
 .prop-row { display: grid; grid-template-columns: 160px 1fr 56px; gap: 12px; align-items: center; }
 .prop-label { font-size: 13px; color: var(--fg-tertiary); }
-.prop-track { height: 14px; background: var(--bg-raised); border-radius: 7px; overflow: hidden; }
+.prop-track { height: 14px; background: var(--bg-subtle); border-radius: 7px; overflow: hidden; }
 .prop-fill { height: 100%; width: 42%; background: var(--accent); }
 .prop-value { font-family: var(--font-mono); font-size: 13px; text-align: right; }
 .flow-sequence { display: flex; flex-direction: column; gap: 10px; }

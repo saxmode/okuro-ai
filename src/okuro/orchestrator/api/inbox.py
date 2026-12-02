@@ -11,7 +11,8 @@ lives in the sense layer; this module only adapts it to HTTP.
 
 Endpoints
 ---------
-GET    /api/inbox            ranked list (default: state='surfaced', limit=50)
+GET    /api/inbox            ranked list (default: state='surfaced', limit=50) — a pure read
+POST   /api/inbox/impression the showing pane says its items were on screen
 POST   /api/inbox/reduce     manual reduce trigger (ops / verification)
 POST   /api/inbox/surface    manual surfacing-gate trigger (ops / verification)
 
@@ -23,8 +24,10 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+import re
+
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, Field
 
 from okuro.sense import inbox as inbox_svc
 
@@ -45,11 +48,43 @@ def list_inbox_route(
     project: Optional[str] = None,
     limit: int = 50,
 ) -> dict:
+    # A PURE READ. Until 2026-11-20 this logged an impression on every call,
+    # so the NOW strip (mounted on every app load), the inbox page's own count
+    # query, the shell gates and agent walks all counted as "he opened the
+    # inbox". Impressions are now POSTed by the pane that shows the items.
     rows = inbox_svc.inbox_list(state=state, kind=kind, project=project, limit=limit)
-    # Impression telemetry — the only signal that separates "he saw it and
-    # ignored it" from "he never opened the inbox". Silent on failure.
-    inbox_svc.log_impression(rows, state=state, kind=kind)
     return {"inbox": rows}
+
+
+_SURFACE = re.compile(r"^[a-z][a-z0-9-]{0,23}$")
+
+
+class ImpressionBody(BaseModel):
+    surface: str
+    item_ids: list[str] = Field(default_factory=list, max_length=500)
+    state: Optional[str] = None
+    kind: Optional[str] = None
+
+
+@router.post("/impression")
+def impression_route(body: ImpressionBody, request: Request) -> dict:
+    """The showing pane's statement that these items were on screen.
+
+    Fired once per activation of the pane, never by a read. A request that
+    identifies itself as automation (``okuro.sense.attention``) is answered
+    and NOT logged, so gates and agent walks cannot count as the owner.
+    """
+    from okuro.sense.attention import is_automated
+
+    if not _SURFACE.match(body.surface):
+        raise HTTPException(status_code=400, detail="surface must be a short slug")
+    if is_automated(request.headers):
+        return {"logged": False, "reason": "automation"}
+    inbox_svc.log_impression(
+        [{"id": i} for i in body.item_ids],
+        state=body.state, kind=body.kind, surface=body.surface,
+    )
+    return {"logged": True}
 
 
 @router.post("/reduce")

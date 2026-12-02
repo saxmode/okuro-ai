@@ -121,9 +121,11 @@ def _format_adrs(adrs: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def _format_events(events: list[dict]) -> str:
+def _format_events(events: list[dict], task=None) -> str:
     if not events:
         return "_(no events in range)_"
+    from okuro.orchestrator.owner_questions import agent_questions, question_state_words
+
     lines = []
     for e in events:
         seq = e.get("seq", "?")
@@ -134,6 +136,10 @@ def _format_events(events: list[dict]) -> str:
         body_str = ", ".join(f"{k}={v!r}"[:200] for k, v in body.items() if k != "schema_body")
         if "schema_body" in body:
             body_str += f" | schema_body=<{len(body.get('schema_body', ''))} chars>"
+        if et == "open_question" and task is not None:
+            # An open question the owner answered on its step is not open
+            # (owner_questions.answer_closing) — the trace must not list it so.
+            body_str += " " + question_state_words(agent_questions(task, [e])[0])
         lines.append(f"- seq={seq} type={et} subtask={sub} role={role} :: {body_str}")
     return "\n".join(lines)
 
@@ -148,13 +154,14 @@ def _build_prompt(
     prior_compression_summary: str,
     seq_from: int,
     seq_to: int,
+    task=None,
 ) -> str:
     return _PROMPT_TEMPLATE.format(
         task_id=task_id,
         task_description=task_description[:400],
         project_path=project_path or "_(none)_",
         adrs_block=_format_adrs(adrs),
-        events_block=_format_events(events),
+        events_block=_format_events(events, task),
         prior_compression=prior_compression_summary or "_(none)_",
         git_block=_recent_git_diff(project_path),
         seq_from=seq_from,
@@ -171,8 +178,12 @@ def run_compression(
     provider: Optional[str] = None,
     model: Optional[str] = None,
     timeout: int = 180,
+    task=None,
 ) -> dict:
     """Compress the task event log into a decision-trace.
+
+    ``task`` (optional): an AI's open question the owner answered on its step
+    is marked answered in the trace input, not listed as open.
 
     Reads events since the last compression event's `covers_seq_to`,
     invokes bridge with Sonnet default, persists the trace as an
@@ -218,6 +229,7 @@ def run_compression(
         prior_compression_summary=prior_summary,
         seq_from=seq_from,
         seq_to=seq_to,
+        task=task,
     )
 
     # Bridge invoke — cheap default = Sonnet on Claude. Caller may force
@@ -230,6 +242,9 @@ def run_compression(
         provider=provider or "claude",
         model=model or "sonnet",
         timeout=timeout,
+        # R3 — a text transform, not an agent session: no MCP, no CLAUDE.md,
+        # no built-in tools (the stage used to run with ~165 tools).
+        tool=True,
     )
 
     if not result.get("success"):

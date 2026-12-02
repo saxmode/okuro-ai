@@ -85,8 +85,24 @@ export interface Disclosure {
  * `pin` and `aria-expanded` still need one boolean to read, and because a
  * future ruling that wants hover-collapse back should find the mechanism here
  * rather than have to rebuild it. They only ever open now. */
-export function useDisclosure(defaultOpen = true): Disclosure {
-  const [open, setOpen] = useState(defaultOpen);
+/**
+ * A plate whose open state lives ABOVE it. The corner's does (owner 2026-11-04):
+ * it persists, and closing it also hides the chat panel, which is outside `.app`
+ * — so `Frame` holds it and the plate only reads and writes it.
+ */
+export interface HeldOpen {
+  open: boolean;
+  onOpenChange(open: boolean): void;
+}
+
+export function useDisclosure(defaultOpen = true, held?: HeldOpen): Disclosure {
+  const [own, setOwn] = useState(defaultOpen);
+  const open = held ? held.open : own;
+  const heldChange = held?.onOpenChange;
+  const setOpen = useCallback(
+    (next: boolean) => (heldChange ? heldChange(next) : setOwn(next)),
+    [heldChange],
+  );
 
   const onBlurCapture = useCallback((_e: FocusEvent<HTMLElement>) => {
     // Was: close when focus left the plate. The plate does not close now.
@@ -106,13 +122,19 @@ export function useDisclosure(defaultOpen = true): Disclosure {
       // ARROW, which is a deliberate click — the owner, 2026-09-19 — and the top
       // cluster does not collapse at all.
       onPointerLeave: useCallback(() => {}, []),
-      /* Focus still opens: a keyboard user tabbing into a collapsed plate has
-         no other way to reach its glyphs, and that is not an accidental
-         reopen the way a passing cursor is. */
-      onFocusCapture: useCallback(() => setOpen(true), []),
+      /* FOCUS NO LONGER OPENS EITHER, and that fixes a measured bug. Chromium
+         focuses a button on mousedown, so a click on the collapsed arrow ran two
+         writers: focus opened the plate, then the click's toggle shut it again.
+         Measured on live main 2026-11-04 (headless Chromium, 1440x900): after
+         a blur, the first click on "Expand actions" left the plate closed; only
+         a second click opened it. A persisted collapsed corner starts every
+         reload unfocused, so every first click would have failed. Keyboard
+         users lose nothing: the arrow is a real button with `aria-expanded`,
+         and Enter or Space on it opens the plate. */
+      onFocusCapture: useCallback(() => {}, []),
       onBlurCapture,
     },
-    pin: useCallback(() => setOpen(true), []),
-    toggle: useCallback(() => setOpen((v) => !v), []),
+    pin: useCallback(() => setOpen(true), [setOpen]),
+    toggle: useCallback(() => setOpen(!open), [setOpen, open]),
   };
 }

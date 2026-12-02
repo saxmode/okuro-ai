@@ -151,28 +151,6 @@ def _information_depth(profile: dict) -> int:
     return _slider(profile, "info_depth", default=3)  # axis-literal: legacy
 
 
-def _profile_version() -> str:
-    """A stable fingerprint of the axis vocabulary this render used.
-
-    Change a slider and last month's delivery becomes unexplainable — the
-    system keeps no record of the profile that shaped any output. This is
-    the smallest honest step: not the person's values (those belong in a
-    history table), but WHICH VOCABULARY was in force, so a future reader
-    knows whether the recorded axes still mean what they meant.
-
-    NOT builtins.hash(): str hashing is salted per process (PYTHONHASHSEED),
-    so that version would differ between two runs of the same code — the
-    opposite of a fingerprint.
-    """
-    import hashlib
-
-    from okuro.peer.axis_registry import axis_ids
-
-    ids = axis_ids()
-    digest = hashlib.sha256("\n".join(ids).encode()).hexdigest()[:8]
-    return f"axes-{len(ids)}-{digest}"
-
-
 def _section_count_for_depth(information_depth: int, source_count: int) -> int:
     """Map information_depth (1-5) + source section count to a target count.
 
@@ -355,13 +333,16 @@ def outline_for_recipient(
 
     depth_key = "information_depth" if people_strict_enabled() else "info_depth"
 
+    from okuro.peer.cognitive_profile import profile_stamp
+
     audience_metadata = {
         depth_key: information_depth,
-        # Which axis vocabulary shaped this render. deliveries.outline is a
-        # JSON blob, so this needs no migration — and without it a delivery
-        # cannot be explained after the registry moves under it. Readers
-        # must tolerate its absence: every delivery made before now lacks it.
-        "profile_version": _profile_version(),
+        # Which profile shaped this render: profile_version + profile_hash,
+        # from the one people-owned stamp every renderer uses. deliveries.outline
+        # is a JSON blob, so this needs no migration. Readers must tolerate
+        # either key's absence, and an older profile_version that is only the
+        # vocabulary prefix ("axes-17-…", before the values were included).
+        **profile_stamp(cognitive_profile),
         "format": fmt,
         "decision_framing": _slider(cognitive_profile, "decision_framing", default=3),
         "lead_with": _slider(cognitive_profile, "lead_with", default=4),
@@ -399,6 +380,12 @@ def _translate_text(text: str, person_id: str, context: str | None) -> str | Non
     if not isinstance(result, dict):
         return None
     if not result.get("success"):
+        return None
+    # A blocked render never ships (V2 review M3): the caller falls back to
+    # the source text, which carries every fact.
+    if "blocked" in ((result.get("receipt") or {}).get("flags") or []):
+        log.warning("person_translate %s: render blocked — %s", person_id,
+                    "; ".join((result.get("receipt") or {}).get("blocked_reasons") or []))
         return None
     out = (result.get("translated") or "").strip()
     return out or None

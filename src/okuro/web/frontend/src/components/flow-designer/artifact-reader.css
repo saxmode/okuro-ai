@@ -1,0 +1,997 @@
+/* okuro-flow READER — an okuro artifact as readable HTML.
+
+   TOKENS ONLY. Not one colour, size or face is written here: every value is a
+   design-engine name (--color-*, --font-*, --type-*, --spacing-*, --radius-*,
+   --prose-max) and the engine decides it — the app's active kit, or, when the
+   artifact's project is bound to a brand, that brand's kit as an engine GUEST
+   under [data-brand] (flow_designer/reader.py). A test fails on any hex or
+   rgb() literal in this file (artifact-reader.test.tsx).
+
+   NOT --fd-*: those are scoped to .fd-root/.fd-gallery (graph.css) and read
+   empty on the reader-only page, which renders outside the editor.
+
+   Units: the engine's root is 50 %, so 1rem = 8px — the --spacing-* and
+   --type-* names already carry that; a hand-written rem here would be half
+   the size it looks. Small fixed geometry (hairlines, chip padding) is px. */
+
+.art-reader {
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--color-background-base);
+  color: var(--color-fg);
+  font-family: var(--font-family-base);
+}
+.art-empty,
+.art-loading,
+.art-error {
+  font-family: var(--type-small-family);
+  padding: var(--spacing-md);
+  font-size: var(--type-small-size);
+  line-height: var(--type-small-line);
+}
+.art-muted,
+.art-loading {
+  color: var(--color-fg-muted);
+}
+.art-error {
+  color: var(--color-status-error);
+}
+
+/* ---- tabs ---- */
+.art-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  flex: 0 0 auto;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-surface);
+}
+.art-tab {
+  font-family: var(--type-label-family);
+  flex: 0 1 auto;
+  max-width: 260px;
+  padding: var(--spacing-xs) var(--spacing-sm);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-line);
+  color: var(--color-fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-bottom: 2px solid transparent;
+}
+.art-tab[aria-selected="true"] {
+  color: var(--color-fg);
+  border-bottom-color: var(--color-accent);
+}
+.art-close {
+  font-family: var(--type-lead-family);
+  margin-left: auto;
+  padding: 0 var(--spacing-sm);
+  font-size: var(--type-lead-size);
+  color: var(--color-fg-muted);
+}
+.art-tab:hover,
+.art-close:hover {
+  color: var(--color-fg);
+}
+
+/* ---- the scroller: the document, never the page ---- */
+.art-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  /* room below the end: the last section can still reach the centre line
+     where the reader places a section in focus */
+  padding-bottom: 50vh;
+}
+
+/* the masthead sits on the reader's own ground; the brand shows as a stripe
+   that asks for the BRAND ground (data-branded) — its colour comes from that
+   request's rule, so nothing here names it */
+.art-masthead {
+  position: relative;
+  padding: var(--doc-gap) var(--spacing-md) 0;
+}
+.art-brandbar {
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 6px;
+}
+.art-kicker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--spacing-sm);
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-line);
+  font-weight: var(--type-label-weight);
+  letter-spacing: var(--type-label-tracking);
+  text-transform: var(--type-label-transform);
+  color: var(--color-fg-muted);
+}
+.art-title {
+  font-family: var(--type-title-family);
+  margin: var(--doc-tight) 0 0;
+  font-size: var(--type-title-size);
+  line-height: var(--type-title-line);
+  font-weight: var(--type-title-weight);
+  letter-spacing: var(--type-title-tracking);
+  text-transform: var(--type-title-transform);
+  max-width: var(--prose-max);
+}
+.art-summary {
+  font-family: var(--type-small-family);
+  margin: var(--doc-near) 0 0;
+  font-size: var(--type-small-size);
+  line-height: var(--type-small-line);
+  max-width: var(--prose-max);
+  color: var(--color-fg-secondary);
+}
+.art-meta {
+  font-family: var(--type-label-family);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--spacing-sm);
+  /* the last line of the head; the rule closes the head halfway to the body */
+  padding: var(--doc-near) var(--spacing-md) var(--doc-head);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-line);
+  color: var(--color-fg-muted);
+  border-bottom: 1px solid var(--color-border-subtle);
+}
+.art-meta a {
+  color: var(--color-accent);
+}
+.art-flags summary {
+  cursor: pointer;
+  color: var(--color-status-warning);
+}
+.art-flags ul {
+  margin: var(--spacing-xs) 0 0;
+  padding-left: var(--spacing-md);
+}
+.art-notice {
+  font-family: var(--type-small-family);
+  margin: var(--spacing-sm) var(--spacing-md) 0;
+  padding: var(--spacing-xs) var(--spacing-sm);
+  border-left: 3px solid var(--color-status-warning);
+  background: var(--color-status-warning-subtle);
+  font-size: var(--type-small-size);
+  line-height: var(--type-small-line);
+}
+
+/* ---- VERTICAL RHYTHM: the design system's ladder, on the body's own line ----
+   The DESIGN ENGINE owns the relations: --rhythm-* are unitless ratios
+   (design_engine/adapter.py RHYTHM), ordered by proximity — what belongs
+   together is nearer: item < heading -> its content < paragraph < table,
+   code, quote < subsection < section. This sheet owns only the unit they
+   multiply: --doc-line, the body text's own line height (1lh, measured
+   where the body's size and leading are set), so a brand's type or a raised
+   font size moves every gap and no relation. Horizontal room (gutters, cell
+   sides) is chrome: the kit's spacing steps.
+   .art-doc is the same engine outside the flow (DocumentView, every
+   MarkdownContent). */
+@property --doc-line {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 0px;
+}
+.art-reader,
+.art-doc {
+  font-family: var(--type-body-family);
+  font-size: calc(var(--type-body-size) * var(--md-scale, 1));
+  line-height: var(--type-body-line);
+  --doc-line: 1lh;
+  --doc-k: 1; /* density: compact scales the whole ladder by the system's factor */
+  --doc-tight: calc(var(--doc-line) * var(--rhythm-item) * var(--doc-k));
+  --doc-near: calc(var(--doc-line) * var(--rhythm-near) * var(--doc-k));
+  --doc-gap: calc(var(--doc-line) * var(--rhythm-paragraph) * var(--doc-k));
+  --doc-block: calc(var(--doc-line) * var(--rhythm-block) * var(--doc-k));
+  --doc-sub: calc(var(--doc-line) * var(--rhythm-subsection) * var(--doc-k));
+  --doc-sec: calc(var(--doc-line) * var(--rhythm-section) * var(--doc-k));
+  --doc-head: calc(
+    var(--doc-sec) / 2
+  ); /* head -> rule, rule -> body: a section's pause */
+  --doc-toc-w: 248px; /* the pinned contents column */
+}
+/* COMPACT (sidebars, chat, inbox rows): the same ladder, scaled by the
+   system's compact factor — no size container (a chat bubble sizes to its text) */
+.art-doc[data-density="compact"] {
+  --doc-k: var(--rhythm-compact);
+}
+.art-doc[data-density="compact"] .art-table {
+  width: auto;
+  max-width: 100%;
+}
+/* a document engine embedded in a page brings no outer margins of its own */
+.art-doc .art-body > :first-child,
+.art-doc.art-body > :first-child {
+  margin-top: 0;
+}
+.art-doc .art-body > :last-child,
+.art-doc.art-body > :last-child {
+  margin-bottom: 0;
+}
+.art-doc.art-layout {
+  padding: 0;
+}
+/* no contents: one track, no gap reserved for it */
+.art-layout:not(:has(> .art-toc-col)) {
+  grid-template-columns: minmax(0, 1fr);
+  column-gap: 0;
+}
+.art-body .art-fallback {
+  white-space: pre-wrap;
+  color: var(--color-fg-muted);
+}
+
+/* ---- layout: the text, then the contents at the far right ----
+   The contents never sits between the canvas and the text (the flow's
+   canvas <-> section pair). Unpinned it is a RAIL of ticks (0 width in the
+   reading line) whose panel opens over the text on hover / focus / tap;
+   pinned it is a column of its own. Both are sticky to the reader's scroller,
+   so they work in the split pane and on the reader-only page alike. */
+.art-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: var(--spacing-md);
+  padding: 0 var(--spacing-xs) 0 var(--spacing-md);
+  margin-top: var(--doc-head);
+  align-items: start;
+}
+.art-layout > .art-col {
+  grid-column: 1;
+  min-width: 0;
+  container-type: inline-size;
+}
+.art-toc-col {
+  grid-column: 2;
+  /* the rail's own lane: the text never runs under it */
+  width: 22px;
+  position: sticky;
+  /* top 0 is already below what the scroller keeps clear (its padding: the
+     shell's header on the reader page) — sticky insets by it */
+  top: 0;
+  height: 0;
+  overflow: visible;
+  z-index: 4;
+}
+.art-toc-col[data-pinned] {
+  height: auto;
+  width: var(--doc-toc-w);
+  top: var(--spacing-sm);
+  margin-top: var(--spacing-md);
+}
+
+/* the rail: one tick per heading, at the reader's right edge */
+.art-rail {
+  position: absolute;
+  top: var(--art-rail-y, calc(var(--art-view-h, 100vh) * 0.3));
+  right: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--spacing-xs);
+  padding: var(--spacing-sm) 4px;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  transition: opacity var(--motion-fast) ease-out;
+}
+.art-rail-tick {
+  display: block;
+  height: 2px;
+  border-radius: var(--radius-full);
+  background: var(--color-border);
+  transition:
+    width var(--motion-fast) ease-out,
+    background var(--motion-fast) ease-out;
+}
+.art-rail-tick[data-level="2"] {
+  width: 14px;
+}
+.art-rail-tick[data-level="3"] {
+  width: 8px;
+}
+.art-rail-tick[data-read] {
+  background: var(--color-fg-muted);
+}
+.art-rail-tick[data-on] {
+  width: 22px;
+  background: var(--color-accent);
+}
+
+/* the panel: over the text, beside the rail; hover, focus or a tap opens it */
+/* --art-view-h: the height of the reader that is on screen, set by the
+   reader from its scroller (split pane or the shell's frame) */
+.art-toc-pop {
+  position: absolute;
+  top: var(--art-pop-y, calc(var(--art-view-h, 100vh) * 0.08));
+  right: calc(100% + var(--spacing-md));
+  width: min(300px, 70cqw);
+  max-height: calc(var(--art-view-h, 100vh) * 0.84);
+  overflow-y: auto;
+  opacity: 0;
+  transform: translateX(var(--spacing-xs));
+  pointer-events: none;
+  background: var(--color-surface-elevated);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+  transition:
+    opacity var(--motion-fast) ease-out,
+    transform var(--motion-fast) ease-out;
+  /* closing waits a beat: crossing the gap rail -> panel keeps it open */
+  transition-delay: 160ms;
+}
+.art-toc-col:hover .art-toc-pop,
+.art-toc-col:focus-within .art-toc-pop,
+.art-toc-col[data-open] .art-toc-pop {
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+  transition-delay: 0s;
+}
+.art-toc-col:hover .art-rail,
+.art-toc-col:focus-within .art-rail,
+.art-toc-col[data-open] .art-rail {
+  opacity: 0.4;
+}
+.art-toc-col[data-pinned] .art-toc-pop {
+  position: static;
+  overscroll-behavior: contain;
+  width: auto;
+  max-height: calc(var(--art-view-h, 100vh) - var(--spacing-xl));
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+  box-shadow: none;
+  background: var(--color-surface);
+}
+
+.art-toc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-xs);
+  padding: var(--spacing-sm) var(--spacing-sm) var(--spacing-xs);
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-line);
+  font-weight: var(--type-label-weight);
+  text-transform: var(--type-label-transform);
+  letter-spacing: var(--type-label-tracking);
+  color: var(--color-fg-muted);
+}
+.art-toc-pin {
+  padding: 2px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  color: var(--color-fg-muted);
+  font: inherit;
+}
+.art-toc-pin:hover,
+.art-toc-pin:focus-visible {
+  color: var(--color-fg);
+  border-color: var(--color-border);
+}
+.art-toc-pin[aria-pressed="true"] {
+  color: var(--color-accent);
+}
+.art-toc-prog {
+  height: 2px;
+  margin: 0 var(--spacing-sm) var(--spacing-xs);
+  background: var(--color-border-subtle);
+  border-radius: var(--radius-full);
+  overflow: hidden;
+}
+.art-toc-prog > i {
+  display: block;
+  height: 100%;
+  background: var(--color-accent);
+}
+.art-toc ol {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 var(--spacing-xs);
+}
+.art-toc li {
+  display: flex;
+  align-items: baseline;
+  gap: var(--doc-tight);
+  padding-right: var(--spacing-sm);
+}
+.art-toc a {
+  font-family: var(--type-small-family);
+  flex: 1;
+  min-width: 0;
+  display: block;
+  padding: var(--doc-tight) var(--spacing-xs) var(--doc-tight) var(--spacing-sm);
+  border-left: 2px solid transparent;
+  font-size: var(--type-small-size);
+  line-height: var(--type-small-line);
+  color: var(--color-fg-muted);
+  text-decoration: none;
+  transition:
+    color var(--motion-fast) ease-out,
+    background var(--motion-fast) ease-out;
+}
+.art-toc .art-toc-l3 a {
+  padding-left: calc(var(--spacing-sm) + var(--spacing-md));
+}
+.art-toc li[data-read] a {
+  color: var(--color-fg-secondary);
+}
+.art-toc a:hover {
+  color: var(--color-fg);
+  background: var(--color-surface-subtle);
+}
+.art-toc li[data-on] a {
+  color: var(--color-fg);
+  border-left-color: var(--color-accent);
+  background: var(--color-accent-subtle);
+}
+
+/* ---- the text ---- */
+.art-body {
+  font-family: var(--type-body-family);
+  max-width: var(--prose-max);
+  font-size: calc(var(--type-body-size) * var(--md-scale, 1));
+  line-height: var(--type-body-line);
+  letter-spacing: var(--type-body-tracking);
+  overflow-wrap: anywhere;
+}
+/* the head's pause already sits above the text: the first block adds none */
+.art-body > :first-child,
+.art-body > .art-sec-mark:first-child + *,
+.art-body > .art-sec-mark:first-child + .art-h-dup + * {
+  margin-top: 0;
+}
+/* THE SECTION IN FOCUS (the selected node's, or the one driving the canvas):
+   one layer behind the text — a clear bar at the left, a subtle wash. The
+   article isolates so the layer sits above its ground and under its text. */
+.art-body {
+  position: relative;
+  isolation: isolate;
+}
+.art-body .art-sec-mark {
+  position: absolute;
+  /* it is the article's first child: the first-child margin is not its own */
+  margin: 0;
+  left: calc(-1 * var(--spacing-sm));
+  right: calc(-1 * var(--spacing-xs));
+  z-index: -1;
+  pointer-events: none;
+  border-left: 3px solid var(--color-accent);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  background: color-mix(in srgb, var(--color-accent) 9%, transparent);
+  transition:
+    top var(--motion-fast) ease-out,
+    height var(--motion-fast) ease-out;
+}
+.art-body .art-sec-mark[hidden] {
+  display: none;
+}
+/* everything outside the section in focus recedes (flow split only — the
+   reader sets data-dim when the flow drives the mark): the pair text <->
+   flow element reads as one. A hover brings a block back to full strength. */
+.art-body > * {
+  transition:
+    opacity var(--motion-fast) ease-out,
+    filter var(--motion-fast) ease-out;
+}
+.art-body[data-dim] > :not([data-in-sec]):not(.art-sec-mark):not(:hover) {
+  opacity: 0.42;
+  filter: blur(0.6px);
+}
+/* the leading title the masthead already shows: kept as a scroll target only */
+.art-body .art-h-dup {
+  height: 0;
+  margin: 0;
+}
+/* the first heading after the masthead needs no section pause */
+.art-body > .art-h-dup + .art-h,
+.art-body > .art-sec-mark + .art-h {
+  margin-top: 0;
+}
+.art-body p,
+.art-body ul,
+.art-body ol,
+.art-body blockquote,
+.art-body pre,
+.art-body .art-table {
+  margin: 0 0 var(--doc-gap);
+}
+/* PROXIMITY: a heading sits close to what it opens and far from what it
+   closes — the space above is a multiple of the space below. */
+.art-body .art-h {
+  scroll-margin-top: var(--spacing-sm);
+  margin: var(--doc-sub) 0 var(--doc-near);
+  border-radius: var(--radius-sm);
+  text-wrap: balance;
+}
+.art-body p,
+.art-body li {
+  text-wrap: pretty;
+}
+.art-body h1.art-h {
+  font-family: var(--type-title-family);
+  font-size: var(--type-title-size);
+  line-height: var(--type-title-line);
+  font-weight: var(--type-title-weight);
+  text-transform: var(--type-title-transform);
+  letter-spacing: var(--type-title-tracking);
+  margin-top: var(--doc-sec);
+}
+/* a SECTION reads as a chapter: a long pause, a full rule, then the title */
+.art-body h2.art-h {
+  font-family: var(--type-subtitle-family);
+  font-size: var(--type-subtitle-size);
+  line-height: var(--type-subtitle-line);
+  font-weight: var(--type-subtitle-weight);
+  text-transform: var(--type-subtitle-transform);
+  letter-spacing: var(--type-subtitle-tracking);
+  margin-top: var(--doc-sec);
+  margin-bottom: var(--doc-near);
+  padding-top: var(--doc-near);
+  border-top: 1px solid var(--color-border);
+}
+/* a subsection right under its section title needs no second pause */
+/* whatever a heading opens — text, table, list, a subheading — sits at the
+   heading's own near gap: its top margin would collapse into a larger one
+   (measured: heading -> table 29-33 px vs heading -> text 17 px) */
+.art-body .art-h.art-h + *,
+.art-body .art-h.art-h + .art-sec-mark + * {
+  margin-top: 0;
+}
+.art-body h3.art-h {
+  font-family: var(--type-lead-family);
+  font-size: var(--type-lead-size);
+  line-height: var(--type-lead-line);
+  font-weight: var(--type-lead-weight);
+}
+.art-body h4.art-h,
+.art-body h5.art-h,
+.art-body h6.art-h {
+  font-family: var(--type-label-family);
+  margin-top: var(--doc-gap);
+  margin-bottom: var(--doc-tight);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-line);
+  font-weight: var(--type-label-weight);
+  text-transform: var(--type-label-transform);
+  color: var(--color-fg-muted);
+}
+/* a section a node pointed at — briefly ringed so the eye lands on it */
+.art-body .art-h.art-flash,
+.art-body [data-block].art-flash {
+  animation: art-flash 1.6s ease-out;
+}
+@keyframes art-flash {
+  0%,
+  35% {
+    background: var(--color-accent-subtle);
+    box-shadow: 0 0 0 4px var(--color-accent-subtle);
+  }
+  100% {
+    background: transparent;
+    box-shadow: 0 0 0 4px transparent;
+  }
+}
+.art-nodes {
+  margin-left: var(--spacing-xs);
+  padding: 0 6px;
+  vertical-align: middle;
+  border: 1px solid var(--color-accent);
+  border-radius: var(--radius-full);
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-line);
+  font-weight: var(--type-label-weight);
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--color-accent);
+  background: var(--color-accent-subtle);
+}
+.art-nodes:hover,
+.art-nodes:focus-visible {
+  background: var(--color-accent);
+  color: var(--color-accent-foreground);
+}
+.art-body a {
+  color: var(--color-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.art-body strong {
+  font-weight: var(--font-weight-bold);
+}
+.art-body ul,
+.art-body ol {
+  padding-left: var(--spacing-md);
+}
+.art-body li {
+  padding-left: 0.2em;
+}
+.art-body li + li {
+  margin-top: var(--doc-tight);
+}
+.art-body li::marker {
+  color: var(--color-fg-muted);
+}
+.art-body li > ul,
+.art-body li > ol {
+  margin: var(--doc-tight) 0 0;
+}
+.art-body li > p {
+  margin-bottom: var(--doc-tight);
+}
+.art-body blockquote {
+  margin: var(--doc-block) 0;
+  padding: var(--spacing-xs) var(--spacing-sm);
+  border-left: 3px solid var(--color-accent);
+  background: var(--color-surface-subtle);
+  color: var(--color-fg-secondary);
+}
+.art-body hr {
+  border: 0;
+  border-top: 1px solid var(--color-border);
+  margin: var(--doc-sec) 0;
+}
+/* a "---" right before a heading: the heading's own rule and pause already
+   separate the two — drawn as well, it doubled the line and the gap */
+.art-body hr:has(+ .art-h),
+.art-body hr:has(+ .art-sec-mark + .art-h) {
+  display: none;
+}
+.art-body code {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+  padding: 0 0.3em;
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-subtle);
+  border: 1px solid var(--color-border-subtle);
+}
+.art-body pre {
+  font-family: var(--type-small-family);
+  margin: var(--doc-block) 0;
+  padding: var(--spacing-sm) var(--spacing-md);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-subtle);
+  border: 1px solid var(--color-border-subtle);
+  overflow-x: auto;
+  font-size: var(--type-small-size);
+  line-height: var(--type-small-line);
+}
+/* a fenced block: copy button on hover / focus (doc/code-block.tsx) */
+.art-body .art-code {
+  position: relative;
+  margin: var(--doc-block) 0;
+}
+.art-body .art-code > pre {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.art-body .art-code-copy {
+  font-family: var(--type-label-family);
+  position: absolute;
+  top: var(--spacing-xs);
+  right: var(--spacing-xs);
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  color: var(--color-fg-muted);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-line);
+  opacity: 0;
+  transition: opacity var(--motion-fast) ease-out;
+}
+.art-body .art-code-copy svg {
+  width: 12px;
+  height: 12px;
+}
+.art-body .art-code:hover .art-code-copy,
+.art-body .art-code-copy:focus-visible {
+  opacity: 1;
+}
+.art-body .art-code-copy:hover {
+  color: var(--color-fg);
+}
+.art-body pre code {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: inherit;
+}
+
+/* TABLES — rules only where they separate rows, a header that reads as a
+   label, room inside every cell. Columns size to their content (an id
+   column stays narrow, a prose column takes the rest); a table wider than
+   the text measure grows past it up to the pane, then scrolls INSIDE
+   itself — a wide matrix never widens the page. */
+.art-body .art-table {
+  width: 100%;
+  margin: var(--doc-block) 0;
+  overflow-x: auto;
+  border-top: 1px solid var(--color-fg-muted);
+  border-bottom: 1px solid var(--color-fg-muted);
+}
+.art-body .art-table:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+.art-body table {
+  font-family: var(--type-small-family);
+  border-collapse: collapse;
+  width: 100%;
+  table-layout: auto;
+  /* words stay whole in a cell: a narrow pane scrolls the table instead of
+     breaking "connector" into "connecto / r" (measured at 460px) */
+  overflow-wrap: normal;
+  word-break: normal;
+  font-size: var(--type-small-size);
+  line-height: var(--type-small-line);
+  font-variant-numeric: tabular-nums;
+}
+.art-body th,
+.art-body td {
+  padding: var(--doc-near) var(--spacing-md) var(--doc-near) 0;
+  text-align: left;
+  vertical-align: top;
+}
+.art-body th:first-child,
+.art-body td:first-child {
+  padding-left: var(--spacing-xs);
+}
+.art-body th:last-child,
+.art-body td:last-child {
+  padding-right: var(--spacing-xs);
+}
+.art-body td {
+  color: var(--color-fg-secondary);
+  border-top: 1px solid var(--color-border-subtle);
+}
+.art-body td strong {
+  color: var(--color-fg);
+}
+.art-body thead th {
+  position: sticky;
+  top: 0;
+  background: var(--color-background-base);
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-line);
+  font-weight: var(--type-label-weight);
+  letter-spacing: var(--type-label-tracking);
+  text-transform: var(--type-label-transform);
+  color: var(--color-fg-muted);
+  border-bottom: 1px solid var(--color-border);
+  white-space: nowrap;
+}
+.art-body thead + tbody tr:first-child td {
+  border-top: 0;
+}
+.art-body tbody tr:hover td {
+  background: var(--color-accent-subtle);
+}
+
+/* NARROW: a table whose columns would get under ~16 characters each
+   (data-stack, set by DocTable from its own width) is read as STACKED ROWS —
+   one block per row, every value under its column's name (data-label from
+   rehypeCellLabels). Wrapping a 5-column table to 1-2 words per line is what
+   made the split pane unreadable (measured: 591 px for 5 columns of
+   33/188/128/108/133 px). */
+.art-body .art-table[data-stack] {
+  overflow-x: visible;
+  /* the section rule above is enough; rows carry their own separators */
+  border-top: 0;
+}
+.art-body .art-table[data-stack] :is(table, tbody, tr, td) {
+  display: block;
+  width: auto;
+}
+.art-body .art-table[data-stack] thead {
+  /* the labels move into every cell; the header row stays for assistive tech */
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.art-body .art-table[data-stack] tr {
+  padding: var(--doc-near) var(--spacing-xs);
+  border-top: 1px solid var(--color-border-subtle);
+}
+.art-body .art-table[data-stack] tbody tr:first-child {
+  border-top: 0;
+}
+/* the label sits in a fixed lane at the cell's left; the cell's own content
+   (bold, links, line breaks) stays ONE flow — a grid split it into pieces */
+.art-body .art-table[data-stack] td {
+  position: relative;
+  min-height: var(--type-small-line);
+  padding: 0 0 var(--doc-tight) calc(32% + var(--spacing-md));
+  border: 0;
+  background: none;
+}
+.art-body .art-table[data-stack] td::before {
+  content: attr(data-label);
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 32%;
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  line-height: var(--type-small-line);
+  font-weight: var(--type-label-weight);
+  letter-spacing: var(--type-label-tracking);
+  text-transform: var(--type-label-transform);
+  color: var(--color-fg-muted);
+}
+.art-body .art-table[data-stack] td:first-child {
+  color: var(--color-fg);
+  font-weight: var(--font-weight-semibold);
+}
+
+/* figures: the image, its caption, okuro's lightbox on click */
+.art-body .art-figure {
+  display: block;
+  margin: var(--spacing-sm) 0;
+}
+.art-body .art-img {
+  display: block;
+  padding: 0;
+  max-width: 100%;
+  cursor: zoom-in;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: var(--color-surface-subtle);
+}
+.art-body .art-img:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+.art-body .art-img img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+.art-body .art-caption {
+  font-family: var(--type-small-family);
+  display: block;
+  margin-top: var(--doc-tight);
+  font-size: var(--type-small-size);
+  line-height: var(--type-small-line);
+  color: var(--color-fg-muted);
+}
+
+/* the reader on its own page: the shell's frame scrolls, so the reader's
+   scroller must not be a scroll container — sticky (the contents) binds to
+   the nearest one, and an .art-scroll that never scrolls held it at the top */
+.art-standalone .art-scroll {
+  overflow: visible;
+}
+/* the reader on its own page: a centred column with room around it */
+.art-standalone .art-masthead,
+.art-standalone .art-meta,
+.art-standalone .art-layout {
+  padding-left: max(var(--spacing-md), calc((100cqw - var(--max-width)) / 2));
+  padding-right: max(var(--spacing-md), calc((100cqw - var(--max-width)) / 2));
+}
+
+/* ---- split pane inside the editor ---- */
+.fd-reader-pane {
+  position: relative;
+  flex: 0 0 auto;
+  min-width: 280px;
+  max-width: 75%;
+  height: 100%;
+  border-left: 1px solid var(--color-border);
+}
+.fd-reader-resizer {
+  position: absolute;
+  left: -3px;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  z-index: 5;
+}
+.fd-reader-resizer:hover,
+.fd-reader-resizer:focus-visible {
+  background: var(--color-accent-subtle);
+  outline: none;
+}
+
+/* the reader page's own bar (outside .fd-root, so engine tokens) */
+.art-pagebar {
+  font-family: var(--type-label-family);
+  display: flex;
+  align-items: baseline;
+  gap: var(--spacing-sm);
+  padding: var(--spacing-xs) var(--spacing-md);
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-surface);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-line);
+  color: var(--color-fg-muted);
+}
+.art-pagebar a {
+  color: var(--color-fg);
+}
+
+/* ---- sync toast (sync-toast.tsx): flow and report out of step ----
+   Quiet on purpose: a strip, not a dialog. Engine tokens, like the reader. */
+.fd-sync-toast {
+  position: absolute;
+  left: var(--spacing-sm);
+  bottom: var(--spacing-sm);
+  z-index: 30;
+  max-width: min(440px, calc(100% - 2 * var(--spacing-sm)));
+  padding: var(--spacing-xs) var(--spacing-sm);
+  border: 1px solid var(--color-border);
+  border-left: 3px solid var(--color-accent);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-elevated);
+  color: var(--color-fg);
+  box-shadow: var(--shadow-md);
+  font-family: var(--font-family-base);
+  font-size: var(--type-small-size);
+  line-height: var(--type-small-line);
+}
+.art-reader .fd-sync-toast {
+  position: static;
+  max-width: none;
+  margin: var(--spacing-xs) var(--spacing-sm) 0;
+  box-shadow: none;
+}
+.fd-sync-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--spacing-xs);
+}
+.fd-sync-title {
+  flex: 1;
+  font-weight: var(--font-weight-semibold);
+}
+.fd-sync-x {
+  color: var(--color-fg-muted);
+}
+.fd-sync-x:hover {
+  color: var(--color-fg);
+}
+.fd-sync-line {
+  color: var(--color-fg-secondary);
+}
+.fd-sync-report {
+  color: var(--color-fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fd-sync-actions {
+  display: flex;
+  gap: var(--spacing-xs);
+  margin-top: var(--spacing-xs);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .art-body .art-sec-mark {
+    transition: none;
+  }
+}

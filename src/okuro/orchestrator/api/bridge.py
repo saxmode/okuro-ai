@@ -58,6 +58,13 @@ class ProviderStatus(BaseModel):
     models: dict[str, str] = {}
     capabilities: list[str] = []
     default_timeout: int = 300
+    #: A provider the install switches on and off (antigravity — Google's
+    #: terms): the okuro.features name to flip, and whether it is on.
+    switch: Optional[str] = None
+    switched_on: Optional[bool] = None
+    #: "off" while installed and switched off; ``detail`` says it in words.
+    state: Optional[str] = None
+    detail: Optional[str] = None
 
 
 class BridgeStatusResponse(BaseModel):

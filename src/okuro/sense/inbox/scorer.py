@@ -33,6 +33,26 @@ from datetime import datetime, timezone
 
 # How much each kind matters intrinsically (multiplicative).
 TYPE_WEIGHT: dict[str, float] = {
+    # THE HUMAN QUEUE (okuro.sense.human_queue) — what waits on the owner.
+    # Weighted above every other kind on purpose: okuro-kanban decision
+    # c726381f point 2 makes the human queue the landing screen, so a run that
+    # is stopped until he answers must never sit below a saved video.
+    "gate": 1.0,
+    "ask": 0.95,
+    # A parked model a job needed (okuro.sense.human_queue model_items):
+    # weighted like an ask — waits on the owner, stops no run.
+    "model": 0.95,
+    # A role text waiting for the owner's release (human_queue role_items):
+    # weighted like a model — his button, no run stopped.
+    "role": 0.95,
+    "charter": 0.95,  # an agent's charter proposal: like a role release
+    # A problem okuro reported with an okuro action (human_queue notice_items,
+    # okuro.notify.owner): weighted like a model — his button, no run stopped.
+    "notice": 0.95,
+    # One of the week's five mined lessons (human_queue lesson_items): his
+    # decision, nothing stopped — weighted like a run question.
+    "lesson": 0.9,
+    "question": 0.9,
     "continue": 1.0,
     # 'note' — a commitment the user wrote in their own words, usually naming a
     # person and a date. The highest-intent producer in the system: it is the
@@ -50,6 +70,21 @@ TYPE_WEIGHT: dict[str, float] = {
 
 # Per-kind age-decay exponent. Larger = faster decay with age.
 GRAVITY: dict[str, float] = {
+    # A GATE DOES NOT DECAY. A run stopped on its owner is not less urgent for
+    # having waited — it is more. Age is announced by POSITION (stale gates
+    # sort first, via importance), never by escalating copy or colour
+    # (decision c726381f point 4), so the scorer must not bury it either.
+    "gate": 0.0,
+    # Prose asks and run questions decay SLOWLY: an agent's two-week-old
+    # "owner decides X" is likelier overtaken than a fresh one, but it is
+    # still his to close. Half-life 48 * (2**(1/0.3) - 1) ≈ 435h ≈ 18 days.
+    "ask": 0.3,
+    "model": 0.3,
+    "role": 0.3,
+    "charter": 0.3,  # an agent's charter proposal: like a role release
+    "notice": 0.3,
+    "lesson": 0.3,
+    "question": 0.3,
     "continue": 0.6,
     # Slow decay: a commitment to a colleague does not stop mattering because
     # it is a week old — if anything it matters more. Matches 'saved'/'continue'
@@ -74,6 +109,22 @@ _SEVERITY_IMPORTANCE: dict[str, float] = {
 # Source/kind → trust lookup. Resolved by source_trust() with fallbacks.
 _SOURCE_TRUST: dict[str, float] = {
     "user": 1.0,
+    # Human-queue kinds, resolved by kind. A gate is the engine's own record of
+    # a parked run — exact, not inferred. A question is an AI's ask, recorded
+    # structurally. An ask is an agent's prose resume line: its words are
+    # verbatim, but that it asks the owner is inferred from a status enum.
+    "gate": 1.0,
+    "question": 0.9,
+    "ask": 0.9,
+    # a need mark is a job's own failure line resolved to one parked unit
+    "model": 0.9,
+    # a request the commit guard or the export gate filed for exact text
+    "role": 0.9,
+    "charter": 0.9,  # an agent's charter proposal: like a role release
+    # a source's own check (health, GPU owner, leak sweep) through a fixed template
+    "notice": 0.9,
+    # mining's own corroboration count over tier-1 facets, picked by rule
+    "lesson": 0.9,
     "agent": 0.7,
     "advisor": 0.8,
     "continuation": 0.8,
@@ -95,6 +146,10 @@ _SOURCE_TRUST: dict[str, float] = {
     # to the 0.5 default — a 1.8x under-trust on the user's own words.
     "notes": 0.9,
 }
+
+#: Kinds whose salience does not fall with age (GRAVITY 0). Every other kind
+#: must decay — a work list that never forgets is as broken as a news feed.
+NON_DECAYING: frozenset[str] = frozenset({"gate"})
 
 _DEFAULT_TYPE_WEIGHT = 0.3
 _DEFAULT_GRAVITY = 1.0
@@ -142,7 +197,8 @@ def salience(
 ) -> float:
     """Compute salience for one row.
 
-    Strictly decreasing in ``age_hours`` (gravity > 0). Guards a negative
+    Strictly decreasing in ``age_hours`` for every kind with gravity > 0;
+    constant for the ``NON_DECAYING`` kinds (gravity 0). Guards a negative
     age (clock skew) to 0 so the denominator stays ≥ AGE_SCALE_HOURS**gravity.
 
     ``AGE_SCALE_HOURS`` sets how fast the whole inbox forgets — see its

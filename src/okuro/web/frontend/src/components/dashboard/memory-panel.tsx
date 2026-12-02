@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { ProvenanceBadge } from "@/components/provenance/provenance-badge";
 import { formatAge, memoryTopicLabel, parseApiDate } from "@/lib/format";
 import {
   DetailModal,
@@ -22,6 +23,10 @@ interface Memory {
   confidence: number;
   source_agent: string;
   created_at: string;
+  /** Whether the owner endorsed it (okuro.sense.provenance). */
+  authority?: string | null;
+  owner_quote?: string | null;
+  quote_status?: string | null;
 }
 
 type PanelVariant = "compact" | "timeline";
@@ -56,6 +61,7 @@ export function MemoryPanel({
                 {m.source_agent && (
                   <TimelineBadge tone="muted">{m.source_agent}</TimelineBadge>
                 )}
+                <ProvenanceBadge authority={m.authority} ownerQuote={m.owner_quote} quoteStatus={m.quote_status} />
               </TimelineBadges>
               <TimelineBody clamp={3}>{m.content}</TimelineBody>
             </TimelineEntry>
@@ -77,8 +83,12 @@ export function MemoryPanel({
                 >
                   {memoryTopicLabel(m.topic)}
                 </span>
+                <ProvenanceBadge authority={m.authority} ownerQuote={m.owner_quote} quoteStatus={m.quote_status} />
+                {/* The project yields, not the age: a long slug
+                    ("okuro-design-systems", 2026-11-20) pushed the age past
+                    a 360 px phone when all three refused to shrink. */}
                 {m.project && (
-                  <span className="shrink-0 text-fg-subtle">{m.project}</span>
+                  <span className="min-w-0 truncate text-fg-subtle" title={m.project}>{m.project}</span>
                 )}
                 <span className="ml-auto shrink-0 text-fg-subtle">
                   {formatAge(m.created_at)}
@@ -107,6 +117,12 @@ export function MemoryPanel({
                 )}
                 {active.source_agent && (
                   <DetailField label="Source">{active.source_agent}</DetailField>
+                )}
+                {active.authority && (
+                  <DetailField label="Whose word">
+                    <ProvenanceBadge authority={active.authority} quoteStatus={active.quote_status} />
+                    {active.owner_quote ? ` ${active.owner_quote}` : ""}
+                  </DetailField>
                 )}
                 {typeof active.confidence === "number" && (
                   <DetailField label="Confidence">

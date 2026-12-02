@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import ReconnectingWebSocket from "reconnecting-websocket";
-import { api, getToken } from "@/lib/api";
+import { api } from "@/lib/api";
+import { subscribeActivity } from "@/lib/activity-socket";
 import { usePaneInterval } from "@/lib/pane-active";
 import type { PulseActivity } from "@/lib/pulse-engine";
 
@@ -65,6 +65,10 @@ export interface UsePulseDataResult {
   liveAgents: LiveAgent[];
   isActive: boolean;
   connected: boolean;
+  /** Monotonic count of pulse-counted tool calls since mount. A consumer that
+   *  needs ARRIVALS (the sidepanel meter) diffs it; `activityStream` is the
+   *  preview feed, capped and not every counted call is in it. */
+  callSeq: number;
 }
 
 /**
@@ -147,7 +151,7 @@ export function usePulseData(): UsePulseDataResult {
   const [stream, setStream] = useState<ActivityStreamEntry[]>([]);
   const [flatCalls, setFlatCalls] = useState<number[]>([]);
   const [connected, setConnected] = useState(false);
-  const wsRef = useRef<ReconnectingWebSocket | null>(null);
+  const [callSeq, setCallSeq] = useState(0);
 
   // Per-session rolling call timestamps. Kept in a ref so WS messages can
   // mutate freely; a periodic pruner reads it to produce derived state.
@@ -157,50 +161,52 @@ export function usePulseData(): UsePulseDataResult {
   );
 
   useEffect(() => {
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const urlProvider = async () => {
-      const token = await getToken();
-      return `${proto}//${location.host}/ws/activity?token=${encodeURIComponent(token)}`;
-    };
-    const ws = new ReconnectingWebSocket(urlProvider, [], {
-      connectionTimeout: 3000,
-      maxReconnectionDelay: 10_000,
-    });
-
-    ws.onopen = () => setConnected(true);
-    ws.onclose = () => setConnected(false);
-
-    ws.onmessage = (ev) => {
-      let msg: {
-        type: string;
-        event?: {
-          type?: string;
-          tool?: string;
-          preview?: string;
-          name?: string;
-          text?: string;
-          ts?: string;
-          session?: string;
-          provider?: string;
-        };
+    /* The socket is SHARED (lib/activity-socket.ts) — one per tab, whoever
+       else listens. Frames arrive parsed. */
+    /* A NAMED TYPE, NOT A `let` THAT EXISTS SO `typeof` HAS SOMETHING TO POINT
+       AT. The shape used to be written inline on a `let` and then assigned on
+       the next line purely so the cast could say `as typeof msg` — the binding
+       was never reassigned and the declaration was doing a type alias's job.
+       `use-orchestrator-state.ts` carried the same construction. */
+    type ActivityFrame = {
+      type: string;
+      event?: {
+        type?: string;
+        tool?: string;
+        preview?: string;
+        name?: string;
+        text?: string;
+        ts?: string;
+        session?: string;
+        provider?: string;
+        /** `false` = shown in the feed but already counted by another
+         *  stream (the server's live tail), so not counted again. */
+        pulse?: boolean;
       };
-      try {
-        msg = JSON.parse(ev.data as string);
-      } catch {
-        return;
-      }
-      if (msg.type !== "agent_activity" || !msg.event) return;
+    };
+    const onMessage = (raw: unknown) => {
+      const msg = raw as ActivityFrame;
+      if (!msg || msg.type !== "agent_activity" || !msg.event) return;
 
       const e = msg.event;
       const ts = e.ts || new Date().toISOString();
       const tool = e.tool || e.name;
       const preview = e.preview || e.text;
 
-      if (e.type === "tool_use" || e.type === "mcp_tool_call" || e.type === "text") {
+      /* TWO ROLES, KEPT APART. `tool_call` comes from the server's live tail of
+         every agent CLI's own log — the complete count, and nothing to preview.
+         The older event types feed the preview list, and count only when the
+         server has not marked them `pulse: false` (i.e. already counted by the
+         tail). One call is therefore counted once, whichever provider made it. */
+      const isFeed = e.type === "tool_use" || e.type === "mcp_tool_call" || e.type === "text";
+      if (isFeed) {
         setStream((prev) => {
           const next = [...prev, { ts, tool, preview }];
           return next.length > MAX_STREAM_LEN ? next.slice(-MAX_STREAM_LEN) : next;
         });
+      }
+      if (e.type === "tool_call" || (isFeed && e.pulse !== false)) {
+        setCallSeq((n) => n + 1);
         const now = Date.now();
         setFlatCalls((prev) => {
           const cutoff = now - CALL_WINDOW_MS;
@@ -218,10 +224,9 @@ export function usePulseData(): UsePulseDataResult {
       }
     };
 
-    wsRef.current = ws;
+    const unsubscribe = subscribeActivity({ onMessage, onStatus: setConnected });
     return () => {
-      ws.close();
-      wsRef.current = null;
+      unsubscribe();
       setConnected(false);
     };
   }, []);
@@ -288,5 +293,6 @@ export function usePulseData(): UsePulseDataResult {
     liveAgents,
     isActive,
     connected,
+    callSeq,
   };
 }

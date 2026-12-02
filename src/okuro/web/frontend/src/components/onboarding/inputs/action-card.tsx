@@ -3,13 +3,13 @@ import { clsx } from "clsx";
 
 /**
  * Row-shaped card used by the AI CLI step. Title + description on the left,
- * status chip + primary action button on the right. Supports three status
- * states (not_installed / installed_needs_auth / authenticated) and a
+ * status chip + primary action button on the right. Supports five status
+ * states (not_installed / needs_auth / authenticated / broken / off) and a
  * pending overlay that shows which terminal was spawned.
  *
  * Purely presentational — parent owns state + handlers.
  */
-export type ActionCardStatus = "not_installed" | "needs_auth" | "authenticated";
+export type ActionCardStatus = "not_installed" | "needs_auth" | "authenticated" | "broken" | "off";
 
 export function ActionCard({
   title,
@@ -21,6 +21,7 @@ export function ActionCard({
   onPrimary,
   pendingMessage,
   pendingFallbackCommand,
+  brokenDetail,
 }: {
   title: string;
   description?: string;
@@ -33,6 +34,8 @@ export function ActionCard({
   pendingMessage?: string;
   /** When no terminal could be spawned, show the copyable command. */
   pendingFallbackCommand?: string;
+  /** status="broken": why the installed tool cannot start. */
+  brokenDetail?: string | null;
 }) {
   const ready = status === "authenticated";
   return (
@@ -66,13 +69,17 @@ export function ActionCard({
               <Check size={12} />
               authenticated
             </span>
-          ) : status === "needs_auth" ? (
-            <span className="text-2xs text-warning">installed · needs auth</span>
+          ) : status === "needs_auth" || status === "broken" ? (
+            <span className={clsx("text-2xs", status === "broken" ? "text-error" : "text-warning")}>
+              {status === "broken" ? "installed · can't start" : "installed · needs auth"}
+            </span>
           ) : (
-            <span className="text-2xs text-fg-disabled">not installed</span>
+            <span className="text-2xs text-fg-disabled">
+              {status === "off" ? "installed, off" : "not installed"}
+            </span>
           )}
 
-          {!ready && (
+          {!ready && status !== "off" && (
             <button
               type="button"
               onClick={onPrimary}
@@ -90,6 +97,13 @@ export function ActionCard({
           )}
         </div>
       </div>
+
+      {status === "broken" && (
+        <p className="mt-2 type-small text-error break-all">
+          This install is damaged{brokenDetail ? `: ${brokenDetail}` : ""}. Signing in
+          cannot fix it — reinstall it, or use another tool.
+        </p>
+      )}
 
       {pendingMessage && (
         <div className="mt-3 flex items-center gap-2 border-t border-border-subtle pt-2 text-2xs text-fg-tertiary">

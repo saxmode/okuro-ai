@@ -17,8 +17,11 @@ One tool, ``prism_library``:
     kind + id       -> one entry
     kind + query    -> entries whose id/name/role/when-to-use/carries match
 
-Static JSON (src/okuro/prism/library/*.json), cached on first read. A
-missing/invalid file is reported as readable text, never raised, so tool
+Archetypes and layouts are static JSON (src/okuro/prism/library/*.json).
+Components are PROJECTED from the one component contract
+(solver/manifest.py over kit/board/component-manifest.json) — the menu the agent
+reasons over is the menu the solver enforces, not a copy of it. Cached on first
+read. A missing/invalid file is reported as readable text, never raised, so tool
 discovery degrades gracefully.
 """
 from __future__ import annotations
@@ -30,7 +33,7 @@ from mcp.types import TextContent, Tool
 
 _LIB = Path(__file__).resolve().parent
 _FILES = {
-    "components": "components.json",
+    "components": None,            # projected from the contract, see _load
     "archetypes": "archetypes.json",
     "layouts": "layouts.json",
 }
@@ -39,7 +42,14 @@ _cache: dict[str, dict] = {}
 
 def _load(kind: str) -> dict:
     if kind not in _cache:
-        _cache[kind] = json.loads((_LIB / _FILES[kind]).read_text())
+        if kind == "components":
+            from okuro.prism.solver.manifest import library_entries, selection_guide
+
+            _cache[kind] = {"type": "components",
+                            "selection_guide": selection_guide(),
+                            "entries": library_entries()}
+        else:
+            _cache[kind] = json.loads((_LIB / _FILES[kind]).read_text())
     return _cache[kind]
 
 
@@ -59,9 +69,10 @@ def get_tools() -> list[Tool]:
         Tool(
             name="prism_library",
             description=(
-                "Query the prism deck-building decision libraries: COMPONENTS (37 "
-                "kit modules), ARCHETYPES (12 fixed slide templates), LAYOUTS (grid "
-                "families + arrangements). Each entry carries when-to-use / avoid-when "
+                "Query the prism deck-building decision libraries: COMPONENTS (every "
+                "kit module the solver can place), ARCHETYPES (12 fixed slide "
+                "templates), LAYOUTS (grid families + arrangements). Each entry "
+                "carries when-to-use / avoid-when "
                 "/ info-depths (L1-L4) / claim-shapes carried / capacity / pairs-with, "
                 "plus decision helpers (how to pick a component, archetype-vs-free-"
                 "composition, and which layout for N components of types X). Call with "

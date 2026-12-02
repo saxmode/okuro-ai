@@ -1,6 +1,8 @@
 import { Loader2 } from "lucide-react";
 import { useOrchestratorState } from "@/hooks/use-orchestrator-state";
 import { cn } from "@/lib/utils";
+import { TONE_BORDER, TONE_TEXT } from "@/lib/color-class";
+import { roleOf } from "@/lib/status-vocabulary";
 
 /**
  * InlineThinker — activity indicator embedded in a task's pipeline view.
@@ -32,17 +34,6 @@ const STATE_LABEL: Record<string, string> = {
   idle: "",
 };
 
-const STATE_TONE: Record<string, string> = {
-  thinking: "border-accent/40 text-accent",
-  planning: "border-accent/40 text-accent",
-  running: "border-accent/40 text-accent",
-  generating: "border-accent/40 text-accent",
-  reviewing: "border-warning/40 text-warning",
-  waiting: "border-info/40 text-info",
-  complete: "border-success/40 text-success",
-  error: "border-error/40 text-error",
-  idle: "border-border text-tertiary",
-};
 
 export interface InlineThinkerProps {
   taskId: string;
@@ -62,7 +53,8 @@ export function InlineThinker({ taskId, slot, terminal = false }: InlineThinkerP
   if (state === "idle" && !label) return null;
 
   const spinning = state !== "complete" && state !== "error" && state !== "idle" && state !== "waiting";
-  const tone = STATE_TONE[state] ?? STATE_TONE.idle;
+  const role = roleOf(state);
+  const tone = cn(TONE_BORDER[role], TONE_TEXT[role]);
 
   return (
     <div

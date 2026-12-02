@@ -252,19 +252,24 @@ def _mark_todos_surfaced(todo_ids: list[str]) -> None:
         )
 
 
-def _new_discoveries(limit: int = 3) -> list[dict]:
-    """Unacknowledged model discoveries — the weekly scan's fresh fits.
+def _new_discoveries(limit: int = 8) -> list[dict]:
+    """The discovery DIGEST: what the one judgement found interesting and did
+    not notify immediately (T4 chains, T5 smaller version, small T3), each
+    said once. Lines read "<mode in plain words> — <model name>: <why>" —
+    The owner, 2026-10-01: discoveries may name the model, mode first."""
+    from okuro.ai_models.judgement import digest_lines
 
-    ``variants='hide'`` is the default and stays the default here: the brief is
-    read aloud over breakfast, and ruling 3's toggle belongs on the page, not
-    in the kitchen. The rows still exist and the Discover panel shows them.
-    """
-    try:
-        from okuro.ai_models import list_discoveries
+    return digest_lines(limit=limit)
 
-        return list_discoveries(status="new", limit=limit)
-    except Exception:  # noqa: BLE001
-        return []
+
+def _better_lines() -> list[dict]:
+    """Everything the brief says about models — ONE channel, each line once:
+    "<Ability> can get better: <reason>" offers (only engines that passed
+    their test here, ability words), then the discovery digest. Stamped after
+    the brief rendered (generate_and_deliver → judgement.mark_briefed)."""
+    from okuro.ai_models.better import brief_lines
+
+    return list(brief_lines()) + list(_safe(_new_discoveries))
 
 
 def _discovery_label(d: dict) -> str:
@@ -278,6 +283,13 @@ def _discovery_label(d: dict) -> str:
         return f"{name} ({why})" if d.get("interesting") and why else name
     target = (d.get("relation_target") or "").split(":", 1)[-1].split("/")[-1]
     return f"{name} ({rel}{' ' + target if target else ''})"
+
+
+def _waiting_on_you() -> dict:
+    """The human queue (okuro.sense.human_queue): what only the owner can close."""
+    from okuro.sense import human_queue
+
+    return human_queue.collect()
 
 
 def _safe(fn, *args):
@@ -295,7 +307,8 @@ def _clip(text: str) -> str:
 
 
 # ── raw material -> LLM digest ─────────────────────────────────────────────
-def _raw_digest(hours: int, todos: list[dict]) -> tuple[str, dict]:
+def _raw_digest(hours: int, todos: list[dict],
+                better: list[dict] | None = None) -> tuple[str, dict]:
     """Assemble labelled raw material from every sense + a counts summary.
 
     Returns ``(digest_text, counts)``. ``digest_text`` is the LLM input;
@@ -309,7 +322,8 @@ def _raw_digest(hours: int, todos: list[dict]) -> tuple[str, dict]:
     signals = _safe(_recent_signals, hours)
     thoughts = _safe(_recent_thoughts, hours)
     role_updates = _safe(_recent_role_updates, hours)
-    discoveries = _new_discoveries(limit=3)
+    better = _safe(_better_lines) if better is None else better
+    queue = _safe(_waiting_on_you)
 
     lines: list[str] = []
 
@@ -318,6 +332,15 @@ def _raw_digest(hours: int, todos: list[dict]) -> tuple[str, dict]:
             lines.append(f"{title}:")
             lines.extend(f"- {it}" for it in items[:_MAX_PER_SOURCE])
             lines.append("")
+
+    # WAITING ON YOU first: the things only he can close (okuro-kanban b11).
+    # The count line, then the first three in queue order — gates lead.
+    head = _queue_headline(queue)
+    if head:
+        _section(f"WAITING ON YOU ({head})", [
+            _clip(i.get("title", "")) for i in (queue.get("items") or [])[:3]
+            if i.get("title")
+        ])
 
     # Progress rows are the user's outcomes — but drop the daemon's own
     # housekeeping narration (role sweeps, "no change" ticks) so the brief
@@ -348,14 +371,12 @@ def _raw_digest(hours: int, todos: list[dict]) -> tuple[str, dict]:
     _section("THOUGHTS (ideas captured)", [
         _clip(r.get("content", "")) for r in thoughts if r.get("content")
     ])
-    if discoveries:
-        # Each name now carries WHY it is here — the lineage relation to what
-        # is already installed. "Qwen3-8B (variant-of a model you have)" is a
-        # different sentence from "Qwen3-8B", and it is the one that says
-        # whether to look.
-        names = ", ".join(_discovery_label(d) for d in discoveries
-                          if d.get("display_name"))
-        _section("NEW MODELS (scan found fits)", [f"{len(discoveries)} new: {names}"])
+    # Models: tested upgrades in the ability's words, then new discoveries —
+    # the job in plain words first, then the model name (allowed for
+    # discoveries since 2026-10-01).
+    _section("MODELS — ABILITIES THAT CAN GET BETTER AND NEW FOR YOU (say each "
+             "once; the job first, then the model name said naturally)",
+             [b["text"] for b in better if b.get("text")])
     _section("OPEN TODOS (candidate actions for today)", [
         _clip(t.get("title", "")) for t in todos if t.get("title")
     ])
@@ -364,9 +385,18 @@ def _raw_digest(hours: int, todos: list[dict]) -> tuple[str, dict]:
         "progress": len(progress), "memories": len(memories), "kg": len(kg),
         "signals": len(signals), "thoughts": len(thoughts),
         "role_updates": len(role_updates),
-        "todos": len(todos), "discoveries": len(discoveries),
+        "todos": len(todos), "better": len(better),
+        "waiting": len((queue or {}).get("items") or []),
     }
     return "\n".join(lines).strip(), counts
+
+
+def _queue_headline(queue) -> str:
+    if not isinstance(queue, dict) or not queue.get("items"):
+        return ""
+    from okuro.sense import human_queue
+
+    return human_queue.headline(queue)
 
 
 # ── LLM speech-rewrite ─────────────────────────────────────────────────────
@@ -392,6 +422,10 @@ _SPEECH_SYSTEM = (
     "- Every action item must carry its POTENTIAL: state the action AND what it "
     "unlocks, de-risks, or makes possible if he takes it on today. Never a bare "
     "task title — always 'do X, which would Y'.\n"
+    "- If a WAITING ON YOU section is present, the FIRST action item says how "
+    "many things wait on him (from its counts) and names the first one in plain "
+    "words — these are the only items nobody else can close. State it calmly as "
+    "a fact: no urgency words, never 'overdue', 'urgent' or 'still'.\n"
     "\n"
     "TTS-SAFETY rules (hard):\n"
     "- Absolutely NO code tokens, file paths, function names, ids, hashes, cron "
@@ -506,7 +540,8 @@ def _sanitize(text: str) -> str:
 
 
 def _fallback_findings(hours: int, name: str, counts: dict,
-                       todos: list[dict]) -> MorningBriefFindings:
+                       todos: list[dict],
+                       better: list[dict] | None = None) -> MorningBriefFindings:
     """Build findings from raw sources with only deterministic cleaning.
 
     Used when the LLM bridge is unavailable. Mines the same broad surface but
@@ -547,11 +582,22 @@ def _fallback_findings(hours: int, name: str, counts: dict,
             + " — worth checking whether they connect")
     if signals:
         combinations.append(f"There are {len(signals)} open signals worth a look")
+    for b in (better or [])[:2]:
+        c = _sanitize(b.get("text", ""))
+        if c:
+            combinations.append(c)
     if not combinations:
         combinations = ["Nothing crossed project lines in this period"]
 
     action_items = [_sanitize(t.get("title", "")) for t in todos if t.get("title")]
     action_items = [a for a in action_items if a][:3]
+    # The human queue leads the actions here too, as one plain count sentence.
+    queue = _safe(_waiting_on_you)
+    head = _queue_headline(queue)
+    if head:
+        first = _sanitize(((queue.get("items") or [{}])[0]).get("title", ""))
+        line = f"Waiting on you: {_sanitize(head)}"
+        action_items = [line + (f", first {first}" if first else "")] + action_items[:2]
     while len(action_items) < 3:
         action_items.append("Review recent activity for anything unresolved")
 
@@ -563,7 +609,8 @@ def _fallback_findings(hours: int, name: str, counts: dict,
 
 # ── public entry ───────────────────────────────────────────────────────────
 def gather_findings(hours: int = 24,
-                    todos: list[dict] | None = None) -> MorningBriefFindings:
+                    todos: list[dict] | None = None,
+                    better: list[dict] | None = None) -> MorningBriefFindings:
     """Mine recent activity (last ``hours``) into clean spoken ``MorningBriefFindings``.
 
     Broad sense surface -> single LLM speech-rewrite -> findings. Falls back to
@@ -579,40 +626,47 @@ def gather_findings(hours: int = 24,
     name = _user_name()
     if todos is None:
         todos = _safe(_open_todos, 3)
-    digest, counts = _raw_digest(hours, todos)
+    if better is None:
+        better = _safe(_better_lines)
+    digest, counts = _raw_digest(hours, todos, better)
 
     rewritten = _speech_rewrite(digest, name, hours)
     if rewritten is not None:
         return rewritten
     log.info("morning-brief: using deterministic sanitiser (no LLM rewrite)")
-    return _fallback_findings(hours, name, counts, todos)
+    return _fallback_findings(hours, name, counts, todos, better)
 
 
 def generate_and_deliver(hours: int = 24) -> dict:
     """Daemon handler — compose + render the morning brief for the last ``hours``.
 
-    Never raises (mirrors ``recurring_media.tick``'s contract) so a bad morning
-    never kills the scheduler tick.
+    A morning without a brief is NOT an "ok" run (2026-10-05 sweep: it
+    returned ``{"success": False}``, which the scheduler never reads). Audio
+    dependencies missing = ``JobSkipped`` (a precondition); a composition or
+    render failure RAISES (recorded failed). Each run is its own child
+    process, so a raise never touches the scheduler tick.
     """
+    from okuro.system.job_status import JobSkipped
+
     # Selected once here, not inside gather_findings, so the cooldown stamp
     # below lands on exactly the todos that made it into the script.
     todos = _safe(_open_todos, 3)
+    better = _safe(_better_lines)
     try:
-        findings = gather_findings(hours=hours, todos=todos)
+        findings = gather_findings(hours=hours, todos=todos, better=better)
         script = compose_script(findings)
     except BriefCompositionError as exc:
         log.warning("morning-brief: composition failed: %s", exc)
-        return {"success": False, "error": str(exc)}
-    except Exception as exc:  # noqa: BLE001
-        log.exception("morning-brief: findings gathering failed")
-        return {"success": False, "error": str(exc)}
+        raise RuntimeError(f"morning brief composition failed: {exc}") from exc
 
     from okuro.peer.delivery.morning_brief_audio import render_brief_audio
 
     result = render_brief_audio(script)
     if result.get("error"):
         log.warning("morning-brief: audio render failed: %s", result["error"])
-        return {"success": False, "error": result["error"]}
+        if str(result["error"]).startswith("audio deps missing"):
+            raise JobSkipped(f"morning brief not rendered: {result['error']}")
+        raise RuntimeError(f"morning brief audio render failed: {result['error']}")
 
     # Only now — a brief that never rendered was never heard, so its candidates
     # must stay eligible tomorrow.
@@ -621,6 +675,14 @@ def generate_and_deliver(hours: int = 24) -> dict:
     except Exception as exc:  # noqa: BLE001
         # A missed stamp costs one repeated item, not the brief.
         log.warning("morning-brief: cooldown stamp failed: %s", exc)
+    try:
+        # "The morning brief mentions it once" (p6, U3) — offers and the
+        # discovery digest share one stamp.
+        from okuro.ai_models.judgement import mark_briefed
+
+        mark_briefed([b["id"] for b in better if b.get("id")])
+    except Exception as exc:  # noqa: BLE001
+        log.warning("morning-brief: model lines stamp failed: %s", exc)
 
     log.info(
         "morning-brief: generated %s (%.1fs audio)",

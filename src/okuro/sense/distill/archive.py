@@ -2,7 +2,7 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: Cold archive for distilled trace sessions — zstd JSONL, append-only, read back before anything is deleted.
-# index: imports | ARCHIVE_ROOT | ArchiveResult | archive_root | archive_path_for | serialize_events | write_archive | read_archive | ArchiveError
+# index: imports | ARCHIVE_ROOT | ArchiveResult | archive_root | archive_path_for | generation_path | archive_generations | serialize_events | write_archive | read_archive | read_session_archive | merge_with_archive | archive_session | archived_bodies | hydrate_rows | replace_redacted | ArchiveError
 # AGENT_HEADER_END -->
 """Per-session cold archive for ``agent_events``.
 
@@ -72,6 +72,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -138,6 +139,10 @@ class ArchiveResult:
     sha256: str          # digest of the compressed file AS WRITTEN to disk
     event_count: int
     already_existed: bool
+    # 1 = the original ``<session>.jsonl.zst``; N >= 2 = ``<session>.gN.jsonl.zst``
+    # written by :func:`archive_session` when a session changed after an
+    # earlier generation was written. :func:`write_archive` only ever writes 1.
+    generation: int = 1
 
 
 def archive_root() -> Path:
@@ -208,7 +213,17 @@ def serialize_events(rows: Iterable[dict[str, Any]]) -> bytes:
     bytes — required for the append-only comparison in :func:`write_archive`
     to mean "different events" rather than "different dict ordering".
     """
-    ordered = sorted(rows, key=lambda r: (r.get("ord") if r.get("ord") is not None else -1))
+    # (ord, uuid): ord alone ties for rows a provider wrote without one, and a
+    # tie would make the bytes depend on input order — then two generations of
+    # the same events would compare different and archive_session would write
+    # a new generation on every pass.
+    ordered = sorted(
+        rows,
+        key=lambda r: (
+            r.get("ord") if r.get("ord") is not None else -1,
+            str(r.get("uuid") or ""),
+        ),
+    )
     out: list[str] = [
         json.dumps(
             {"_archive_format": ARCHIVE_FORMAT_VERSION, "_columns": list(EVENT_COLUMNS)},
@@ -321,6 +336,22 @@ def write_archive(
         )
 
     blob = _compress(payload)
+    _write_atomically(path, blob)
+
+    return ArchiveResult(
+        path=path,
+        sha256=hashlib.sha256(blob).hexdigest(),
+        event_count=len(rows),
+        already_existed=False,
+    )
+
+
+def _write_atomically(path: Path, blob: bytes) -> None:
+    """Write to a sibling temp file, fsync, rename into place, fsync the dir.
+
+    An interrupted run leaves either the previous file or none — never a
+    half-written one that a later round-trip would have to catch.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     try:
@@ -339,9 +370,242 @@ def write_archive(
         tmp.unlink(missing_ok=True)
         raise ArchiveError(f"could not write archive {path}: {exc}") from exc
 
-    return ArchiveResult(
-        path=path,
-        sha256=hashlib.sha256(blob).hexdigest(),
-        event_count=len(rows),
-        already_existed=False,
+
+# ---------------------------------------------------------------------------
+# Generations — the archive-first compactor's path (interaction/lifecycle.py)
+# ---------------------------------------------------------------------------
+#
+# write_archive() above is one file per session, forever. That holds for the
+# retention gate, which deletes the rows it archived. It does not hold for the
+# compactor, which nulls bodies and leaves the rows: a session can be resumed
+# after it was archived (a resumed transcript appends rows, and re-ingest
+# rewrites bodies from the provider's file while that still exists), and the
+# next pass then holds events the first archive never saw.
+#
+# Replacing the file would break the one promise that matters — the archive is
+# the only copy of every body the DB gave up. So a changed session gets a NEW
+# file, ``<session>.gN.jsonl.zst``, holding the merge of what the DB has now
+# and what the newest generation already holds. The newest generation is
+# therefore always the most complete record; older ones are never touched.
+
+_GEN_SUFFIX = ".jsonl.zst"
+
+
+def generation_path(session_id: str, generation: int) -> Path:
+    """Path of one generation. Generation 1 is :func:`archive_path_for`."""
+    base = archive_path_for(session_id)
+    if generation <= 1:
+        return base
+    return base.with_name(f"{session_id}.g{int(generation)}{_GEN_SUFFIX}")
+
+
+def archive_generations(session_id: str) -> list[tuple[int, Path]]:
+    """Every generation on disk for a session, oldest first."""
+    base = archive_path_for(session_id)
+    found: list[tuple[int, Path]] = []
+    if base.exists():
+        found.append((1, base))
+    if base.parent.is_dir():
+        pattern = re.compile(re.escape(session_id) + r"\.g(\d+)" + re.escape(_GEN_SUFFIX))
+        for entry in base.parent.iterdir():
+            m = pattern.fullmatch(entry.name)
+            if m and int(m.group(1)) >= 2:
+                found.append((int(m.group(1)), entry))
+    return sorted(found)
+
+
+def read_session_archive(session_id: str) -> list[dict[str, Any]] | None:
+    """The newest generation's rows, or None when the session was never archived."""
+    gens = archive_generations(session_id)
+    if not gens:
+        return None
+    return read_archive(gens[-1][1])
+
+
+def _has_body(row: dict[str, Any]) -> bool:
+    return row.get("text") is not None or row.get("content_json") is not None
+
+
+def merge_with_archive(
+    rows: Sequence[dict[str, Any]], archived: Sequence[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """The most complete record of a session: the DB's rows, with every body
+    the DB no longer holds taken from the archive.
+
+    * a DB row with a body wins (it is the current, possibly re-redacted text);
+    * a DB row without a body takes the archived body for the same uuid;
+    * an archived event the DB no longer has is kept, never dropped.
+    """
+    by_uuid = {r.get("uuid"): r for r in archived}
+    merged: dict[Any, dict[str, Any]] = {}
+    for r in rows:
+        row = {c: r.get(c) for c in EVENT_COLUMNS}
+        old = by_uuid.get(row["uuid"])
+        if old is not None and not _has_body(row) and _has_body(old):
+            row["text"] = old.get("text")
+            row["content_json"] = old.get("content_json")
+        merged[row["uuid"]] = row
+    for uuid, old in by_uuid.items():
+        if uuid not in merged:
+            merged[uuid] = {c: old.get(c) for c in EVENT_COLUMNS}
+    return list(merged.values())
+
+
+def archive_session(
+    session_id: str, rows: Sequence[dict[str, Any]]
+) -> tuple[ArchiveResult, list[dict[str, Any]]]:
+    """Make sure the newest generation holds every body in ``rows``.
+
+    Returns the result and the rows READ BACK from disk — the caller may only
+    give up a body that is present, byte for byte, in what this returns.
+
+    * nothing archived yet -> writes generation 1
+    * newest generation already equals the merge -> no write, ``already_existed``
+    * otherwise -> writes generation N+1 holding the merge
+
+    Every write is decompressed again and compared to what was meant to be
+    written; a mismatch raises :class:`ArchiveError` and leaves the file for
+    inspection rather than letting anything be nulled against it.
+    """
+    if not rows:
+        raise ArchiveError(f"refusing to archive zero events for {session_id}")
+
+    _assert_writable_root()
+
+    gens = archive_generations(session_id)
+    archived = read_archive(gens[-1][1]) if gens else []
+    merged = merge_with_archive(rows, archived)
+    payload = serialize_events(merged)
+
+    if gens and serialize_events(archived) == payload:
+        gen, path = gens[-1]
+        return (
+            ArchiveResult(
+                path=path,
+                sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                event_count=len(archived),
+                already_existed=True,
+                generation=gen,
+            ),
+            archived,
+        )
+
+    gen = gens[-1][0] + 1 if gens else 1
+    path = generation_path(session_id, gen)
+    if path.exists():
+        # Only reachable if a generation file appeared between the listing and
+        # now — another writer. Never overwrite.
+        raise ArchiveError(f"archive generation already exists: {path}")
+    blob = _compress(payload)
+    _write_atomically(path, blob)
+
+    back = read_archive(path)
+    if serialize_events(back) != payload:
+        raise ArchiveError(
+            f"archive read-back differs from what was written: {path} "
+            f"({len(back)} events read, {len(merged)} written)"
+        )
+    return (
+        ArchiveResult(
+            path=path,
+            sha256=hashlib.sha256(blob).hexdigest(),
+            event_count=len(back),
+            already_existed=False,
+            generation=gen,
+        ),
+        back,
     )
+
+
+# ---------------------------------------------------------------------------
+# Readers — one seam for every consumer of a body the DB gave up
+# ---------------------------------------------------------------------------
+
+
+def archived_bodies(session_id: str) -> dict[str, tuple[Any, Any]]:
+    """uuid -> (text, content_json) from the newest generation; {} if none.
+
+    A reader must not fail because the archive is damaged — the DB skeleton is
+    still a valid answer. So damage is logged and read as "no archive", never
+    raised; the compactor's own read-back is what refuses to trust a bad file.
+    """
+    import logging
+
+    try:
+        rows = read_session_archive(session_id)
+    except ArchiveError as exc:
+        logging.getLogger(__name__).warning("archive unreadable for %s: %s", session_id, exc)
+        return {}
+    if not rows:
+        return {}
+    return {
+        r.get("uuid"): (r.get("text"), r.get("content_json"))
+        for r in rows
+        if _has_body(r)
+    }
+
+
+def hydrate_rows(session_id: str, rows: list[dict[str, Any]]) -> int:
+    """Fill ``text`` / ``content_json`` of rows that hold neither, from the archive.
+
+    Mutates ``rows`` in place and returns how many were filled. Reads the
+    archive only when at least one row is bodiless, so a session still in the
+    hot window costs nothing. A filled row gets ``from_archive = True``.
+    """
+    missing = [r for r in rows if r.get("text") is None and r.get("content_json") is None]
+    if not missing:
+        return 0
+    bodies = archived_bodies(session_id)
+    if not bodies:
+        return 0
+    filled = 0
+    for r in missing:
+        body = bodies.get(r.get("uuid"))
+        if body is None:
+            continue
+        r["text"], r["content_json"] = body
+        r["from_archive"] = True
+        filled += 1
+    return filled
+
+
+# ---------------------------------------------------------------------------
+# The one sanctioned rewrite — secret redaction
+# ---------------------------------------------------------------------------
+
+
+_BODY_COLUMNS = ("text", "content_json")
+
+
+def replace_redacted(path: str | Path, rows: Sequence[dict[str, Any]]) -> None:
+    """Rewrite one existing archive file with REDACTED rows, in place.
+
+    The single exception to append-only, and it exists for one caller: the
+    secret scrub (``keyring/scrub.py``). Once compaction has run, the archive
+    is the only copy of a body older than 30 days, so a scrub that could not
+    rewrite it would leave the value there and report zero residue.
+
+    Refuses (raises :class:`ArchiveError`, file untouched) unless the rewrite
+    changes BODIES ONLY: the same event ids, and every other column identical.
+    Redaction never adds, drops or re-times an event. The new file is written
+    atomically and read back before this returns.
+    """
+    p = Path(path)
+    before = {r.get("uuid"): r for r in read_archive(p)}
+    after = {r.get("uuid"): r for r in rows}
+    if set(before) != set(after):
+        raise ArchiveError(
+            f"redaction would change the event set of {p} "
+            f"({len(before)} events on disk, {len(after)} offered) — refused"
+        )
+    for uuid, old in before.items():
+        new = after[uuid]
+        for col in EVENT_COLUMNS:
+            if col not in _BODY_COLUMNS and old.get(col) != new.get(col):
+                raise ArchiveError(
+                    f"redaction would change column {col!r} of event {uuid} in {p} — refused"
+                )
+    payload = serialize_events(list(after.values()))
+    _write_atomically(p, _compress(payload))
+    if serialize_events(read_archive(p)) != payload:
+        raise ArchiveError(f"redacted archive read-back differs: {p}")

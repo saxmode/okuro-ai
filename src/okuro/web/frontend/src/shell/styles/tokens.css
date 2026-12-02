@@ -564,7 +564,7 @@ html{font-size:50%}
   --sh-sb-info-content:calc(
     3 * var(--sh-sb-row-h)
     + var(--sh-s-24)
-    + 4 * var(--type-small-line, 1.5) * var(--font-size-xs, 12px)
+    + 4 * var(--type-small-line, 1.4) * var(--font-size-xs, 12px)
     + var(--sh-s-24)
     /* The meter row: the hairline, the 24 that now separates the line from the
        row on BOTH sides of it, and the row's own height — which is the number's
@@ -808,7 +808,7 @@ html{font-size:50%}
    between their two values and the motion sits on the concrete properties that
    read them (`.bar` flex-basis, `.plane` padding-right, `.top-plate` left and
    clip-path). The reason is measured and written out in full at the `.app` rule
-   in `shell.css`: WebKitGTK — the engine the desktop app runs on — cannot
+   in `shell.css`: WebKitGTK — then the desktop app's Linux engine — cannot
    interpolate a registered custom property at 60 Hz, and the cost does not
    depend on who reads it. A property registered for a probe and read by NOTHING
    still took 68 frames/0 dropped down to 31/12. Chromium drops none, which is

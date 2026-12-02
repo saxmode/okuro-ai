@@ -64,6 +64,7 @@ const IDLE: UsePulseDataResult = {
   liveAgents: [],
   isActive: false,
   connected: false,
+  callSeq: 0,
 };
 
 const PulseDataContext = createContext<UsePulseDataResult>(IDLE);

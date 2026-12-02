@@ -53,8 +53,11 @@ def session_create(
         raise ValueError("goal required")
     from okuro.db import get_db
 
+    from okuro.stack.registry import normalise_brand_ref
+
     db = get_db()
     sid = _gen_id()
+    brand_id = normalise_brand_ref(brand_id)  # the brand's own id (A19)
     db.execute(
         """INSERT INTO resonance_sessions (id, goal, project, person_id, brand_id, artifact_ids)
            VALUES (?, ?, ?, ?, ?, ?)""",

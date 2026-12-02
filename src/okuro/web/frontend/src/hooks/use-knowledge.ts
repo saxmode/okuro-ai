@@ -3,6 +3,7 @@ import { api } from "@/lib/api";
 import type {
   KnowledgeGraphParams,
   KnowledgeGraphResponse,
+  KnowledgeNode,
   KnowledgeNodeType,
   NodeDetail,
   SavedQuery,
@@ -33,6 +34,23 @@ export function nodeTypeFromId(id: string): KnowledgeNodeType | null {
   const prefix = id.split(":", 1)[0];
   if (!prefix) return null;
   return PREFIX_TO_TYPE[prefix] ?? null;
+}
+
+/**
+ * The status a lens prints as a chip for this node, or null for none.
+ *
+ * An artifact shows its status only while it is partial (saved in parts, its
+ * author still writing): every artifact carries one since the artifact_status
+ * migration and "final" is the default, so a chip for it would sit on every
+ * card and say nothing. Same rule as the task documents list
+ * (artifacts-viewer PartialMark). Owner decision 2026-11-28, option A.
+ * Thoughts and progress keep their status — there it is the information.
+ */
+export function nodeStatusChip(node: KnowledgeNode): string | null {
+  if (!node.status) return null;
+  const typ = nodeTypeFromId(node.id) ?? node.type;
+  if (typ === "artifact") return node.status === "partial" ? "partial" : null;
+  return node.status;
 }
 
 function buildQuery(params: KnowledgeGraphParams): string {

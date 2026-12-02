@@ -147,7 +147,7 @@ principles:
 
   - id: ORCH-ARTIFACT-DISK
     title: ARTIFACTS-NOT-MESSAGES
-    description: "A subagent's deliverable is artifact_write(), never a returned message and never a .md file. Message returns are summaries; artifacts are database rows that survive the crash this principle was written for. Disk is for what the brain cannot hold — images, generated code, tests — under {project}/docs/ or {project}/tests/, referenced from the artifact by relative path. A disk COPY of a report is not insurance, it is a second home that diverges. This binds the DISPATCHER too: a prompt saying 'also write it to disk' overrides the routing, and the subagent will obey the prompt over its bootstrap."
+    description: "A subagent's deliverable is artifact_write(), never a returned message and never a .md file. Message returns are summaries; artifacts are database rows that survive the crash this principle was written for. Images go into the artifact itself — artifact_write(images=[{path, source, caption}]) stores them in okuro's image store with where they were taken; a body linking a local image file is refused, and no screenshot goes into a repo. Working screenshots (taken to look, not to deliver) stay in the scratchpad or ~/.okuro/scratch and are removed automatically; images placed in an artifact are kept permanently. Disk is for what git should hold — generated code, tests, data — under {project}/src/ or {project}/tests/, referenced from the artifact by relative path. A disk COPY of a report is not insurance, it is a second home that diverges. This binds the DISPATCHER too: a prompt saying 'also write it to disk' overrides the routing, and the subagent will obey the prompt over its bootstrap."
     source: orchestration
     priority: 2
     active: true

@@ -2,7 +2,8 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: Antigravity provider adapter.
-# index: imports | hook script | class AntigravityAdapter
+# index: imports | hook script | class AntigravityAdapter (footprint) | hook health
+#   (BLIND_DENY, hook_deny_alerts — a hook refusing tool calls without a reason)
 # AGENT_HEADER_END -->
 """Antigravity provider adapter.
 
@@ -38,6 +39,9 @@ from . import register
 from .base import ProviderAdapter
 
 log = logging.getLogger(__name__)
+
+#: agy events whose hooks.json entries are matcher groups; the others list their handlers flat.
+_TOOL_EVENTS = frozenset({"PreToolUse", "PostToolUse"})
 
 
 # Managed-block markers for the Always-On rule inside ~/.gemini/GEMINI.md.
@@ -89,8 +93,66 @@ _emit({"injectSteps": [{"ephemeralMessage": context}]})
 class AntigravityAdapter(ProviderAdapter):
     name = "antigravity"
 
+    #: The agy home and what okuro writes in it, relative to that home. The install code below and footprint()
+    #: read these same names — footprint() is what `okuro uninstall` and the wipe scripts remove.
+    HOME_DIR = ".gemini"
+    AGENTS_MD = "AGENTS.md"
+    GEMINI_MD = "GEMINI.md"
+    HOOKS_DIR = "hooks"
+    HOOKS_JSON = "config/hooks.json"
+    SKILLS_DIR = "config/skills"
+    #: Every hook okuro names in hooks.json starts with this; the user's own named hooks never do.
+    HOOK_KEY_PREFIX = "okuro-"
+
+    def skills_dir(self) -> str:
+        """agy's global customization root is ~/.gemini/config/, skills under its skills/ folder (installed
+        docs, agy-customizations/SKILL.md, agy 1.5.14). agy matches skills on their description; its docs name no
+        user invocation. ~/.gemini is shared with agy: write only this one folder, never sweep it."""
+        return os.path.join(self._home(), self.SKILLS_DIR)
+
+    @classmethod
+    def _home(cls) -> str:
+        return os.path.expanduser(f"~/{cls.HOME_DIR}")
+
+    @classmethod
+    def _hooks_dir(cls, gemini_dir: str) -> str:
+        path = os.path.join(gemini_dir, cls.HOOKS_DIR)
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    @classmethod
+    def _hooks_json(cls, gemini_dir: str) -> str:
+        path = os.path.join(gemini_dir, *cls.HOOKS_JSON.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        return path
+
+    def footprint(self) -> list[dict]:
+        """Everything okuro writes for agy. ~/.gemini is SHARED with agy and other tools: named files, okuro's
+        block in GEMINI.md and okuro's named keys in hooks.json only — never a folder, never the retired gemini-cli
+        settings.json."""
+        from okuro.keyring.agent_deny import ANTIGRAVITY_HOOK_FILENAME
+        from okuro.relay import shellenv
+
+        from . import _footprint as fp
+
+        h = self.HOME_DIR
+        scripts, _names = fp.hook_scripts(self.name, f"{h}/{self.HOOKS_DIR}", extra=(ANTIGRAVITY_HOOK_FILENAME,))
+        return [
+            fp.owned_file(f"{h}/{self.AGENTS_MD}", role="instructions"),
+            fp.owned_block(f"{h}/{self.GEMINI_MD}", _GEMINI_BLOCK_BEGIN, _GEMINI_BLOCK_END, role="instructions",
+                           when="the profile yields a communication directive"),
+            *scripts,
+            fp.owned_json_keys(f"{h}/{self.HOOKS_JSON}", self.HOOK_KEY_PREFIX),
+            *fp.skill_files(self.name, f"{h}/{self.SKILLS_DIR}"),
+            *fp.mcp_entries(self.name),
+            # The Context Relay's compaction point for an agy the owner starts by hand (install_context_relay).
+            *(fp.owned_block(rc, shellenv.MATCH_BEGIN, shellenv.END, when=f"the login shell is {shell}")
+              for rc, shell in shellenv.PROFILES),
+        ]
+
+    #: The named keys okuro owns in ~/.gemini/config/hooks.json for the two hooks that predate the registry.
+    #: Their script names and events come from the hook-spec registry.
     _HOOK_NAME = "okuro-comm-protocol"
-    _HOOK_FILENAME = "okuro-preinvocation.py"
 
     def detect(self) -> bool:
         return (
@@ -106,11 +168,11 @@ class AntigravityAdapter(ProviderAdapter):
         from .template import build_instructions
 
         generated: list[str] = []
-        gemini_dir = os.path.expanduser("~/.gemini")
+        gemini_dir = self._home()
         os.makedirs(gemini_dir, exist_ok=True)
 
         behavioral = build_behavioral_section()
-        target = os.path.join(gemini_dir, "AGENTS.md")
+        target = os.path.join(gemini_dir, self.AGENTS_MD)
         try:
             # write_managed also records the file's hash in the provenance
             # manifest under ~/.okuro — the channel `okuro doctor` checks in
@@ -160,7 +222,7 @@ class AntigravityAdapter(ProviderAdapter):
             + _GEMINI_BLOCK_END
         )
 
-        gemini_md = os.path.join(gemini_dir, "GEMINI.md")
+        gemini_md = os.path.join(gemini_dir, self.GEMINI_MD)
         existing = ""
         if os.path.isfile(gemini_md):
             try:
@@ -236,9 +298,16 @@ class AntigravityAdapter(ProviderAdapter):
             "verified": "2026-07-27 — contract read from the installed "
                         "antigravity-cli build's hooks.md",
             "degradation": (
-                "capability confirmed but no okuro gate is emitted for "
-                "Antigravity yet — enforcement here is instructions-only "
-                "until an emitter ships"
+                "since 2026-11-24 the hook-spec registry emits okuro's tool "
+                "gates here (PreToolUse on run_command, run_command|grep_search "
+                "and view_file|read_file) and the subagent brief on "
+                "PreToolUse(invoke_subagent), each under its own okuro-<spec> "
+                "hook name. The subagent brief deny was observed taking effect "
+                "on a live agy 1.5.16 (WP5 probe 2026-11-24: 'tool call denied "
+                "by pre-tool hook: BRIEF REFUSED ...'); the tool gates were not "
+                "observed firing live: their tool names come from the installed "
+                "build's hooks.md and binary. Subagent closeout has no seam "
+                "here, see event_capabilities()"
             ),
         }
 
@@ -250,7 +319,7 @@ class AntigravityAdapter(ProviderAdapter):
         ``~/.gemini`` exists and LOG rather than fail if the tree is absent.
         """
         generated: list[str] = []
-        gemini_dir = os.path.expanduser("~/.gemini")
+        gemini_dir = self._home()
         if not os.path.isdir(gemini_dir):
             log.warning(
                 "antigravity: ~/.gemini absent; skipping PreInvocation hook "
@@ -264,23 +333,21 @@ class AntigravityAdapter(ProviderAdapter):
             write_profile_turn_context,
         )
 
-        # 1. Hook script under ~/.gemini/hooks/.
-        hooks_dir = os.path.join(gemini_dir, "hooks")
+        # 1. Hook script under ~/.gemini/hooks/ (the registry's turn-profile emission; body PREINVOCATION_HOOK).
+        from ._hook_registry import TURN_PROFILE, emission, render_emission
+
+        turn = emission(self.name, TURN_PROFILE)
         try:
-            os.makedirs(hooks_dir, exist_ok=True)
-            hook_path = os.path.join(hooks_dir, self._HOOK_FILENAME)
-            atomic_write_text(hook_path, PREINVOCATION_HOOK)
-            os.chmod(hook_path, 0o755)
+            hook_path = os.path.join(self._hooks_dir(gemini_dir), turn.filename)
+            atomic_write_text(hook_path, render_emission(turn), mode=0o755)
             generated.append(hook_path)
         except OSError as e:
             log.warning("antigravity: hook script write failed: %s", e)
             return generated
 
         # 2. Register in ~/.gemini/config/hooks.json (merge-safe, named-key).
-        config_dir = os.path.join(gemini_dir, "config")
         try:
-            os.makedirs(config_dir, exist_ok=True)
-            hooks_json_path = os.path.join(config_dir, "hooks.json")
+            hooks_json_path = self._hooks_json(gemini_dir)
             merged = self._merge_hooks_json(hooks_json_path, hook_path)
             atomic_write_json(hooks_json_path, merged)
             generated.append(hooks_json_path)
@@ -293,8 +360,200 @@ class AntigravityAdapter(ProviderAdapter):
         except Exception as e:  # noqa: BLE001
             log.warning("antigravity: profile-turn-context.txt refresh failed: %s", e)
 
+        # 4. Secret hygiene rule 2: a PreToolUse guard that denies any tool
+        #    call naming the vault or running a value-printing command.
+        try:
+            generated.extend(self.install_secret_guard(gemini_dir))
+        except Exception as e:  # noqa: BLE001
+            log.warning("antigravity: secret guard install failed: %s", e)
+
+        # 5. Context Relay: a PreInvocation hook that asks for a checkpoint
+        #    before agy compacts and points to bootstrap(resume=...) after,
+        #    plus agy's compaction point in the owner's shell (decision D2).
+        try:
+            generated.extend(self.install_context_relay(gemini_dir))
+        except Exception as e:  # noqa: BLE001
+            log.warning("antigravity: context relay install failed: %s", e)
+
+        # 6. Hook-spec registry emitters (subagent brief on
+        #    PreToolUse(invoke_subagent), the tool gates on PreToolUse;
+        #    subagent closeout is no-seam here).
+        try:
+            generated.extend(self.install_registry_hooks(gemini_dir))
+        except Exception as e:  # noqa: BLE001
+            log.warning("antigravity: registry hooks install failed: %s", e)
+
         log.info("antigravity: installed PreInvocation hook %s", hook_path)
         return generated
+
+    def event_capabilities(self) -> dict:
+        """Per event kind (artifact 4ece2788, 2026-11-24). Antigravity's 6 events: SessionStart, PreInvocation,
+        PreToolUse, PostToolUse, PostInvocation, Stop. No subagent and no compact event."""
+        from ._hook_registry import EventCapability as C
+
+        src = ("D antigravity.google/docs/hooks.md + M installed agy 1.5.16 hooks.md and binary strings "
+               "(artifact 4ece2788, 2026-11-24)")
+        none = ("D 6-event list; M 0 hits in the agy 1.5.16 binary (artifact 4ece2788, 2026-11-24)")
+        return {
+            "session_start": C("SessionStart", False, '{"injectSteps": [{"systemMessage": ...}]}', src, can_inject=True),
+            "pre_turn": C("PreInvocation", True, '{"injectSteps": [{"errorMessage": ...}], "terminationBehavior": '
+                                                 '"terminate"}; fires before EVERY model call; injected steps '
+                                                 "stay in the conversation", src, can_inject=True),
+            "pre_tool": C("PreToolUse", True, 'stdout {"decision": "deny", "reason"}; a decision is REQUIRED on '
+                                              "every path (agy reads a missing one as deny)",
+                          "M contract from the installed build's hooks.md 2026-07-27; " + src),
+            "post_tool": C("PostToolUse", False, "stdout {}; no control fields", src),
+            "stop": C("Stop", True, '{"decision": "continue", "reason"} (continuation); fires inside a subagent\'s '
+                                    "own conversation too, and a continue there runs the subagent again; registered "
+                                    "flat — a Stop entry inside a matcher group never fires",
+                      "M agy 1.5.19 probes 2026-11-28 (scratch workspace, project .agents/hooks.json); " + src,
+                      can_inject=True),
+            "subagent_start": C(None, False, "no event; a spawn is gateable only as PreToolUse(invoke_subagent), "
+                                             "and that a deny takes effect at runtime is unverified", none),
+            "subagent_stop": C(None, False, None, none),
+            "pre_compact": C(None, False, None, none),
+        }
+
+    def install_registry_hooks(self, gemini_dir: str | None = None) -> list[str]:
+        """Write each registry emission's script and register it under its own NAME in
+        ``~/.gemini/config/hooks.json`` (``okuro-<spec>``); every other named hook is kept verbatim.
+
+        ``~/.gemini`` is shared with the agy CLI: only okuro's own files and keys are written, nothing is swept.
+        The command ends in a shell fallback that prints agy's "allow": agy reads a hook that printed no decision
+        as deny, so an interpreter that fails to start must not refuse every spawn.
+        """
+        from ._hook_registry import NoSeam, emission_list, fail_open_output, render_emission
+        from ._profile_compliance import atomic_write_json, atomic_write_text
+
+        gemini_dir = gemini_dir or self._home()
+        hooks_dir = self._hooks_dir(gemini_dir)
+        hooks_json_path = self._hooks_json(gemini_dir)
+        data: dict = {}
+        if os.path.isfile(hooks_json_path):
+            with open(hooks_json_path) as f:
+                loaded = json.load(f)  # a corrupt file raises: never rewrite blind
+            if isinstance(loaded, dict):
+                data = loaded
+        merged = dict(data)
+        out: list[str] = []
+        for entry in self.hook_emissions().values():
+            for gap in (entry if isinstance(entry, tuple) else (entry,)):
+                if isinstance(gap, NoSeam):
+                    log.info("antigravity: %s declared no-seam%s (%s); carried by %s", gap.spec,
+                             f" at {gap.seam}" if gap.seam else "", gap.reason, gap.fallback)
+            if isinstance(entry, NoSeam):
+                continue
+            # One named hook per spec (okuro-<spec>), holding a group per registration of that spec.
+            named: dict[str, list] = {}
+            for em in emission_list(entry):
+                if em.adapter_installed:  # per-turn profile, Context Relay: their own named keys, written above
+                    continue
+                path = os.path.join(hooks_dir, em.filename)
+                if path not in out:
+                    atomic_write_text(path, render_emission(em), mode=0o755)
+                    out.append(path)
+                command = f'"{path}"'
+                fallback = fail_open_output(self.name, em.seam)
+                if fallback:
+                    command += f" || echo '{fallback}'"
+                hook = {"type": "command", "command": command, "timeout": 10}
+                # Tool events take matcher groups; every other event takes its handlers flat. Measured 2026-11-28
+                # (agy 1.5.19): a Stop handler inside a matcher group never ran, the same handler flat did.
+                named.setdefault(em.native_event, []).append(
+                    {"matcher": em.matcher or "*", "hooks": [hook]} if em.native_event in _TOOL_EVENTS else hook)
+            if named:
+                merged[f"{self.HOOK_KEY_PREFIX}{emission_list(entry)[0].spec}"] = named
+        if merged != data:
+            atomic_write_json(hooks_json_path, merged)
+        out.append(hooks_json_path)
+        return out
+
+    _RELAY_HOOK_NAME = "okuro-context-relay"
+
+    def install_context_relay(self, gemini_dir: str | None = None) -> list[str]:
+        """Write the relay hook, register it under its own name in
+        ``~/.gemini/config/hooks.json`` (other named hooks kept), and keep the
+        managed AGY_CLI_AUTO_COMPACT_OVERRIDE block in the shell profile.
+
+        MEASURED 2026-11-08 (agy 1.5.3): a PreInvocation hook sees the
+        transcript before each model call, a new CHECKPOINT row there is the
+        compaction, and an injectSteps ephemeralMessage reaches the model.
+        The override is safe on small-window models: at 880000 a GPT-OSS 120B
+        session still compacted at 83,942 tokens.
+        """
+        from okuro.relay import shellenv
+        from okuro.relay.policy import AGY_COMPACT_AT, AGY_ENV
+
+        out = self.write_context_relay_hook(gemini_dir or self._home())
+        try:
+            result = shellenv.ensure({AGY_ENV: str(AGY_COMPACT_AT)})
+            if result == "written":
+                out.append(str(shellenv.profile_path()))
+        except Exception as e:  # noqa: BLE001
+            log.warning("antigravity: relay shell line not written: %s", e)
+        return out
+
+    def write_context_relay_hook(self, gemini_dir: str) -> list[str]:
+        """The relay hook script in ``<gemini_dir>/hooks`` and its named entry in
+        ``<gemini_dir>/config/hooks.json`` (other named hooks kept) — nothing else.
+
+        Two callers: :meth:`install_context_relay` for the owner's ``~/.gemini``,
+        and an okuro-STREAMED agy session for its private HOME
+        (``okuro.bridge.streaming.antigravity.write_session_relay_hook``), whose
+        compaction point comes from the spawn env, never from a shell profile.
+        """
+        from ._hook_registry import CONTEXT_RELAY, emission, render_emission
+        from ._profile_compliance import atomic_write_json, atomic_write_text
+
+        relay = emission(self.name, CONTEXT_RELAY)  # PreInvocation; agy has no compact event (declared no-seam)
+        out: list[str] = []
+        hook_path = os.path.join(self._hooks_dir(gemini_dir), relay.filename)
+        atomic_write_text(hook_path, render_emission(relay), mode=0o755)
+        out.append(hook_path)
+
+        hooks_json_path = self._hooks_json(gemini_dir)
+        data: dict = {}
+        if os.path.isfile(hooks_json_path):
+            with open(hooks_json_path) as f:
+                loaded = json.load(f)  # a corrupt file raises: never rewrite blind
+            if isinstance(loaded, dict):
+                data = loaded
+        merged = dict(data)
+        merged[self._RELAY_HOOK_NAME] = {relay.native_event: [{
+            "type": "command",
+            # The script path alone, like every registry emitter: an interpreter path in the
+            # declaration changes with whoever installs it (todo 29e8ede6).
+            "command": f'"{hook_path}"',
+            "timeout": 10,
+        }]}
+        if merged != data:
+            atomic_write_json(hooks_json_path, merged)
+        out.append(hooks_json_path)
+        return out
+
+    def install_secret_guard(self, gemini_dir: str | None = None) -> list[str]:
+        """Write the okuro secret-guard PreToolUse hook and register it in
+        ``~/.gemini/config/hooks.json`` under its own name (other hooks kept)."""
+        from okuro.keyring.agent_deny import (
+            ANTIGRAVITY_HOOK_FILENAME,
+            antigravity_hook_script,
+            merge_antigravity_hooks,
+        )
+
+        from ._profile_compliance import atomic_write_json, atomic_write_text
+
+        gemini_dir = gemini_dir or self._home()
+        hook_path = os.path.join(self._hooks_dir(gemini_dir), ANTIGRAVITY_HOOK_FILENAME)
+        atomic_write_text(hook_path, antigravity_hook_script(), mode=0o755)
+        hooks_json_path = self._hooks_json(gemini_dir)
+        data: dict = {}
+        if os.path.isfile(hooks_json_path):
+            with open(hooks_json_path) as f:
+                loaded = json.load(f)  # a corrupt file raises: never rewrite blind
+            if isinstance(loaded, dict):
+                data = loaded
+        atomic_write_json(hooks_json_path, merge_antigravity_hooks(data, hook_path))
+        return [hook_path, hooks_json_path]
 
     def _merge_hooks_json(self, hooks_json_path: str, hook_path: str) -> dict:
         """Return hooks.json with okuro's named PreInvocation hook merged in.
@@ -331,3 +590,105 @@ class AntigravityAdapter(ProviderAdapter):
     def get_subagent_protocol(self, bootstrap_context: str) -> str:
         from .template import build_subagent_protocol
         return build_subagent_protocol()
+
+
+# ── Hook health (read by okuro.system.health_alerts) ────────────────────────
+
+#: agy's error for a tool call a PreToolUse hook refused; the hook's reason
+#: follows it. Nothing after it = a hook printed no decision (agy reads that as
+#: deny) or denied without saying why. Measured on agy 1.4.1: okuro's guard
+#: printing ``{}`` refused every tool call for three days and nothing alerted.
+BLIND_DENY = "tool call denied by pre-tool hook:"
+#: The step type agy records for a tool call (status 3 = ran, 7 = error).
+TOOL_STEP = 132
+TOOL_RAN = 3
+HOOK_WATCH_WINDOW_S = 24 * 3600.0
+
+
+def _tool_outcomes(db_path: Path) -> tuple[int, int]:
+    """(tool calls that ran, tool calls a hook refused without a reason)."""
+    import sqlite3
+
+    from okuro.trace.antigravity import _walk_fields
+
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+    try:
+        rows = con.execute("SELECT status, error_details FROM steps WHERE step_type = ?",
+                           (TOOL_STEP,)).fetchall()
+    finally:
+        con.close()
+    ran = blind = 0
+    for status, err in rows:
+        if status == TOOL_RAN:
+            ran += 1
+        elif err and any(wire == 2 and v.decode("utf-8", "replace").strip() == BLIND_DENY
+                         for _, wire, v in _walk_fields(bytes(err))):
+            blind += 1
+    return ran, blind
+
+
+def hook_deny_alerts(root: Path | None = None, now: float | None = None) -> list:
+    """One alert while agy's newest tool-using conversation had a call refused
+    by a pre-tool hook that gave no reason. Clears with the next conversation
+    whose tool calls are not refused that way."""
+    import sqlite3
+    import time
+
+    from okuro.system.health_alerts import Alert
+    from okuro.trace.antigravity import TRANSCRIPT_ROOT
+
+    root = Path(root) if root else TRANSCRIPT_ROOT
+    if not root.is_dir():
+        return []
+    now = time.time() if now is None else now
+    recent = []
+    for p in root.glob("*.db"):
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            continue
+        if -60.0 <= now - mtime <= HOOK_WATCH_WINDOW_S:
+            recent.append((mtime, p))
+    newest = None
+    hits = []
+    for mtime, p in sorted(recent, reverse=True):
+        try:
+            ran, blind = _tool_outcomes(p)
+        except sqlite3.Error:
+            continue
+        if not (ran or blind):
+            continue
+        if newest is None:
+            newest = (ran, blind)
+        if blind:
+            hits.append((mtime, p, ran, blind))
+    if not newest or not newest[1]:
+        return []
+    ran, blind = newest
+    return [Alert(
+        key="agy-hook-blind-deny",
+        severity="error" if ran == 0 else "warning",
+        title="Antigravity tool calls are refused by a hook that gives no reason",
+        fix=("Every PreToolUse hook in ~/.gemini/config/hooks.json must print a decision "
+             "(allow, deny or ask) on every path; agy reads a missing one as deny. okuro's "
+             "own guard comes from src/okuro/keyring/agent_deny.py and is rewritten every 5 min."),
+        detail=f"Newest agy conversation: {ran} tool call(s) ran, {blind} refused with no reason.",
+        count=len(hits),
+        items=[f"{time.strftime('%m-%d %H:%M', time.localtime(m))}: {b} of {r + b} tool calls "
+               f"refused (conversation {p.stem[:8]})" for m, p, r, b in hits[:10]],
+    )]
+
+
+# Context Relay hook for agy (PreInvocation). Thin over okuro.relay; the
+# interpreter is named in the hooks.json command, so the script needs no
+# shebang trick. Prints "{}" on any failure — the relay never breaks agy.
+CONTEXT_RELAY_HOOK = """#!/usr/bin/env python3
+# Context Relay hook (agy PreInvocation). Auto-generated by okuro. Do not edit manually.
+import sys
+try:
+    from okuro.relay.hook import main
+except Exception:
+    print("{}")
+    sys.exit(0)
+sys.exit(main(["antigravity", "PreInvocation"]))
+"""

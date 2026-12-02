@@ -171,8 +171,10 @@ def write_png(scene: Scene, out_path: str | Path,
         )
         return out
 
-    # playwright path
-    _png_via_playwright(svg, out, w, h)
+    # playwright path — its sync API refuses on a thread with a running asyncio
+    # loop, which is where the `illustrate` MCP handler calls this from.
+    from okuro.offloop import call_off_loop
+    call_off_loop(_png_via_playwright, svg, out, w, h)
     return out
 
 

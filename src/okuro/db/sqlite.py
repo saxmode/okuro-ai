@@ -7,9 +7,19 @@
 #   def _dict_factory
 #   def _parse_migration_number
 #   def _scan_migrations
+#   class MigrationNumbering / def migration_numbering  (THE duplicate+gap verdict)
 #   class MigrationGapError
 #   class MigrationNewerThanCodeError
+#   class UnknownTableError
+#   class SnapshotSchemaMismatch
+#   class SnapshotTableNotSelfContained
+#   class SnapshotRestoreViolation
+#   def _copy_table_rows
+#   def _read_snapshot_meta
 #   class SQLiteDB
+#     S4 store snapshots: snapshot_tables | restore_tables |
+#       list_store_snapshots | _store_snapshot_dir | _prune_store_snapshots |
+#       _write_sidecar | _declared_objects | _tables_referencing
 # AGENT_HEADER_END -->
 """SQLite + sqlite-vec backend for okuro.db."""
 
@@ -20,13 +30,23 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable, Sequence
 
 import sqlite_vec
 
 from . import write_budget
+
+#: How long a write on okuro's connections waits for the writer lock before
+#: "database is locked". 120 s, not 30: the weekly full VACUUM
+#: (okuro.system.db_vacuum) holds the lock ~90 s on a 10 GB store — measured
+#: 2026-10-05, a writer on another connection waited 92.4 s — and a write must
+#: outlast it rather than fail. Every okuro.db WRITE connection comes from
+#: SQLiteDB._make_conn below; the other sqlite3.connect calls on okuro.db are
+#: read-only (WAL readers are never blocked by a writer).
+BUSY_TIMEOUT_S = 120.0
 from .interface import OkuroDB
 
 try:  # POSIX only; absence just means the apply runs unserialized.
@@ -45,6 +65,25 @@ _MIGRATE_LOCK_NAME = ".okuro-migrate.lock"
 _MIGRATE_LOCK_TIMEOUT = 300.0   # seconds; OKURO_MIGRATE_LOCK_TIMEOUT overrides
 _MIGRATE_LOCK_POLL = 0.05       # seconds between acquire attempts
 _MIGRATE_LOCK_NOTICE = 0.5      # say we are waiting once the wait is visible
+
+# S4 — per-subtask store snapshots. A subdirectory of backups/ rather than a
+# filename prefix beside the pre-migration copies, because the retention rule
+# differs (two per task, versus two overall) and a glob is a weak fence: task
+# ids are extensible (`task-20260930-151234` is a prefix of
+# `task-20260930-151234-retry`), so `store-snapshot-<task>-*` would sweep a
+# sibling task's files. One directory per task makes the prune SCOPE a
+# filesystem fact instead of a regex nobody re-reads.
+#: Pre-migration snapshots kept (owner 2026-11-28, "keep 2"): each one is a
+#: full copy of okuro.db, measured 10 x ~18-19 GB under the old rule of ten.
+_PREMIG_SNAPSHOT_KEEP = 2
+_PREMIG_TS_RX = re.compile(r"-(\d{8}-\d{6})\.db$")
+_SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
+_STORE_SNAPSHOT_DIRNAME = "store-snapshots"
+_STORE_SNAPSHOT_KEEP = 2
+_STORE_SNAPSHOT_PREFIX = "store-snapshot-"
+#: Written inside every sidecar so a restore needs no parallel manifest file.
+_STORE_SNAPSHOT_META = "_okuro_snapshot"
+_SAFE_NAME_RX = re.compile(r"[^A-Za-z0-9._-]+")
 
 # Numeric prefixes that are intentionally absent from the on-disk migrations.
 # Sprint-1 audit C: 013/014/015 were dropped during early development — the
@@ -75,6 +114,7 @@ _MIGRATE_LOCK_NOTICE = 0.5      # say we are waiting once the wait is visible
 # anybody to notice: `tests/db/test_migration_safety.py` fails while both the
 # file and its exemption exist, so an exemption that has been overtaken
 # retires itself.
+#
 _ALLOWED_GAPS: frozenset[int] = frozenset({13, 14, 15})
 
 _MIGRATION_RX = re.compile(r"^(\d+)_")
@@ -104,6 +144,93 @@ class MigrationLockTimeout(RuntimeError):
     it was — the only correct response is to wait and re-run. It is a distinct
     class precisely so a caller can never confuse a lost race with a partial
     schema, which is the failure this whole mechanism exists to end."""
+
+
+class UnknownTableError(ValueError):
+    """A caller declared a table the store does not have.
+
+    A DECLARATION bug, not a runtime fault: retrying changes nothing, so the
+    dispatcher maps it to a non-recoverable failure kind. Raised before
+    anything is written, so the store and the snapshot directory are
+    untouched."""
+
+
+class SnapshotSchemaMismatch(RuntimeError):
+    """The live store's schema for a snapshotted table is no longer the
+    snapshot's.
+
+    A restore copies ROWS into a schema it was not taken against, which is how
+    a column added by a later migration silently receives the old column's
+    values. Refused rather than guessed at. The distinct class exists so a
+    caller can tell "this snapshot does not fit" from "the restore failed"."""
+
+
+class SnapshotTableNotSelfContained(RuntimeError):
+    """A declared table's own schema reaches outside the declared set.
+
+    MEASURED, not hypothetical, against a freshly migrated store: declaring
+    ``agent_memory`` alone fails with ``no such table: main.agent_memory_fts``
+    the moment it has a row, because its ``AFTER INSERT`` trigger maintains an
+    FTS index that is a SEPARATE table. The remedy is to declare the companion
+    too — ``["agent_memory", "agent_memory_fts"]`` snapshots cleanly.
+
+    Refused rather than papered over. The two alternatives are both worse:
+    carrying the companion silently would snapshot (and later RESTORE) a table
+    the caller never named, and skipping the trigger would produce a sidecar
+    whose schema no longer matches the store's, which the restore gate would
+    then reject anyway — at recovery time, when it is too late to fix."""
+
+
+class SnapshotRestoreViolation(RuntimeError):
+    """The restore would orphan a foreign-key reference into a restored table.
+
+    Checked INSIDE the transaction via ``PRAGMA foreign_key_check`` over the
+    referencing tables and rolled back, so the live store is exactly as it was.
+    A restored snapshot that is older than rows pointing INTO it is the shape
+    this catches."""
+
+
+def _copy_table_rows(
+    src: sqlite3.Connection, out: sqlite3.Connection, table: str,
+) -> int:
+    """Copy one table's rows, COLUMN-NAMED so order cannot drift.
+
+    ``INSERT … SELECT *`` would bind by position, which is correct only while
+    both schemas agree — and the sidecar's schema is replayed from the source's
+    own DDL, so they do. Naming the columns anyway costs nothing and removes
+    the only way a future change to how the sidecar is built could mis-assign
+    values without failing. Same shape as ``tests/live_store._copy_rows``."""
+    columns = [row[1] for row in src.execute(f'PRAGMA table_info("{table}")')]
+    if not columns:
+        return 0
+    quoted = ", ".join(f'"{c}"' for c in columns)
+    marks = ", ".join("?" for _ in columns)
+    rows = src.execute(f'SELECT {quoted} FROM "{table}"').fetchall()
+    if rows:
+        out.executemany(
+            f'INSERT INTO "{table}" ({quoted}) VALUES ({marks})', rows
+        )
+    return len(rows)
+
+
+def _read_snapshot_meta(path: Path) -> dict:
+    """The sidecar's self-description. Opened READ-ONLY, by URI.
+
+    The manifest lives INSIDE the sidecar rather than in a JSON file beside
+    it: a snapshot and a separate manifest are two files that can be moved,
+    copied or pruned independently, and a restore driven by a manifest whose
+    .db is a different snapshot is worse than no restore at all."""
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        rows = conn.execute(
+            f'SELECT key, value FROM "{_STORE_SNAPSHOT_META}"'
+        ).fetchall()
+    finally:
+        conn.close()
+    meta = {k: v for k, v in rows}
+    raw = meta.get("tables") or ""
+    meta["tables"] = [t for t in raw.split(",") if t]
+    return meta
 
 
 def _is_ledger_collision(exc: BaseException) -> bool:
@@ -214,6 +341,67 @@ def _scan_migrations(directory: Path) -> list[tuple[int | None, Path]]:
     return [(_parse_migration_number(p.name), p) for p in sorted(directory.glob("*.sql"))]
 
 
+@dataclass(frozen=True)
+class MigrationNumbering:
+    """The runner's verdict on a set of migration file names.
+
+    ``files`` maps every number to the files holding it; ``duplicates`` is the
+    subset held by more than one file; ``missing`` the numbers between the
+    lowest and the highest that no file holds, ``_ALLOWED_GAPS`` excused.
+    """
+
+    files: dict[int, tuple[str, ...]]
+    duplicates: dict[int, tuple[str, ...]]
+    missing: tuple[int, ...]
+
+    @property
+    def ok(self) -> bool:
+        return not self.duplicates and not self.missing
+
+    @property
+    def next_free(self) -> int | None:
+        """The number the next new migration takes: one above the highest."""
+        return max(self.files) + 1 if self.files else None
+
+
+def migration_numbering(names: Iterable[str]) -> MigrationNumbering:
+    """Duplicate numbers and gaps in ``names`` — ONE implementation (2026-10-20).
+
+    ``db.migrate()`` refuses a directory on this verdict (``_check_gap``), and
+    so do the two guards that run before the runner ever sees a tree:
+    ``okuro migrate --check-tree`` is called by the pre-merge-commit hook on the
+    tree a merge is about to commit, and by ``okuro-deploy`` on HEAD before it
+    applies or restarts anything. A guard with its own copy of the rule is how
+    a guard and the runner come to disagree.
+
+    WHY BEFORE THE RUNNER. Git merges two differently named files without a
+    conflict, so two branches that each took the next free number merge
+    cleanly into a tree the runner refuses. Measured 2026-10-19 16:26:
+    feat/sources-lifecycle merged main into itself and held
+    221_mcp_relay_sessions.sql AND 221_sources_deleted_at.sql.
+
+    Only ``*.sql`` names count, as in ``_scan_migrations``; names without a
+    numeric prefix are applied by the runner but take no part in the scan.
+    """
+    grouped: dict[int, list[str]] = {}
+    for name in names:
+        if not name.endswith(".sql"):
+            continue
+        num = _parse_migration_number(name)
+        if num is not None:
+            grouped.setdefault(num, []).append(name)
+    files = {n: tuple(sorted(grouped[n])) for n in sorted(grouped)}
+    missing: tuple[int, ...] = ()
+    if files:
+        span = set(range(min(files), max(files) + 1)) - _ALLOWED_GAPS
+        missing = tuple(sorted(span - set(files)))
+    return MigrationNumbering(
+        files=files,
+        duplicates={n: f for n, f in files.items() if len(f) > 1},
+        missing=missing,
+    )
+
+
 class SQLiteDB(OkuroDB):
     """SQLite backend with sqlite-vec for vector search.
 
@@ -232,10 +420,25 @@ class SQLiteDB(OkuroDB):
         # matters. Stops implicit DEFERRED transactions from silently
         # holding the writer lock across slow work (e.g. an HTTP embed
         # call between DELETE and INSERT).
-        conn = sqlite3.connect(self._path, isolation_level=None, timeout=30.0)
+        # THE WRITE SEAM (okuro.keyring.write_seam): every INSERT / UPDATE /
+        # REPLACE on this connection has its string parameters redacted, so
+        # no caller — MCP, web, CLI, daemon — stores a keyring secret value.
+        from okuro.keyring.write_seam import RedactingConnection
+
+        # uri=True: SQLITE_OPEN_URI on THIS connection is what lets an
+        # ``ATTACH 'file:<path>?mode=ro'`` (restore_tables) be read as a URI.
+        # Without it the URI is a literal filename and the attach fails with
+        # "unable to open database" — unless the sqlite library happens to be
+        # built with SQLITE_USE_URI=1. Distro builds are; uv's standalone
+        # CPython (bundled sqlite 3.50.4) is not. A plain path — anything not
+        # starting with "file:" — is opened exactly as before.
+        conn = sqlite3.connect(
+            self._path, isolation_level=None, timeout=BUSY_TIMEOUT_S,
+            factory=RedactingConnection, uri=True,
+        )
         conn.row_factory = _dict_factory
         conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute(f"PRAGMA busy_timeout={int(BUSY_TIMEOUT_S * 1000)}")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA wal_autocheckpoint=1000")
@@ -376,38 +579,41 @@ class SQLiteDB(OkuroDB):
         scanned: list[tuple[int | None, Path]],
         migrations_dir: Path,
     ) -> None:
-        """Raise MigrationGapError if numbered migrations are non-contiguous.
+        """Raise MigrationGapError if numbered migrations are non-contiguous
+        or two files share a number.
 
-        Files without a numeric prefix are skipped. The contiguity check is
-        ``set(prefixes) == set(range(min, max+1)) - _ALLOWED_GAPS``.
+        The verdict is :func:`migration_numbering` — the same function the
+        pre-merge and deploy guards run, so they refuse exactly what this does.
         """
-        numbered = [(n, p) for (n, p) in scanned if n is not None]
-        if not numbered:
+        verdict = migration_numbering(p.name for _, p in scanned)
+        if verdict.ok:
             return
-        nums = [n for n, _ in numbered]
-        lo, hi = min(nums), max(nums)
-        expected = set(range(lo, hi + 1)) - _ALLOWED_GAPS
-        actual = set(nums)
-        missing = sorted(expected - actual)
-        duplicates = sorted({n for n in nums if nums.count(n) > 1})
-        if missing or duplicates:
-            file_list = "\n  ".join(p.name for _, p in scanned)
-            problems: list[str] = []
-            if missing:
-                problems.append(
-                    f"missing migration numbers: {', '.join(f'{n:03d}' for n in missing)}"
-                )
-            if duplicates:
-                problems.append(
-                    f"duplicate migration numbers: {', '.join(f'{n:03d}' for n in duplicates)}"
-                )
-            raise MigrationGapError(
-                f"Migration sequence in {migrations_dir} is broken — "
-                + "; ".join(problems)
-                + ".\nAdd the missing files (or register the gap in "
-                "okuro.db.sqlite._ALLOWED_GAPS if intentional).\n"
-                f"Files on disk:\n  {file_list}"
+        file_list = "\n  ".join(p.name for _, p in scanned)
+        problems: list[str] = []
+        if verdict.missing:
+            problems.append(
+                f"missing migration numbers: {', '.join(f'{n:03d}' for n in verdict.missing)}"
             )
+        if verdict.duplicates:
+            problems.append(
+                f"duplicate migration numbers: {', '.join(f'{n:03d}' for n in verdict.duplicates)}"
+            )
+        hint = (
+            ".\nAdd the missing files (or register the gap in "
+            "okuro.db.sqlite._ALLOWED_GAPS if intentional).\n"
+        )
+        if verdict.duplicates:
+            hint += (
+                "Two files on one number: next free number at merge; whoever "
+                "merges second renames (`okuro migrate --check-tree HEAD` "
+                "prints the git mv).\n"
+            )
+        raise MigrationGapError(
+            f"Migration sequence in {migrations_dir} is broken — "
+            + "; ".join(problems)
+            + hint
+            + f"Files on disk:\n  {file_list}"
+        )
 
     def _check_db_not_newer(
         self,
@@ -567,12 +773,9 @@ class SQLiteDB(OkuroDB):
         """
         directory = migrations_dir or MIGRATIONS_DIR
         scanned = _scan_migrations(directory)
-        nums = [n for n, _ in scanned if n is not None]
-        disk_max = max(nums) if nums else None
-        missing: list[int] = []
-        if nums:
-            lo, hi = min(nums), max(nums)
-            missing = sorted((set(range(lo, hi + 1)) - _ALLOWED_GAPS) - set(nums))
+        verdict = migration_numbering(p.name for _, p in scanned)
+        disk_max = max(verdict.files) if verdict.files else None
+        missing = list(verdict.missing)
 
         try:
             self._ensure_migrations_table()
@@ -871,7 +1074,9 @@ class SQLiteDB(OkuroDB):
         return "begin" in lowered or "pragma" in lowered or "virtual table" in lowered
 
     def _backup_dir(self) -> Path:
-        return Path(self._path).parent / "backups"
+        from .engine import backup_root
+
+        return backup_root(Path(self._path).parent)
 
     def _snapshot_before_migrate(self, pending: list) -> None:
         """Online-copy the live DB to backups/ before applying migrations.
@@ -906,7 +1111,7 @@ class SQLiteDB(OkuroDB):
             finally:
                 dest.close()
             log.info("pre-migration snapshot written: %s", dest_path)
-            self._prune_backups(bdir)
+            self._prune_backups(bdir, protect=dest_path)
         except Exception as exc:  # noqa: BLE001
             log.error(
                 "pre-migration snapshot FAILED (%s) — proceeding WITHOUT a "
@@ -914,14 +1119,523 @@ class SQLiteDB(OkuroDB):
             )
 
     @staticmethod
-    def _prune_backups(bdir: Path, keep: int = 10) -> None:
-        """Keep only the newest ``keep`` snapshots (timestamped names sort)."""
+    def _premig_age_key(p: Path) -> tuple[str, str]:
+        """Sort key = the snapshot's TIME, never its migration number.
+
+        Names are ``okuro-premig-<lo>-to-<hi>-<YYYYmmdd-HHMMSS>.db``: a name
+        sort orders by migration number, so 1000 lands before 292 and a
+        migration merged late (a lower number applied after a higher one)
+        lands among the oldest. A name without the stamp falls back to mtime.
+        """
+        m = _PREMIG_TS_RX.search(p.name)
+        if m:
+            return (m.group(1), p.name)
         try:
-            snaps = sorted(bdir.glob("okuro-premig-*.db"))
-            for old in snaps[:-keep]:
+            ts = datetime.fromtimestamp(p.stat().st_mtime, timezone.utc)
+        except OSError:
+            return ("", p.name)
+        return (ts.strftime("%Y%m%d-%H%M%S"), p.name)
+
+    @staticmethod
+    def _prune_backups(
+        bdir: Path, keep: int = _PREMIG_SNAPSHOT_KEEP,
+        protect: Path | None = None,
+    ) -> None:
+        """Keep the newest ``keep`` pre-migration snapshots, by time.
+
+        ``protect`` (the snapshot just written) always survives and counts
+        toward ``keep``. A pruned snapshot takes its ``-wal``/``-shm``/
+        ``-journal`` sidecars with it, and sidecars whose ``.db`` is already
+        gone are removed: opening a snapshot read-only creates them, and the
+        old glob left them behind on every prune. Nothing else in ``bdir``
+        (full pre-update backups, store-snapshots/) is touched.
+        """
+        try:
+            keep = max(int(keep), 1)
+            snaps = sorted(bdir.glob("okuro-premig-*.db"),
+                           key=SQLiteDB._premig_age_key)
+            kept: list[Path] = []
+            if protect is not None and Path(protect) in snaps:
+                kept.append(Path(protect))
+            for p in reversed(snaps):
+                if len(kept) >= keep:
+                    break
+                if p not in kept:
+                    kept.append(p)
+            for old in snaps:
+                if old in kept:
+                    continue
+                old.unlink(missing_ok=True)
+                for suffix in _SQLITE_SIDECARS:
+                    Path(f"{old}{suffix}").unlink(missing_ok=True)
+            for suffix in _SQLITE_SIDECARS:
+                for side in bdir.glob(f"okuro-premig-*.db{suffix}"):
+                    base = side.with_name(side.name[: -len(suffix)])
+                    if not base.exists():
+                        side.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    # ------------------------------------------------------------------
+    # S4 — declared-table store snapshots
+    # ------------------------------------------------------------------
+    #
+    # WHY NOT ``_snapshot_before_migrate``. That one copies the WHOLE store,
+    # which is the right net for a migration (a migration may touch anything)
+    # and the wrong one per subtask: the live store measured 9.57 GB on
+    # 2026-09-18, and a full copy per dispatch is the disk cost that filled
+    # the root filesystem and halted that session. A subtask that declares
+    # which tables it writes gets a sidecar holding exactly those, which is
+    # also exactly what a restore needs.
+    #
+    # The two mechanisms SHARE what they should: the backups directory, the
+    # UTC-timestamped name, the ``flock`` migration lock around any write to
+    # the live store, and the rule that a prune only ever deletes inside its
+    # own scope. They differ where the cost differs: retention is two per task
+    # rather than ten overall, and a snapshot FAILURE here is fatal to the
+    # caller instead of best-effort, because the caller asked for protection
+    # before mutating and running unprotected is the thing it asked to avoid.
+
+    def _store_snapshot_dir(self, dest_dir: str | Path | None = None) -> Path:
+        """Where sidecars live. Explicit argument wins, then the env override."""
+        if dest_dir:
+            return Path(dest_dir)
+        env = os.environ.get("OKURO_STORE_SNAPSHOT_DIR")
+        if env:
+            return Path(env)
+        return self._backup_dir() / _STORE_SNAPSHOT_DIRNAME
+
+    @staticmethod
+    def _safe_name(value: str) -> str:
+        """A path-safe rendering of a task / subtask id.
+
+        Ids are already constrained (``_TASK_ID_RE`` in the API, dotted
+        numbers for subtasks), so in practice this is the identity function —
+        it is here because the value lands in a FILE PATH and an id is not the
+        place to learn that a separator leaked in."""
+        return _SAFE_NAME_RX.sub("-", str(value or "")).strip("-") or "unnamed"
+
+    def _table_names(self) -> set[str]:
+        return {
+            row["name"] for row in self.fetchall(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+
+    def _declared_objects(self, tables: "Sequence[str]") -> list[dict]:
+        """Every schema object the given tables own, tables first.
+
+        Indexes and triggers are carried so the sidecar is a real copy of the
+        schema rather than a bag of columns — ``CREATE TABLE … AS SELECT``
+        would have lost the constraints that make a restore verifiable.
+        ``sqlite_autoindex_*`` rows carry no SQL and are correctly skipped:
+        they are implied by the table's own DDL."""
+        order = {"table": 0, "view": 1, "index": 2, "trigger": 3}
+        rows = [
+            row for row in self.fetchall(
+                "SELECT type, name, tbl_name, sql FROM sqlite_master "
+                "WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'"
+            )
+            if row["tbl_name"] in set(tables)
+        ]
+        rows.sort(key=lambda r: (order.get(r["type"], 9), r["name"]))
+        return rows
+
+    def snapshot_tables(
+        self,
+        tables: "Sequence[str]",
+        label: str,
+        *,
+        group: str = "",
+        keep: int = _STORE_SNAPSHOT_KEEP,
+        dest_dir: str | Path | None = None,
+    ) -> dict:
+        """Write ONE sidecar sqlite file holding only ``tables``.
+
+        Args:
+            tables: table names to carry, schema AND rows. Empty is a no-op
+                returning ``None`` — an undeclared subtask must cost nothing.
+            label: goes in the filename. The dispatcher passes
+                ``"<task_id>-<subtask_id>"``, so the file reads
+                ``store-snapshot-<task>-<subtask>-<ts>.db`` as specified.
+            group: the prune SCOPE, one directory. The dispatcher passes the
+                task id, which is what "keep two per task" means.
+            keep: how many sidecars survive in ``group``. Pruning never looks
+                outside that directory.
+            dest_dir: override the location (tests, and an operator who wants
+                the sidecar off the root filesystem).
+
+        Returns:
+            ``{"path", "tables", "bytes", "rows"}`` — ``rows`` is per table.
+
+        Raises:
+            UnknownTableError: a declared table is not in the store. Nothing
+                is written; the check runs before the directory is created.
+            OSError / sqlite3.Error: the write failed. Propagated, NOT
+                swallowed — see the section comment above.
+
+        The SOURCE is opened READ-ONLY BY URI and never ``ATTACH``ed, which is
+        the rule ``tests/live_store.py`` established for the same operation:
+        the sidecar is the only write handle this takes, so whatever goes
+        wrong here cannot go wrong on the store being protected.
+        """
+        wanted = [t for t in (tables or []) if str(t).strip()]
+        if not wanted:
+            return {}
+
+        src_path = Path(self._path)
+        if str(src_path) == ":memory:" or not src_path.exists():
+            raise OSError(f"cannot snapshot a store that is not on disk: {self._path}")
+
+        present = self._table_names()
+        missing = [t for t in wanted if t not in present]
+        if missing:
+            raise UnknownTableError(
+                f"declared table(s) not in the store: {', '.join(sorted(missing))}. "
+                f"Nothing was snapshotted. Fix the declaration — a retry "
+                f"cannot make a table appear."
+            )
+
+        objects = self._declared_objects(wanted)
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
+        base = self._store_snapshot_dir(dest_dir)
+        bdir = base / self._safe_name(group) if group else base
+        bdir.mkdir(parents=True, exist_ok=True)
+        dest_path = bdir / f"{_STORE_SNAPSHOT_PREFIX}{self._safe_name(label)}-{ts}.db"
+
+        # UNDER THE MIGRATION LOCK, the same one _snapshot_before_migrate is
+        # called inside. A migration applying WHILE the sidecar is built would
+        # be read half-applied: the DDL is copied first and the rows after, so
+        # a table rebuilt in between yields a sidecar whose schema matches
+        # neither the before nor the after. The restore gate would catch that
+        # — at recovery time, which is exactly when it is too late. Migrations
+        # are rare and the lock is free almost always, so the cost of holding
+        # it here is a few microseconds per dispatch; the cost of not holding
+        # it is a snapshot that silently cannot be restored.
+        #
+        # A timeout raises MigrationLockTimeout, which the dispatcher treats
+        # as `infra` — recoverable, because a migration that is still running
+        # will finish.
+        with self._migration_lock():
+            return self._write_sidecar(
+                src_path, dest_path, bdir, wanted, objects, label, group, keep,
+            )
+
+    def _write_sidecar(
+        self, src_path: Path, dest_path: Path, bdir: Path,
+        wanted: list, objects: list, label: str, group: str, keep: int,
+    ) -> dict:
+        """Build one sidecar. Call with the migration lock HELD."""
+        src = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True)
+        out = sqlite3.connect(str(dest_path))
+        rows_per_table: dict[str, int] = {}
+        try:
+            out.enable_load_extension(True)
+            sqlite_vec.load(out)
+            out.enable_load_extension(False)
+            # THE SIDECAR IS THE SAME KIND OF DATABASE THE STORE IS. Without
+            # this, snapshotting `agent_events` dies on the first row with
+            # "no such function: okuro_trace_upsert_armed": its BEFORE INSERT
+            # guard calls a sentinel that only ever existed on okuro's own
+            # connections (see _make_conn), and a bare sqlite3.connect has
+            # never heard of it. Registering the same set here rather than
+            # naming the two functions means a sentinel added later works in
+            # a sidecar on the day it is added.
+            from .sentinels import register_all
+
+            register_all(out)
+            out.execute("PRAGMA foreign_keys=OFF")
+            for obj in objects:
+                try:
+                    out.execute(obj["sql"])
+                except sqlite3.Error as exc:
+                    raise SnapshotTableNotSelfContained(
+                        f"{obj['type']} {obj['name']} (on {obj['tbl_name']}) "
+                        f"could not be recreated in the snapshot: {exc}. "
+                        f"Declared tables were {', '.join(wanted)}."
+                    ) from exc
+            for table in wanted:
+                try:
+                    rows_per_table[table] = _copy_table_rows(src, out, table)
+                except sqlite3.Error as exc:
+                    raise SnapshotTableNotSelfContained(
+                        f"copying {table} into the snapshot failed: {exc}. "
+                        f"A trigger on {table} reaches a table outside the "
+                        f"declared set ({', '.join(wanted)}) — declare that "
+                        f"one too, or drop {table} from the declaration."
+                    ) from exc
+            out.execute(
+                f'CREATE TABLE "{_STORE_SNAPSHOT_META}" '
+                "(key TEXT PRIMARY KEY, value TEXT)"
+            )
+            out.executemany(
+                f'INSERT INTO "{_STORE_SNAPSHOT_META}" (key, value) VALUES (?, ?)',
+                [
+                    ("tables", ",".join(wanted)),
+                    ("label", str(label)),
+                    ("group", str(group)),
+                    ("taken_at", datetime.now(timezone.utc).isoformat()),
+                    ("source", str(src_path)),
+                ],
+            )
+            out.commit()
+        except BaseException:
+            out.close()
+            src.close()
+            dest_path.unlink(missing_ok=True)
+            raise
+        else:
+            out.close()
+            src.close()
+
+        self._prune_store_snapshots(bdir, keep=keep)
+        return {
+            "path": str(dest_path),
+            "tables": list(wanted),
+            "bytes": dest_path.stat().st_size,
+            "rows": rows_per_table,
+        }
+
+    @staticmethod
+    def _prune_store_snapshots(bdir: Path, keep: int = _STORE_SNAPSHOT_KEEP) -> None:
+        """Keep the newest ``keep`` sidecars IN THIS DIRECTORY ONLY.
+
+        The glob is deliberately narrow and the directory is per task, so this
+        cannot reach a sibling task's snapshots, the pre-migration copies, or
+        anything else an operator keeps under backups/. Names carry a UTC
+        timestamp with microseconds, so a lexical sort is a chronological one
+        even for two snapshots inside the same second — the collision that
+        corrupted orchestrator checkpoints before their timestamps grew a
+        ``%f``."""
+        if keep < 0:
+            return
+        try:
+            snaps = sorted(bdir.glob(f"{_STORE_SNAPSHOT_PREFIX}*.db"))
+            for old in snaps[:-keep] if keep else snaps:
                 old.unlink(missing_ok=True)
         except OSError:
             pass
+
+    def list_store_snapshots(
+        self, group: str = "", *, dest_dir: str | Path | None = None,
+    ) -> list[dict]:
+        """Sidecars for one group (task), newest last. Never raises."""
+        base = self._store_snapshot_dir(dest_dir)
+        bdir = base / self._safe_name(group) if group else base
+        out: list[dict] = []
+        try:
+            paths = sorted(bdir.glob(f"{_STORE_SNAPSHOT_PREFIX}*.db"))
+        except OSError:
+            return out
+        for path in paths:
+            entry = {"path": str(path), "tables": [], "label": "", "taken_at": ""}
+            try:
+                entry["bytes"] = path.stat().st_size
+            except OSError:
+                entry["bytes"] = 0
+            try:
+                meta = _read_snapshot_meta(path)
+                entry["tables"] = meta["tables"]
+                entry["label"] = meta.get("label", "")
+                entry["taken_at"] = meta.get("taken_at", "")
+            except Exception:  # noqa: BLE001 — a listing must still list
+                pass
+            out.append(entry)
+        return out
+
+    def restore_tables(self, snapshot_path: str | Path, *, apply: bool = False) -> dict:
+        """Plan — and with ``apply`` perform — a restore from one sidecar.
+
+        Without ``apply`` this READS ONLY: it resolves the snapshot's tables,
+        compares schemas, and reports what a restore would change. That is the
+        default because a restore overwrites rows a later run may have
+        written, and no code path anywhere calls this automatically.
+
+        With ``apply`` the copy-back runs under the MIGRATION LOCK and inside
+        ONE transaction, so a migration cannot land mid-restore and a failure
+        leaves the live store exactly as it was.
+
+        Returns:
+            ``{"path", "tables", "schema_ok", "applied", "rows"}`` where
+            ``rows[t] = {"live_before", "snapshot", "live_after"}``.
+
+        Raises:
+            FileNotFoundError: no such sidecar.
+            UnknownTableError: a snapshotted table is gone from the store.
+            SnapshotSchemaMismatch: the store's DDL for a snapshotted table,
+                index or trigger differs from the snapshot's.
+            SnapshotRestoreViolation: the restore would orphan a foreign key.
+        """
+        path = Path(snapshot_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"no store snapshot at {path}")
+
+        meta = _read_snapshot_meta(path)
+        tables = meta["tables"]
+        if not tables:
+            raise SnapshotSchemaMismatch(
+                f"{path} declares no tables — it is not an okuro store snapshot"
+            )
+
+        present = self._table_names()
+        missing = [t for t in tables if t not in present]
+        if missing:
+            raise UnknownTableError(
+                f"the store no longer has {', '.join(sorted(missing))} — "
+                f"this snapshot predates a migration that removed it"
+            )
+
+        # SCHEMA EQUALITY IS THE GATE, and it is compared as the DDL TEXT both
+        # databases store. Comparing column lists would pass a table whose
+        # constraints or indexes changed, and rows copied into a schema they
+        # were not taken against is precisely the silent corruption a restore
+        # is supposed to be the cure for.
+        mine = {
+            (o["type"], o["name"]): o["sql"] for o in self._declared_objects(tables)
+        }
+        snap_conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            theirs = {
+                (row[0], row[1]): row[2]
+                for row in snap_conn.execute(
+                    "SELECT type, name, sql FROM sqlite_master "
+                    "WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' "
+                    f"AND tbl_name != '{_STORE_SNAPSHOT_META}'"
+                )
+            }
+            snap_rows = {
+                t: int(snap_conn.execute(f'SELECT count(*) FROM "{t}"').fetchone()[0])
+                for t in tables
+            }
+        finally:
+            snap_conn.close()
+
+        differing = sorted(
+            f"{kind} {name}"
+            for kind, name in set(mine) | set(theirs)
+            if mine.get((kind, name)) != theirs.get((kind, name))
+        )
+        if differing:
+            raise SnapshotSchemaMismatch(
+                f"the store's schema no longer matches this snapshot: "
+                f"{', '.join(differing)}. Nothing was restored — restoring rows "
+                f"into a schema they were not taken against is how a later "
+                f"migration's column silently receives the old column's values."
+            )
+
+        live_before = {
+            t: int(self.fetchone(f'SELECT count(*) AS n FROM "{t}"')["n"])
+            for t in tables
+        }
+        plan = {
+            "path": str(path),
+            "tables": list(tables),
+            "label": meta.get("label", ""),
+            "taken_at": meta.get("taken_at", ""),
+            "schema_ok": True,
+            "applied": False,
+            "rows": {
+                t: {
+                    "live_before": live_before[t],
+                    "snapshot": snap_rows[t],
+                    "live_after": live_before[t],
+                }
+                for t in tables
+            },
+        }
+        if not apply:
+            return plan
+
+        referencing = self._tables_referencing(tables)
+        with self._migration_lock():
+            # FOREIGN KEYS OFF, THEN VERIFIED — the pair matters and the
+            # obvious alternative does not work. ``PRAGMA defer_foreign_keys``
+            # was measured first: DELETE-then-reinsert of the SAME parent rows
+            # still fails at COMMIT (sqlite 3.45.1, the deferred counter is not
+            # decremented by re-creating a rowid-alias parent), so every
+            # referenced table would be unrestorable. With enforcement off the
+            # delete/insert pair is free to be transiently inconsistent, and
+            # ``foreign_key_check`` over the REFERENCING tables then reports —
+            # inside the transaction, where a violation can still be rolled
+            # back — whether the result is actually sound.
+            #
+            # Both PRAGMA and ATTACH sit OUTSIDE the transaction, and must:
+            # ``foreign_keys`` is a no-op inside one, and ``ATTACH`` is not
+            # allowed in one at all.
+            self.conn.execute("PRAGMA foreign_keys=OFF")
+            attached = False
+            try:
+                self.conn.execute(
+                    "ATTACH DATABASE ? AS okuro_snap", (f"file:{path}?mode=ro",)
+                )
+                attached = True
+                # THROUGH ``write()``, never a BEGIN of its own. A restore
+                # rewrites whole tables — exactly the hold the process-wide
+                # duty budget exists to cap — and a second BEGIN IMMEDIATE in
+                # this module is an unbilled writer, which
+                # tests/db/test_write_budget.py catches by AST scan. It also
+                # gives the refusal below its rollback for free: raising
+                # inside the block rolls back and re-raises.
+                with self.write():
+                    for table in tables:
+                        self.conn.execute(f'DELETE FROM main."{table}"')
+                        self.conn.execute(
+                            f'INSERT INTO main."{table}" '
+                            f'SELECT * FROM okuro_snap."{table}"'
+                        )
+                    # Rows arrive through the connection's dict factory, so
+                    # the PRAGMA's own column names are the keys: "table",
+                    # "rowid", "parent", "fkid".
+                    violations: list[dict] = []
+                    for table in referencing:
+                        violations += self.conn.execute(
+                            f'PRAGMA foreign_key_check("{table}")'
+                        ).fetchall()
+                    if violations:
+                        offenders = sorted({
+                            str(v.get("table") or "?") for v in violations
+                        })
+                        raise SnapshotRestoreViolation(
+                            f"restoring {', '.join(tables)} would orphan "
+                            f"{len(violations)} foreign-key reference(s) from "
+                            f"{', '.join(offenders)}. "
+                            f"Rolled back — the store is unchanged."
+                        )
+            finally:
+                if attached:
+                    try:
+                        self.conn.execute("DETACH DATABASE okuro_snap")
+                    except sqlite3.Error:
+                        pass
+                self.conn.execute("PRAGMA foreign_keys=ON")
+
+        for table in tables:
+            after = int(self.fetchone(f'SELECT count(*) AS n FROM "{table}"')["n"])
+            plan["rows"][table]["live_after"] = after
+        plan["applied"] = True
+        return plan
+
+    def _tables_referencing(self, tables: "Sequence[str]") -> list[str]:
+        """Tables with a foreign key INTO any of ``tables``, plus those tables.
+
+        The scan a restore needs is bounded by this list rather than being a
+        whole-database ``foreign_key_check``: on a multi-GB store the full
+        check is a table scan of everything, and the only references that a
+        scoped restore can break are the ones pointing at what it replaced."""
+        wanted = set(tables)
+        out = set(wanted)
+        for row in self.fetchall(
+            "SELECT name FROM sqlite_master WHERE type = 'table' "
+            "AND name NOT LIKE 'sqlite_%'"
+        ):
+            name = row["name"]
+            try:
+                fks = self.fetchall(f'PRAGMA foreign_key_list("{name}")')
+            except sqlite3.Error:
+                continue
+            if any(fk.get("table") in wanted for fk in fks):
+                out.add(name)
+        return sorted(out)
 
     def vec_search(
         self,

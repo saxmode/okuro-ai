@@ -2,7 +2,7 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: Optional embedding server — one model, all okuro services.
-# index: imports | def _get_model | class _PendingRequest | def create_app | def main
+# index: imports | def _runnable_spec | def _get_model | class _PendingRequest | def create_app | def main
 # AGENT_HEADER_END -->
 """Optional embedding server — one model, all okuro services.
 
@@ -12,6 +12,9 @@ Design notes:
 - .encode() is offloaded via asyncio.to_thread so it never blocks the event loop
 - Requests arriving within OKURO_EMBED_BATCH_MS are coalesced into one encode call
 - OKURO_EMBED_CONCURRENCY caps in-flight batches (GPU/CPU contention)
+- Work lives only as long as its caller: a request whose client hung up is
+  never started, and an encode stops at the next micro-batch once nobody is
+  waiting for it (the GPU-less runaway of 2026-11: callers timed out, the encode ran on)
 - /embed and /health response shapes are unchanged
 """
 
@@ -71,7 +74,35 @@ def _resolve_config_device() -> str:
     return cfg.device if cfg is not None else "auto"
 
 
-_TIER_SPEC: TierSpec = _resolve_tier_spec()
+def _runnable_spec(spec: TierSpec) -> "tuple[TierSpec, str]":
+    """The tier this process can actually load, and why it differs ("" if not).
+
+    okuro-embed runs HF-offline (the unit pins HF_HUB_OFFLINE=1, install.py). A
+    tier whose model is not on disk cannot load there: SentenceTransformer raises
+    "couldn't connect to huggingface.co", uvicorn exits 3 and the service manager
+    restarts it forever — the F4 crash-loop of 3.3.0 (fresh GPU install, old
+    config naming "high"). Serve the low tier, which ships with okuro, and say so
+    in the log and in /health; ``okuro doctor`` reads it from there. Online (a
+    person running ``okuro embed serve``), the model downloads as before.
+    """
+    from okuro.embed.config import _hf_offline, model_on_disk
+
+    if spec.tier == "low" or not _hf_offline() or model_on_disk(spec.tier):
+        return spec, ""
+    low = TIERS["low"]
+    reason = (
+        f"tier {spec.tier!r} is configured but its model {spec.model_id} is not "
+        f"on disk and okuro-embed runs offline — serving tier 'low' "
+        f"({low.model_id}, {low.dim}d) instead. Pick the tier again in Settings › "
+        "Embedding model while online (it downloads first), or choose Standard."
+    )
+    logger.warning("%s", reason)
+    return low, reason
+
+
+# What the config / unit asked for, and what this process serves.
+_CONFIGURED_SPEC: TierSpec = _resolve_tier_spec()
+_TIER_SPEC, _FALLBACK_REASON = _runnable_spec(_CONFIGURED_SPEC)
 _CONFIG_DEVICE: str = _resolve_config_device()
 _model = None
 _model_name = _TIER_SPEC.model_id
@@ -104,7 +135,25 @@ _MAX_SEQ_LEN = int(os.environ.get("OKURO_EMBED_MAX_SEQ", "2048"))
 # O(seq²) attention activations to several GB, which the CUDA caching allocator
 # then pins as resident VRAM forever (the "10 GB idle" bug). Cap it so the peak
 # block is small and releasable. Raise on big GPUs via OKURO_EMBED_ENCODE_BATCH.
-_ENCODE_BATCH_SIZE = int(os.environ.get("OKURO_EMBED_ENCODE_BATCH", "8"))
+_ENCODE_BATCH_ENV = os.environ.get("OKURO_EMBED_ENCODE_BATCH", "").strip()
+_ENCODE_BATCH_SIZE = int(_ENCODE_BATCH_ENV or "8")
+# On the CPU one text at a time is both faster and the finest point at which an
+# abandoned encode can stop. Measured 2026-11-17 (Ryzen 7 7700, 4 threads,
+# gte-modernbert-base, 8 real code chunks of mixed length): batch 8 = 2.02 ms
+# per char, batch 1 = 0.95 ms per char — padding to the longest text is pure
+# waste on a CPU. OKURO_EMBED_ENCODE_BATCH, when set, wins on every device.
+_CPU_ENCODE_BATCH = 1
+# The micro-batch in force, settled by _get_model once the device is known.
+_encode_batch = _ENCODE_BATCH_SIZE
+# How often a waiting /embed request looks whether its client is still there
+# (the same cadence as the inference gateway's DISCONNECT_POLL_S).
+_DISCONNECT_POLL_S = 0.5
+# The model on a GPU (bf16 weights + batch bursts): the estimate until the GPU
+# owner measured it — okuro-embed held 1.4-4.15 GB on gpu1 (standing samples).
+_GPU_VRAM_GB = 4.5
+# How long okuro-embed waits for GPU room at its start before it serves from
+# the CPU (slower, never unbooked).
+_GPU_WAIT_S = float(os.environ.get("OKURO_EMBED_GPU_WAIT_S", "60"))
 
 _queue: "asyncio.Queue[_PendingRequest] | None" = None
 _semaphore: asyncio.Semaphore | None = None
@@ -116,6 +165,11 @@ _batcher_task: asyncio.Task | None = None
 # mid-encode fails the caller's embed (cortex retries next tick), so it is worth
 # a short wait rather than a blind kill.
 _in_flight = 0
+# Requests whose client hung up before their vectors were ready, and the texts
+# that were therefore never encoded — since start. /health shows both, so a
+# caller whose patience is shorter than the work is visible, not silent.
+_abandoned_requests = 0
+_abandoned_texts = 0
 
 
 def busy_snapshot() -> dict:
@@ -188,13 +242,23 @@ def _cpu_thread_cap() -> int:
 
 
 def _get_model():
-    global _model, _load_time
+    global _model, _load_time, _encode_batch
     if _model is None:
         from sentence_transformers import SentenceTransformer
         import torch
 
         t0 = time.time()
         device = _resolve_device(_CONFIG_DEVICE)
+        lease = None
+        if device == "cuda":
+            # R1 (slotline step 3a): okuro-embed asks the GPU owner for room
+            # BEFORE its model goes onto the card (no booking after the fact —
+            # StandingLeases is gone); no grant within the wait = the CPU
+            from okuro.inference import gpu_hold
+
+            device, lease = gpu_hold.device_for(
+                f"embed:{_TIER_SPEC.model_id}", estimate_gb=_GPU_VRAM_GB, caller="okuro-embed",
+                wait_s=_GPU_WAIT_S, cuda=True, legacy=("standing:okuro-embed.service",))
         # bf16 weights on CUDA: halves weight VRAM (~2.4 GB fp32 → ~1.2 GB) with
         # negligible cosine-similarity impact for embeddings. CPU/MPS stay fp32
         # (bf16 matmul is slow/unsupported on many CPU builds).
@@ -206,9 +270,22 @@ def _get_model():
             # offload to the accelerator so throttling them would only slow the
             # host-side glue. See _cpu_thread_cap for the 600%-peg rationale.
             torch.set_num_threads(_cpu_thread_cap())
-        _model = SentenceTransformer(
-            _bundled_model_path(), device=device, model_kwargs=model_kwargs
-        )
+        _encode_batch = _ENCODE_BATCH_SIZE if (device != "cpu" or _ENCODE_BATCH_ENV) \
+            else _CPU_ENCODE_BATCH
+        try:
+            _model = SentenceTransformer(
+                _bundled_model_path(), device=device, model_kwargs=model_kwargs
+            )
+        except BaseException:
+            if lease:
+                from okuro.inference import gpu_hold
+
+                gpu_hold.release(f"embed:{_TIER_SPEC.model_id}")
+            raise
+        if lease:
+            from okuro.inference import gpu_hold
+
+            gpu_hold.ready(lease)
         _model.max_seq_length = _MAX_SEQ_LEN
         _load_time = time.time() - t0
     return _model
@@ -220,18 +297,43 @@ class _PendingRequest:
     future: asyncio.Future
     start: int = 0
     end: int = 0
+    # Set by the /embed handler (event loop) once the client hung up; read by
+    # the encode thread between micro-batches. A plain bool: the worst a stale
+    # read costs is one more micro-batch.
+    abandoned: bool = False
+
+    def waited_for(self) -> bool:
+        return not self.abandoned and not self.future.done()
 
 
-async def _run_encode(texts: list[str]) -> list[list[float]]:
+async def _run_encode(texts: list[str], wanted=None) -> list:
+    """Encode ``texts`` one micro-batch at a time.
+
+    ``wanted(i)`` — is text ``i`` still waited for? Asked before every
+    micro-batch; a micro-batch nobody waits for is skipped and its slots stay
+    None. That bounds the work an abandoned request costs to the micro-batch
+    that was running when its client hung up.
+    """
     model = _get_model()
     assert _semaphore is not None
+    step = max(1, _encode_batch)
 
-    def _encode() -> list[list[float]]:
-        vecs = model.encode(
-            texts,
-            convert_to_numpy=True,
-            batch_size=_ENCODE_BATCH_SIZE,
-        ).tolist()
+    def _encode() -> list:
+        out: list = [None] * len(texts)
+        # Longest first, as sentence-transformers sorts inside one call, so a
+        # GPU micro-batch pads to a neighbour's length, not to the longest text.
+        order = sorted(range(len(texts)), key=lambda i: -len(texts[i]))
+        for s in range(0, len(order), step):
+            idx = [i for i in order[s:s + step] if wanted is None or wanted(i)]
+            if not idx:
+                continue
+            vecs = model.encode(
+                [texts[i] for i in idx],
+                convert_to_numpy=True,
+                batch_size=step,
+            ).tolist()
+            for i, v in zip(idx, vecs):
+                out[i] = v
         # Return the activation high-water block to the driver. Without this the
         # caching allocator pins the peak (seq²) segment as resident VRAM for the
         # process lifetime — the idle-10 GB bug. Cheap relative to the encode,
@@ -240,7 +342,7 @@ async def _run_encode(texts: list[str]) -> list[list[float]]:
 
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        return vecs
+        return out
 
     async with _semaphore:
         global _in_flight
@@ -279,17 +381,31 @@ async def _batcher_loop() -> None:
             batch.append(nxt)
             total_texts += len(nxt.texts)
 
+        # A request whose client hung up while it queued is never started.
+        batch = [item for item in batch if item.waited_for()]
+        if not batch:
+            continue
+
         combined: list[str] = []
+        owner: list[_PendingRequest] = []
         for item in batch:
             item.start = len(combined)
             combined.extend(item.texts)
+            owner.extend([item] * len(item.texts))
             item.end = len(combined)
 
         try:
-            vectors = await _run_encode(combined)
+            vectors = await _run_encode(combined, wanted=lambda i: owner[i].waited_for())
             for item in batch:
-                if not item.future.done():
-                    item.future.set_result(vectors[item.start : item.end])
+                if item.future.done():
+                    continue
+                part = vectors[item.start : item.end]
+                if any(v is None for v in part):
+                    # Skipped because nobody waited — only possible for a
+                    # request abandoned mid-encode; it gets no answer.
+                    item.future.cancel()
+                else:
+                    item.future.set_result(part)
         except Exception as exc:
             logger.exception("embed batch failed (%d items): %s", len(batch), exc)
             for item in batch:
@@ -297,8 +413,37 @@ async def _batcher_loop() -> None:
                     item.future.set_exception(exc)
 
 
+async def _answer_or_abandon(pending: _PendingRequest, request) -> "list | None":
+    """The request's vectors, or None once its client hung up.
+
+    Waits on the batcher's future and, every _DISCONNECT_POLL_S, asks the
+    connection whether the client is still there (the body is already read, so
+    the next ASGI message is the disconnect). A caller that gives up — the
+    client's timeout, a killed cortex child — marks its request abandoned: the
+    batcher never starts it, or stops encoding it at the next micro-batch.
+    """
+    global _abandoned_requests, _abandoned_texts
+    while True:
+        done, _ = await asyncio.wait({pending.future}, timeout=_DISCONNECT_POLL_S)
+        if done:
+            return pending.future.result()
+        try:
+            gone = await request.is_disconnected()
+        except Exception:  # noqa: BLE001 — unreadable: assume it is still there
+            gone = False
+        if gone:
+            pending.abandoned = True
+            _abandoned_requests += 1
+            _abandoned_texts += len(pending.texts)
+            logger.warning(
+                "embed: client hung up on a %d-text request — its encode stops",
+                len(pending.texts),
+            )
+            return None
+
+
 def create_app():
-    from fastapi import FastAPI
+    from fastapi import FastAPI, Request, Response
     from pydantic import BaseModel
 
     app = FastAPI(title="okuro-embed", version="1.1.0")
@@ -331,14 +476,17 @@ def create_app():
             _batcher_task = None
 
     @app.post("/embed", response_model=EmbedResponse)
-    async def embed(req: EmbedRequest):
+    async def embed(req: EmbedRequest, request: Request):
         if not req.texts:
             return EmbedResponse(embeddings=[], model=_model_name, count=0)
         assert _queue is not None, "embed server not initialized"
         loop = asyncio.get_running_loop()
         pending = _PendingRequest(texts=req.texts, future=loop.create_future())
         await _queue.put(pending)
-        vectors = await pending.future
+        vectors = await _answer_or_abandon(pending, request)
+        if vectors is None:
+            # Nobody reads this: the client is gone. 499 = client closed request.
+            return Response(status_code=499)
         return EmbedResponse(
             embeddings=vectors,
             model=_model_name,
@@ -362,6 +510,10 @@ def create_app():
             "status": "ok" if loaded else "loading",
             "model": _model_name,
             "tier": _TIER_SPEC.tier,
+            # The tier the config / unit asked for; differs from "tier" only
+            # when its model was not on disk (see _runnable_spec).
+            "configured_tier": _CONFIGURED_SPEC.tier,
+            "fallback": _FALLBACK_REASON,
             "loaded": loaded,
             "load_time_s": round(_load_time, 2),
             "dimensions": _model_dim,
@@ -373,6 +525,9 @@ def create_app():
             "max_batch_size": _MAX_BATCH_SIZE,
             "max_seq_length": _MAX_SEQ_LEN,
             "batch_window_ms": _BATCH_WINDOW_MS,
+            "encode_batch": _encode_batch,
+            "abandoned_requests": _abandoned_requests,
+            "abandoned_texts": _abandoned_texts,
         }
 
     return app
@@ -396,9 +551,17 @@ def main():
 
     host = os.environ.get("OKURO_EMBED_HOST", "127.0.0.1")
     port = embed_port()
+    # Same bound as okuro-orchestrator: uvicorn owns SIGTERM; the thread joins
+    # at interpreter exit are what nothing else bounds.
+    from okuro.system import exit_deadline
+
+    exit_deadline.arm_at_exit("okuro-embed")
     try:
+        from okuro.keys.local_trust import IdentityGuard
+
         uvicorn.run(
-            create_app(),
+            # K6: a trusted local user by its socket's UID, else an inference token
+            IdentityGuard(create_app(), surface="embed"),
             host=host,
             port=port,
             log_level="warning",

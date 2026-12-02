@@ -5,6 +5,7 @@
 #          where on this host's GPUs and RAM a model could actually run.
 # index:
 #   def estimate_vram | def kv_cache_gb | def estimate_vram_detailed
+#   def kv_cache_layout_gb | def describe_kv_layout (hybrid / sliding-window KV)
 #   def fits_gpu | def recommend_gpu          (the pre-P3 surface, kept)
 #   def detect_hardware | class Subject | class Placement
 #   def fit | def fit_unit | def fit_release  (the placement space, ruling 6)
@@ -130,6 +131,49 @@ def kv_cache_gb(
     return total_bytes / (1024 ** 3)
 
 
+def kv_cache_layout_gb(
+    layout: list[dict] | None,
+    context_length: int,
+    bytes_per_elem: int = _KV_BYTES_F16,
+) -> float:
+    """KV-cache GB for a model whose blocks do NOT all cache the context.
+
+    ``layout`` is ``gguf_header.kv_layout``'s grouping — ``{layers, kv_heads,
+    k_dim, v_dim, window}``. Only blocks that own a K projection appear in it
+    (a hybrid model's recurrent blocks are absent), and a sliding-window
+    block caches ``min(ctx, window x SWA_SEQS + SWA_UBATCH)`` tokens, the size
+    llama.cpp allocates for it. Returns 0 for an empty/absent layout.
+    """
+    if not layout or not context_length:
+        return 0.0
+    from okuro.ai_models.gguf_header import SWA_SEQS, SWA_UBATCH
+
+    total = 0
+    for grp in layout:
+        tokens = context_length
+        if grp.get("window"):
+            tokens = min(context_length,
+                         int(grp["window"]) * SWA_SEQS + SWA_UBATCH)
+        total += (int(grp.get("layers") or 0) * int(grp.get("kv_heads") or 0)
+                  * (int(grp.get("k_dim") or 0) + int(grp.get("v_dim") or 0))
+                  * tokens * bytes_per_elem)
+    return total / (1024 ** 3)
+
+
+def describe_kv_layout(layout: list[dict], n_layers: Optional[int] = None) -> str:
+    """One line naming which blocks cache what — for a fit's ``why``."""
+    parts = []
+    for grp in layout:
+        span = (f"window {grp['window']}" if grp.get("window")
+                else "full ctx")
+        parts.append(f"{grp['layers']}L x {grp['kv_heads']} kv-heads x "
+                     f"{grp['k_dim']}/{grp['v_dim']} k/v-dim, {span}")
+    kv_layers = sum(int(g.get("layers") or 0) for g in layout)
+    head = (f"{kv_layers} of {n_layers} blocks carry KV"
+            if n_layers else f"{kv_layers} blocks carry KV")
+    return f"{head}: " + "; ".join(parts)
+
+
 def estimate_vram_detailed(
     param_b: float | None,
     quantization: str | None,
@@ -139,6 +183,8 @@ def estimate_vram_detailed(
     head_dim: int | None = None,
     context_length: int = 8192,
     kv_bytes: int = _KV_BYTES_F16,
+    n_kv_layers: int | None = None,
+    kv_layout: list[dict] | None = None,
 ) -> dict:
     """VRAM requirement with a transparent breakdown — the rock-solid estimate.
 
@@ -148,13 +194,21 @@ def estimate_vram_detailed(
     ``1GB × ctx/8K`` heuristic and flags ``exact=False`` so callers know the
     figure is a guess, not a guarantee.
 
+    Hybrid / sliding-window models: ``kv_layout`` (per-group geometry) wins,
+    else ``n_kv_layers`` replaces ``n_layers`` — a Qwen3.5 27B has 65 blocks
+    but only 17 own a KV cache. Both absent = the dense formula, unchanged.
+
     Returns {weights, kv_cache, overhead, total, exact}.
     """
     pb = float(param_b or 0)
     gb_per_b = QUANT_GB_PER_B.get((quantization or "Q4_K_M").upper(), 0.65)
     weights = pb * gb_per_b
 
-    kv = kv_cache_gb(n_layers or 0, n_kv_heads or 0, head_dim or 0, context_length, kv_bytes)
+    if kv_layout:
+        kv = kv_cache_layout_gb(kv_layout, context_length, kv_bytes)
+    else:
+        kv = kv_cache_gb(n_kv_layers or n_layers or 0, n_kv_heads or 0,
+                         head_dim or 0, context_length, kv_bytes)
     exact = kv > 0
     if not exact:
         kv = CONTEXT_OVERHEAD_GB * (context_length / 8192)
@@ -314,6 +368,10 @@ _SPEED_ORDER = {SPEED_FAST: 0, SPEED_USABLE: 1, SPEED_SLOW: 2}
 BASIS_GGUF = "gguf-header"
 BASIS_HEURISTIC = "param-heuristic"
 BASIS_MEDIA = "media-estimate"
+#: The kind of model is unknown (facts.kind_of_* found no evidence): the
+#: placement is weights + runtime overhead only, with no KV-cache or
+#: activation term, because either would be a guess about what it is.
+BASIS_SIZE = "size-only"
 
 MODE_SINGLE = "single-gpu"
 MODE_SPLIT = "gpu-split"
@@ -370,15 +428,33 @@ class Hardware:
     ram_available_gb: float = 0.0
     cpu_threads: int = 0
     now_known: bool = False
+    #: the host RAM okuro's GPU runtimes may use together (the runtime slice's
+    #: admission line, inference.runtime_slice) — None: no budget on this host
+    ram_budget_gb: Optional[float] = None
+    #: what a RAM spill could get RIGHT NOW (min(MemAvailable, the budget's
+    #: unbooked part)) — None unless measured with ``now=True``
+    ram_free_now_gb: Optional[float] = None
 
     @property
     def vram_total_gb(self) -> float:
         return sum(g.total_gb for g in self.gpus)
 
+    @property
+    def ram_idle_gb(self) -> float:
+        """The RAM a placement may spill into when okuro's GPUs are idle: the
+        runtimes' budget where there is one (measured 2026-11-16: discovery
+        weighed spills against the whole machine's free RAM while the runtimes
+        were capped at 88 GB together), else what the kernel says is free."""
+        return float(self.ram_budget_gb) if self.ram_budget_gb is not None \
+            else self.ram_available_gb
+
     def to_dict(self) -> dict:
         return {"gpus": [g.to_dict() for g in self.gpus],
                 "ram_total_gb": round(self.ram_total_gb, 1),
                 "ram_available_gb": round(self.ram_available_gb, 1),
+                "ram_budget_gb": None if self.ram_budget_gb is None else round(self.ram_budget_gb, 1),
+                "ram_free_now_gb": (None if self.ram_free_now_gb is None
+                                    else round(self.ram_free_now_gb, 1)),
                 "cpu_threads": self.cpu_threads,
                 "now_known": self.now_known}
 
@@ -482,7 +558,47 @@ def detect_hardware(*, now: bool = False) -> Hardware:
         threads = os.cpu_count() or 0
     except Exception:
         pass
-    return Hardware(tuple(gpus), total, avail, threads, now_known)
+    budget = _ram_budget_gb()
+    free_now = None
+    if now:
+        free_now = avail
+        if budget is not None:
+            try:
+                from okuro.inference.broker import Broker
+
+                unbooked = Broker().ram_report().get("free_gb")
+                if unbooked is not None:
+                    free_now = min(avail, float(unbooked))
+            except Exception as exc:  # noqa: BLE001 — the kernel's figure alone
+                log.debug("host-RAM bookings unavailable: %s", exc)
+    return Hardware(tuple(gpus), total, avail, threads, now_known,
+                    ram_budget_gb=budget, ram_free_now_gb=free_now)
+
+
+def _ram_budget_gb() -> Optional[float]:
+    """The GPU runtimes' shared host-RAM admission line, or None (no budget)."""
+    try:
+        from okuro.inference.runtime_slice import budget
+
+        b = budget()
+        return float(b["high_gb"]) if b else None
+    except Exception as exc:  # noqa: BLE001 — no slice support: no budget
+        log.debug("runtime RAM budget unavailable: %s", exc)
+        return None
+
+
+def _media_spans_cards() -> bool:
+    """Whether a picture/video runtime here sees two or more cards — what the
+    'encoders on the second card' layout needs. Measured 2026-11-16: each
+    ComfyUI runtime saw exactly one card (system_stats), yet discovery counted
+    that layout as a way to run a model."""
+    try:
+        from okuro.inference.comfy import studio_runtimes
+
+        return any(len(rt.get("gpus") or []) >= 2 for rt in studio_runtimes() or [])
+    except Exception as exc:  # noqa: BLE001 — unknown: the layout is not offered
+        log.debug("runtime card spans unavailable: %s", exc)
+        return False
 
 
 # --- subject ----------------------------------------------------------------
@@ -507,6 +623,8 @@ class Subject:
     params_active_b: _Opt[float] = None
     is_moe: bool = False
     modality: str = "text"
+    kind_basis: _Opt[str] = None    # facts.Kind.basis — where `modality` came from
+    kind_detail: _Opt[str] = None
     context: int = DEFAULT_CONTEXT
     gguf_path: _Opt[str] = None
     status: str = "ok"
@@ -516,6 +634,10 @@ class Subject:
     @property
     def is_media(self) -> bool:
         return self.modality in MEDIA_MODALITIES
+
+    @property
+    def is_unknown(self) -> bool:
+        return self.modality == "unknown"
 
     def dims(self) -> _Opt[dict]:
         """Attention dims from the GGUF header, read at most once."""
@@ -529,7 +651,8 @@ class Subject:
                 "name": self.name, "size_gb": round(self.size_gb, 2),
                 "quant": self.quant, "params_total_b": self.params_total_b,
                 "params_active_b": self.params_active_b, "is_moe": self.is_moe,
-                "modality": self.modality, "context": self.context,
+                "modality": self.modality, "kind_basis": self.kind_basis,
+                "kind_detail": self.kind_detail, "context": self.context,
                 "status": self.status}
 
 
@@ -573,6 +696,17 @@ def _kv_for(subject: Subject) -> tuple[float, str, str]:
     number whose basis is unknown is a number nobody can check.
     """
     dims = subject.dims()
+    if dims and dims.get("kv_layout"):
+        # Hybrid / sliding-window: only the blocks that own a K projection
+        # cache anything, and a sliding block caches its window, not the
+        # context. Multiplying by block_count is what reported 65 GB of KV for
+        # a Qwen3.5 27B that measures 32.7 GB for the whole server.
+        kv = kv_cache_layout_gb(dims["kv_layout"], subject.context)
+        if kv > 0:
+            return kv, BASIS_GGUF, (
+                f"KV exact from the GGUF header "
+                f"({describe_kv_layout(dims['kv_layout'], dims.get('n_layers'))}"
+                f" at {subject.context} ctx)")
     if dims and dims.get("n_layers") and dims.get("n_kv_heads") and dims.get("head_dim"):
         kv = kv_cache_gb(dims["n_layers"], dims["n_kv_heads"], dims["head_dim"],
                          subject.context)
@@ -613,6 +747,10 @@ def _weights_gb(subject: Subject) -> tuple[float, str]:
     return 0.0, "size unknown"
 
 
+def _ram_word(hw: Hardware) -> str:
+    return "the GPU runtimes may use" if hw.ram_budget_gb is not None else "available"
+
+
 def _fits_now(need_by_gpu: dict[str, float], hw: Hardware) -> Optional[bool]:
     """Does this placement fit what is free RIGHT NOW? None when unknown."""
     if not hw.now_known:
@@ -636,6 +774,8 @@ def _place(mode, gpu, need_by_gpu, ram_gb, offloaded_pct, speed, fits_idle,
     re-proportioned to free VRAM rather than to total VRAM.
     """
     now = _fits_now(now_by_gpu or need_by_gpu, hw) if fits_idle else False
+    if now and ram_gb and hw.ram_free_now_gb is not None and ram_gb > hw.ram_free_now_gb:
+        now = False                     # the cards have room, the RAM it spills into has not
     return Placement(
         mode=mode, gpu=gpu,
         est_vram_gb=sum(need_by_gpu.values()),
@@ -668,23 +808,36 @@ def _eval_single(s: Subject, hw: Hardware, w: float, kv: float, basis: str,
 
 def _eval_split(s: Subject, hw: Hardware, w: float, kv: float, basis: str,
                 kv_how: str) -> list[Placement]:
-    """Tensor-split across every card, in proportion to VRAM.
+    """Tensor-split across every card, in proportion to the ROOM each has.
 
     llama.cpp's ``--tensor-split`` semantics, which is what tm-inference's
     SPLIT target already drives. The trap this models and a naive "add the
     cards together" does not: the runtime overhead and the safety margin are
     paid ONCE PER CARD, because each has its own CUDA context and compute
     buffer.
+
+    The model is shared by each card's room AFTER that per-card cost, not by
+    its size: by size, the fixed cost weighs more on the smaller card, so it
+    overflowed first while the bigger one kept room — measured 2026-11-01, a
+    524k Qwen3-Coder-Next asked 19.70 GB of a card with 19.5 bookable while
+    the other kept 3.7 GB spare. By room, every card keeps about the same
+    share of its own slack — the smaller one slightly more, since the runtime
+    floor counts as fixed while a big share's overhead is already above it —
+    and the split fits when the model fits the cards' combined room.
     """
     if len(hw.gpus) < 2 or hw.vram_total_gb <= 0:
         return []
+    fixed = _need(0.0, 0.0)            # what a card pays before any of the model lands
 
-    def shares(weight_by_gpu: dict[str, float], denom: float) -> dict[str, float]:
-        return {name: _need(w * (v / denom), kv * (v / denom))
-                for name, v in weight_by_gpu.items()}
+    def shares(cap_by_gpu: dict[str, float]) -> dict[str, float]:
+        room = {name: cap - fixed for name, cap in cap_by_gpu.items()}
+        if min(room.values()) <= 0:    # a card that cannot even hold its own cost:
+            room = dict(cap_by_gpu)    # the size ratio (it will not fit either way)
+        denom = sum(room.values()) or 1.0
+        return {name: _need(w * (r / denom), kv * (r / denom)) for name, r in room.items()}
 
     totals = {g.name: g.total_gb for g in hw.gpus}
-    need_by = shares(totals, hw.vram_total_gb)
+    need_by = shares(totals)
     fits = all(need_by[g.name] <= g.total_gb for g in hw.gpus)
 
     # `--tensor-split` is a RATIO the caller picks, not a fixed property of the
@@ -697,10 +850,10 @@ def _eval_split(s: Subject, hw: Hardware, w: float, kv: float, basis: str,
     if hw.now_known and all(v is not None for v in frees.values()):
         free_total = sum(frees.values())  # type: ignore[arg-type]
         if free_total > 0:
-            now_by = shares(frees, free_total)  # type: ignore[arg-type]
+            now_by = shares(frees)  # type: ignore[arg-type]
 
     name = "+".join(g.name for g in hw.gpus)
-    ratio = ":".join(f"{g.total_gb:.0f}" for g in hw.gpus)
+    ratio = ":".join(f"{max(0.0, g.total_gb - fixed):.0f}" for g in hw.gpus)
     extra = ""
     if s.is_moe:
         extra = (" Expert offload does not balance itself across unequal "
@@ -710,7 +863,7 @@ def _eval_split(s: Subject, hw: Hardware, w: float, kv: float, basis: str,
                   "VRAM, which is what the tensor-split flag is for.")
     return [_place(
         MODE_SPLIT, name, need_by, 0.0, 0.0, SPEED_FAST, fits, basis,
-        f"weights spread {ratio} by VRAM: "
+        f"weights spread {ratio} by room after each card's own cost: "
         + ", ".join(f"{k} {v:.1f} GB" for k, v in need_by.items())
         + f". Runtime overhead and safety are paid per card. {kv_how}.{extra}",
         hw, now_by_gpu=now_by)]
@@ -735,7 +888,7 @@ def _eval_offload(s: Subject, hw: Hardware, w: float, kv: float, basis: str,
         # it is the split, reported a second time under a slower name. Emitting
         # it would put an "offload" row that offloads nothing on the card.
         return []
-    fits = offloaded <= hw.ram_available_gb
+    fits = offloaded <= hw.ram_idle_gb
     speed = SPEED_USABLE if pct <= OFFLOAD_USABLE_MAX_PCT else SPEED_SLOW
     need_by = {g.name: min(g.total_gb, on_gpu * (g.total_gb / hw.vram_total_gb)
                            + _overhead(w * (g.total_gb / hw.vram_total_gb))
@@ -745,8 +898,8 @@ def _eval_offload(s: Subject, hw: Hardware, w: float, kv: float, basis: str,
     return [_place(
         MODE_OFFLOAD, name, need_by, offloaded, pct, speed, fits, basis,
         f"{on_gpu:.1f} of {model:.1f} GB on the GPUs, {offloaded:.1f} GB "
-        f"({pct:.0f}%) in system RAM against {hw.ram_available_gb:.1f} GB "
-        f"available. {speed} because {pct:.0f}% offloaded is "
+        f"({pct:.0f}%) in system RAM against {hw.ram_idle_gb:.1f} GB "
+        f"{_ram_word(hw)}. {speed} because {pct:.0f}% offloaded is "
         f"{'at or under' if pct <= OFFLOAD_USABLE_MAX_PCT else 'over'} the "
         f"{OFFLOAD_USABLE_MAX_PCT:.0f}% host-bandwidth threshold. {kv_how}.",
         hw)]
@@ -773,7 +926,7 @@ def _eval_moe(s: Subject, hw: Hardware, w: float, kv: float, basis: str,
     need = _need(gpu_w, kv)
     out = []
     for g in hw.gpus:
-        fits = need <= g.total_gb and ram <= hw.ram_available_gb
+        fits = need <= g.total_gb and ram <= hw.ram_idle_gb
         out.append(_place(
             MODE_MOE, g.name, {g.name: need}, ram,
             100.0 * (1 - frac), SPEED_USABLE, fits, basis,
@@ -784,7 +937,7 @@ def _eval_moe(s: Subject, hw: Hardware, w: float, kv: float, basis: str,
                if floored else "")
             + f" -> {gpu_w:.1f} GB resident + {kv:.1f} GB KV = {need:.1f} GB on "
               f"{g.name} ({g.total_gb:.1f} GB), {ram:.1f} GB of cold experts in "
-              f"RAM against {hw.ram_available_gb:.1f} GB. {kv_how}.",
+              f"RAM against {hw.ram_idle_gb:.1f} GB {_ram_word(hw)}. {kv_how}.",
             hw))
     return out
 
@@ -793,11 +946,11 @@ def _eval_cpu(s: Subject, hw: Hardware, w: float, kv: float, basis: str,
               kv_how: str) -> list[Placement]:
     """No GPU at all."""
     model = w + kv
-    fits = model <= hw.ram_available_gb
+    fits = model <= hw.ram_idle_gb
     return [_place(
         MODE_CPU, "", {}, model, 100.0, SPEED_SLOW, fits, basis,
         f"{model:.1f} GB entirely in system RAM against "
-        f"{hw.ram_available_gb:.1f} GB available, on {hw.cpu_threads} CPU "
+        f"{hw.ram_idle_gb:.1f} GB {_ram_word(hw)}, on {hw.cpu_threads} CPU "
         f"threads. {kv_how}.",
         hw)]
 
@@ -829,6 +982,7 @@ def _eval_media(s: Subject, hw: Hardware, w: float, basis: str) -> list[Placemen
             f"{g.total_gb:.1f} GB. {est}.", hw))
 
     if len(hw.gpus) >= 2:
+        spans = _media_spans_cards()
         prime, second = hw.gpus[0], hw.gpus[1]
         dit = w * (1 - MEDIA_ENCODER_FRAC)
         enc = w * MEDIA_ENCODER_FRAC
@@ -838,11 +992,14 @@ def _eval_media(s: Subject, hw: Hardware, w: float, basis: str) -> list[Placemen
             MODE_MEDIA_ENCODERS, f"{prime.name}+{second.name}", need_by, 0.0,
             0.0, SPEED_FAST,
             need_by[prime.name] <= prime.total_gb
-            and need_by[second.name] <= second.total_gb,
+            and need_by[second.name] <= second.total_gb
+            and spans,
             BASIS_MEDIA,
             f"transformer {dit:.1f} GB on {prime.name}, text encoders "
             f"{enc:.1f} GB on {second.name} "
-            f"({MEDIA_ENCODER_FRAC:.0%} of bytes assumed to be encoders). {est}.",
+            f"({MEDIA_ENCODER_FRAC:.0%} of bytes assumed to be encoders). {est}."
+            + ("" if spans else " Not runnable here: no picture/video runtime on this "
+                                "host sees two cards."),
             hw))
 
     g0 = hw.gpus[0]
@@ -852,10 +1009,10 @@ def _eval_media(s: Subject, hw: Hardware, w: float, basis: str) -> list[Placemen
     out.append(_place(
         MODE_MEDIA_SWAP, g0.name, {g0.name: need_sw}, swap,
         MEDIA_BLOCK_SWAP_FRAC * 100, SPEED_USABLE,
-        need_sw <= g0.total_gb and swap <= hw.ram_available_gb, BASIS_MEDIA,
+        need_sw <= g0.total_gb and swap <= hw.ram_idle_gb, BASIS_MEDIA,
         f"{MEDIA_BLOCK_SWAP_FRAC:.0%} of the transformer blocks swapped to RAM: "
         f"{need_sw:.1f} GB on {g0.name}, {swap:.1f} GB in RAM against "
-        f"{hw.ram_available_gb:.1f} GB. {est}.", hw))
+        f"{hw.ram_idle_gb:.1f} GB {_ram_word(hw)}. {est}.", hw))
 
     quant = (s.quant or "").upper()
     if quant in ("BF16", "FP16", "F16", "FP32", "F32", ""):
@@ -896,7 +1053,27 @@ def fit(subject: Subject, hardware: Optional[Hardware] = None, *,
                 "runnable_idle": False, "runnable_now": False,
                 "reason": f"no size for this subject ({w_how}) — nothing to place"}
 
-    if subject.is_media:
+    # What a model MAKES (its kind) and how it RUNS are two facts. A speech or
+    # music model built on an LLM is `audio` by kind and autoregressive by
+    # construction: a GGUF header that declares an attention/KV layout proves
+    # a KV cache, and then the exact text arithmetic is the right one whatever
+    # the kind says.
+    header_kv = basis == BASIS_GGUF
+    media = subject.is_media and not header_kv
+    if subject.is_unknown and not header_kv:
+        # No evidence says what this model is, so neither the KV cache of a
+        # chat model nor the activations of a diffusion model is charged:
+        # either would be a guess dressed up as arithmetic.
+        kv, basis = 0.0, BASIS_SIZE
+        kv_how = (f"kind unknown ({subject.kind_detail or 'no evidence'}): weights and "
+                  f"runtime overhead only — no KV-cache or activation term")
+        # every way the weights alone could be placed: a model too big for one
+        # card is not "too big to run" because nothing says what it is
+        placements.extend(_eval_single(subject, hw, w, kv, basis, kv_how))
+        placements.extend(_eval_split(subject, hw, w, kv, basis, kv_how))
+        placements.extend(_eval_offload(subject, hw, w, kv, basis, kv_how))
+        placements.extend(_eval_moe(subject, hw, w, kv, basis, kv_how))
+    elif media:
         placements.extend(_eval_media(subject, hw, w, BASIS_MEDIA))
     else:
         placements.extend(_eval_single(subject, hw, w, kv, basis, kv_how))
@@ -904,7 +1081,7 @@ def fit(subject: Subject, hardware: Optional[Hardware] = None, *,
         placements.extend(_eval_offload(subject, hw, w, kv, basis, kv_how))
         placements.extend(_eval_moe(subject, hw, w, kv, basis, kv_how))
     placements.extend(_eval_cpu(subject, hw, w, kv,
-                                BASIS_MEDIA if subject.is_media else basis,
+                                BASIS_MEDIA if media else basis,
                                 kv_how))
 
     # Feasible first, then fast before slow, then the smallest footprint. A
@@ -925,7 +1102,9 @@ def fit(subject: Subject, hardware: Optional[Hardware] = None, *,
         "weights_gb": round(w, 2),
         "weights_basis": w_how,
         "kv_gb": round(kv, 2),
-        "basis": BASIS_MEDIA if subject.is_media else basis,
+        "basis": BASIS_MEDIA if media else basis,
+        "kind": {"modality": subject.modality, "basis": subject.kind_basis,
+                 "detail": subject.kind_detail},
         "placements": [p.to_dict() for p in placements],
         "best": feasible_idle[0].to_dict() if feasible_idle else None,
         "best_now": feasible_now[0].to_dict() if feasible_now else None,
@@ -1005,14 +1184,12 @@ def unit_modality(unit: dict) -> str:
 
     P4 needs this to answer "does this category have anything installed at
     all", which is what makes a candidate in an empty category interesting with
-    no relation to compare against.
+    no relation to compare against. The answer is :func:`facts.kind_of_unit`'s
+    — ``unknown`` when nothing says, never a silent ``text``.
     """
-    from okuro.ai_models import lineage as L
+    from okuro.ai_models.facts import kind_of_unit
 
-    family = unit.get("family")
-    if family:
-        return L.modality_for_family(family) or "text"
-    return _modality_for(unit.get("rel_path"))
+    return kind_of_unit(unit).modality
 
 
 def subject_from_unit(unit: dict, *, context: Optional[int] = None) -> Subject:
@@ -1039,14 +1216,13 @@ def subject_from_unit(unit: dict, *, context: Optional[int] = None) -> Subject:
     active = pick("params_active_b", "params_active_b")
     quant = pick("quant", "quant")
 
-    # Modality from the FAMILY when one is known, whether it came from the
-    # stored column or from a fresh parse; the category directory is only the
-    # fallback. See _modality_for for the bug that settled the precedence.
-    family = unit.get("family") or getattr(parsed, "family", None)
-    if family:
-        modality = L.modality_for_family(family) or "text"
-    else:
-        modality = _modality_for(unit.get("rel_path"), parsed)
+    # The kind from okuro's one reader: the mode classifier's verdict, then the
+    # unit's own files and place (family before folder — see _modality_for for
+    # the bug that settled that), else unknown.
+    from okuro.ai_models.facts import kind_of_unit
+
+    kind = kind_of_unit(unit, parsed=parsed)
+    modality = kind.modality
 
     gguf = None
     if (unit.get("format") or "") == "gguf":
@@ -1061,7 +1237,7 @@ def subject_from_unit(unit: dict, *, context: Optional[int] = None) -> Subject:
         size_gb=(unit.get("size_bytes") or 0) / _GiB,
         quant=quant, params_total_b=total, params_active_b=active,
         is_moe=bool(active),
-        modality=modality,
+        modality=modality, kind_basis=kind.basis, kind_detail=kind.detail,
         context=context or fit_context(),
         gguf_path=gguf, status=str(unit.get("status") or "ok"),
         note=unit.get("note"),
@@ -1102,29 +1278,32 @@ def subject_from_release(candidate: Any, *, size_gb: Optional[float] = None,
 
     ``candidate`` may be a catalog id / HF name, a ``model_discoveries`` row, or
     anything with the same attributes. Nothing is downloaded and nothing is
-    opened: a release is placed on its card size and its parsed name alone.
+    opened: a release is placed on its card size and its parsed name; its KIND
+    comes from :func:`facts.kind_of_release` — the caller's, else the discovery
+    record's, else the name's, else unknown. A bare reference used to skip the
+    record and read the name alone, which sized image models as chat models.
     """
     from okuro.ai_models import lineage as L
+    from okuro.ai_models.facts import kind_of_release
 
     if isinstance(candidate, dict):
         name = str(candidate.get("display_name") or candidate.get("catalog_id") or "")
         cid = str(candidate.get("catalog_id") or name)
         size_gb = size_gb if size_gb is not None else candidate.get("size_gb")
-        modality = modality or candidate.get("modality")
     else:
         name = str(getattr(candidate, "display_name", None) or candidate)
         cid = str(getattr(candidate, "catalog_id", None) or name)
         size_gb = (size_gb if size_gb is not None
                    else getattr(candidate, "size_gb", None))
-        modality = modality or getattr(candidate, "modality", None)
 
+    kind = kind_of_release(candidate, modality=modality)
     p = L.parse(name)
     return Subject(
         kind="release", subject_id=cid, name=name,
         size_gb=float(size_gb or 0.0), quant=p.quant,
         params_total_b=p.params_total_b, params_active_b=p.params_active_b,
         is_moe=p.is_moe,
-        modality=(modality or p.modality or "text"),
+        modality=kind.modality, kind_basis=kind.basis, kind_detail=kind.detail,
         context=context or fit_context(),
     )
 
@@ -1176,9 +1355,13 @@ def _store_tier(store: Optional[str]) -> Optional[str]:
 
 def fit_release(candidate: Any, hardware: Optional[Hardware] = None, *,
                 now: bool = False, size_gb: Optional[float] = None,
-                context: Optional[int] = None) -> dict:
-    """Placement space for a discovery candidate. P4's entry point."""
-    return fit(subject_from_release(candidate, size_gb=size_gb,
+                context: Optional[int] = None,
+                modality: Optional[str] = None) -> dict:
+    """Placement space for a discovery candidate. P4's entry point.
+
+    ``modality`` is a kind the caller KNOWS (research, a row it holds); without
+    it the kind is read by :func:`facts.kind_of_release`."""
+    return fit(subject_from_release(candidate, size_gb=size_gb, modality=modality,
                                     context=context), hardware, now=now)
 
 
@@ -1274,6 +1457,7 @@ __all__ = [
     # pre-P3 surface, unchanged for existing callers (Map A: bundle, catalog)
     "QUANT_GB_PER_B", "CONTEXT_OVERHEAD_GB",
     "estimate_vram", "estimate_vram_detailed", "kv_cache_gb",
+    "kv_cache_layout_gb", "describe_kv_layout",
     "fits_gpu", "recommend_gpu",
     # P3 placement space
     "BASIS_GGUF", "BASIS_HEURISTIC", "BASIS_MEDIA",

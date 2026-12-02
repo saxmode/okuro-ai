@@ -193,7 +193,9 @@ def _build_briefing(topic: str) -> dict[str, Any]:
     body: str
     try:
         from okuro.bridge.invoke import invoke
-        result = invoke(prompt, capability="translate", system_prompt=system_prompt, timeout=120)
+        # R3 — a translation: tool mode, no agent session.
+        result = invoke(prompt, capability="translate", system_prompt=system_prompt,
+                        timeout=120, tool=True)
         if isinstance(result, dict) and result.get("success"):
             body = _briefing_body(topic, str(result.get("output") or ""))
         else:

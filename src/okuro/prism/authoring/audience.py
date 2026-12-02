@@ -11,10 +11,12 @@
 #   rewrite source claim; a statement that asserts a fact its source does not support
 #   BLOCKS with the precise path, and the rewrite is re-asked once naming the offence.
 #   No invented fact can survive — by construction. Structure is untouched, so the
-#   ladder/coverage/accuracy gates stay green on the rewritten ladder.
+#   ladder/coverage/accuracy gates stay green on the rewritten ladder. The
+#   statement-level loop (check_statements) is shared with the workflow's gate
+#   (workflow/entail.py): one entailment machine, two callers.
 # index:
-#   StatementCheck / EntailmentReport / EntailmentBlocked
-#   check_entailment / rewrite_ladder
+#   Statement / StatementCheck / EntailmentReport / EntailmentBlocked
+#   check_statements / check_entailment / rewrite_ladder
 # AGENT_HEADER_END -->
 """Engine 1 — audience translation over the resolution ladder.
 
@@ -51,15 +53,33 @@ _MAX_REWRITE_REASK = 1   # one bounded re-ask on an entailment failure, then BLO
 
 
 @dataclass(frozen=True)
+class Statement:
+    """One statement to verify: ``text`` must be entailed by ``source``.
+
+    ``cites`` are the verbatim source spans the statement says it draws on —
+    shown to the judge as a pointer and kept for the report, never a substitute
+    for ``source``: a statement is judged against the whole trusted text.
+    """
+
+    path: str
+    text: str
+    source: str
+    cites: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class StatementCheck:
     """One rewritten statement checked against its source. ``path`` locates it
     (``<topic_id>/claim/<claim_id>`` or ``<topic_id>/l4_body``); ``added`` lists the
-    facts the rewrite asserted that the source does not entail (empty on pass)."""
+    facts the rewrite asserted that the source does not entail (empty on pass).
+    ``unverified`` means no verdict was reached (the judge failed or skipped the
+    statement) — it is NOT a pass, and a gate treats it as one it cannot ship."""
 
     path: str
     passed: bool
     added: list[dict[str, str]] = field(default_factory=list)
     note: str = ""
+    unverified: bool = False
 
 
 @dataclass
@@ -104,6 +124,79 @@ def _claim_source_text(c: Claim) -> str:
     return "\n".join(p for p in parts if p).strip()
 
 
+#: Statements judged per call when they share one source. A statement is still
+#: judged on its own — batching only stops the same source being sent N times.
+_BATCH = 16
+
+
+def _verdict(path: str, res: Any, fallback_note: str = "") -> StatementCheck:
+    """One judge result -> StatementCheck. Anything but a real verdict is
+    UNVERIFIED: a missing or malformed answer must never read as a pass."""
+    if not isinstance(res, dict) or res.get("unverified") or "passed" not in res:
+        note = (res.get("note") if isinstance(res, dict) else "") or fallback_note \
+            or "the judge returned no verdict for this statement"
+        return StatementCheck(path, False, note=note, unverified=True)
+    return StatementCheck(path, bool(res.get("passed")),
+                          added=list(res.get("added") or []), note=res.get("note", ""))
+
+
+def check_statements(
+    statements: list[Statement],
+    *,
+    provider: Optional[str] = None,
+    entail_fn: Optional[Callable[..., dict[str, Any]]] = None,
+    batch_fn: Optional[Callable[..., dict[str, Any]]] = None,
+    batch_size: int = _BATCH,
+) -> EntailmentReport:
+    """Verify every statement is entailed by its own source — the per-statement
+    loop behind both the compiler's rewrite gate and the workflow's author gate.
+
+    A statement whose text is empty or identical to its source cannot add a
+    fact and passes without a call. ``entail_fn(source, text)`` judges one pair
+    at a time (the historical contract, kept for injection). Without it,
+    statements that share a source go to ``batch_fn(source, [(path, text,
+    cites)])`` — default ``critic.critique_entailment_batch`` — which returns a
+    verdict per path. A judge failure leaves its statements UNVERIFIED, never
+    passed.
+    """
+    out: list[Optional[StatementCheck]] = [None] * len(statements)
+    todo: list[int] = []
+    for i, s in enumerate(statements):
+        text = (s.text or "").strip()
+        if not text or text == (s.source or "").strip():
+            out[i] = StatementCheck(s.path, True)
+        else:
+            todo.append(i)
+
+    if entail_fn is not None:
+        for i in todo:
+            s = statements[i]
+            out[i] = _verdict(s.path, entail_fn(s.source, s.text, provider=provider))
+    elif todo:
+        if batch_fn is None:
+            from okuro.prism.critic import critique_entailment_batch as batch_fn  # type: ignore
+        groups: dict[str, list[int]] = {}
+        for i in todo:
+            groups.setdefault(statements[i].source, []).append(i)
+        for source, idxs in groups.items():
+            for k in range(0, len(idxs), max(1, batch_size)):
+                chunk = idxs[k:k + max(1, batch_size)]
+                failed = ""
+                try:
+                    res = batch_fn(source, [(statements[i].path, statements[i].text,
+                                             statements[i].cites) for i in chunk],
+                                   provider=provider) or {}
+                except Exception as exc:  # noqa: BLE001 — a judge outage is UNVERIFIED, reported
+                    logger.warning("entailment: judge failed on %d statement(s): %s",
+                                   len(chunk), exc)
+                    res, failed = {}, f"the judge failed: {exc}"
+                for i in chunk:
+                    out[i] = _verdict(statements[i].path, res.get(statements[i].path), failed)
+
+    checks = [c for c in out if c is not None]
+    return EntailmentReport(passed=all(c.passed for c in checks), checks=checks)
+
+
 def check_entailment(
     original: LadderDoc,
     rewritten: LadderDoc,
@@ -121,33 +214,22 @@ def check_entailment(
     if entail_fn is None:
         from okuro.prism.critic import critique_entailment as entail_fn  # type: ignore
 
-    checks: list[StatementCheck] = []
+    statements: list[Statement] = []
     tid = rewritten.topic_id
     for cid, rc in rewritten.claims.items():
         oc = original.claims.get(cid)
         if oc is None:
             continue
-        src = _claim_source_text(oc)
-        adapted = _claim_source_text(rc)
-        if not adapted or adapted == src:
-            # unchanged (or empty) text cannot add a fact — no judge call needed.
-            checks.append(StatementCheck(f"{tid}/claim/{cid}", True))
-            continue
-        res = entail_fn(src, adapted, provider=provider)
-        checks.append(StatementCheck(
-            f"{tid}/claim/{cid}", bool(res.get("passed")),
-            added=list(res.get("added") or []), note=res.get("note", "")))
+        statements.append(Statement(f"{tid}/claim/{cid}", _claim_source_text(rc),
+                                    _claim_source_text(oc)))
 
-    # the L4 reading body vs the original master doc.
+    # the L4 reading body vs the original master doc — checked only when changed.
     o_body = (original.l4.body or "").strip()
     r_body = (rewritten.l4.body or "").strip()
     if r_body and r_body != o_body:
-        res = entail_fn(o_body, r_body, provider=provider)
-        checks.append(StatementCheck(
-            f"{tid}/l4_body", bool(res.get("passed")),
-            added=list(res.get("added") or []), note=res.get("note", "")))
+        statements.append(Statement(f"{tid}/l4_body", r_body, o_body))
 
-    return EntailmentReport(passed=all(c.passed for c in checks), checks=checks)
+    return check_statements(statements, provider=provider, entail_fn=entail_fn)
 
 
 # ── the rewrite pass ─────────────────────────────────────────────────────────
@@ -312,6 +394,6 @@ def rewrite_ladder(
 
 
 __all__ = [
-    "StatementCheck", "EntailmentReport", "EntailmentBlocked",
-    "check_entailment", "rewrite_ladder",
+    "Statement", "StatementCheck", "EntailmentReport", "EntailmentBlocked",
+    "check_statements", "check_entailment", "rewrite_ladder",
 ]

@@ -47,13 +47,12 @@ def run(task, dry_run, provider, verbose):
         # ImportError on `execute_pipeline`.
         import shlex
         import subprocess
-        import sys
-        cmd = [
-            sys.executable, "-m", "okuro.orchestrator.engine",
-            task, "--yes",
-        ]
-        if provider:
-            cmd.extend(["--preferred-cli", provider])
+        from okuro.clock import local_now
+        from okuro.orchestrator.run_options import RunOptions
+
+        # B9 — the one option set and argv builder every creator uses.
+        cmd = RunOptions(yes=True, preferred_cli=provider or "", source="cli").engine_argv(
+            f"task-{local_now().strftime('%Y%m%d-%H%M%S')}", task)
         info(f"$ {shlex.join(cmd)}")
         rc = subprocess.call(cmd)
         if rc == 0:

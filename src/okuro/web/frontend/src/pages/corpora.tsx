@@ -1,4 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { knowCorporaScope, usePublishViewContext } from "@/shell/chat/view-context";
+import { coTargetRef, useCopresenceTarget } from "@/shell/chat/copresence";
+import { CoMark } from "@/shell/components/CoMark";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   RefreshCw,
@@ -12,8 +15,18 @@ import {
   Search,
   FileText,
   Layers,
+  ChevronDown,
+  ChevronUp,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import {
+  Dock,
+  dockRow,
+  useDockSelection,
+  useDockToast,
+  type DockItem,
+  type DockSelection,
+} from "@/components/ui/dock";
 import {
   ChangeSummary,
   SourceStatusBadge,
@@ -31,6 +44,11 @@ import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { formatAge } from "@/lib/format";
 import { useSectionTitle } from "@/shell/components/PageTitle";
+import { PathPicker } from "@/components/ui/path-picker";
+import { CorpusMediaPanel } from "@/components/corpora/corpus-media";
+import { JobProgress } from "@/components/jobs/job-progress";
+import type { AttachmentSummary, CaptionSummary, CorpusSyncAccepted } from "@/lib/corpus-media";
+import { conflictJobId, splitJob, type Job, type JobHandle } from "@/lib/jobs-api";
 
 /**
  * /corpora — make non-git document sources searchable.
@@ -56,6 +74,10 @@ type CorpusChange = {
   failed: number;
   errors?: string[];
   cortex?: { indexed: boolean; files_seen?: number; files_indexed?: number };
+  /** image captions this sync — see components/corpora/corpus-media.tsx */
+  captions?: CaptionSummary;
+  /** attachments ingested as files this sync */
+  attachments?: AttachmentSummary;
 };
 
 type Corpus = {
@@ -111,13 +133,15 @@ const corporaApi = {
       method: "POST",
       body: JSON.stringify(p),
     }),
+  /** always a corpus_sync job (202) — poll it with useJob */
   sync: ({ id, full = false }: { id: string; full?: boolean }) =>
-    api<{ id: string; status: string }>(
+    api<CorpusSyncAccepted>(
       `/api/corpora/${encodeURIComponent(id)}/sync${full ? "?full=true" : ""}`,
       { method: "POST" },
     ),
+  /** ONE corpus_sync job over `ids` (absent when every corpus was busy) */
   syncAll: (full = false) =>
-    api<{ accepted: number; ids: string[]; message: string }>(
+    api<{ accepted: number; ids: string[]; message: string } & Partial<JobHandle>>(
       `/api/corpora/sync-all${full ? "?full=true" : ""}`,
       { method: "POST" },
     ),
@@ -184,11 +208,19 @@ function CorpusChangeSummary({ change }: { change: CorpusChange | null }) {
 
 // ── Page ─────────────────────────────────────────────────────────────
 
+/** The section rail (CORPORA · FILES · …) is the KNOW/CORPORA mount's; this
+ *  page's plate carries only its own two actions. */
 export function CorporaPage() {
   const qc = useQueryClient();
   const [addOpen, setAddOpen] = useState(false);
-  const [removing, setRemoving] = useState<Corpus | null>(null);
   const [searching, setSearching] = useState<Corpus | null>(null);
+  /** the corpus whose images-and-attachments panel is open */
+  const [openId, setOpenId] = useState<string | null>(null);
+  /** corpus id → the corpus_sync job it follows; `settled` once that job ended.
+   *  sync-all is ONE job over several corpora, so they share an entry's job. */
+  const [syncJobs, setSyncJobs] = useState<Record<string, JobHandle & { settled?: boolean }>>({});
+  const follow = (ids: string[], job: JobHandle) =>
+    setSyncJobs((cur) => ({ ...cur, ...Object.fromEntries(ids.map((id) => [id, { ...job }])) }));
 
   const { data: corpora = [], isLoading } = useQuery({
     queryKey: ["corpora"],
@@ -201,6 +233,26 @@ export function CorporaPage() {
   });
 
   const invalidate = () => qc.invalidateQueries({ queryKey: ["corpora"] });
+
+  // Chat side panel (D5): the corpus in focus (open panel or search) + the list.
+  const focused = corpora.find((c) => c.id === (openId ?? searching?.id));
+  usePublishViewContext(knowCorporaScope("corpora"), {
+    mode: "librarian",
+    focus: focused ? { kind: "corpus", id: focused.id, title: focused.name } : null,
+    entities: corpora.map((c) => ({ kind: "corpus", id: c.id, title: c.name, rel: "listed" })),
+  });
+
+  /** A sync job ended: the corpus record is read again, so the row's change
+   *  summary and the panel's last-sync rows show what it did. */
+  const syncSettled = (job: Job) => {
+    setSyncJobs((cur) =>
+      Object.fromEntries(
+        Object.entries(cur).map(([id, j]) => [id, j.job_id === job.id ? { ...j, settled: true } : j]),
+      ),
+    );
+    void invalidate();
+  };
+  const syncRunning = (id: string) => !!syncJobs[id] && !syncJobs[id].settled;
 
   const addMut = useMutation({
     mutationFn: corporaApi.add,
@@ -215,17 +267,24 @@ export function CorporaPage() {
 
   const syncMut = useMutation({
     mutationFn: corporaApi.sync,
-    onSuccess: (_r, vars) => {
-      toast.success(vars.full ? "Full re-fetch started" : "Sync started");
+    onSuccess: (r, vars) => {
+      const started = splitJob(r);
+      if (started.job) follow([vars.id], started.job);
+      else toast.success(vars.full ? "Full re-fetch started" : "Sync started");
       invalidate();
     },
-    onError: (e: unknown) =>
-      toast.error(e instanceof Error ? e.message : "sync failed"),
+    onError: (e: unknown, vars) => {
+      // already syncing: follow the running job instead of reporting an error
+      const running = conflictJobId(e);
+      if (running) return follow([vars.id], { job_id: running, label: `sync ${vars.id}` });
+      toast.error(e instanceof Error ? e.message : "sync failed");
+    },
   });
 
   const syncAllMut = useMutation({
     mutationFn: corporaApi.syncAll,
     onSuccess: (r, full) => {
+      if (r.job_id) follow(r.ids, { ...r, job_id: r.job_id });
       const verb = full ? "Re-fetching" : "Syncing";
       toast.success(
         r.accepted > 0
@@ -238,16 +297,24 @@ export function CorporaPage() {
       toast.error(e instanceof Error ? e.message : "sync-all failed"),
   });
 
+  // REMOVE WITH UNDO (owner 2026-11-27: destructive = an Undo toast, never a confirm): the corpus
+  // leaves the list at once and the DELETE is sent when the Dock's toast is gone "ended"; a refused
+  // DELETE brings it back and says so.
+  const [hidden, setHidden] = useState<Set<string>>(new Set());
+  const unhide = useCallback((ids: string[]) => setHidden((h) => {
+    const next = new Set(h);
+    ids.forEach((i) => next.delete(i));
+    return next;
+  }), []);
   const removeMut = useMutation({
     mutationFn: ({ id, deleteFiles }: { id: string; deleteFiles: boolean }) =>
       corporaApi.remove(id, deleteFiles),
-    onSuccess: () => {
-      toast.success("Corpus removed");
-      setRemoving(null);
-      invalidate();
+    onSettled: async (_r, _e, v) => {
+      await invalidate();
+      unhide([v.id]);
     },
     onError: (e: unknown) =>
-      toast.error(e instanceof Error ? e.message : "remove failed"),
+      toast.error(e instanceof Error ? `${e.message} — the corpus is back in the list` : "remove failed"),
   });
 
   const anyBusy = corpora.some((c) => BUSY.has(c.status));
@@ -255,12 +322,84 @@ export function CorporaPage() {
   const grouped = useMemo(() => {
     const m = new Map<string, Corpus[]>();
     for (const c of corpora) {
+      if (hidden.has(c.id)) continue;
       const arr = m.get(c.workspace) ?? [];
       arr.push(c);
       m.set(c.workspace, arr);
     }
     return [...m.entries()].sort((a, b) => a[0].localeCompare(b[0]));
-  }, [corpora]);
+  }, [corpora, hidden]);
+
+  // CO-PRESENCE: the controls okuro can SHOW here (ui_point targets).
+  const { ref: coSyncAllRef } = useCopresenceTarget("ui:corpora.sync-all", "Sync every corpus");
+  const { ref: coAddRef } = useCopresenceTarget("ui:corpora.add", "Add a wiki or folder");
+
+  /* ELEMENT MODE (owner 2026-11-27): a corpus row carries no icons of its own — a click picks it and
+     the page's Dock comes under (or over) it with Search · Sync · Re-fetch · Remove · Images and
+     attachments; Esc, a tap on empty space or the person's scroll send it away. The page has no home
+     line (its tools are the plate's), so the Dock is drawn only while a row is picked. The open
+     panel's own switches stay in the panel (they set the corpus, they are not its functions). */
+  const pageRef = useRef<HTMLDivElement | null>(null);
+  const sel = useDockSelection(pageRef);
+  const dockToast = useDockToast();
+  const { ref: coCorpusActions } = useCopresenceTarget("ui:corpora.corpus-actions", "Corpus functions");
+  const pending = useRef(new Map<string, () => void>());
+  useEffect(() => {
+    const waiting = pending.current;
+    const flush = () => { for (const [k, send] of [...waiting]) { waiting.delete(k); send(); } };
+    window.addEventListener("pagehide", flush);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      flush();
+    };
+  }, []);
+  const removeWithUndo = (c: Corpus, deleteFiles: boolean) => {
+    setHidden((h) => new Set([...h, c.id]));
+    if (openId === c.id) setOpenId(null);
+    pending.current.set(c.id, () => removeMut.mutate({ id: c.id, deleteFiles }));
+    dockToast(deleteFiles ? `Removed ${c.name} and okuro's copy` : `Removed ${c.name}`, {
+      action: { label: "Undo", onClick: () => unhide([c.id]) },
+      onGone: (how) => {
+        const send = pending.current.get(c.id);
+        pending.current.delete(c.id);
+        if (how === "ended") send?.();
+      },
+    });
+  };
+  const picked = sel.selected?.key.startsWith("corpus:")
+    ? corpora.find((c) => `corpus:${c.id}` === sel.selected!.key && !hidden.has(c.id))
+    : undefined;
+  const corpusItems = (c: Corpus): DockItem[] => {
+    const busy = BUSY.has(c.status) || syncRunning(c.id) || syncMut.isPending;
+    const m = "ui:corpora.corpus-actions";
+    const panelOpen = openId === c.id;
+    return [
+      { id: "el:search", icon: Search, label: "Search this corpus", member: m, disabled: c.status !== "ready",
+        onSelect: () => { sel.clear("Search"); setSearching(c); } },
+      { id: "el:sync", icon: RefreshCw, label: "Sync — re-fetch only what changed at the source", member: m, disabled: busy,
+        onSelect: () => { sel.clear("Sync"); syncMut.mutate({ id: c.id, full: false }); } },
+      { id: "el:refetch", icon: Layers, label: "Full re-fetch — re-download every item and force a re-index", member: m,
+        fold: true, disabled: busy, onSelect: () => { sel.clear("Re-fetch"); syncMut.mutate({ id: c.id, full: true }); } },
+      { id: "el:remove", icon: Trash2, label: "Remove — Undo in the message", member: m, fold: true,
+        // in place: nothing of the person's is copied, so there is nothing of okuro's to delete
+        ...(c.materialized
+          ? { open: () => ({ kind: "values" as const, closeOnAnswer: true, values: [
+            { id: "keep", label: "Keep okuro's copy" },
+            { id: "delete", label: "Delete okuro's copy" },
+          ], onPick: (how: string) => { sel.clear("Remove"); removeWithUndo(c, how === "delete"); } }) }
+          : { onSelect: () => { sel.clear("Remove"); removeWithUndo(c, false); } }) },
+      // a toggle in place: the panel opens under the row, the pick stays
+      { id: "el:panel", icon: panelOpen ? ChevronUp : ChevronDown, primary: true, member: m,
+        label: panelOpen ? "Close images and attachments" : "Images and attachments — estimate, sync options, last sync",
+        onSelect: () => setOpenId(panelOpen ? null : c.id) },
+    ];
+  };
+  const dockSelection: DockSelection | null = sel.selected && picked
+    ? { key: sel.selected.key, element: sel.selected.element, items: corpusItems(picked), onClear: (how) => sel.clear(how) }
+    : null;
+  // the line's co-presence target only while a line shows (at home the bar is empty and inert)
+  const showing = !!dockSelection;
+  const dockRoot = useCallback((el: HTMLElement | null) => (showing ? coCorpusActions(el) : undefined), [coCorpusActions, showing]);
 
   /* THE TWO CHROME ACTIONS GO TO THE PLATE — the sketch's ADD slot and the
      leaf's one bulk action. */
@@ -269,6 +408,7 @@ export function CorporaPage() {
       actions: (
         <>
           <Button
+            ref={coSyncAllRef}
             variant="outline"
             className="gap-2"
             disabled={corpora.length === 0 || anyBusy || syncAllMut.isPending}
@@ -278,14 +418,14 @@ export function CorporaPage() {
             <RefreshCw className={cn((anyBusy || syncAllMut.isPending) && "animate-spin")} />
             Sync all
           </Button>
-          <Button onClick={() => setAddOpen(true)} className="gap-2">
+          <Button ref={coAddRef} onClick={() => setAddOpen(true)} className="gap-2">
             <Plus /> Add corpus
           </Button>
         </>
       ),
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [corpora.length, anyBusy, syncAllMut.isPending],
+    [corpora.length, anyBusy, syncAllMut.isPending, coSyncAllRef, coAddRef],
   );
   useSectionTitle(header);
 
@@ -295,7 +435,8 @@ export function CorporaPage() {
        (1024px) bound above a ~1050px pane. The two controls (Sync all, Add
        corpus) are on the PLATE as of A-1 step 3b — they were relocated into
        the first content block first, which was still under the plate. */
-    <div className="flex w-full flex-col gap-6">
+    // the page is the Dock's surface
+    <div ref={pageRef} className="relative flex w-full flex-col gap-6">
       {/* SYNC-ALL AND ADD ARE ON THE PLATE NOW — see the memo above. The
           sentence stays as the block's lead. */}
       <p className="type-small text-fg-muted">
@@ -327,113 +468,80 @@ export function CorporaPage() {
               <div className="flex flex-col divide-y divide-border rounded-lg border border-border">
                 {rows.map((c) => {
                   const Icon = SOURCE_ICON[c.source_type] ?? Globe;
+                  const open = openId === c.id;
+                  const sj = syncJobs[c.id];
                   return (
-                    <div
-                      key={c.id}
-                      className="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <Icon className="size-4 shrink-0 text-fg-muted" />
-                          <span className="truncate font-medium">{c.name}</span>
-                          <SourceStatusBadge status={c.status} />
-                          {!c.materialized && (
-                            <span
-                              className="case-label text-xs text-fg-muted"
-                              title="Indexed in place — okuro did not copy your files"
-                            >
-                              in place
-                            </span>
-                          )}
-                        </div>
-                        <div className="mt-0.5 flex flex-wrap items-center gap-3 text-xs text-fg-muted">
-                          <span
-                            className="inline-flex items-center gap-1"
-                            title={c.source_ref}
-                          >
-                            <FileText className="size-3" />
-                            {c.item_count} {c.item_count === 1 ? "item" : "items"}
-                          </span>
-                          {c.last_synced_at && (
+                    <div key={c.id} ref={coTargetRef(`corpus:${c.id}`)} className="flex flex-col">
+                      {/* the row (not its open panel) is an element of the page's Dock */}
+                      <div {...dockRow(`corpus:${c.id}`, { shape: "tile" })} className="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <Icon className="size-4 shrink-0 text-fg-muted" />
+                            <span className="truncate font-medium">{c.name}</span>
+                            <SourceStatusBadge status={c.status} />
+                            <CoMark entity={`corpus:${c.id}`} />
+                            {!c.materialized && (
+                              <span
+                                className="case-label text-xs text-fg-muted"
+                                title="Indexed in place — okuro did not copy your files"
+                              >
+                                in place
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-3 text-xs text-fg-muted">
                             <span
                               className="inline-flex items-center gap-1"
-                              title={`Last synced ${c.last_synced_at} UTC`}
+                              title={c.source_ref}
                             >
-                              <RefreshCw className="size-3" />
-                              {formatAge(c.last_synced_at)}
+                              <FileText className="size-3" />
+                              {c.item_count} {c.item_count === 1 ? "item" : "items"}
                             </span>
-                          )}
-                          <CorpusChangeSummary change={c.last_change} />
-                          {c.status === "ready" && c.project_id && (
-                            <span
-                              className="font-mono text-fg-muted"
-                              title="Query it with cortex_search(query, project=…)"
-                            >
-                              {c.project_id}
-                            </span>
-                          )}
-                          {c.status === "error" && c.error && (
-                            <span className="truncate text-error" title={c.error}>
-                              {c.error}
-                            </span>
-                          )}
+                            {c.last_synced_at && (
+                              <span
+                                className="inline-flex items-center gap-1"
+                                title={`Last synced ${c.last_synced_at} UTC`}
+                              >
+                                <RefreshCw className="size-3" />
+                                {formatAge(c.last_synced_at)}
+                              </span>
+                            )}
+                            <CorpusChangeSummary change={c.last_change} />
+                            {c.status === "ready" && c.project_id && (
+                              <span
+                                className="font-mono text-fg-muted"
+                                title="Query it with cortex_search(query, project=…)"
+                              >
+                                {c.project_id}
+                              </span>
+                            )}
+                            {c.status === "error" && c.error && (
+                              <span className="truncate text-error" title={c.error}>
+                                {c.error}
+                              </span>
+                            )}
+                          </div>
                         </div>
                       </div>
-
-                      <div className="flex items-center gap-1">
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          disabled={c.status !== "ready"}
-                          className={cn(c.status !== "ready" && "opacity-40")}
-                          onClick={() => setSearching(c)}
-                          title="Search this corpus"
-                        >
-                          <Search className="size-4" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          disabled={BUSY.has(c.status) || syncMut.isPending}
-                          onClick={() => syncMut.mutate({ id: c.id, full: false })}
-                          title="Sync — re-fetch only what changed at the source"
-                        >
-                          <RefreshCw
-                            className={cn(
-                              "size-4",
-                              syncMut.isPending &&
-                                syncMut.variables?.id === c.id &&
-                                !syncMut.variables?.full &&
-                                "animate-spin",
-                            )}
-                          />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          disabled={BUSY.has(c.status) || syncMut.isPending}
-                          onClick={() => syncMut.mutate({ id: c.id, full: true })}
-                          title="Full re-fetch — re-download every item and force a re-index"
-                        >
-                          <Layers
-                            className={cn(
-                              "size-4",
-                              syncMut.isPending &&
-                                syncMut.variables?.id === c.id &&
-                                syncMut.variables?.full &&
-                                "animate-spin",
-                            )}
-                          />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => setRemoving(c)}
-                          title="Remove"
-                        >
-                          <Trash2 className="size-4" />
-                        </Button>
-                      </div>
+                      {/* the sync job shows in the panel when it is open, under the row when not */}
+                      {sj && !open && (
+                        <JobProgress
+                          jobId={sj.job_id}
+                          label={sj.label}
+                          onSettled={syncSettled}
+                          className="border-t border-border-subtle px-4 py-2"
+                        />
+                      )}
+                      {open && (
+                        <CorpusMediaPanel
+                          corpus={c}
+                          busy={BUSY.has(c.status) || syncRunning(c.id)}
+                          onSynced={invalidate}
+                          job={sj}
+                          onJob={(job) => follow([c.id], job)}
+                          onJobSettled={syncSettled}
+                        />
+                      )}
                     </div>
                   );
                 })}
@@ -450,19 +558,14 @@ export function CorporaPage() {
         onSubmit={(p) => addMut.mutate(p)}
       />
 
-      <RemoveCorpusDialog
-        corpus={removing}
-        onOpenChange={(o) => !o && setRemoving(null)}
-        submitting={removeMut.isPending}
-        onConfirm={(deleteFiles) =>
-          removing && removeMut.mutate({ id: removing.id, deleteFiles })
-        }
-      />
-
       <SearchDialog
         corpus={searching}
         onOpenChange={(o) => !o && setSearching(null)}
       />
+
+      {/* THE PAGE'S DOCK — at the picked corpus only (the page's own tools are the plate's) */}
+              <Dock id="corpora" label="Corpus functions" containerRef={pageRef} groups={[]}
+          selection={dockSelection} rootRef={dockRoot} />
     </div>
   );
 }
@@ -576,11 +679,12 @@ function AddCorpusDialog({
         <div className="flex flex-col gap-4 py-2">
           <label className="flex flex-col gap-1 text-sm">
             <span className="text-fg-muted">Link or folder path</span>
-            <input
-              className={field}
+            {/* A link is typed or pasted; a folder can also be browsed. */}
+            <PathPicker
+              mode="directory"
               placeholder="https://site.atlassian.net/wiki/spaces/KEY  ·  ~/docs"
               value={url}
-              onChange={(e) => setUrl(e.target.value)}
+              onChange={setUrl}
               autoFocus
             />
             <span className="min-h-4 text-xs">
@@ -756,72 +860,6 @@ function SearchDialog({
               ))}
             </ul>
           )}
-        </div>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-// ── Remove dialog ────────────────────────────────────────────────────
-
-function RemoveCorpusDialog({
-  corpus,
-  onOpenChange,
-  submitting,
-  onConfirm,
-}: {
-  corpus: Corpus | null;
-  onOpenChange: (o: boolean) => void;
-  submitting: boolean;
-  onConfirm: (deleteFiles: boolean) => void;
-}) {
-  const [deleteFiles, setDeleteFiles] = useState(false);
-
-  useEffect(() => {
-    if (!corpus) setDeleteFiles(false);
-  }, [corpus]);
-
-  return (
-    <Dialog open={!!corpus} onOpenChange={onOpenChange}>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>Remove {corpus?.name}?</DialogTitle>
-          <DialogDescription>
-            Unregisters the corpus, deactivates its project, and retracts its
-            entries from the search index.
-          </DialogDescription>
-        </DialogHeader>
-
-        {corpus?.materialized ? (
-          <label className="flex items-center gap-2 py-2 text-sm">
-            <input
-              type="checkbox"
-              checked={deleteFiles}
-              onChange={(e) => setDeleteFiles(e.target.checked)}
-            />
-            Also delete okuro&apos;s copy from disk
-          </label>
-        ) : (
-          <p className="py-2 text-sm text-fg-muted">
-            Your folder at{" "}
-            <span className="font-mono text-xs">{corpus?.path}</span> is indexed
-            in place and will not be touched.
-          </p>
-        )}
-
-        <div className="flex justify-end gap-2">
-          <Button variant="ghost" onClick={() => onOpenChange(false)}>
-            Cancel
-          </Button>
-          <Button
-            variant="destructive"
-            onClick={() => onConfirm(deleteFiles)}
-            disabled={submitting}
-            className="gap-2"
-          >
-            {submitting && <Loader2 className="size-4 animate-spin" />}
-            Remove
-          </Button>
         </div>
       </DialogContent>
     </Dialog>

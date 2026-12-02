@@ -1,0 +1,33 @@
+-- <!-- AGENT_HEADER
+-- role: code
+-- purpose: 223_prompt_drafts — a stored Prompt keeps its DRAFT lists
+--   (okuro-produce Prompt persistence; owner decision of 2026-10-19 12:20 "A:
+--   small package right after the chips": the Make box auto-saves its Prompt
+--   and restores it on reload). A set made from marked words reads a draft
+--   list that is NOT in the library: P4's merged design (draft lists stay out
+--   of prompt_lists until "Keep in your lists"). Auto-save keeps that
+--   behaviour: the drafts stay WITH the Prompt, in this column, never as
+--   library rows.
+-- index: content
+-- AGENT_HEADER_END -->
+--
+-- NUMBER. Next free at merge; renumber if another lands first. 223 is the
+-- next number after this branch's base (222) — the runner refuses a gap
+-- (db/sqlite.py _check_gap). Nothing refers to this number: the tests find
+-- this file by its name after the number.
+--
+-- Additive: one NULL-able column, no default, no row touched. NULL = no
+-- drafts, which is what every Prompt stored before this migration has.
+--
+-- prompt_sets.drafts   JSON [{id, name, items}, ...] — the draft lists the
+--                      Prompt's sets point at (a set's `list` names a draft
+--                      by its id). Never read by the rules, by the list
+--                      library or by its delete guard (uses / use_counts read
+--                      prompt_sets.sets only). Written by
+--                      okuro.media.prompt_sets.store.
+
+ALTER TABLE prompt_sets ADD COLUMN drafts TEXT;
+
+-- ROLLBACK (statements, not a file — this repo has no rollback files):
+--   ALTER TABLE prompt_sets DROP COLUMN drafts;
+--   DELETE FROM _migrations WHERE name = '223_prompt_drafts.sql';

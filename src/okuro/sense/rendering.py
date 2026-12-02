@@ -165,19 +165,23 @@ def _structure_from_user_profile() -> dict:
 def _structure_from_person(person_id: str) -> dict:
     """Derive structure from a person's cognitive profile.
 
-    Maps cognitive fields to a structure preset, then applies overrides
-    from accessibility and learning_style.
+    The preset comes from the person's stated formats (profile v2 practical
+    values, via peer.comm_needs.modality_resolve) when they have any: a long
+    reviewable document reads best flat (analyst), every other container as
+    cards (browser). Only a person with no stated formats falls back to the
+    legacy learning_style / attention_span mapping. Accessibility and format
+    preferences override either way.
     """
     try:
         db = get_db()
         row = db.fetchone(
-            "SELECT cognitive, communication FROM persons WHERE id = ? AND active = 1",
+            "SELECT id, cognitive, communication FROM persons WHERE id = ? AND active = 1",
             (person_id,),
         )
         if not row:
             # Try display name match (case-insensitive substring)
             row = db.fetchone(
-                "SELECT cognitive, communication FROM persons "
+                "SELECT id, cognitive, communication FROM persons "
                 "WHERE LOWER(display_name) LIKE ? AND active = 1 LIMIT 1",
                 (f"%{person_id.lower()}%",),
             )
@@ -195,7 +199,13 @@ def _structure_from_person(person_id: str) -> dict:
         learning = cog.get("learning_style", "")
         attention = cog.get("attention_span", "")
 
-        if learning == "visual" or attention == "short":
+        from okuro.peer.comm_needs import modality_resolve
+
+        modality = modality_resolve(row["id"])
+        if modality["tolerance"] is not None:
+            preset = "analyst" if modality["container"] == "long_doc" else "browser"
+            base = copy.deepcopy(_STRUCTURE_DEFAULTS[preset])
+        elif learning == "visual" or attention == "short":
             base = copy.deepcopy(_STRUCTURE_DEFAULTS["browser"])
         elif learning == "analytical":
             base = copy.deepcopy(_STRUCTURE_DEFAULTS["analyst"])

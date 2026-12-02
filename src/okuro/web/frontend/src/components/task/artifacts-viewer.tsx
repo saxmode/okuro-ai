@@ -1,6 +1,7 @@
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { ProvenanceBadge } from "@/components/provenance/provenance-badge";
 import { useQuery } from "@tanstack/react-query";
-import { Send, Share2, X, XCircle } from "lucide-react";
+import { Code, Download, ExternalLink, MessageSquareQuote, Send, Share2, X, XCircle } from "lucide-react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { taskApi, previewApi } from "@/lib/api";
@@ -8,10 +9,15 @@ import { redlineApi } from "@/lib/redline-api";
 import type { ArtifactInfo, DeliveryInfo } from "@/types/api";
 import { MarkdownContent } from "@/components/ui/markdown-content";
 import { Segmented } from "@/components/ui/segmented";
+import { StatusBadge } from "@/components/ui/status-badge";
 import { HandoverDialog } from "@/components/handover/handover-dialog";
 import type { ContentIR } from "@/lib/handover-api";
 import { useVisualAdaptations } from "@/hooks/use-ui-profile";
-import { parseApiDate } from "@/lib/format";
+import { formatAge, parseApiDate } from "@/lib/format";
+import { FrameOverlay } from "@/shell/components/PageTitle";
+import { Dock, DOCK_LIST, DOCK_OPTION_OFF, dockRow, type DockGroup, type DockItem, type DockSelection } from "@/components/ui/dock";
+import { InSurface, useListSelection } from "@/components/ui/dock-surface";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
 
 /** Audience tab for the panel. "internal" folds process + agent artifacts;
  *  "deliveries" surfaces the Stream-C deliveries list. */
@@ -102,17 +108,6 @@ function formatBytes(n: number): string {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function formatRelTime(iso: string | undefined): string {
-  if (!iso) return "";
-  const then = parseApiDate(iso).getTime();
-  const now = Date.now();
-  const secs = Math.round((now - then) / 1000);
-  if (secs < 60) return `${secs}s ago`;
-  if (secs < 3600) return `${Math.round(secs / 60)}m ago`;
-  if (secs < 86400) return `${Math.round(secs / 3600)}h ago`;
-  return `${Math.round(secs / 86400)}d ago`;
-}
-
 function dayKey(iso: string | undefined): string {
   if (!iso) return "unknown";
   const d = parseApiDate(iso);
@@ -145,7 +140,6 @@ export const ArtifactsViewer = memo(function ArtifactsViewer({
   const [sortKey, setSortKey] = useState<SortKey>("date");
   const [viewMode, setViewMode] = useState<ViewMode>("list");
   const [selected, setSelected] = useState<ArtifactInfo | null>(null);
-  const [expanded, setExpanded] = useState<string | null>(null);
   // Audience tab — default to the user-facing deliverables (hides QA/agent meta).
   const [tab, setTab] = useState<AudienceTab>("user");
   // Per-row hand-over: the Content IR opens the shared dialog once the artifact
@@ -295,9 +289,32 @@ export const ArtifactsViewer = memo(function ArtifactsViewer({
     return Array.from(map.entries()).sort((a, b) => b[0].localeCompare(a[0]));
   }, [sorted]);
 
+  /* ELEMENT MODE (owner 2026-11-27): a document row and a delivery row carry no buttons. A click on a
+     document still opens it (the viewer) and picks it; right-click picks it only; the Dock comes to it
+     with Hand over (a brain document) · Deliveries ▸ (where it was sent — one opens). A delivery
+     row: Open. Rows with nothing to do are not picked. Before: Hand over and a deliveries toggle in
+     the row, an "open" link in each delivery line. */
+  const ownRef = useRef<HTMLDivElement | null>(null);
+  const { surface, sel } = useListSelection(ownRef);
+  const { ref: coDocActions } = useCopresenceTarget("ui:task.document-actions", "Document functions");
+  const { ref: coDeliveryActions } = useCopresenceTarget("ui:task.delivery-actions", "Delivery functions");
+  const pickedKey = sel.selected?.key ?? "";
+  const pickedDoc = pickedKey.startsWith("doc:") ? sorted.find((a) => `doc:${a.id ?? a.name}` === pickedKey) : undefined;
+  const pickedDelivery = pickedKey.startsWith("delivery:") ? deliveries.find((d) => `delivery:${d.id}` === pickedKey) : undefined;
+  const items: DockItem[] = pickedDoc ? docItems(pickedDoc, deliveriesByArtifact.get(pickedDoc.id ?? pickedDoc.name) ?? [], {
+    handingOver: handingOver === (pickedDoc.id ?? pickedDoc.name),
+    onHandover: () => void openHandover(pickedDoc),
+  }) : pickedDelivery?.success ? [{
+    id: "el:open", icon: ExternalLink, primary: true, label: "Open what was delivered", member: "ui:task.delivery-actions",
+    onSelect: () => openDelivery(pickedDelivery),
+  }] : [];
+  const dockSelection: DockSelection | null = sel.selected && items.length
+    ? { key: sel.selected.key, element: sel.selected.element, items, onClear: (how) => sel.clear(how) }
+    : null;
+
   if (artifacts.length === 0) {
     return (
-      <div className="flex h-full items-center justify-center text-xs text-tertiary">
+      <div ref={ownRef} className="flex h-full items-center justify-center text-xs text-tertiary">
         No artifacts yet
       </div>
     );
@@ -307,7 +324,7 @@ export const ArtifactsViewer = memo(function ArtifactsViewer({
   const internalCount = artifacts.length - userCount;
 
   return (
-    <div className="flex h-full flex-col">
+    <div ref={ownRef} className="flex h-full flex-col">
       {/* Audience tabs — user deliverables (default), internal QA/agent meta,
           and the Stream-C deliveries list. */}
       <div className="flex h-row-dense items-center border-b border-border px-3">
@@ -422,15 +439,9 @@ export const ArtifactsViewer = memo(function ArtifactsViewer({
                   artifact={a}
                   versions={a.versions}
                   onOpen={() => setSelected(a)}
-                  onHandover={
-                    a.source === "brain" ? () => openHandover(a) : undefined
-                  }
-                  handingOver={handingOver === (a.id ?? a.name)}
+                  // a Dock element only when it has a function (Hand over, Deliveries ▸)
+                  dockKey={a.source === "brain" || rowDeliveries.length > 0 ? `doc:${aid}` : undefined}
                   deliveries={rowDeliveries}
-                  expanded={expanded === aid}
-                  onToggleExpand={() =>
-                    setExpanded(expanded === aid ? null : aid)
-                  }
                 />
               );
             })}
@@ -468,6 +479,12 @@ export const ArtifactsViewer = memo(function ArtifactsViewer({
         />
       )}
 
+      <InSurface surface={surface}>
+          <Dock id="task-documents" label={pickedDoc ? "Document functions" : "Delivery functions"}
+            containerRef={surface} groups={[]} selection={dockSelection}
+            rootRef={pickedDoc ? coDocActions : coDeliveryActions} />
+        </InSurface>
+
       {/* Hand-over: send a brain artifact's body to another tool. Mounted only
           when invoked so the panel doesn't require a Router until then. */}
       {handoverContent && (
@@ -481,35 +498,60 @@ export const ArtifactsViewer = memo(function ArtifactsViewer({
   );
 });
 
+/** A document row's Dock line (element mode): Hand over (a brain document) · Deliveries ▸. */
+function docItems(a: ArtifactInfo, deliveries: DeliveryInfo[], o: { handingOver: boolean; onHandover(): void }): DockItem[] {
+  const ok = deliveries.filter((d) => d.success).length;
+  return [
+    ...(a.source === "brain" ? [{
+      id: "el:handover", icon: Share2, busy: o.handingOver, label: "Hand over to another tool", member: "ui:task.document-actions",
+      onSelect: o.onHandover,
+    }] : []),
+    ...(deliveries.length ? [{
+      id: "el:deliveries", icon: Send, count: deliveries.length, member: "ui:task.document-actions",
+      label: `Deliveries — ${deliveries.length} (${ok} successful); one opens what was sent`,
+      open: () => ({ kind: "values" as const, closeOnAnswer: true,
+        values: deliveries.map((d) => ({
+          id: d.id, label: d.person_id ? `${d.channel} → ${d.person_id.slice(0, 8)}` : d.channel,
+          tag: d.success ? formatAge(d.created_at) : "failed", disabled: !d.success,
+        })),
+        onPick: (id: string) => { const d = deliveries.find((x) => x.id === id); if (d) openDelivery(d); } }),
+    }] : []),
+  ];
+}
+
+/** What a successful delivery sent, in a new tab (the old row's "open" link). */
+function openDelivery(d: DeliveryInfo) {
+  window.open(`/api/deliveries/${encodeURIComponent(d.id)}`, "_blank", "noopener,noreferrer");
+}
+
 function ArtifactRow({
   artifact,
   versions = 1,
   onOpen,
-  onHandover,
-  handingOver = false,
+  dockKey,
   deliveries = [],
-  expanded = false,
-  onToggleExpand,
 }: {
   artifact: ArtifactInfo;
   versions?: number;
   onOpen: () => void;
-  /** Present only for brain artifacts — opens the shared handover dialog. */
-  onHandover?: () => void;
-  handingOver?: boolean;
+  /** A Dock element (Hand over · Deliveries ▸): a click still opens it AND picks it. */
+  dockKey?: string;
   deliveries?: DeliveryInfo[];
-  expanded?: boolean;
-  onToggleExpand?: () => void;
 }) {
   const ext = displayExt(artifact);
   const successful = deliveries.filter((d) => d.success).length;
   const aud = audienceOf(artifact);
+  const Main = dockKey ? "div" : "button";
   return (
+    // a Dock element when it has functions: the row's one control opens it (a click, Enter) and picks
+    // it — no button inside; without functions it is the plain open button. The element is the inner
+    // control (a tile, role=button), never the <li>: this list mixes both kinds, so it stays a list of
+    // listitems each holding one button (B16) — and the control spans the whole row, as the li did
     <li>
-      <div className="flex w-full items-center gap-2 px-3 py-1.5 transition-colors hover:bg-surface-elevated">
-        <button
-          onClick={onOpen}
-          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+      <div className="flex w-full items-center transition-colors hover:bg-surface-elevated">
+        <Main
+          {...(dockKey ? dockRow(dockKey, { onOpen, shape: "tile" }) : { type: "button" as const, onClick: onOpen })}
+          className="flex min-w-0 flex-1 items-center gap-2 px-3 py-1.5 text-left"
         >
           <span
             className={cn(
@@ -522,6 +564,8 @@ function ArtifactRow({
           <span className="min-w-0 flex-1 truncate text-xs text-fg">
             {artifact.title || artifact.name}
           </span>
+          <PartialMark artifact={artifact} />
+          <ProvenanceBadge authority={artifact.authority} ownerQuote={artifact.owner_quote} quoteStatus={artifact.quote_status} />
           {aud !== "user" && (
             <span
               className="shrink-0 rounded border border-border px-1 py-0.5 text-3xs case-label tracking-wider text-tertiary"
@@ -542,43 +586,16 @@ function ArtifactRow({
             {formatBytes(artifact.size_bytes)}
           </span>
           <span className="shrink-0 text-3xs text-tertiary">
-            {formatRelTime(artifact.modified_at)}
+            {formatAge(artifact.modified_at)}
           </span>
-        </button>
-        {onHandover && (
-          <button
-            type="button"
-            onClick={onHandover}
-            disabled={handingOver}
-            aria-label="Hand over to another tool"
-            title="Hand over → another tool"
-            className="flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-3xs case-label tracking-wider text-accent hover:bg-accent/10 disabled:opacity-50"
-          >
-            <Share2 className="h-3 w-3" />
-            <span>{handingOver ? "…" : "Hand over"}</span>
-          </button>
-        )}
-        {deliveries.length > 0 && (
-          <button
-            type="button"
-            onClick={onToggleExpand}
-            aria-label={`Toggle ${deliveries.length} deliveries`}
-            className={cn(
-              "flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-3xs case-label tracking-wider",
-              expanded
-                ? "bg-accent text-inverse"
-                : "text-accent hover:bg-accent/10",
-            )}
-            title={`${deliveries.length} deliveries (${successful} successful)`}
-          >
-            <Send className="h-3 w-3" />
-            <span>{deliveries.length}</span>
-          </button>
-        )}
+          {/* how often it was sent, in words — the list of them is the Dock's Deliveries ▸ */}
+          {deliveries.length > 0 && (
+            <span className="shrink-0 text-3xs text-tertiary" title={`${deliveries.length} deliveries (${successful} successful)`}>
+              sent {deliveries.length}×
+            </span>
+          )}
+        </Main>
       </div>
-      {expanded && deliveries.length > 0 && (
-        <DeliveriesPanel deliveries={deliveries} />
-      )}
     </li>
   );
 }
@@ -586,10 +603,13 @@ function ArtifactRow({
 
 function DeliveriesPanel({ deliveries }: { deliveries: DeliveryInfo[] }) {
   return (
-    <ul className="border-t border-border/40 bg-surface-elevated/40">
+    <ul {...DOCK_LIST("Deliveries")} className="border-t border-border/40 bg-surface-elevated/40">
       {deliveries.map((d) => (
         <li
           key={d.id}
+          // a Dock element when there is something to open (element mode): Open; a failed one is a
+          // disabled option of the list
+          {...(d.success ? dockRow(`delivery:${d.id}`, { shape: "option" }) : DOCK_OPTION_OFF)}
           className="flex items-center gap-2 px-6 py-1 text-3xs"
         >
           <span
@@ -615,18 +635,8 @@ function DeliveriesPanel({ deliveries }: { deliveries: DeliveryInfo[] }) {
             <span className="shrink-0 text-tertiary">{d.duration_ms}ms</span>
           )}
           <span className="shrink-0 text-tertiary">
-            {formatRelTime(d.created_at ?? undefined)}
+            {formatAge(d.created_at)}
           </span>
-          {d.success && (
-            <a
-              className="shrink-0 rounded px-1.5 py-0.5 case-label tracking-wider text-accent hover:bg-accent/10"
-              href={`/api/deliveries/${encodeURIComponent(d.id)}`}
-              target="_blank"
-              rel="noreferrer noopener"
-            >
-              open
-            </a>
-          )}
           {!d.success && d.error && (
             <span className="shrink-0 truncate text-error" title={d.error}>
               error
@@ -635,6 +645,25 @@ function DeliveriesPanel({ deliveries }: { deliveries: DeliveryInfo[] }) {
         </li>
       ))}
     </ul>
+  );
+}
+
+/**
+ * A brain artifact its author is still writing (artifacts.status = partial,
+ * the save-in-parts protocol) — marked in both lists so an unfinished
+ * deliverable never reads as done. A final one carries no mark: final is what
+ * every other row already looks like. Todo 7a4196a5.
+ *
+ * The WORD carries it, in the neutral tone: "partial" is not a word of the
+ * status vocabulary (lib/status-vocabulary.ts) — Resonance already uses it for
+ * a half-covered requirement, in another role — so no colour is chosen here.
+ */
+function PartialMark({ artifact }: { artifact: ArtifactInfo }) {
+  if (artifact.status !== "partial") return null;
+  return (
+    <span className="shrink-0" title="Saved in parts — more sections to come">
+      <StatusBadge label="partial" showDot />
+    </span>
   );
 }
 
@@ -672,6 +701,8 @@ function TimelineArtifactItem({
         <span className="truncate text-xs text-fg hover:text-accent">
           {artifact.title || artifact.name}
         </span>
+        <PartialMark artifact={artifact} />
+        <ProvenanceBadge authority={artifact.authority} ownerQuote={artifact.owner_quote} quoteStatus={artifact.quote_status} />
         {versions > 1 && (
           <span
             className="shrink-0 rounded border border-border px-1 text-3xs case-label tracking-wider text-tertiary"
@@ -684,7 +715,7 @@ function TimelineArtifactItem({
           {ext}
         </span>
         <span className="ml-auto shrink-0 text-3xs text-tertiary">
-          {formatRelTime(artifact.modified_at)}
+          {formatAge(artifact.modified_at)}
         </span>
       </button>
     </li>
@@ -745,29 +776,16 @@ function artifactKind(name: string): ArtifactKind {
  * so opening it once gives the switcher every version there has ever been —
  * each one still holding the bytes its own comments were placed on.
  */
-function RedlineButton({ artifactId }: { artifactId: string }) {
-  const [busy, setBusy] = useState(false);
-  return (
-    <button
-      disabled={busy}
-      title="Comment on this artifact, anchored to its elements"
-      onClick={async () => {
-        setBusy(true);
-        try {
-          const opened = await redlineApi.open("artifact", artifactId);
-          window.location.href = opened.web;
-        } catch (err) {
-          toast.error(
-            err instanceof Error ? err.message : "could not open this artifact",
-          );
-          setBusy(false);
-        }
-      }}
-      className="rounded px-1.5 py-0.5 text-3xs case-label tracking-wider text-tertiary hover:text-fg-muted disabled:opacity-50"
-    >
-      {busy ? "opening…" : "redline"}
-    </button>
-  );
+/** Opens the artifact in Redline (comments anchored to its elements); false when it could not. */
+async function openRedline(artifactId: string): Promise<boolean> {
+  try {
+    const opened = await redlineApi.open("artifact", artifactId);
+    window.location.href = opened.web;
+    return true;
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : "could not open this artifact");
+    return false;
+  }
 }
 
 function ArtifactOverlay({
@@ -785,12 +803,13 @@ function ArtifactOverlay({
     ? artifact.id
     : artifact.name;
   const artifactUrl = `/api/tasks/${taskId}/artifacts/${encodeURIComponent(fetchKey)}`;
-  // Inside pywebview (WKWebView / WebKitGTK) the HTML5 `download` attribute is
-  // ignored — a `<a href="blob:" download>` click is a silent no-op, so the
-  // browser blob path can't save a file. The desktop shell instead routes the
-  // bearer-gated URL (with ?token=) to the OS browser via openResult, exactly
-  // like every other "open this file" affordance. Detect the bridge the same
-  // way the window chrome does.
+  // Inside the WebKit windows okuro used to open (WKWebView / WebKitGTK) the
+  // HTML5 `download` attribute was ignored — a `<a href="blob:" download>`
+  // click was a silent no-op. So the desktop shell routes the bearer-gated URL
+  // (with ?token=) to the OS browser via openResult, exactly like every other
+  // "open this file" affordance. The Qt window has a real download path
+  // (web_launcher ALLOW_DOWNLOADS); this route stays until someone removes it.
+  // Detect the bridge the same way the window chrome does.
   const isPywebview = Boolean(window.pywebview?.api?.open_external);
   const needsText = kind === "markdown" || kind === "text" || kind === "html";
   // `binary` joins the blob path too: a raw `<a href="/api/...">` download
@@ -810,6 +829,7 @@ function ArtifactOverlay({
   const [content, setContent] = useState<string | null>(null);
   const [loading, setLoading] = useState(needsText);
   const [htmlView, setHtmlView] = useState<"rendered" | "source">("rendered");
+  const [redlining, setRedlining] = useState(false);
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [blobLoading, setBlobLoading] = useState(needsBlob);
   const [blobError, setBlobError] = useState<string | null>(null);
@@ -862,17 +882,22 @@ function ArtifactOverlay({
     };
   }, [taskId, fetchKey, needsBlob]);
 
-  // Esc closes. Capture at document level so the overlay wins even when
-  // focus sits on the markdown body.
+  // Esc closes. Captured at the window, before anything on the page hears it: the overlay wins even
+  // when focus sits on the markdown body, and the row picked by the click that opened it (element
+  // mode) never takes this Esc — the viewer closes first, the next Esc lets go of the row.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        // A lightbox opened from the document (one of its pictures) takes
+        // Esc first — it closes itself; the document stays open.
+        if (document.querySelector('[role="dialog"][data-state="open"]')) return;
         e.preventDefault();
+        e.stopPropagation();
         onClose();
       }
     };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [onClose]);
 
   // Whitespace preference → padding pair (outer panel / reading column).
@@ -883,16 +908,60 @@ function ArtifactOverlay({
         ? "px-6 py-5 md:px-8 md:py-6"
         : "px-8 py-7 md:px-12 md:py-9";
 
+  /* THE OPENED DOCUMENT'S ACTIONS ARE THE DOCK'S LINE WHILE IT IS OPEN (owner Q4 A, 2026-11-27): the
+     viewer hosts its own Dock instance, home bottom-centre of the frame — Source (an HTML document) ·
+     Redline (a brain HTML document) · Download (a file with no preview) · Close, the one primary.
+     Before: a header strip of word buttons, a corner X and a Download link in the body. */
+  const layerRef = useRef<HTMLDivElement | null>(null);
+  const { ref: coViewer } = useCopresenceTarget("ui:task.viewer", "Document viewer");
+  const download = () => {
+    if (isPywebview) { void previewApi.openResult(artifactUrl); return; }
+    if (!blobUrl) return;
+    const a = document.createElement("a");
+    a.href = blobUrl;
+    a.download = artifact.name;
+    a.click();
+  };
+  const viewerGroups: DockGroup[] = [
+    { id: "view", items: kind === "html" ? [{
+      id: "source", icon: Code, active: htmlView === "source", member: "ui:task.viewer",
+      label: htmlView === "source" ? "Source — tap for the rendered page" : "Show the source",
+      onSelect: () => setHtmlView(htmlView === "source" ? "rendered" : "source"),
+    }] : [] },
+    { id: "act", items: [
+      // Only a BRAIN artifact can be redlined: the document is the artifact row, and every link of its
+      // supersede chain becomes a version. A disk file has no chain and no id to open by.
+      ...(kind === "html" && artifact.source === "brain" && artifact.id ? [{
+        id: "redline", icon: MessageSquareQuote, busy: redlining, member: "ui:task.viewer",
+        label: "Redline — comment on it, anchored to its elements",
+        onSelect: () => { setRedlining(true); void openRedline(artifact.id!).then((ok) => { if (!ok) setRedlining(false); }); },
+      }] : []),
+      ...(kind === "binary" ? [{
+        id: "download", icon: Download, disabled: !isPywebview && !blobUrl, member: "ui:task.viewer",
+        label: `Download ${artifact.name}`, onSelect: download,
+      }] : []),
+    ] },
+    { id: "go", items: [{ id: "close", icon: X, primary: true, label: "Close (Esc)", member: "ui:task.viewer", onSelect: onClose }] },
+  ];
+
+  /* In the frame's overlay layer (FrameOverlay): in the leaf, the scroller's
+     transform made this `fixed inset-0` cover only the leaf's column. */
   return (
+    <FrameOverlay>
     <div
-      className="fixed inset-0 z-50 flex cursor-pointer items-center justify-center bg-black/70 backdrop-blur-sm"
-      onClick={onClose}
+      ref={layerRef}
+      // the room of the Dock at the frame's foot (--dock-room, which the Dock publishes on this layer,
+      // its surface): the reader centres above it
+      className="fixed inset-0 z-50 flex cursor-pointer items-center justify-center bg-black/70 pb-[var(--dock-room,0px)] backdrop-blur-sm"
+      // a press on the dimmed frame closes it — never one on the reader or the bar
+      onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
       role="dialog"
       aria-modal="true"
       aria-label={`Viewing ${artifact.name}`}
     >
+      <Dock id="task-viewer" label="Document viewer" containerRef={layerRef} groups={viewerGroups} rootRef={coViewer} />
       <div
-        className="flex max-h-[94vh] w-[min(92vw,900px)] flex-col overflow-hidden rounded-lg border border-border bg-surface-elevated shadow-2xl"
+        className="flex max-h-[calc(94vh-var(--dock-room,0px))] w-[min(92vw,900px)] flex-col overflow-hidden rounded-lg border border-border bg-surface-elevated shadow-2xl"
         onClick={(e) => e.stopPropagation()}
         style={{ "--md-scale": visual.font_scale } as React.CSSProperties}
       >
@@ -906,39 +975,11 @@ function ArtifactOverlay({
             <div className="truncate text-base font-semibold text-fg">
               {artifact.title || artifact.name}
             </div>
+            <ProvenanceBadge authority={artifact.authority} ownerQuote={artifact.owner_quote} quoteStatus={artifact.quote_status} className="mt-1 inline-block" />
           </div>
           {kind === "html" && (
-            <div className="flex shrink-0 items-center gap-1">
-              {(["rendered", "source"] as const).map((m) => (
-                <button
-                  key={m}
-                  onClick={() => setHtmlView(m)}
-                  className={cn(
-                    "rounded px-1.5 py-0.5 text-3xs case-label tracking-wider",
-                    htmlView === m
-                      ? "bg-accent text-inverse"
-                      : "text-tertiary hover:text-fg-muted",
-                  )}
-                >
-                  {m}
-                </button>
-              ))}
-              {/* Only a BRAIN artifact can be redlined: the document is the
-                  artifact row, and every link of its supersede chain becomes a
-                  version. A disk file has no chain and no id to open by. */}
-              {artifact.source === "brain" && artifact.id && (
-                <RedlineButton artifactId={artifact.id} />
-              )}
-            </div>
+            <span className="shrink-0 text-3xs case-label tracking-wider text-tertiary">{htmlView}</span>
           )}
-          <button
-            onClick={onClose}
-            aria-label="Close viewer"
-            title="Close (Esc)"
-            className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-md border border-border bg-surface text-fg transition-colors hover:bg-surface-elevated"
-          >
-            <X className="h-5 w-5" />
-          </button>
         </div>
 
         {/* Reading body */}
@@ -991,33 +1032,12 @@ function ArtifactOverlay({
 
           {kind === "binary" && (
             <div className="mx-auto max-w-[60ch] py-10 text-center">
+              {/* Download is the Dock's (in WKWebView/WebKitGTK, which ignore `<a download>`, it
+                  hands the tokenized URL to the OS browser: previewApi.openResult). */}
               <p className="mb-3 text-sm text-tertiary">
                 Preview not available for this file type.
+                {isPywebview || blobUrl ? " Download it from the bar below." : " Preparing the download…"}
               </p>
-              {isPywebview ? (
-                // WKWebView/WebKitGTK ignore `<a download>`; hand the tokenized
-                // URL to the OS browser, which saves the file (filename comes
-                // from the URL path). openResult appends ?token= + open_external.
-                <button
-                  type="button"
-                  onClick={() => {
-                    void previewApi.openResult(artifactUrl);
-                  }}
-                  className="inline-flex items-center rounded-md border border-border bg-surface px-3 py-1.5 text-sm text-fg transition-colors hover:bg-surface-elevated"
-                >
-                  Download {artifact.name}
-                </button>
-              ) : blobUrl ? (
-                <a
-                  href={blobUrl}
-                  download={artifact.name}
-                  className="inline-flex items-center rounded-md border border-border bg-surface px-3 py-1.5 text-sm text-fg transition-colors hover:bg-surface-elevated"
-                >
-                  Download {artifact.name}
-                </a>
-              ) : (
-                <span className="text-sm text-tertiary">Preparing…</span>
-              )}
             </div>
           )}
 
@@ -1066,5 +1086,6 @@ function ArtifactOverlay({
         </div>
       </div>
     </div>
+    </FrameOverlay>
   );
 }

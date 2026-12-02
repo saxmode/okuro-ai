@@ -11,6 +11,8 @@
 #   def list_discoveries      (default list for the Discover tab; optional query filter)
 #   def set_status            (acknowledge / install / dismiss)
 #   def mark_installed        (called when a pull completes)
+#   def reclassify_discoveries (D2d: re-derive modes of stored HF rows from
+#                               their stored evidence after a classifier fix)
 # AGENT_HEADER_END -->
 """Durable ``model_discoveries`` store (see migration 084).
 
@@ -37,7 +39,24 @@ _COLS = (
     "variant_tags", "relation", "relation_target", "relation_confidence",
     # migration 153 — which wanted bucket, and is it worth a look
     "category", "interesting", "interesting_why",
+    # migration 172 — what the source said it does, and the modes derived
+    "pipeline_tag", "base_model", "modes", "mode_rung",
 )
+
+#: Columns migration 172 added. Written on insert; on refresh a NULL (a
+#: writer that did not classify) never erases an earlier classification.
+_MODE_COLS = (
+    "pipeline_tag", "source_tags", "base_model", "modes", "mode_claims",
+    "mode_rung",
+)
+
+#: Migration 173 — the reconciled on-disk fact. Read only when the column
+#: exists, so this module keeps working against a store that predates it.
+_INSTALL_COLS = ("install_state", "install_unit", "install_checked_at")
+
+#: Migration 178 — the chains a candidate unlocks (okuro.ai_models.chains).
+#: Read only when the column exists, like _INSTALL_COLS.
+_CHAIN_COLS = ("chains", "chains_new", "chains_total", "chains_checked_at")
 
 #: Columns migrations 152 and 153 added that the scan writes on every upsert.
 #: Kept as a list so the INSERT, the ON CONFLICT clause and the value tuple
@@ -48,6 +67,10 @@ _LINEAGE_COLS = (
     "variant_tags", "relation", "relation_target", "relation_confidence",
     "category", "interesting", "interesting_why",
 )
+
+
+#: Written by the judgement, refreshed by a scan only when it carries a value.
+_JUDGED_COLS = ("interesting", "interesting_why")
 
 
 def upsert_discovery(s: Any) -> str:
@@ -65,8 +88,14 @@ def upsert_discovery(s: Any) -> str:
         "SELECT 1 FROM model_discoveries WHERE catalog_id = ?",
         (s.catalog_id,),
     )
+    # `interesting` is the one judgement's (judgement.judge_discoveries),
+    # which runs after the scan: a scan that did not judge (NULL) never
+    # erases its verdict.
     lineage_updates = ",\n            ".join(
-        f"{c} = excluded.{c}" for c in _LINEAGE_COLS)
+        (f"{c} = COALESCE(excluded.{c}, model_discoveries.{c})"
+         if c in _JUDGED_COLS else f"{c} = excluded.{c}") for c in _LINEAGE_COLS)
+    mode_updates = ",\n            ".join(
+        f"{c} = COALESCE(excluded.{c}, model_discoveries.{c})" for c in _MODE_COLS)
     db.execute(
         f"""
         INSERT INTO model_discoveries (
@@ -74,10 +103,12 @@ def upsert_discovery(s: Any) -> str:
             rationale, use_case, caveats, source_url, researched,
             commercial_status, commercial_allowed, license_id, status,
             evidence, first_seen_at, last_seen_at,
-            {", ".join(_LINEAGE_COLS)}
+            {", ".join(_LINEAGE_COLS)},
+            {", ".join(_MODE_COLS)}
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?,
                   datetime('now'), datetime('now'),
-                  {", ".join("?" for _ in _LINEAGE_COLS)})
+                  {", ".join("?" for _ in _LINEAGE_COLS)},
+                  {", ".join("?" for _ in _MODE_COLS)})
         ON CONFLICT(catalog_id) DO UPDATE SET
             display_name = excluded.display_name,
             modality     = excluded.modality,
@@ -94,6 +125,7 @@ def upsert_discovery(s: Any) -> str:
             license_id         = excluded.license_id,
             evidence     = excluded.evidence,
             {lineage_updates},
+            {mode_updates},
             last_seen_at = datetime('now')
         """,
         (
@@ -124,9 +156,27 @@ def upsert_discovery(s: Any) -> str:
             getattr(s, "category", None),
             _tri(getattr(s, "interesting", None)),
             getattr(s, "interesting_why", None) or None,
+            *_mode_values(s),
         ),
     )
     return "seen" if existed else "new"
+
+
+def _json_or_null(value) -> Optional[str]:
+    return None if value is None else json.dumps(list(value))
+
+
+def _mode_values(s: Any) -> tuple:
+    """Values for :data:`_MODE_COLS`, in order. A missing attribute is NULL."""
+    rung = getattr(s, "mode_rung", None)
+    return (
+        getattr(s, "pipeline_tag", None),
+        _json_or_null(getattr(s, "source_tags", None)),
+        getattr(s, "base_model", None),
+        _json_or_null(getattr(s, "modes", None)),
+        _json_or_null(getattr(s, "mode_claims", None)),
+        None if rung is None else int(rung),
+    )
 
 
 def _tri(value) -> Optional[int]:
@@ -238,10 +288,11 @@ def list_discoveries(
     durable list without a live network round-trip.
 
     ``variants='hide'`` (the default) omits rows carrying an identity-variant
-    tag — abliterated, uncensored, nsfw, roleplay. Ruling 3: those rows are
+    tag (ai_models/lineage.IDENTITY_VARIANT_TAGS). Ruling 3: those rows are
     TAGGED and kept, and this is the toggle that decides whether they are on
-    screen. ``variants='show'`` returns everything. Nothing is ever deleted, so
-    the two answers differ only in what is rendered.
+    screen. ``variants='show'`` returns them too — except the rows okuro
+    hides from every view (okuro.ai_models.hidden), which no toggle shows.
+    Nothing is ever deleted.
     """
     from okuro.db import get_db
 
@@ -275,6 +326,13 @@ def list_discoveries(
             clauses.append("COALESCE(variant_tags, '[]') NOT LIKE ?")
             params.append(f'%"{tag}"%')
 
+    from .hidden import not_hidden_sql, shows_hidden, visible
+
+    if not shows_hidden():
+        cond, args = not_hidden_sql()
+        clauses.append(cond)
+        params.extend(args)
+
     if query and query.strip():
         like = f"%{query.strip().lower()}%"
         clauses.append(
@@ -285,9 +343,12 @@ def list_discoveries(
 
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     params.append(int(limit))
+    have = _table_cols()
+    cols = (list(_COLS) + [c for c in _INSTALL_COLS if c in have]
+            + [c for c in _CHAIN_COLS if c in have])
     rows = get_db().fetchall(
         f"""
-        SELECT {", ".join(_COLS)}
+        SELECT {", ".join(cols)}
         FROM model_discoveries
         {where}
         ORDER BY (status = 'new') DESC, score DESC, last_seen_at DESC
@@ -295,7 +356,18 @@ def list_discoveries(
         """,
         tuple(params),
     )
-    return [_shape(r) for r in rows]
+    # the SQL kept hidden tags and buckets out; names carrying them too
+    return visible(_shape(r) for r in rows)
+
+
+def _table_cols() -> set[str]:
+    from okuro.db import get_db
+
+    try:
+        return {r["name"] for r in
+                get_db().fetchall("PRAGMA table_info(model_discoveries)")}
+    except Exception:
+        return set()
 
 
 def set_status(catalog_id: str, status: str) -> bool:
@@ -334,6 +406,18 @@ def _shape(row: dict) -> dict:
             out["variant_tags"] = []
     elif raw is None:
         out["variant_tags"] = []
+    # `modes` stays three-state like `interesting`: None = not classified.
+    if isinstance(out.get("modes"), str):
+        try:
+            out["modes"] = json.loads(out["modes"])
+        except (ValueError, TypeError):
+            out["modes"] = None
+    # `chains` three-state too: None = never derived, [] = unlocks nothing.
+    if isinstance(out.get("chains"), str):
+        try:
+            out["chains"] = json.loads(out["chains"])
+        except (ValueError, TypeError):
+            out["chains"] = None
     from .lineage import IDENTITY_VARIANT_TAGS
 
     out["identity_variants"] = [t for t in out["variant_tags"]
@@ -341,7 +425,194 @@ def _shape(row: dict) -> dict:
     return out
 
 
+# --- D2d: re-classification after a classifier change ------------------------------
+
+
+def _stored_templates(db) -> Any:
+    """The augmented ComfyUI templates index from the feed state, as the
+    daily feed builds it (index + per-template files with their roles)."""
+    from .feeds import _loads, augmented_index
+
+    try:
+        r = db.fetchone("SELECT value FROM model_feed_state WHERE key = 'comfy.index'")
+        index = _loads(r["value"]) if r and r["value"] else None
+    except Exception:  # noqa: BLE001 — no feeds yet
+        return None
+    if index is None:
+        return None
+    stored: dict[str, list[dict]] = {}
+    try:
+        for row in db.fetchall("SELECT template, model_file, url, directory, repo_id "
+                               "FROM comfy_template_models"):
+            stored.setdefault(row["template"], []).append(dict(row))
+    except Exception:  # noqa: BLE001
+        pass
+    return augmented_index(index, stored)
+
+
+def _evidence_of(row: dict):
+    from . import mode_classifier as C
+
+    try:
+        tags = json.loads(row.get("source_tags") or "[]")
+    except ValueError:
+        tags = []
+    repo = str(row["catalog_id"]).split(":", 1)[1]
+    card = {"base_model": row["base_model"]} if row.get("base_model") else {}
+    return C.evidence_from_hf({"id": repo, "pipeline_tag": row.get("pipeline_tag"),
+                               "tags": tags, "cardData": card})
+
+
+def _civitai_rows(db) -> list[dict]:
+    try:
+        return [dict(r) for r in db.fetchall(
+            "SELECT catalog_id, display_name, modes, mode_claims FROM model_discoveries "
+            "WHERE catalog_id LIKE 'civitai:%' AND mode_claims IS NOT NULL")]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _civitai_reclassified(row: dict):
+    """D2e for a stored Civitai row: its baseModel / type are not stored, so
+    the row is not re-run through the ladder; only the Civitai user-tag rule
+    is re-applied to the claims it holds (a tag counts when the name says
+    it). None = nothing to re-derive."""
+    from . import mode_classifier as C
+    from . import modes as M
+
+    try:
+        raw = json.loads(row.get("mode_claims") or "[]")
+    except ValueError:
+        return None
+    claims = [C.ModeClaim(c["mode"], c["source"], int(c["rung"]), float(c["confidence"]),
+                          c.get("evidence") or "")
+              for c in raw if isinstance(c, dict) and c.get("mode") in M.MODES]
+    if not any(c.rung == 2 for c in claims):
+        return None
+    ev = C.ModeEvidence(source="civitai", name=row.get("display_name") or "")
+    kept = [c for c in claims if c.rung != 3 or C._civitai_tag_named(ev, c)]
+    modes, dropped = M.refined(c.mode for c in kept)
+    return C.Classification(modes=modes, claims=[c for c in kept if c.mode in modes],
+                            rung=min((c.rung for c in kept), default=None),
+                            refined_away=dropped)
+
+
+def reclassify_discoveries(*, dry_run: bool = False, db=None,
+                           templates_index: Any = "auto") -> dict:
+    """Re-run the mode classifier over every stored HuggingFace discovery from
+    the evidence the row already holds (``pipeline_tag``, ``source_tags`` —
+    which carry ``base_model:*`` and ``diffusers:*`` —, ``base_model``) and the
+    stored templates index. No network. Civitai rows: their baseModel / type
+    are not stored, so only the D2e user-tag rule is re-applied to the claims
+    they hold (:func:`_civitai_reclassified`).
+
+    Base inheritance reads the base's row from the same table (classified
+    WITHOUT a base lookup — no recursion), else its stored modes.
+
+    ``dry_run`` computes and reports, writes nothing. Returns counts and the
+    changed rows ``{catalog_id, before, after}``."""
+    from . import mode_classifier as C
+
+    if db is None:
+        from okuro.db import get_db
+
+        db = get_db()
+    try:
+        rows = [dict(r) for r in db.fetchall(
+            "SELECT catalog_id, pipeline_tag, source_tags, base_model, modes "
+            "FROM model_discoveries WHERE catalog_id LIKE 'huggingface:%' "
+            "AND source_tags IS NOT NULL")]
+    except Exception as exc:  # noqa: BLE001 — table predates migration 172
+        return {"status": "skipped", "reason": str(exc)}
+    idx = _stored_templates(db) if templates_index == "auto" else templates_index
+    by_repo = {r["catalog_id"].split(":", 1)[1]: r for r in rows}
+    memo: dict[str, Optional[list[str]]] = {}
+
+    def base_lookup(repo: str) -> Optional[list[str]]:
+        if repo in memo:
+            return memo[repo]
+        r = by_repo.get(repo)
+        modes = (C.classify(_evidence_of(r), templates_index=idx).modes
+                 if r is not None else None)
+        memo[repo] = modes
+        return modes
+
+    changed: list[dict] = []
+    for r in rows + _civitai_rows(db):
+        if r["catalog_id"].startswith("civitai:"):
+            cls = _civitai_reclassified(r)
+            if cls is None:
+                continue
+        else:
+            cls = C.classify(_evidence_of(r), templates_index=idx, base_lookup=base_lookup)
+        try:
+            before = json.loads(r.get("modes") or "null")
+        except ValueError:
+            before = None
+        if before == cls.modes:
+            continue
+        changed.append({"catalog_id": r["catalog_id"], "before": before,
+                        "after": list(cls.modes)})
+        if not dry_run:
+            db.execute(
+                "UPDATE model_discoveries SET modes = ?, mode_claims = ?, mode_rung = ? "
+                "WHERE catalog_id = ?",
+                (json.dumps(cls.modes),
+                 json.dumps([c.to_dict() for c in cls.claims]),
+                 cls.rung, r["catalog_id"]))
+    return {"status": "ok", "dry_run": dry_run, "rows": len(rows),
+            "changed": len(changed), "templates": idx is not None,
+            "changes": changed}
+
+
+def fill_source_types(*, dry_run: bool = False, db=None, get_json=None,
+                      pause_s: float = 1.0, limit: Optional[int] = None) -> dict:
+    """Add Civitai's upload type (``type:<T>``, catalog.CIVITAI_TYPE_TAG) to
+    the stored Civitai rows that predate it (2026-10-28) — what tells a LoRA
+    from a full checkpoint (capabilities.artifact_kind). One metadata GET per
+    row through the Civitai adapter (never a weight byte), ``pause_s`` apart;
+    a row whose record does not answer is left as it is. A scan that sees the
+    row again writes the same word itself."""
+    import time
+
+    from .catalog import CIVITAI_TYPE_TAG
+    from .sources import adapter
+
+    if db is None:
+        from okuro.db import get_db
+
+        db = get_db()
+    civ = adapter("civitai")
+    rows = [dict(r) for r in db.fetchall(
+        "SELECT catalog_id, source_tags FROM model_discoveries "
+        "WHERE catalog_id LIKE 'civitai:%'")]
+    todo = []
+    for r in rows:
+        tags = json.loads(r.get("source_tags") or "[]") or []
+        if not any(str(t).lower().startswith(CIVITAI_TYPE_TAG) for t in tags):
+            todo.append((r["catalog_id"], tags))
+    if limit is not None:
+        todo = todo[:limit]
+    filled, missed, types = [], [], {}
+    for i, (cid, tags) in enumerate(todo):
+        if i and pause_s:
+            time.sleep(pause_s)
+        rec = civ.record(cid.split(":", 1)[1], get_json=get_json)
+        ctype = rec.get("type") if isinstance(rec, dict) else None
+        if not ctype:
+            missed.append(cid)
+            continue
+        types[ctype] = types.get(ctype, 0) + 1
+        filled.append(cid)
+        if not dry_run:
+            db.execute("UPDATE model_discoveries SET source_tags = ? WHERE catalog_id = ?",
+                       (json.dumps(list(tags) + [f"{CIVITAI_TYPE_TAG}{ctype}"]), cid))
+    return {"status": "ok", "dry_run": dry_run, "rows": len(todo), "filled": len(filled),
+            "missed": missed, "types": types}
+
+
 __all__ = [
+    "fill_source_types",
     "upsert_discovery",
     "list_discoveries",
     "list_category_scans",
@@ -349,4 +620,5 @@ __all__ = [
     "record_category_scan",
     "set_status",
     "mark_installed",
+    "reclassify_discoveries",
 ]

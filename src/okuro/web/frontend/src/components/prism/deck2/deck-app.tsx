@@ -7,12 +7,18 @@
 //   "topic X/N · L k/4" counter + hero key-legend + named breadcrumb), axis-true
 //   transitions (translateY topic / translateX depth, reduced-motion aware),
 //   drill-down peek, accuracy rendering (deficit/synth/fallback/count/gap), the
-//   deck controls (brand switch · retailor · A/B swap · export · delete), ZoomStage
+//   drift report (P1.4: unsupported-statement count + per-statement panel), the
+//   deck controls (kit switch · retailor · A/B swap · export · delete), ZoomStage
 //   per cell, L4 doc-view, URL-hash deep links, and zero dead keys.
-// index: navigation helpers | hash | DeckApp
+//   ELEMENT MODE (owner 2026-11-27): when the page hosts the Dock (`onStagePick`), the edit-mode
+//   A/B switch is not drawn on the cell — a click on the cell hands it to the page (a StagePick:
+//   the element inside this shadow root, its versions and the way to choose one) and the page's
+//   Dock comes to it with Versions ▸; a move to another cell, leaving edit mode or a click
+//   elsewhere on the deck hands back null. Without a host (an exported deck) the switch stays.
+// index: navigation helpers | hash | StagePick | DeckApp
 // AGENT_HEADER_END -->
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { BrandId, DeckDoc, DeckLevel, GridCoord, GridRow, Slide, DeckCell } from "./deck-types";
+import type { DeckAppearance, DeckDoc, DeckLevel, GridCoord, GridRow, Slide, DeckCell } from "./deck-types";
 import { DECK_LEVEL_LABELS, DEEPEST_LEVEL, accuracyForCell } from "./deck-types";
 import { SlideView } from "./archetypes";
 import { ComposedCell } from "./composed-cell";
@@ -21,14 +27,18 @@ import { ZoomStage } from "./zoom-stage";
 import { DeckMatrix } from "./deck-matrix";
 import { DeckMiniMap } from "./deck-minimap";
 import { AccuracyStrip } from "./deck-accuracy";
+import { DriftChip, DriftPanel } from "./deck-drift";
 import { L3DocView } from "./l3-docview";
 import { revealApi } from "./kit-assets";
 import {
   type NavAxis, type NavDir, existingLevels, isLevel, jumpToTopic,
-  lastCoord, navigate, positionLabel,
+  lastCoord, navigate, positionLabel, snapToCell,
 } from "./deck-nav";
 
-const BRANDS: BrandId[] = ["okuro", "northwind", "meridian"];
+const APPEARANCES: DeckAppearance[] = ["dark", "light"];
+/** The kit a deck without a recorded one was painted in (prism/theme.py
+ *  DEFAULT_DECK_KIT) — okuro's own. */
+const DEFAULT_KIT = "okuro-ds";
 
 export interface DeckAppProps {
   deck: DeckDoc;
@@ -36,13 +46,30 @@ export interface DeckAppProps {
    *  topic (ignored for hero). pick 0 = primary, 1..N = alternates[pick-1]. */
   onPickAlt?: (row: "hero" | DeckLevel, col: number, pick: number) => void;
   /** Deck controls (wired by the page that owns the deck + API). */
-  onBrandSwitch?: (brand: BrandId) => void;   // live restyle (visuals only)
+  /** Kits this deck can be re-baked in. The page passes ONLY kits the server
+   *  resolves (the design-engine library, unreadable rows dropped) — a list
+   *  written here would offer names that paint nothing, which is what the old
+   *  brand list did. */
+  kits?: string[];
+  onKitSwitch?: (kit: string, appearance: DeckAppearance) => void;   // re-bake (visuals only)
   onRetailor?: () => void;                     // entry to audience re-tailoring
   onExport?: () => void;                        // standalone-HTML export
   onDelete?: () => void;                        // delete this deck (confirmed here)
-  /** Whether deck-management controls (export/delete/retailor/brand) are live —
+  /** Whether deck-management controls (export/delete/retailor/kit) are live —
    *  false for the committed demo fixture (no backend id). */
   canManage?: boolean;
+  /** The page's Dock (element mode): the cell picked in edit mode, or null. */
+  onStagePick?: (pick: StagePick | null) => void;
+}
+
+/** A cell picked for the page's Dock: where it is and its A/B versions. */
+export interface StagePick {
+  key: string;
+  el: HTMLElement;
+  /** "A", "B1", "B2"… */
+  options: string[];
+  pick: number;
+  choose(i: number): void;
 }
 
 // ── hash <-> coord (deep link per cell; schema unchanged for back-compat) ─────
@@ -56,7 +83,7 @@ function parseHash(deck: DeckDoc): { coord: GridCoord; grid: boolean } | null {
   const t = p.get("t");
   if (!d || !VALID_ROWS.includes(d as GridRow)) return null;
   const col = Math.max(0, Math.min(deck.topics.length - 1, parseInt(t ?? "0", 10) || 0));
-  return { coord: { row: d as GridRow, col }, grid: p.get("m") === "grid" };
+  return { coord: snapToCell(deck, { row: d as GridRow, col }), grid: p.get("m") === "grid" };
 }
 function writeHash(c: GridCoord, grid: boolean) {
   const p = new URLSearchParams();
@@ -74,7 +101,7 @@ function cellSlides(cell: DeckCell): Slide[] {
 const KEY_LEGEND = "↑↓ topics · ←→ depth · g map · p peek · ? help";
 
 export function DeckApp({
-  deck, onPickAlt, onBrandSwitch, onRetailor, onExport, onDelete, canManage = false,
+  deck, onPickAlt, kits = [], onKitSwitch, onRetailor, onExport, onDelete, canManage = false, onStagePick,
 }: DeckAppProps) {
   const initial = useMemo(
     () => parseHash(deck) ?? { coord: { row: "hero", col: 0 } as GridCoord, grid: false },
@@ -84,6 +111,7 @@ export function DeckApp({
   const [gridMode, setGridMode] = useState<boolean>(initial.grid);
   const [editMode, setEditMode] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [driftOpen, setDriftOpen] = useState(false);
   const [peekLevel, setPeekLevel] = useState<DeckLevel | null>(null);
   const [lensState, setLensState] = useState<Record<string, number>>({});
   const [activeDeckLens, setActiveDeckLens] = useState<string | null>(null);
@@ -163,11 +191,12 @@ export function DeckApp({
       else if (k === "g" || k === "G") setGridMode((v) => !v);
       else if (k === "e" || k === "E") setEditMode((v) => !v);
       else if (k === "p" || k === "P") setPeekLevel((cur) => (cur ? null : nextDeeper(deck, coord)));
-      else if (k === "b" || k === "B") { if (canManage && onBrandSwitch) cycleBrand(); else flash("Brand switch unavailable on the demo deck"); }
+      else if (k === "b" || k === "B") { if (canManage && onKitSwitch && kits.length > 1) cycleKit(); else flash("Kit switch unavailable on this deck"); }
       else if (k === "l" || k === "L") { if (deck.lenses?.length) cycleLens(); else flash("No perspectives on this deck"); }
       else if (k === "?") setHelpOpen((v) => !v);
       else if (k === "Escape") {
-        if (helpOpen) setHelpOpen(false);
+        if (driftOpen) setDriftOpen(false);
+        else if (helpOpen) setHelpOpen(false);
         else if (peekLevel) setPeekLevel(null);
         else if (gridMode) setGridMode(false);
         else go({ row: "hero", col: 0 });
@@ -185,14 +214,18 @@ export function DeckApp({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deck, coord, gridMode, helpOpen, peekLevel, canManage]);
+  }, [deck, coord, gridMode, helpOpen, driftOpen, peekLevel, canManage, kits, onKitSwitch]);
 
-  const cycleBrand = useCallback(() => {
-    const i = BRANDS.indexOf(deck.brand);
-    const next = BRANDS[(i + 1) % BRANDS.length]!;
-    onBrandSwitch?.(next);
-    flash(`Brand → ${next} (look only — retailor to change the voice)`);
-  }, [deck.brand, onBrandSwitch, flash]);
+  const kitId = deck.kit?.id ?? DEFAULT_KIT;
+  const appearance: DeckAppearance = deck.kit?.appearance ?? "dark";
+  const switchKit = useCallback((kit: string, app: DeckAppearance) => {
+    onKitSwitch?.(kit, app);
+    flash(`Kit → ${kit} · ${app} (look only — retailor to change the voice)`);
+  }, [onKitSwitch, flash]);
+  const cycleKit = useCallback(() => {
+    const i = kits.indexOf(kitId);
+    switchKit(kits[(i + 1) % kits.length]!, appearance);
+  }, [kits, kitId, appearance, switchKit]);
 
   // Multi-perspective: cycle Overview → each lens → Overview. Overlay is text-only.
   const cycleLens = useCallback(() => {
@@ -218,7 +251,7 @@ export function DeckApp({
   }, [coord, gridMode, animSeq]);
 
   // luminance-aware logo: read the deck canvas background and pick the ink polarity
-  // (dark canvas → light logo, light canvas → dark logo). Re-measures on brand switch.
+  // (dark canvas → light logo, light canvas → dark logo). Re-measures on kit switch.
   useEffect(() => {
     if (!deck.brandLogo) return;
     const el = rootElRef.current;
@@ -231,7 +264,7 @@ export function DeckApp({
       node = node.parentElement;
     }
     setLogoPolarity(polarityFromBg(bg));
-  }, [deck.brand, deck.brandLogo]);
+  }, [deck.theme, deck.brandLogo]);
 
   // swipe (touch) — both axes, axis-true
   const onTouchStart = (e: React.TouchEvent) => {
@@ -261,6 +294,27 @@ export function DeckApp({
   const lensKey = `${coord.row}-${coord.col}`;
   const setLens = (i: number) => setLensState((s) => ({ ...s, [lensKey]: i }));
 
+  // ── the cell the page's Dock may pick (edit mode, a cell with versions) ──
+  let stageAB: Omit<StagePick, "el"> | null = null;
+  const stagePickRef = useRef(onStagePick);
+  stagePickRef.current = onStagePick;
+  useEffect(() => { stagePickRef.current?.(null); }, [coord.row, coord.col, editMode]);
+
+  // a click on the cell hands it to the page's Dock; anywhere else on the deck hands it back. Native
+  // listeners (not JSX handlers): the deck is not a control of its own, the Dock is the way to its cell
+  const stageABRef = useRef<Omit<StagePick, "el"> | null>(null);
+  useEffect(() => {
+    const root = rootElRef.current;
+    if (!root || !onStagePick) return undefined;
+    const click = (e: MouseEvent) => {
+      const wrap = (e.target as HTMLElement | null)?.closest?.<HTMLElement>("[data-stage-pickable]");
+      const ab = stageABRef.current;
+      stagePickRef.current?.(wrap && ab ? { ...ab, el: wrap } : null);
+    };
+    root.addEventListener("click", click);
+    return () => root.removeEventListener("click", click);
+  }, [onStagePick]);
+
   // ── render one focused stage (hero or a level cell) ──
   function renderStage(row: "hero" | DeckLevel, col: number, cell: DeckCell, opts?: { hero?: boolean }) {
     const slides = cellSlides(cell);
@@ -272,6 +326,10 @@ export function DeckApp({
       : baseSlide;
     const lensActive = !!(activeDeckLens && cell.lensSlides?.[activeDeckLens]);
     const showAB = editMode && slides.length > 1 && !lensActive;
+    if (showAB) {
+      stageAB = { key: `cell:${row}-${col}`, options: slides.map((_, i) => (i === 0 ? "A" : `B${i}`)), pick,
+        choose: (i) => setPick(row, col, cell, i) };
+    }
     const units = isLevel(row) ? accuracyForCell(deck.accuracy, row, col) : [];
     return (
       <>
@@ -291,7 +349,7 @@ export function DeckApp({
         {units.length ? (
           <AccuracyStrip units={units} onDrillToL4={() => go({ row: DEEPEST_LEVEL, col }, "x")} />
         ) : null}
-        {showAB ? (
+        {showAB && !onStagePick ? (
           <div className="deck-ab" data-testid="deck-ab">
             <span className="deck-ab-label">A/B</span>
             {slides.map((_, i) => (
@@ -337,6 +395,7 @@ export function DeckApp({
     body = cell ? renderStage(coord.row, coord.col, cell) : <div className="deck-empty">No {DECK_LEVEL_LABELS[coord.row]} slide.</div>;
   }
 
+  stageABRef.current = stageAB;
   const pos = positionLabel(deck, coord);
   const crumbLevel = isLevel(coord.row) ? DECK_LEVEL_LABELS[coord.row] : coord.row === "index" ? "Index" : "Hero";
   const isStage = coord.row === "hero" || (isLevel(coord.row) && coord.row !== "L3");
@@ -364,14 +423,20 @@ export function DeckApp({
             topic {pos.topic}/{pos.topics} · L {pos.level}/{pos.levels}
           </span>
         ) : null}
+        {deck.drift ? <DriftChip drift={deck.drift} onOpen={() => setDriftOpen(true)} /> : null}
         <span className="deck-spacer" />
         <div className="deck-btns">
-          {canManage && onBrandSwitch ? (
-            <label className="deck-brandsel" title="Switches the LOOK — the voice follows the audience; retailor to change it">
-              brand
-              <select data-testid="brand-select" value={deck.brand}
-                onChange={(e) => { onBrandSwitch(e.target.value as BrandId); flash(`Brand → ${e.target.value} (look only)`); }}>
-                {BRANDS.map((b) => <option key={b} value={b}>{b}</option>)}
+          {canManage && onKitSwitch && kits.length ? (
+            <label className="deck-brandsel" title="Re-paints the deck in another design system — the voice follows the audience; retailor to change it">
+              kit
+              <select data-testid="kit-select" value={kits.includes(kitId) ? kitId : ""}
+                onChange={(e) => switchKit(e.target.value, appearance)}>
+                {kits.includes(kitId) ? null : <option value="" disabled>{kitId}</option>}
+                {kits.map((k) => <option key={k} value={k}>{k}</option>)}
+              </select>
+              <select data-testid="appearance-select" value={appearance}
+                onChange={(e) => switchKit(kitId, e.target.value as DeckAppearance)}>
+                {APPEARANCES.map((a) => <option key={a} value={a}>{a}</option>)}
               </select>
             </label>
           ) : null}
@@ -416,6 +481,7 @@ export function DeckApp({
           ref={stageWrapRef}
           onTouchStart={onTouchStart}
           onTouchEnd={onTouchEnd}
+          data-stage-pickable={stageAB && onStagePick ? "" : undefined}
         >
           {body}
         </div>
@@ -436,7 +502,7 @@ export function DeckApp({
           <div className="deck-grid-overlay" data-testid="grid-overlay">
             <div className="deck-grid-head">
               <h2>Grid overview · topics ↓ · depth →</h2>
-              <span className="tiny muted" style={{ fontFamily: "var(--font-mono)" }}>click a cell · g to close</span>
+              <span className="tiny muted" style={{ fontFamily: "var(--font-family-base)" }}>click a cell · g to close</span>
             </div>
             <DeckMatrix deck={deck} current={coord} showHero
               onNavigate={(c) => { go(c); setGridMode(false); }} />
@@ -459,6 +525,11 @@ export function DeckApp({
               </ul>
             </div>
           </div>
+        ) : null}
+
+        {driftOpen && deck.drift ? (
+          <DriftPanel drift={deck.drift} onClose={() => setDriftOpen(false)}
+            onNavigate={(c) => { go(c); setDriftOpen(false); }} />
         ) : null}
 
         {hint ? (

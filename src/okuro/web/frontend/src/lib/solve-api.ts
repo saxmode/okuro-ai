@@ -19,7 +19,18 @@
 import { api } from "./api";
 
 export type SolveMode = "session" | "orchestrator";
-export type SolveProvider = "claude" | "gemini" | "codex";
+/**
+ * A provider id the SERVER offers (GET /api/todos/solve/providers) — never a
+ * list typed here. The hard-coded "claude" | "gemini" | "codex" outlived
+ * gemini's retirement and every pick of it answered 400 (todo d5f6df13).
+ */
+export type SolveProvider = string;
+
+/** One provider a Solve session can start; `available` = its CLI is on this computer. */
+export interface SolveProviderOption {
+  id: SolveProvider;
+  available: boolean;
+}
 
 export interface SessionSolveResult {
   mode: "session";
@@ -69,4 +80,7 @@ export const solveApi = {
       `/api/sessions/${encodeURIComponent(sessionId)}/reissue-bearer`,
       { method: "POST" },
     ),
+
+  /** The providers a Solve session can start — the dialog offers exactly these. */
+  providers: () => api<{ providers: SolveProviderOption[] }>("/api/todos/solve/providers"),
 };

@@ -38,7 +38,9 @@ import { createContext, useCallback, useContext, useMemo, type ReactNode } from 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { IA, type TopicId } from "../ia";
+import { leafIcon } from "../icons";
 import { leafSlugs } from "../routes";
+import type { LucideIcon } from "lucide-react";
 
 /** `"<topic>/<slug>"` — the address without its leading slash. */
 export type Pin = string;
@@ -55,6 +57,19 @@ export interface ResolvedPin {
   /** The leaf's display title from `IA.titles`, e.g. "Notes". */
   label: string;
   path: string;
+  /** THE LEAF'S OWN GLYPH — the one the navigation draws for it.
+   *
+   *  It lives on the resolved pin rather than at the call site because the
+   *  LEAF INDEX is only in hand here, inside the loop that builds the
+   *  catalogue: `ResolvedPin` carries `slug`, and recovering the index from a
+   *  slug would mean a second lookup that can disagree with this one.
+   *
+   *  The row used to draw `PANEL_ICONS[slot]` instead — five glyphs bound to
+   *  the slot POSITION, so a pin jumped to NOTES while showing a speedometer.
+   *  `icons.tsx` calls that set "an invention and it is labelled one"; it was
+   *  meant as the art for an empty slot and had become the art for every
+   *  slot. */
+  icon: LucideIcon;
 }
 
 /**
@@ -72,6 +87,7 @@ export function pinCatalogue(): ResolvedPin[] {
         slug,
         label: t.titles[i] ?? t.kids[i] ?? slug,
         path: `/${t.id}/${slug}`,
+        icon: leafIcon(t.id, i),
       });
     });
   }

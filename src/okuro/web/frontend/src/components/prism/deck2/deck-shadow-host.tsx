@@ -5,29 +5,44 @@
 //   cannot leak into the SPA and the SPA cannot leak into the deck — the kit
 //   renders exactly as its specimen gallery. React events don't cross a shadow
 //   boundary reliably, so the deck runs in its OWN React root created ON the
-//   shadow root (listeners attach inside the boundary). Brand = data-theme on the
-//   host (:host([data-theme=…]) in the kit theme). Deep-link nav is via the URL
-//   hash, so the nested root needs no router context.
+//   shadow root (listeners attach inside the boundary). PAINT = the deck's baked
+//   kit theme (DeckDoc.theme) as a :host{} block after the kit sheets; a deck
+//   without one renders the default theme.css. The viewer CHROME reads the
+//   app's own design system, inherited through the shadow boundary (R4).
+//   Deep-link nav is via the URL hash, so the nested root needs no router
+//   context.
 // AGENT_HEADER_END -->
 import { useEffect, useRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import type { BrandId, DeckDoc, DeckLevel } from "./deck-types";
-import { DeckApp } from "./deck-app";
+import type { DeckAppearance, DeckDoc, DeckLevel } from "./deck-types";
+import { DeckApp, type StagePick } from "./deck-app";
 import { KIT_SHADOW_CSS, ensureKitGlobals } from "./kit-assets";
+import { deckThemeCss } from "./kit-css";
 import chromeCss from "./deck-chrome.css?raw";
 
 export interface DeckShadowHostProps {
   deck: DeckDoc;
   onPickAlt?: (row: "hero" | DeckLevel, col: number, pick: number) => void;
-  onBrandSwitch?: (brand: BrandId) => void;
+  /** Kits the deck can be re-baked in — only kits the server can resolve. */
+  kits?: string[];
+  onKitSwitch?: (kit: string, appearance: DeckAppearance) => void;
   onRetailor?: () => void;
   onExport?: () => void;
   onDelete?: () => void;
   canManage?: boolean;
   className?: string;
+  /** element mode: the edit-mode cell handed to the page's Dock (DeckApp's StagePick) */
+  onStagePick?: (pick: StagePick | null) => void;
 }
 
 const STYLE = KIT_SHADOW_CSS + "\n/* chrome */\n:host { display: block; height: 100%; }\n" + chromeCss;
+
+/** Write the deck's baked kit theme into its style slot (idempotent). */
+function paint(shadow: ShadowRoot, deck: DeckDoc) {
+  const slot = shadow.querySelector<HTMLStyleElement>("style[data-prism-deck-theme]");
+  const css = deckThemeCss(deck.theme);
+  if (slot && slot.textContent !== css) slot.textContent = css;
+}
 
 export function DeckShadowHost(props: DeckShadowHostProps) {
   const { deck, className } = props;
@@ -49,6 +64,12 @@ export function DeckShadowHost(props: DeckShadowHostProps) {
       style.textContent = STYLE;
       shadow.appendChild(style);
     }
+    // The deck's own paint goes AFTER the kit sheets so it wins by order.
+    if (!shadow.querySelector("style[data-prism-deck-theme]")) {
+      const theme = document.createElement("style");
+      theme.dataset.prismDeckTheme = "1";
+      shadow.appendChild(theme);
+    }
     // fresh mount node each setup so createRoot never double-binds a node
     shadow.querySelector(".deck-mount")?.remove();
     const mount = document.createElement("div");
@@ -58,19 +79,26 @@ export function DeckShadowHost(props: DeckShadowHostProps) {
     const root = createRoot(mount);
     rootRef.current = root;
     const p = propsRef.current;
-    host.dataset.theme = p.deck.brand;
+    paint(shadow, p.deck);
     root.render(<DeckApp {...p} />);
     return () => {
       rootRef.current = null;
-      root.unmount();
-      shadow.querySelector(".deck-mount")?.remove();
+      // This cleanup runs inside the OUTER root's commit; unmounting the
+      // nested root synchronously here makes React log "Attempted to
+      // synchronously unmount a root while React was already rendering".
+      // Defer it past the commit, and remove THIS mount node rather than
+      // querying — a StrictMode remount has already appended a fresh one.
+      setTimeout(() => {
+        root.unmount();
+        mount.remove();
+      }, 0);
     };
   }, []);
 
   // re-render the nested root when any prop changes
   useEffect(() => {
-    const host = hostRef.current;
-    if (host) host.dataset.theme = deck.brand;
+    const shadow = hostRef.current?.shadowRoot;
+    if (shadow) paint(shadow, deck);
     rootRef.current?.render(<DeckApp {...props} />);
   });
 

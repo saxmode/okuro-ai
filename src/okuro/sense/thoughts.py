@@ -28,6 +28,7 @@ import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 
+from okuro.clock import to_sql_bound
 from okuro.sense.surface import log_thought_surface
 from okuro.sense.retrieval import candidate_pool
 
@@ -118,7 +119,8 @@ def _dedup_key(content: str) -> str:
 
 
 def capture_thought(content: str, source: str = "agent",
-                    category: str = None, project: str = None) -> str:
+                    category: str = None, project: str = None,
+                    authority: str = None, owner_quote: str = None) -> str:
     """Capture a thought with embedding and metadata extraction.
 
     Dedupes within a 24h window: when an incoming thought normalizes to
@@ -133,8 +135,18 @@ def capture_thought(content: str, source: str = "agent",
         source: Origin — "agent", "obsidian", "cli", "user".
         category: Optional — "idea", "observation", "note", "decision", "question".
         project: Optional project slug.
+        authority / owner_quote: whether the owner ENDORSED it (migration 290,
+            okuro.sense.provenance) — owner_decision needs his words; unsaid,
+            an observation is evidence and anything else agent_proposal.
+            Never inferred as owner_decision.
     """
     from okuro.db import get_db
+    from okuro.sense import provenance as _prov
+
+    authority, owner_quote = _prov.normalize(authority, owner_quote)
+    refused = _prov.refusal(authority, owner_quote)
+    if refused:
+        return refused
 
     db = get_db()
 
@@ -152,7 +164,7 @@ def capture_thought(content: str, source: str = "agent",
     norm_key = _dedup_key(content)
     if norm_key:
         recent = db.fetchall(
-            "SELECT id, content, metadata, surface_count "
+            "SELECT id, content, metadata, surface_count, authority "
             "FROM thoughts "
             "WHERE status = 'open' "
             "  AND COALESCE(project, '') = COALESCE(?, '') "
@@ -182,6 +194,16 @@ def capture_thought(content: str, source: str = "agent",
                     "  updated_at = datetime('now') WHERE id = ?",
                     (row["id"],),
                 )
+                # The owner's endorsement is never the part a dedup drops:
+                # the existing row takes it (same rule as memories).
+                if (authority == "owner_decision"
+                        and row["authority"] != "owner_decision"):
+                    db.execute(
+                        "UPDATE thoughts SET authority = 'owner_decision', "
+                        "owner_quote = ?, quote_status = 'unchecked', "
+                        "quote_session_id = ? WHERE id = ?",
+                        (owner_quote, _quote_session(), row["id"]),
+                    )
                 db.conn.commit()
                 bumped = (
                     db.fetchone(
@@ -202,18 +224,36 @@ def capture_thought(content: str, source: str = "agent",
         "tags": _extract_tags(content),
     }
 
-    # Try LLM metadata extraction via bridge (best-effort)
+    # Try LLM metadata extraction via bridge (best-effort). Merged through an
+    # allow-list: the reply is untrusted model output and used to overwrite
+    # every key with metadata.update — an explicitly passed category, the
+    # user's own #hashtags, even `source`.
     try:
         enhanced = _extract_metadata_llm(content)
         if enhanced:
-            metadata.update(enhanced)
+            _merge_extracted(metadata, enhanced, keep_category=bool(category))
     except Exception:
         pass
+    # The category is a DECISION; the rest is extraction. When okuro has a
+    # local decision model it answers the category (calibrated, no
+    # subscription spend) — LOCAL ONLY: without one, the extraction call
+    # above already returned a category, and a second cloud call for it
+    # would double the cost of every capture (the owner, 2026-10-01).
+    if not category:
+        decided = _decide_category_local(content)
+        if decided:
+            metadata["category"] = decided
 
+    if authority is None:
+        authority = _prov.infer(
+            decision_shaped=metadata.get("category") != "observation")
     db.execute(
-        """INSERT INTO thoughts (id, content, metadata, status, project)
-           VALUES (?, ?, ?, 'open', ?)""",
-        (thought_id, content, json.dumps(metadata), project),
+        """INSERT INTO thoughts (id, content, metadata, status, project,
+                                 authority, owner_quote, quote_status, quote_session_id)
+           VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?)""",
+        (thought_id, content, json.dumps(metadata), project,
+         authority, owner_quote, _prov.initial_quote_status(owner_quote),
+         _quote_session() if owner_quote else None),
     )
 
     # Store embedding
@@ -358,7 +398,8 @@ def search_thoughts(query: str = None, limit: int = 5,
                 distances = {m["id"]: m["distance"] for m in matches}
                 placeholders = ", ".join("?" * len(ids))
 
-                sql = f"""SELECT id, content, metadata, status, project, surface_count, created_at
+                sql = f"""SELECT id, content, metadata, status, project, surface_count, created_at,
+                                 authority, owner_quote, quote_status
                           FROM thoughts WHERE id IN ({placeholders})"""
                 params = list(ids)
 
@@ -376,7 +417,8 @@ def search_thoughts(query: str = None, limit: int = 5,
             pass  # Fall through to direct query
 
     # Direct query
-    sql = "SELECT id, content, metadata, status, project, surface_count, created_at FROM thoughts WHERE 1=1"
+    sql = ("SELECT id, content, metadata, status, project, surface_count, created_at, "
+           "authority, owner_quote, quote_status FROM thoughts WHERE 1=1")
     params: list = []
 
     if status_filter:
@@ -386,8 +428,8 @@ def search_thoughts(query: str = None, limit: int = 5,
         sql += " AND json_extract(metadata, '$.category') = ?"
         params.append(category)
     if since:
-        sql += " AND created_at >= ?"
-        params.append(since)
+        sql += " AND datetime(created_at) >= ?"
+        params.append(to_sql_bound(since, name="since"))
 
     sql += " ORDER BY created_at DESC LIMIT ?"
     params.append(limit)
@@ -443,9 +485,26 @@ def daily_digest(limit: int = 10) -> str:
         logged_ids.add(thought_id)
         log_thought_surface(thought_id, context=context)
 
+    # Waiting on you — the human queue's count and its first three, before any
+    # idea: these are the items only the owner can close (okuro-kanban b11).
+    # Best-effort: a digest without the queue is still a digest.
+    try:
+        from okuro.sense import human_queue
+
+        queue = human_queue.collect_cached()
+        head = human_queue.headline(queue)
+        if head:
+            lines = ["### Waiting on you", head + "."]
+            for item in human_queue.top(queue, 3):
+                where = f" → {item['answer_url']}" if item.get("answer_url") else ""
+                lines.append(f"- [{item['kind']}] {item['title'][:160]}{where}")
+            sections.append("\n".join(lines))
+    except Exception:  # noqa: BLE001
+        log.debug("daily_digest: human queue unavailable", exc_info=True)
+
     # Action items
     rows = db.fetchall(
-        """SELECT id, content, metadata, created_at FROM thoughts
+        """SELECT id, content, metadata, created_at, authority, owner_quote, quote_status FROM thoughts
            WHERE status = 'open' AND json_extract(metadata, '$.action_items') IS NOT NULL
            ORDER BY created_at DESC LIMIT ?""",
         (limit,),
@@ -460,12 +519,12 @@ def daily_digest(limit: int = 10) -> str:
                 for item in items:
                     lines.append(f"- {item}")
             else:
-                lines.append(f"- {r['content'][:100]}")
+                lines.append(f"- {_prov_tag(r, pointer=True)} — {r['content'][:100]}")
         sections.append("\n".join(lines))
 
     # Recent ideas
     rows = db.fetchall(
-        """SELECT id, content, metadata, created_at FROM thoughts
+        """SELECT id, content, metadata, created_at, authority, owner_quote, quote_status FROM thoughts
            WHERE status = 'open' AND created_at >= ?
            ORDER BY created_at DESC LIMIT ?""",
         (week_ago, limit),
@@ -476,7 +535,7 @@ def daily_digest(limit: int = 10) -> str:
             _log_once(r["id"], "daily_digest_recent")
             meta = json.loads(r["metadata"]) if isinstance(r["metadata"], str) else (r["metadata"] or {})
             cat = meta.get("category", "?")
-            lines.append(f"- [{cat}] {r['content'][:150]}")
+            lines.append(f"- [{cat}] {_prov_tag(r, pointer=True)} — {r['content'][:150]}")
         sections.append("\n".join(lines))
 
     # Forgotten ideas — DO NOT log surface here. The bucket filter is
@@ -485,7 +544,7 @@ def daily_digest(limit: int = 10) -> str:
     # this bucket is to keep re-surfacing unengaged thoughts in every
     # digest until the user acts on them.
     rows = db.fetchall(
-        """SELECT id, content, metadata, created_at FROM thoughts
+        """SELECT id, content, metadata, created_at, authority, owner_quote, quote_status FROM thoughts
            WHERE status = 'open' AND surface_count = 0 AND created_at < ?
            ORDER BY created_at ASC LIMIT ?""",
         (week_ago, limit),
@@ -493,7 +552,7 @@ def daily_digest(limit: int = 10) -> str:
     if rows:
         lines = ["### Forgotten Ideas"]
         for r in rows:
-            lines.append(f"- {r['content'][:150]}")
+            lines.append(f"- {_prov_tag(r, pointer=True)} — {r['content'][:150]}")
         sections.append("\n".join(lines))
 
     if not sections:
@@ -554,7 +613,7 @@ def surface_relevant(task_hint: str, limit: int = 3,
         placeholders = ", ".join("?" * len(ids))
 
         rows = db.fetchall(
-            f"SELECT id, content, project FROM thoughts "
+            f"SELECT id, content, project, authority, owner_quote, quote_status FROM thoughts "
             f"WHERE id IN ({placeholders}) AND status = 'open'",
             tuple(ids),
         )
@@ -577,7 +636,7 @@ def surface_relevant(task_hint: str, limit: int = 3,
             # Increment surface count inside the same try/except so a
             # log-write failure never breaks the surfacing itself.
             log_thought_surface(r["id"], context="bootstrap_relevant")
-            lines.append(f"- (relevance: {sim:.2f}) {r['content'][:200]}")
+            lines.append(f"- (relevance: {sim:.2f}) · {_prov_tag(r, pointer=True)} — {r['content'][:200]}")
         return "\n".join(lines)
 
     except Exception:
@@ -585,6 +644,28 @@ def surface_relevant(task_hint: str, limit: int = 3,
 
 
 # --- Helpers ---
+
+
+def _quote_session() -> str | None:
+    """The okuro session recording a quote — where okuro.sense.quote_check
+    later looks for the owner's words. None outside a session."""
+    try:
+        from okuro.sense.session_state import current_audit_session_id
+
+        return current_audit_session_id()
+    except Exception:  # noqa: BLE001 — provenance must never fail a capture
+        return None
+
+
+def _prov_tag(r, *, pointer: bool = False) -> str:
+    """Whether the owner endorsed this thought — the one label every store
+    prints (okuro.sense.provenance); `unverified` when the row predates it.
+    ``pointer``: a one-line surface (digest, bootstrap) gets the short quote."""
+    from okuro.sense.provenance import POINTER_QUOTE_MAX, label
+
+    get = r.get if hasattr(r, "get") else (lambda k: r[k] if k in r.keys() else None)
+    return label(get("authority"), get("owner_quote"), get("quote_status"),
+                 quote_max=POINTER_QUOTE_MAX if pointer else 120)
 
 def _format_thought_rows(rows: list[dict], distances: dict = None,
                          is_query: bool = False) -> str:
@@ -598,7 +679,8 @@ def _format_thought_rows(rows: list[dict], distances: dict = None,
             s = 1 - distances.get(r["id"], 1)
             sim = f" (relevance: {s:.2f})"
         date_str = r.get("created_at", "")[:10] if r.get("created_at") else ""
-        lines.append(f"- **{cat}**{scope}{sim} ({r['status']}, {date_str}): {r['content'][:200]}")
+        lines.append(f"- **{cat}**{scope}{sim} ({r['status']}, {date_str}) · {_prov_tag(r)}: "
+                     f"{r['content'][:200]}")
     return "\n".join(lines)
 
 
@@ -639,6 +721,74 @@ def _guess_category(content: str) -> str:
     return "note"
 
 
+THOUGHT_CATEGORIES = {
+    "idea": "a proposal or possibility to explore",
+    "observation": "something noticed or learned",
+    "note": "a plain note or reference",
+    "decision": "something that was decided",
+    "question": "an open question",
+    "todo": "a task to do",
+}
+def _str_list(value) -> list[str] | None:
+    """A list of non-empty strings, or None when ``value`` is not one.
+    A lone string becomes a one-item list (a digest iterates the items, and
+    iterating a string would yield its characters)."""
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        return None
+    return [v.strip() for v in value if isinstance(v, str) and v.strip()]
+
+
+def _merge_extracted(metadata: dict, extracted: dict, *, keep_category: bool) -> None:
+    """Merge the LLM's extraction into ``metadata`` without letting it
+    overwrite what the caller or the content already established.
+
+    - ``category``: only when the caller passed none, and only a known one
+      (case-insensitive); otherwise the explicit value or the guess stays.
+    - ``tags``: the content's own #hashtags first, then the LLM's, deduped.
+    - ``people`` / ``action_items``: taken when they are string lists.
+    - every other key (``source``, ``source_path``, …) is ignored.
+    """
+    cat = extracted.get("category")
+    if not keep_category and isinstance(cat, str) and cat.strip().lower() in THOUGHT_CATEGORIES:
+        metadata["category"] = cat.strip().lower()
+    llm_tags = _str_list(extracted.get("tags"))
+    if llm_tags:
+        merged = list(metadata.get("tags") or [])
+        merged += [t for t in llm_tags if t not in merged]
+        metadata["tags"] = merged
+    for key in ("people", "action_items"):
+        items = _str_list(extracted.get(key))
+        if items is not None:
+            metadata[key] = items
+
+
+#: Below this the guess / extraction category is kept.
+_CATEGORY_MIN_CONFIDENCE = 0.5
+
+
+def _decide_category_local(content: str) -> str | None:
+    """The thought's category from the LOCAL decision model, or None.
+
+    ``provider="local"`` — never the cloud fallback (see capture_thought) —
+    and ``warm_only``: a capture never pays a GPU load for its category.
+    None when no warm local decision model answers or it is not confident.
+    """
+    try:
+        from okuro.bridge.decide import decide
+
+        res = decide(content[:4000], {"category": {
+            "type": "choice", "instructions": "What kind of captured thought is this?",
+            "criteria": THOUGHT_CATEGORIES}}, provider="local", warm_only=True, timeout=10)
+    except Exception:  # noqa: BLE001 — capture never fails on this
+        return None
+    a = (res.get("answers") or {}).get("category") if res.get("ok") else None
+    if not a or float(a.get("confidence", 0.0)) < _CATEGORY_MIN_CONFIDENCE:
+        return None
+    return a.get("choice")
+
+
 def _extract_tags(content: str) -> list[str]:
     return re.findall(r"#(\w+)", content)
 
@@ -652,6 +802,12 @@ def _extract_metadata_llm(content: str) -> dict | None:
     None on unrecoverable failure — public behavior is unchanged; we only
     add observability via logger.warning when parsing falls through.
     """
+    from okuro.bridge import spend_guard
+
+    if spend_guard.exhausted():
+        # A background run past its spend bound: every call would be refused.
+        # The caller keeps the heuristic metadata, as for any other failure.
+        return None
     result = None
     try:
         from okuro.bridge import invoke

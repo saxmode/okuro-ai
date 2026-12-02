@@ -223,7 +223,13 @@ function PreviewBanner({ cfg }: { cfg: TtsConfig }) {
   );
 }
 
-export function SettingsTtsPage() {
+/**
+ * `embedded`: rendered inside PRODUCE · Abilities · Speak (okuro-ai-abilities
+ * B12 — voice set-up moved out of settings). There the page drops its own
+ * padding, the edition/engine chip (an engine name belongs only in the folded
+ * Details) and the "Back to Settings" link.
+ */
+export function SettingsTtsPage({ embedded = false }: { embedded?: boolean } = {}) {
   const qc = useQueryClient();
   const player = usePreviewPlayer();
   const [draft, setDraft] = useState<TtsConfig | null>(null);
@@ -312,14 +318,14 @@ export function SettingsTtsPage() {
     setDraft((d) => (d ? { ...d, [k]: v } : d));
 
   return (
-    <div className="flex max-w-3xl flex-col gap-6 p-6">
+    <div className={cn("flex max-w-3xl flex-col gap-6", !embedded && "p-6")}>
       {/* R1 (86b8f1f0) — the shell owns the title; this sub-view keeps its
           sentence and its two chrome controls on one row. */}
       <div className="flex items-start justify-between gap-3">
         <p className="type-small min-w-0 flex-1 text-fg-muted">
           {`Every voice below says: “${draft.sample_text}”`}
         </p>
-        <div className="shrink-0">{
+        {!embedded && <div className="shrink-0">{
           <div className="flex items-center gap-3">
             {/* The roster follows the hardware, not a preference — so say so
                 rather than let it look like voices went missing. */}
@@ -338,7 +344,7 @@ export function SettingsTtsPage() {
               Back to Settings
             </Link>
           </div>
-        }</div>
+        }</div>}
       </div>
 
       {/* Which voice is okuro — the one switch the whole model turns on. */}

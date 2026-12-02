@@ -11,10 +11,14 @@
 import { useEffect, useRef, useState } from "react";
 import { IA, leafTitle, type Topic } from "../ia";
 import { useWindowedPanes } from "../hooks/useSlide";
+import { usePaneLife } from "../hooks/usePaneLife";
 import { motionDurationMs } from "../slider";
 import { LEAF_ICONS, TOPIC_ICONS } from "../icons";
 import { LeafView } from "./LeafView";
-import { PageTitleProvider, PlateTitle } from "./PageTitle";
+import { ConfigFab, PageTitleProvider, PlateTitle } from "./PageTitle";
+import { pageKeys } from "../chat/manual";
+import { useCopresenceTarget } from "../chat/copresence";
+import { sectionSlugs } from "../views/sections";
 
 /**
  * `inert` AT REST, NEVER MID-SLIDE — and the asymmetry is the whole hook.
@@ -108,6 +112,10 @@ export function TopicBar({
   onSelectSub,
   onActivateTopic,
 }: TopicBarProps) {
+  // CO-PRESENCE: the guided tour's "across the top is the section you are in,
+  // with its pages" — okuro points at the ACTIVE bar's label and its pages
+  // (only that bar attaches the ref; okuro's manual, web/ui_manual.json).
+  const { ref: coTopicsRef } = useCopresenceTarget("ui:shell.topics", "The sections and their pages");
   // At most two panes exist at a time — the active one, plus the one being
   // animated away while it travels. Law 4 covers the BARS, not the panes.
   const panes = useWindowedPanes(sub, animateSub);
@@ -131,6 +139,10 @@ export function TopicBar({
   // `inert` is measured from this element's own motion token — see the hook.
   const barRef = useRef<HTMLDivElement>(null);
   const restingInert = useRestingInert(active, barRef);
+  // THE PAGE ITSELF: mounted on this bar's first open, released once it has
+  // left if it holds a frame (owner 2026-11-28, todo 09bbbf4a) — see the hook.
+  const panesRef = useRef<HTMLDivElement>(null);
+  const pageLive = usePaneLife(active, restingInert, panesRef);
 
   // Bound once so the windowed panes below read the same array the labels do.
   // `useWindowedPanes` only ever yields indices it was given, so a miss here is
@@ -138,6 +150,11 @@ export function TopicBar({
   // frontend's `noUncheckedIndexedAccess`, which the shell's own tsconfig did
   // not set.
   const kids = topic.kids;
+
+  // The `page:` targets this bar's heading answers to (shell/chat/manual.ts):
+  // the leaf, and — on the leaf's own list, no detail open — the section.
+  const leafSlug = (kids[sub] ?? kids[0] ?? "").toLowerCase();
+  const titleTargets = pageKeys(topic.id, leafSlug, id ? null : sectionSlugs(topic.id, leafSlug)[view] ?? null);
 
   // C1 — THE REAL GLYPHS. Bound here, beside `kids`, for the same reason `kids`
   // is: both arrays are indexed by the same `i` below and a mismatch has to be
@@ -269,7 +286,7 @@ export function TopicBar({
           places to forget one. A real button gets activation, the disabled
           semantics and the accessibility role for free. `.sh-ctl` strips the UA
           chrome so the measured geometry does not move — see the stylesheet. */}
-      <div className="swing">
+      <div className="swing" ref={active ? coTopicsRef : undefined}>
         <button
           type="button"
           className="bar-label sh-ctl"
@@ -377,7 +394,7 @@ export function TopicBar({
         {/* THE PROVIDER WRAPS THE PLATE **AND** THE PANES, AND THAT BOUNDARY IS
             THE WHOLE POINT. A leaf renders inside `.c-panes`; the plate renders
             above it. One provider spanning both is the only place a leaf can
-            reach the plate from. ONE PER BAR, not one per app: Law 3 keeps five
+            reach the plate from. ONE PER BAR, not one per app: up to five bars hold
             panes mounted, so an app-wide slot would let four invisible leaves
             fight the visible one for the title. See `PageTitle.tsx`. */}
         {/* `owner={sub}` IS LOAD-BEARING. The provider holds ONE section slot,
@@ -435,7 +452,13 @@ export function TopicBar({
               slot now, and the SLOT carries activity. An inactive bar's `sub`
               is its own remembered leaf, so the title parked off-screen for
               this topic is already the one that has to slide in. */}
-          <PlateTitle fallback={leafTitle(topic, sub)} topic={topic.id} />
+          {/* `targets`: okuro lands on this heading to show the user the page
+              (`page:<topic>.<leaf>`) and, on the leaf's own list, the section
+              on show (`…​.<section>`) — shell/chat/manual.ts. */}
+          <PlateTitle fallback={leafTitle(topic, sub)} topic={topic.id} targets={titleTargets} />
+          {/* Only the ACTIVE bar draws its leaf's opener — five bars are
+              mounted and one frame-level spot cannot hold five buttons. */}
+          <ConfigFab active={active} />
           {/* `#main-content` IS A CONTRACT WITH TWO READERS, and it had to land
               on exactly one element. `lib/capture-snapshot.ts:75` renders it to
               a PNG for the chat hand-over and `lib/page-context.ts:13` derives
@@ -445,8 +468,8 @@ export function TopicBar({
               unique and the right box. It excludes the sidebar, the pulse orb
               and the bar labels, which is what both readers want, and its child
               `.pane` is the scroller. */}
-          <div className="c-panes" {...(active ? { id: "main-content" } : {})}>
-            {panes.mounted.map((i) => (
+          <div className="c-panes" ref={panesRef} {...(active ? { id: "main-content" } : {})}>
+            {pageLive && panes.mounted.map((i) => (
               // WINDOWED. Every mounted pane carries `data-on` — at rest that is
               // exactly one, and mid-transition the slider drives the outgoing
               // one's opacity inline while it leaves.

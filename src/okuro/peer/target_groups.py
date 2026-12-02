@@ -13,6 +13,9 @@
 #   def target_group_add_member
 #   def target_group_remove_member
 #   def seed_standard_groups
+#   def group_by_ref
+#   def member_profiles
+#   def member_ids
 #   def resolve_audience
 # AGENT_HEADER_END -->
 """Target-group registry (peer 仲).
@@ -66,20 +69,24 @@ def _slugify(name: str) -> str:
 
 
 def target_group_add(name: str, role_class: str = None, company_id: str = None,
-                     kind: str = "custom", notes: str = None,
+                     kind: str | None = None, notes: str = None,
                      group_id: str = None) -> str:
     """Add or upsert a target group.
 
     ``role_class`` (validated against ROLE_DEFAULT_SLIDERS) seeds the slider
     prior and drives affiliation-based membership. ``company_id`` NULL makes a
     reusable template; set it for a concrete group like ``board-of-mobiliar``.
+
+    An OMITTED argument keeps what is stored (todo 915be669, company_add's
+    rule): ``kind`` omitted makes a new group "custom" and leaves an existing
+    group's kind alone, so re-adding a standard group never turns it custom.
     """
     from okuro.db import get_db
 
     db = get_db()
     gid = group_id or _slugify(name)
 
-    if kind not in ("standard", "custom"):
+    if kind is not None and kind not in ("standard", "custom"):
         return "kind must be 'standard' or 'custom'."
     if role_class and role_class.lower() not in ROLE_DEFAULT_SLIDERS:
         allowed = ", ".join(sorted(ROLE_DEFAULT_SLIDERS))
@@ -93,16 +100,16 @@ def target_group_add(name: str, role_class: str = None, company_id: str = None,
     db.execute(
         """INSERT INTO target_groups
            (id, name, kind, company_id, role_class, seed_sliders, notes)
-           VALUES (?, ?, ?, ?, ?, ?, ?)
+           VALUES (?, ?, COALESCE(?, 'custom'), ?, ?, ?, ?)
            ON CONFLICT (id) DO UPDATE SET
                name = excluded.name,
-               kind = excluded.kind,
+               kind = COALESCE(?, target_groups.kind),
                company_id = COALESCE(excluded.company_id, target_groups.company_id),
                role_class = COALESCE(excluded.role_class, target_groups.role_class),
                seed_sliders = COALESCE(excluded.seed_sliders, target_groups.seed_sliders),
                notes = COALESCE(excluded.notes, target_groups.notes),
                updated_at = datetime('now')""",
-        (gid, name, kind, company_id, rc, seed, notes),
+        (gid, name, kind, company_id, rc, seed, notes, kind),
     )
     db.conn.commit()
     reembed_group(gid)
@@ -174,6 +181,57 @@ def _member_ids(db, group: dict) -> list[str]:
     return ids
 
 
+def group_by_ref(ref: str) -> Optional[dict]:
+    """An active group by id, else by exact (case-insensitive) name. None if neither.
+
+    Exact on purpose: a recipient string is matched against persons fuzzily,
+    and a group must never be picked up by a substring.
+    """
+    from okuro.db import get_db
+
+    if not ref or not str(ref).strip():
+        return None
+    db = get_db()
+    row = db.fetchone("SELECT * FROM target_groups WHERE id = ? AND active = 1", (ref,))
+    if not row:
+        row = db.fetchone(
+            "SELECT * FROM target_groups WHERE LOWER(name) = ? AND active = 1",
+            (str(ref).strip().lower(),))
+    return dict(row) if row else None
+
+
+def member_profiles(group_id: str) -> list[dict]:
+    """The firewalled projection of every profiled member — no id, no name.
+
+    What a renderer needs to merge a group WITH other readers: the individual
+    vectors and per-value usage, so the canonical merge sees members rather
+    than a pre-merged vector (a bimodal group merged to 3 would otherwise look
+    neutral to a second merge, and a member's `required` would be lost).
+    """
+    from okuro.db import get_db
+    from okuro.peer.cognitive_profile import cognitive_profile_for_llm
+
+    db = get_db()
+    g = db.fetchone("SELECT * FROM target_groups WHERE id = ? AND active = 1", (group_id,))
+    if not g:
+        return []
+    return [lens for lens in (cognitive_profile_for_llm(pid) for pid in _member_ids(db, g)) if lens]
+
+
+def member_ids(group_id: str) -> list[str]:
+    """Resolved member person ids of an active group; ``[]`` when it is missing.
+
+    For people-internal readers that must read each member through the
+    firewall themselves (the reader view needs per-member provenance, which a
+    pre-projected member list cannot carry). Ids never leave the people module.
+    """
+    from okuro.db import get_db
+
+    db = get_db()
+    g = db.fetchone("SELECT * FROM target_groups WHERE id = ? AND active = 1", (group_id,))
+    return _member_ids(db, g) if g else []
+
+
 def resolve_audience(group_id: str) -> dict:
     """THE payoff the prism generator consumes.
 
@@ -184,6 +242,10 @@ def resolve_audience(group_id: str) -> dict:
       - ``topic_interests``: union of member interests (weight = max)
       - ``generic``: True when built from the preset (no live members) — the
         caller MUST tell the user the deck is a general one for the archetype
+      - ``slider_confidence``: per axis, the weakest member's (a preset rates
+        every axis as a prior) — so a group brief labels its priors too
+      - ``safety_constraints``: the union of every member's constraints — a
+        group render must refuse on any of them
       - ``role_class``, ``company_id``, ``name``
     """
     from okuro.db import get_db
@@ -215,39 +277,50 @@ def resolve_audience(group_id: str) -> dict:
             role_default_sliders(g["role_class"]))
         result.update({
             "generic": True, "sliders": seed, "topic_interests": [],
+            # A preset is a role prior on every axis — rated exactly as the
+            # firewall rates a role-seeded person, so it renders "(prior)".
+            "slider_confidence": {axis: 0.4 for axis in seed},
+            "safety_constraints": [],
             "note": ("no profiled members yet — this is a GENERIC deck for the "
                      f"'{g['role_class'] or 'default'}' archetype"),
         })
         return result
 
     # Merge via THE canonical policy. This used to mean-round every axis,
-    # which prism.audience.group_policy's own docstring calls wrong: the
-    # mean of a novice and an expert is a deck that loses the novice.
+    # which the group policy's own docstring calls wrong: the mean of a
+    # novice and an expert is a deck that loses the novice.
     # `sliders` stays a vector — four consumers depend on that shape.
-    from okuro.prism.audience import aggregate_members
+    # The rules live in peer.group_merge (people owns how readers merge); the
+    # reader view's group merge applies the same ones.
+    from okuro.peer.group_merge import (
+        aggregate_members,
+        merge_confidence,
+        merge_constraints,
+        merge_topic_interests,
+    )
 
+    # Confidences too: a member's prior must not floor the group (PA3.1).
     aggregated = aggregate_members(
         [lens.get("sliders") or {} for lens in lenses],
         [lens.get("value_usage") or {} for lens in lenses],
+        [lens.get("slider_confidence") or {} for lens in lenses],
     )
     merged = aggregated["sliders"]
 
-    # Union topic_interests, keeping the max weight per topic.
-    interests: dict[str, float] = {}
-    for lens in lenses:
-        for ti in (lens.get("topic_interests") or []):
-            topic = ti.get("topic") if isinstance(ti, dict) else None
-            if topic:
-                w = ti.get("weight", 1) if isinstance(ti, dict) else 1
-                interests[topic] = max(interests.get(topic, 0), w)
+    # Every member's constraints, unioned: one member's prohibition binds the
+    # whole deck. Per-axis confidence of the MERGED value: the weakest
+    # member's, so format_sliders_for_prompt labels a group's priors too.
+    constraints = merge_constraints(lenses)
+    confidence = merge_confidence(lenses)
 
     result.update({
         "generic": False, "sliders": merged,
+        "slider_confidence": confidence,
+        "safety_constraints": constraints,
         # The categorical knobs that a merged vector cannot express — floors,
         # dual-construal, split-regulatory. {} for a single profiled member.
         "group_policy": aggregated["policy"],
-        "topic_interests": [{"topic": t, "weight": w} for t, w in
-                            sorted(interests.items(), key=lambda kv: -kv[1])],
+        "topic_interests": merge_topic_interests(lenses),
         "member_count": len(members),
     })
     return result
@@ -257,7 +330,8 @@ def resolve_audience(group_id: str) -> dict:
 
 
 def target_group_get(group_id: str) -> str:
-    """Group profile: members (resolved) + merged audience lens, or generic note."""
+    """Group profile: members (resolved) + the agent lens (v2 instruction text),
+    or generic note."""
     aud = resolve_audience(group_id)
     if aud.get("error"):
         return aud["error"]
@@ -276,16 +350,13 @@ def target_group_get(group_id: str) -> str:
         for m in aud["members"]:
             lines.append(f"| {m['display_name']} | {m['person_id']} |")
 
-    sliders = aud.get("sliders") or {}
-    if sliders:
-        from okuro.peer.cognitive_profile import format_sliders_for_prompt
+    # The agent lens (review B-1): the members' v2 values merged in operation
+    # space, as registry instruction text — never the slider vector, the
+    # members' topic interests or any other value (R1-D8 = A).
+    from okuro.peer.agent_view import agent_lens
 
-        lines.append("\n## Audience lens (sliders)")
-        lines.append(format_sliders_for_prompt(aud))
-    interests = aud.get("topic_interests") or []
-    if interests:
-        lines.append("\n## Shared interests")
-        lines.append(", ".join(f"{i['topic']} ({i['weight']})" for i in interests))
+    lines.append("\n## Audience lens")
+    lines.extend(agent_lens(group_id=aud["group_id"], surface="target_group_get"))
     return "\n".join(lines)
 
 
@@ -425,10 +496,15 @@ def reembed_group(group_id: str) -> bool:
     write that triggered it. A skipped vector is repaired by the daemon tick or
     by embed/repair.ensure_vec_dims().
     """
+    return _reembed(group_id) == "ok"
+
+
+def _reembed(group_id: str) -> str:
+    """``"ok"``, ``"empty"`` (nothing to embed — a noop) or the error text."""
     try:
         text = group_embed_text(group_id)
         if not text:
-            return False
+            return "empty"
         from okuro.embed.client import embed_one, to_bytes
         from okuro.db import get_db
 
@@ -440,9 +516,9 @@ def reembed_group(group_id: str) -> bool:
             (group_id, vec_bytes),
         )
         db.conn.commit()
-        return True
-    except Exception:
-        return False
+        return "ok"
+    except Exception as exc:  # noqa: BLE001 — reported by the daemon sweep
+        return f"{type(exc).__name__}: {exc}" or "error"
 
 
 def reembed_all_groups() -> dict:
@@ -457,9 +533,16 @@ def reembed_all_groups() -> dict:
     """
     from okuro.db import get_db
 
+    from okuro.system.job_status import finish
+
     db = get_db()
     rows = db.fetchall("SELECT id FROM target_groups WHERE active = 1")
-    ok = sum(1 for r in rows if reembed_group(r["id"]))
+    outcomes = [_reembed(r["id"]) for r in rows]
+    ok = outcomes.count("ok")
+    errors = [o for o in outcomes if o not in ("ok", "empty")]
+    # Old vectors stay on failure (DELETE runs only after the embed), so
+    # nothing is lost — but the run did not refresh them (job_status).
+    finish(ok, len(errors), "group embeds", why=errors[0][:200] if errors else "")
     return {"groups": len(rows), "embedded": ok}
 
 

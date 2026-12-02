@@ -11,8 +11,8 @@
 # AGENT_HEADER_END -->
 """Audio-summary channel (single-voice ``tts``).
 
-Two audio modes share one voice engine (``tts.synth`` → Orpheus, Kokoro
-fallback) but differ in FORM:
+Two audio modes share one voice engine (``tts.synth`` → the active engine,
+Kokoro fallback) but differ in FORM:
   - ``podcast``  — two hosts chatting about a topic (channels/podcast.py)
   - ``tts``      — one friendly narrator explaining what went on (this file)
 
@@ -100,18 +100,18 @@ def render(outline, theme) -> "ChannelOutput":  # noqa: F821
                 mix, engine = None, "kokoro"
 
         if mix is None:
-            clips: list["np.ndarray"] = []
+            clips = []
             total = len(segments) or 1
-            gap = np.zeros(int(0.28 * sr), dtype="float32")
             for idx, seg in enumerate(segments):
-                samples, sr = tts.synth(seg, voice, role="narrator", engine=engine)
-                if len(samples):
-                    clips.append(np.asarray(samples, dtype="float32"))
-                    clips.append(gap)
+                clip = tts.synth(seg, voice, role="narrator", engine=engine)
+                if len(clip[0]):
+                    clips.append(clip)
+                    sr = clip[1]
                 progress.report("render summary", 0.30 + 0.60 * ((idx + 1) / total))
             if not clips:
                 raise RuntimeError("no audio produced")
-            mix = _normalize(np.concatenate(clips), np)
+            # 280 ms from each speech end; the fx tail rings on under the pause.
+            mix = _normalize(tts.join(clips, sr, 0.28, trailing_gap=True), np)
 
         progress.report("conversion to mp3", 0.93)
 
@@ -135,8 +135,7 @@ def render(outline, theme) -> "ChannelOutput":  # noqa: F821
             media_type="audio/mpeg",
             duration_ms=int((time.monotonic() - start) * 1000),
             provider="local",
-            model={"moss": "moss-ttsd-v1.0", "orpheus": "orpheus-3b-q8"}.get(
-                engine, "kokoro-v1.0-fp32"),
+            model={"moss": "moss-ttsd-v1.0"}.get(engine, "kokoro-v1.0-fp32"),
             extras={
                 "audio_seconds": audio_seconds,
                 "segments": len(segments),
@@ -165,8 +164,8 @@ def _narration(outline) -> str:
         f"(roughly 150-300 words):\n\n{briefing}\n\nOutput ONLY the spoken text."
     )
     try:
-        from okuro.bridge.invoke import invoke
-        result = invoke(prompt, capability="translate", system_prompt=_SYSTEM, timeout=120)
+        from okuro.bridge.isolated import invoke_isolated
+        result = invoke_isolated(prompt, capability="translate", system_prompt=_SYSTEM, timeout=120)
         if isinstance(result, dict) and result.get("success"):
             out = str(result.get("output") or "").strip()
             if out:
@@ -198,7 +197,7 @@ def _fallback_narration(outline) -> str:
 def _segments(text: str, max_chars: int = 320) -> list[str]:
     """Split narration into synth-sized chunks on sentence boundaries.
 
-    Keeps each chunk under ~max_chars so Orpheus stays within its token window
+    Keeps each chunk under ~max_chars so the engine stays within its token window
     and progress reports are granular. Never splits mid-sentence.
     """
     sentences = re.split(r"(?<=[.!?…])\s+", text.strip())

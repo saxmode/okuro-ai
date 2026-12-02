@@ -1,131 +1,15 @@
-/* Floating, draggable notes formatting toolbar — the notes analogue of
-   okuro-flow's edit bar (fd-tb), but dockable to all four edges. Positioned
-   absolutely inside the WYSIWYG editor wrapper (which must be position:relative).
-   Grip-drag snaps to the nearest edge on drop; the dock persists to
-   localStorage. Scoped `nft-` so it never collides with flow's `fd-tb`. */
-.nft {
-  position: absolute;
-  z-index: 20;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
-  padding: 4px;
-  /* N3 — THE CAP IS AGAINST THE CONTAINER, NOT THE WINDOW.
-     It was `calc(100vw - 160px)`, which measured 1206px at a 1366 viewport
-     against a 121px editor column — so the bar never wrapped, stayed 636px
-     wide, and its `left:50%;translateX(-50%)` centred it 252px to the LEFT of
-     the editor, across the note list. `100%` is the positioning container,
-     which is the editor wrapper this bar is absolutely positioned inside (see
-     the note at the top of this file), so the cap now says what it always
-     meant: hug the tools, wrap before you leave the editor.
-     The 16px of breathing room each side is `--sh-s-16` where it exists. */
-  width: max-content;
-  max-width: calc(100% - 2 * var(--sh-s-16, 16px));
-  max-height: calc(100% - 2 * var(--sh-s-16, 16px));
-  box-sizing: border-box;
-  background: var(--color-surface-elevated);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-lg, 3rem);
-  box-shadow: var(--shadow-lg, 0 8px 28px rgba(0, 0, 0, 0.35));
-  user-select: none;
-  -webkit-user-select: none;
-}
-/* Top/bottom docks hug their tools, centered; the .nft max-width cap governs
-   when they wrap. */
-.nft-top {
-  left: 50%;
-  top: 12px;
-  transform: translateX(-50%);
-  flex-flow: row wrap;
-}
-.nft-bottom {
-  left: 50%;
-  bottom: 12px;
-  transform: translateX(-50%);
-  flex-flow: row wrap;
-}
-.nft-left {
-  left: 12px;
-  top: 50%;
-  transform: translateY(-50%);
-  flex-flow: column wrap;
-  align-content: center;
-}
-.nft-right {
-  right: 12px;
-  top: 50%;
-  transform: translateY(-50%);
-  flex-flow: column wrap;
-  align-content: center;
-}
-.nft-dragging {
-  /* Orientation follows the previewed dock class (row for top/bottom, column
-     for left/right) so the bar turns vertical near a side edge mid-drag. */
-  cursor: grabbing;
-  /* was a raw rgba with no token and no fallback pattern (D1) */
-  box-shadow: var(--shadow-xl, var(--shadow-lg, 0 12px 36px rgba(0, 0, 0, 0.5)));
-}
-.nft-grip {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  min-height: 34px;
-  border: 0;
-  background: transparent;
-  color: var(--color-fg-muted);
-  cursor: grab;
-  border-radius: var(--radius-md, 2rem);
-  touch-action: none; /* pointer-drag owns the gesture, not page scroll */
-}
-.nft-left .nft-grip,
-.nft-right .nft-grip {
-  width: 34px;
-  min-height: 22px;
-}
-.nft-grip:active {
-  cursor: grabbing;
-}
-.nft-btn {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 34px;
-  height: 34px;
-  border: 0;
-  background: transparent;
-  color: var(--color-fg-primary);
-  border-radius: var(--radius-md, 2rem);
-  cursor: pointer;
-  transition: background 0.12s ease, color 0.12s ease;
-}
-.nft-btn:hover {
-  background: var(--color-accent-subtle);
-}
-.nft-btn:focus-visible,
-.nft-grip:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 2px;
-}
-.nft-btn:disabled {
-  opacity: 0.35;
-  cursor: default;
-  pointer-events: none;
-}
-.nft-sep {
-  flex: none;
-  background: var(--color-border);
-  align-self: stretch;
-}
-.nft-top .nft-sep,
-.nft-bottom .nft-sep,
-.nft-dragging .nft-sep {
-  width: 1px;
-  margin: 3px 2px;
-}
-.nft-left .nft-sep,
-.nft-right .nft-sep {
-  height: 1px;
-  margin: 2px 3px;
+/* THE NOTES EDITOR'S GEOMETRY (WYSIWYG). The formatting bar that lived here
+   (`.nft`: floating, grip-dragged, snapped to any of four edges, a static row on a
+   phone) is gone: the formatting is the page's one Dock (component.dock), which
+   flies to the text selection (note-format-toolbar.tsx). What stays is the
+   editor's own box: the Milkdown host fills its wrapper, and the text keeps room
+   at its end for the Dock's home (`--dock-room`, published by the notes page from
+   the Dock's own sizes), so the last lines scroll clear of the bar. */
+.nft-wrap { container: nftwrap / inline-size; display: flex; flex-direction: column; }
+.nft-host { position: absolute; inset: 0; }
+.nft-wrap .nft-host .milkdown .ProseMirror { padding-bottom: calc(2rem + var(--dock-room, 0px)); }
+
+/* A narrow editor: the phone's text inset (phone audit W5). */
+@container nftwrap (max-width: 559px) {
+  .nft-wrap .milkdown .ProseMirror { padding: 2rem 1rem; }
 }

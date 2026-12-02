@@ -49,7 +49,7 @@
  * actions.
  */
 
-import type { ReactNode } from "react";
+import type { ReactNode, Ref } from "react";
 import { ArrowLeft } from "lucide-react";
 
 /**
@@ -64,6 +64,7 @@ export function SectionTitle({
   actions,
   owner,
   actionsOwner,
+  headingRef,
 }: {
   title: ReactNode;
   /** search / sort / filter / add — the leaf's own controls. */
@@ -76,6 +77,8 @@ export function SectionTitle({
       whole defect is a row from one leaf under another leaf's heading, so the
       two stamps have to come from two sources. */
   actionsOwner?: string | number;
+  /** The heading, for okuro to land on (`page:` targets — PageTitle.tsx). */
+  headingRef?: Ref<HTMLHeadingElement>;
 }) {
   return (
     <div className="c-band">
@@ -84,7 +87,7 @@ export function SectionTitle({
             `lib/page-context.ts` derives the chat's page title from it. Moving
             the heading into this component must not quietly create a second or
             drop the only one. */}
-        <h1 className="c-title" data-leaf-owner={owner}>{title}</h1>
+        <h1 ref={headingRef} className="c-title" data-leaf-owner={owner}>{title}</h1>
         {actions ? (
           <div className="c-band-actions" data-leaf-owner={actionsOwner ?? owner}>
             {actions}
@@ -120,7 +123,7 @@ export function DetailTitle({
 }) {
   return (
     <div className="c-band">
-      <div className="c-band-row">
+      <div className="c-band-row c-band-row-detail">
         <button type="button" className="c-band-back sh-ctl" aria-label="Back" onClick={onBack}>
           <ArrowLeft aria-hidden="true" />
         </button>

@@ -9,6 +9,9 @@
 #   def _is_process_alive
 #   def _is_orchestrator_running
 #   def main
+#   def _close_phases_before_finalize
+#   def _phase_review_on | _finish_if_complete | _pass_head | _no_ready_work |
+#     _advance_finished_phases  (B10: the pass discipline of both loops)
 #   def _finalize_task
 #   def deliberation_loop
 #   def orchestrator_loop
@@ -35,8 +38,10 @@ Receives tasks, decomposes, dispatches subtasks, tracks state.
 """
 
 import argparse
+import copy
 import atexit
 import json
+import re
 import os
 import signal
 import sys
@@ -52,6 +57,7 @@ import logging
 
 logger = logging.getLogger("okuro.orchestrator")
 
+
 from okuro.orchestrator.config import (
     apply_cli_preference, load_config, validate_cli_binaries, Config,
     DEFAULT_MAX_RETRIES,
@@ -60,9 +66,14 @@ from okuro.orchestrator.state import (
     create_task, save_plan, load_task, update_subtask,
     get_next_subtask, get_ready_subtasks, is_phase_complete, is_task_complete,
     save_artifact, append_log, append_phases, apply_supersedes, Task, Subtask,
-    pending_decision_gates, resolve_decision_gate, blocked_upstream_ids,
+    pending_decision_gates, resolve_decision_gate, blocked_upstream_ids, arm_plan_gate,
+    recovery_wait_seconds,
 )
 from okuro.orchestrator.validation import validate_task
+from okuro.orchestrator.run_options import (
+    AUTO_APPROVE_RISKS, INTELLIGENCE_LEVELS, MODES, REVIEW_TRIGGERS, RunOptions,
+    gates_for,
+)
 from okuro.orchestrator.checkpoint import create_checkpoint, get_latest_checkpoint, CheckpointType
 from okuro.orchestrator.decomposer import decompose_task, decompose_continuation
 from okuro.orchestrator.dispatcher import dispatch_position
@@ -79,6 +90,7 @@ from okuro.orchestrator.decision_brief import brief_payload as _brief_payload
 # gate_messages imports nothing from this package, so there is no cycle).
 from okuro.orchestrator.gate_messages import step_label as _step, part_label as _part
 from okuro.orchestrator.yamlfast import yload
+from okuro.system.pid import pid_exists
 
 # Global flag for graceful shutdown
 shutdown_requested = False
@@ -222,6 +234,36 @@ def _phase_is_serialized(task, subtask) -> bool:
     return False
 
 
+def _bind_bridge_usage(task_id: str, tasks_dir) -> None:
+    """Bind this engine process to its task for bridge token accounting.
+
+    One engine process runs one task, so a process-wide binding reaches every
+    thread it starts. Every non-streaming bridge call it makes (compressor,
+    re-plan review, tailor, decision brief, autopilot, title, suggestions,
+    capability harvest) then writes its usage as a ``type=result`` row into
+    the task's ``.activity.jsonl`` — the same row shape the critic / scorer /
+    decomposer streaming path writes — and stamps task_id on usage.jsonl.
+    """
+    try:
+        from okuro.bridge.tracker import bind_process_scope
+
+        bind_process_scope(task_id, Path(tasks_dir) / task_id / ".activity.jsonl")
+    except Exception as exc:  # noqa: BLE001 — telemetry never blocks the engine
+        logger.debug("[%s] bridge usage scope not bound: %r", task_id, exc)
+
+
+def _usage_scope(subtask_id: str | None):
+    """Context narrowing bridge usage to one subtask; a no-op on failure."""
+    try:
+        from okuro.bridge.tracker import usage_scope
+
+        return usage_scope(subtask_id=subtask_id)
+    except Exception:  # noqa: BLE001
+        import contextlib
+
+        return contextlib.nullcontext()
+
+
 def _maybe_compress(task, subtask, config) -> None:
     """Run the compressor before dispatch when the task is decision-laden.
 
@@ -244,12 +286,14 @@ def _maybe_compress(task, subtask, config) -> None:
     if not new_events:
         return  # nothing to compress yet
 
-    result = run_compression(
-        task_id=task.id,
-        task_description=task.description,
-        project_path=getattr(task, "project_path", "") or "",
-        adrs=list(getattr(task, "adrs", []) or []),
-    )
+    with _usage_scope(subtask.id):
+        result = run_compression(
+            task_id=task.id,
+            task_description=task.description,
+            project_path=getattr(task, "project_path", "") or "",
+            adrs=list(getattr(task, "adrs", []) or []),
+            task=task,
+        )
     if result.get("ok"):
         try:
             append_log(task.id, {
@@ -301,6 +345,96 @@ def _set_active_task(task_id: str, tasks_dir: Path) -> None:
 _REVIEW_ACTIVE_TTL_S = 30.0 * 60.0  # 30 min — matches audit-07 UI3 wedge ceiling
 
 
+def _uses_worktrees(task: Task, max_parallel: int) -> bool:
+    try:
+        from okuro.orchestrator.worktree import should_use_worktree
+        return should_use_worktree(getattr(task, "project_path", ""), max_parallel)
+    except Exception:
+        return False
+
+
+def _shared_tree_in_use(task: Task, max_parallel: int, active_futures: dict,
+                        worktree_paths: dict) -> bool:
+    """True while a subtask runs in the shared project tree (no worktree)."""
+    return _uses_worktrees(task, max_parallel) and any(
+        worktree_paths.get(f) is None for f in active_futures)
+
+
+def _setup_subtask_worktree(task: Task, subtask: Subtask,
+                            max_parallel: int) -> Optional[str]:
+    """Per-subtask git worktree when parallel + git repo, else None.
+
+    Shared by both loops (R15 — the deliberate loop never made one, row W5).
+    None on any failure; the caller then serializes (R14)."""
+    try:
+        from okuro.orchestrator.worktree import should_use_worktree, setup_worktree
+        if should_use_worktree(getattr(task, "project_path", ""), max_parallel):
+            wt_path = setup_worktree(task.project_path, task.id, subtask.id)
+            if wt_path is not None:
+                print(f"[WORKTREE] {subtask.id} → {wt_path}")
+            return wt_path
+    except Exception as exc:
+        logger.warning("[worktree] setup raised %r for %s — using shared tree",
+                       exc, subtask.id)
+    return None
+
+
+def _cleanup_subtask_worktree(wt_path: Optional[str]) -> None:
+    if wt_path is None:
+        return
+    try:
+        from okuro.orchestrator.worktree import cleanup_worktree
+        cleanup_worktree(wt_path)
+    except Exception as exc:
+        logger.warning("[worktree] cleanup raised %r for %s", exc, wt_path)
+
+
+def _mirror_plan_state_to_node(task: Task, node, result: dict, config: Config) -> None:
+    """Copy the plan.yaml decision (retry / fail / skip) back onto the DAG
+    node so deliberation's get_ready_nodes sees it on the next iteration."""
+    from okuro.orchestrator.state import update_node
+    st = _plan_subtask(load_task(task.id, config.tasks_dir), node.id)
+    if st is None:
+        return
+    if st.status == "pending":
+        update_node(task.id, node.id, {
+            "status": "pending", "error": "", "started_at": "",
+            "retries": getattr(st, "retries", 0) or 0,
+        }, config.tasks_dir)
+    elif st.status in ("failed", "skipped"):
+        update_node(task.id, node.id, {
+            "status": st.status,
+            "error": st.error or result.get("error", "unknown"),
+            "output_summary": result.get("output", "")[:500],
+        }, config.tasks_dir)
+
+
+def _plan_subtask(task: Task, subtask_id: str) -> Optional[Subtask]:
+    for ph in task.phases:
+        for st in ph.subtasks:
+            if st.id == subtask_id:
+                return st
+    return None
+
+
+def _foreign_engine_owns(task_id: str, tasks_dir: Path) -> bool:
+    """True when ANOTHER live engine holds this task's lease.
+
+    R8 — every destructive recovery step (reaping sessions, reviving
+    'running' subtasks) asks this FIRST. They used to run before the lease
+    check, so a duplicate engine reset a live engine's in-flight subtask and
+    killed its subagent, then discovered the lease and exited.
+    """
+    try:
+        lease = read_engine_lease(task_id, tasks_dir)
+        if not lease or _lease_handed_to_me(lease):
+            return False
+        pid = int(lease.get("pid", 0) or 0)
+        return bool(pid) and pid != os.getpid() and _is_process_alive(pid)
+    except Exception:
+        return False
+
+
 def reap_predecessor_sessions(task_id: str, tasks_dir: Path) -> int:
     """Cancel whatever a previous engine left running for this task (P4.2/P4.3).
 
@@ -326,6 +460,8 @@ def reap_predecessor_sessions(task_id: str, tasks_dir: Path) -> int:
 
     Returns the number of sessions signalled — 0 is the normal case.
     """
+    if _foreign_engine_owns(task_id, tasks_dir):
+        return 0
     import os as _os
     import signal as _signal
 
@@ -342,7 +478,9 @@ def reap_predecessor_sessions(task_id: str, tasks_dir: Path) -> int:
         return 0
 
     me = _os.getpid()
-    my_group = _os.getpgrp()
+    # No process groups on Windows (os.getpgrp / getpgid / killpg are POSIX):
+    # there every predecessor is signalled alone, which os.kill does there.
+    my_group = _os.getpgrp() if hasattr(_os, "getpgrp") else None
     reaped = 0
 
     for row in rows:
@@ -351,22 +489,20 @@ def reap_predecessor_sessions(task_id: str, tasks_dir: Path) -> int:
         if not pid or int(pid) == me:
             continue
         pid = int(pid)
-        try:
-            _os.kill(pid, 0)
-        except (OSError, ValueError):
+        if not pid_exists(pid):
             continue  # already gone; the row is stale, not a live predecessor
 
         target_group = None
         try:
-            pgid = _os.getpgid(pid)
+            pgid = _os.getpgid(pid) if hasattr(_os, "getpgid") else None
             # Its OWN group, and not the group this engine lives in.
-            if pgid == pid and pgid != my_group:
+            if pgid is not None and pgid == pid and pgid != my_group:
                 target_group = pgid
         except OSError:
             target_group = None
 
         try:
-            if target_group is not None:
+            if target_group is not None and hasattr(_os, "killpg"):
                 _os.killpg(target_group, _signal.SIGTERM)
             else:
                 # Shares our group (a pre-P4.1 spawn) — the single process
@@ -398,6 +534,49 @@ def reap_predecessor_sessions(task_id: str, tasks_dir: Path) -> int:
     return reaped
 
 
+def _revive_consent_refusals(task_id: str, tasks_dir: Path) -> list[str]:
+    """Reset every part an older engine failed for good on a download refusal
+    (error starting ``authority.REFUSED_PREFIX``) whose step is parked
+    ``blocked_review`` on nothing but such refusals, and clear that park.
+    Recurring runs too (D1c = A: they ask and park needs-you); never an
+    ended task. Returns the part ids."""
+    from okuro.orchestrator.authority import REFUSED_PREFIX
+    from okuro.orchestrator.state import _locked_task_dir, clear_awaiting
+
+    revived: list[str] = []
+    phases: set[int] = set()
+    with _locked_task_dir(task_id, tasks_dir):
+        task = load_task(task_id, tasks_dir)
+        if str(task.status) in ("done", "failed", "stopped", "cancelled", "completed_partial"):
+            return []
+        for phase in task.phases:
+            if phase.status != "blocked_review":
+                continue
+            failed = [st for st in phase.subtasks if st.status == "failed"]
+            if not failed or not all(getattr(st, "job", None)
+                                     and str(st.error or "").startswith(REFUSED_PREFIX)
+                                     for st in failed):
+                continue
+            for st in failed:
+                st.status, st.error, st.review_state = "pending", "", "not_reviewed"
+                revived.append(st.id)
+            phase.status = "pending"
+            phases.add(int(phase.id))
+        if not revived:
+            return []
+        save_plan(task, tasks_dir)
+    task = load_task(task_id, tasks_dir)
+    aw = getattr(task, "awaiting", None)
+    if aw is not None and aw.kind == "blocked_review" and \
+            int((aw.payload or {}).get("phase_id") or 0) in phases:
+        clear_awaiting(task, tasks_dir)
+    append_log(task_id, {"type": "consent_refusal_revived", "subtasks": revived,
+                         "phases": sorted(phases)}, tasks_dir)
+    logger.info("[%s] revived %s — parked on a download refusal; the check runs again",
+                task_id, ", ".join(revived))
+    return revived
+
+
 def reconcile_on_startup(task_id: str, tasks_dir: Path) -> None:
     """Clear stale per-task sentinels before the work loop starts.
 
@@ -407,6 +586,22 @@ def reconcile_on_startup(task_id: str, tasks_dir: Path) -> None:
     engine-owned and the only correct moment to clear it is at the start of
     the next engine that owns the task.
     """
+    if _foreign_engine_owns(task_id, tasks_dir):
+        logger.info("[%s] reconcile_on_startup skipped — a live engine owns the "
+                    "task (lease)", task_id)
+        return
+    # R4/R8 — a task halted by an ABNORMAL exit is resumable: its successor
+    # (started by the daemon, bounded by the respawn cap) restores it here.
+    try:
+        from okuro.orchestrator.state import CRASH_HALT_REASON, update_task_fields
+        _ty = Path(tasks_dir) / task_id / "task.yaml"
+        _td = yload(_ty.read_text()) or {} if _ty.exists() else {}
+        if _td.get("status") == "halted" and _td.get("halt_reason") == CRASH_HALT_REASON:
+            update_task_fields(task_id, Path(tasks_dir), {"status": "active"},
+                               unset=("halt_reason", "halted_at"))
+            append_log(task_id, {"type": "engine_crash_recovered"}, Path(tasks_dir))
+    except Exception as exc:
+        logger.warning("[%s] crash-halt recovery failed: %r", task_id, exc)
     try:
         task_dir = Path(tasks_dir) / task_id
     except Exception:
@@ -464,6 +659,16 @@ def reconcile_on_startup(task_id: str, tasks_dir: Path) -> None:
                 )
     except Exception as exc:
         logger.warning("[%s] orphan/halt reconcile failed: %r", task_id, exc)
+
+    # Owner, 2026-10-12 — a run an older engine parked on a download refusal
+    # (the part failed for good, the step blocked_review with Retry /
+    # Override: task-20261012-104210) recovers by itself: the part goes back
+    # to pending and starts again, where the download check runs once more —
+    # the yes covers it (it starts) or the question is asked again.
+    try:
+        _revive_consent_refusals(task_id, Path(tasks_dir))
+    except Exception as exc:
+        logger.warning("[%s] consent-refusal revive failed: %r", task_id, exc)
 
     # Reap per-subtask in-session review flags first (engine-owned, like the
     # phase flag): a crashed session-loop can leave .review-active.<id>.json
@@ -549,13 +754,12 @@ def _reconcile_on_exit() -> None:
         try:
             from okuro.clock import utc_now_naive
 
-            with open(_ACTIVE_TASKS_DIR / _ACTIVE_TASK_ID / "log.jsonl", "a") as f:
-                f.write(json.dumps({
-                    "type": "engine_restart_exit",
-                    "ts": utc_now_naive().isoformat(),
-                    "reason": "source_change — task state left intact for the "
-                              "successor engine",
-                }) + "\n")
+            append_log(_ACTIVE_TASK_ID, {
+                "type": "engine_restart_exit",
+                "ts": utc_now_naive().isoformat(),
+                "reason": "source_change — task state left intact for the "
+                          "successor engine",
+            }, _ACTIVE_TASKS_DIR)
         except Exception:
             pass
         return
@@ -585,70 +789,16 @@ def _reconcile_on_exit() -> None:
     except (ValueError, OSError, AttributeError):
         pass
     try:
-        task_yaml = _ACTIVE_TASKS_DIR / _ACTIVE_TASK_ID / "task.yaml"
-        if not task_yaml.exists():
-            return
-        with open(task_yaml) as f:
-            data = yload(f) or {}
-        if data.get("status") not in ("active", "planning"):
-            return
-        data["status"] = "halted"
-        # Atomic write — this runs inside the SIGTERM handler, so a service
-        # restart can interrupt it; a plain truncating write would leave a
-        # 0-byte task.yaml and brick the task.
-        from okuro.orchestrator.state import atomic_dump_yaml, couple_task_dict
-        # P4.10 — an abnormal exit (SIGTERM, OOM, crash) marked the task
-        # halted and kept any gate it was carrying, so the dashboard offered
-        # a decision that no engine was alive to receive.
-        atomic_dump_yaml(
-            task_yaml, couple_task_dict(data), default_flow_style=False,
-        )
+        # B8 (I02) — the ONE crash door (lifecycle.halt_dead_engine): only an
+        # engine-driven status is ended; halted + engine_crash + halted_at,
+        # parts in flight reset with the halt error the next engine heals, and
+        # `.exited` so the daemon (budget per progress point) is the only one
+        # that restarts it. Locked + C8-coupled; runs in the SIGTERM handler,
+        # and P4.10: a halted task keeps no gate no engine is alive to receive.
+        from okuro.orchestrator import lifecycle
 
-        plan_yaml = _ACTIVE_TASKS_DIR / _ACTIVE_TASK_ID / "plan.yaml"
-        reset_count = 0
-        if plan_yaml.exists():
-            try:
-                with open(plan_yaml) as f:
-                    plan_data = yload(f) or {}
-                touched = False
-                # Subtask schema doesn't allow "halted"; "failed" with an
-                # explanatory error is the closest terminal state. Phase
-                # schema is even tighter (pending|active|done) so phase
-                # status is left alone — the per-subtask render is what
-                # users see.
-                for phase in plan_data.get("phases") or []:
-                    for st in phase.get("subtasks") or []:
-                        if st.get("status") in ("running", "waiting_approval"):
-                            st["status"] = "failed"
-                            if not st.get("error"):
-                                st["error"] = "task halted before subtask completed"
-                            reset_count += 1
-                            touched = True
-                if touched:
-                    from okuro.orchestrator.state import atomic_dump_yaml
-                    atomic_dump_yaml(plan_yaml, plan_data, default_flow_style=False)
-            except Exception:
-                pass
-
-        log_path = _ACTIVE_TASKS_DIR / _ACTIVE_TASK_ID / "log.jsonl"
-        ts = datetime.utcnow().isoformat()
-        with open(log_path, "a") as f:
-            f.write(json.dumps({
-                "type": "task_halted_on_exit",
-                "ts": ts,
-                "reason": "engine exited before terminal status write",
-                "subtasks_reset": reset_count,
-            }) + "\n")
-            # Emit orchestrator_state=idle — the API's EventWatcher tails
-            # log.jsonl and relays orchestrator_state events to /ws/activity,
-            # so OkuroThinker hides without needing a direct WS broadcast
-            # (which we can't do from a separate process anyway).
-            f.write(json.dumps({
-                "type": "orchestrator_state",
-                "state": "idle",
-                "label": "",
-                "ts": ts,
-            }) + "\n")
+        lifecycle.halt_dead_engine(_ACTIVE_TASK_ID, _ACTIVE_TASKS_DIR,
+                                   source="engine_exit", log_type="task_halted_on_exit")
     except Exception:
         pass
 
@@ -658,13 +808,74 @@ atexit.register(stop_orchestrator_heartbeat)
 
 def _clear_lease_on_exit() -> None:
     """PR C — release the engine lease on clean Python exit so a fast
-    follow-up spawn doesn't have to wait for the TTL to age out."""
+    follow-up spawn doesn't have to wait for the TTL to age out.
+
+    B8 (I03) — NOT on a restart exit: the lease is handed to the launcher
+    that respawns us (``_hand_lease_to_launcher``). Clearing it, with pid and
+    heartbeat unlinked by the loop's ``finally``, left the respawn gap with no
+    liveness signal at all, and the API's GET reconciler halted the run there
+    (MEASURED 005040)."""
     if _ACTIVE_TASK_ID is None or _ACTIVE_TASKS_DIR is None:
+        return
+    if _exit_is_a_restart() and _hand_lease_to_launcher(_ACTIVE_TASK_ID, _ACTIVE_TASKS_DIR):
         return
     try:
         clear_engine_lease(_ACTIVE_TASK_ID, _ACTIVE_TASKS_DIR)
     except Exception:
         pass
+
+
+def _launcher_pid(task_id: str) -> Optional[int]:
+    """The pid of the launcher.sh respawn loop running this engine, or None
+    when this engine was not started by one (a CLI run, a test)."""
+    try:
+        ppid = os.getppid()
+        raw = Path(f"/proc/{ppid}/cmdline").read_bytes()
+    except (OSError, ValueError):
+        return None
+    cmd = raw.replace(b"\0", b" ").decode(errors="ignore")
+    return ppid if f"{task_id}/.launcher.sh" in cmd else None
+
+
+def _hand_lease_to_launcher(task_id: str, tasks_dir: Path) -> bool:
+    """B8 (I03) — a restart exit: write the lease in the launcher's name
+    (``restart: true``) for ``lifecycle.RESTART_HANDOVER_S``. Every liveness
+    reader (API GET reconciler, /resume, the daemon through /resume) sees a
+    live run through the respawn gap; the successor — the launcher's child —
+    takes it over (``_lease_handed_to_me``). False when no launcher runs us."""
+    from okuro.orchestrator.lifecycle import RESTART_HANDOVER_S
+
+    launcher = _launcher_pid(task_id)
+    if not launcher:
+        return False
+    # The heartbeat thread rewrites the lease in OUR name every tick; stop it
+    # before the hand-over or it overwrites the launcher's lease.
+    thread = _HEARTBEAT_THREAD
+    stop_orchestrator_heartbeat()
+    if thread is not None:
+        thread.join(timeout=2.0)
+    try:
+        path = _engine_lease_path(task_id, tasks_dir)
+        now = time.time()
+        tmp = path.with_suffix(".lease.tmp")
+        tmp.write_text(json.dumps({"pid": launcher, "restart": True, "from_pid": os.getpid(),
+                                   "started_at": now, "expires_at": now + RESTART_HANDOVER_S}))
+        os.replace(tmp, path)
+        return True
+    except Exception as exc:  # noqa: BLE001 — fall back to clearing
+        logger.warning("[%s] lease hand-over failed: %r", task_id, exc)
+        return False
+
+
+def _lease_handed_to_me(lease: Optional[dict]) -> bool:
+    """A restart hand-over lease held by the launcher that started THIS
+    process: the run is ours to take over, not a foreign engine's."""
+    if not lease or not lease.get("restart"):
+        return False
+    try:
+        return int(lease.get("pid", 0) or 0) == os.getppid()
+    except (TypeError, ValueError):
+        return False
 
 
 atexit.register(_clear_lease_on_exit)
@@ -793,6 +1004,10 @@ def signal_handler(signum, frame):
     shutdown_requested = True
 
 
+#: product_guard.refuse_new_spawns, bound when the handlers are armed.
+_REFUSE_NEW_SPAWNS = None
+
+
 def _sigterm_handler(signum, frame):
     """SIGTERM from `okuro service stop` / launchd / cancel API.
 
@@ -812,10 +1027,30 @@ def _sigterm_handler(signum, frame):
     global shutdown_requested
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     shutdown_requested = True
+    # No new agent process from here (finding K): the executor this exit
+    # unwinds into waits for the parts in flight, and each would otherwise
+    # start its next `claude -p` in a session of its own — an orphan once the
+    # stop becomes SIGKILL. Bound at install_signal_handlers, not imported
+    # here: a signal handler must not take the import lock.
+    if _REFUSE_NEW_SPAWNS is not None:
+        _REFUSE_NEW_SPAWNS()
     sys.exit(143)
 
 
-signal.signal(signal.SIGTERM, _sigterm_handler)
+def install_signal_handlers() -> None:
+    """Arm the engine's SIGTERM handler — from ``main()``, never at import.
+
+    Installing it at import hijacked SIGTERM in EVERY process that imported
+    this module: pytest (tests/orchestrator), and api/main.py via its lazy
+    imports. In a test run the first TERM became SystemExit + SIG_IGN, so a
+    ``timeout 900`` pytest aborted, hung in a Playwright teardown and could
+    no longer be terminated — measured: one run alive 21 h at 100% CPU.
+    """
+    global _REFUSE_NEW_SPAWNS
+    from okuro.orchestrator.product_guard import refuse_new_spawns
+
+    _REFUSE_NEW_SPAWNS = refuse_new_spawns
+    signal.signal(signal.SIGTERM, _sigterm_handler)
 
 
 def _is_process_alive(pid: int) -> bool:
@@ -834,11 +1069,8 @@ def _is_process_alive(pid: int) -> bool:
     probe.
     """
     def _probe() -> bool:
-        try:
-            os.kill(pid, 0)
-            return True
-        except (OSError, ProcessLookupError):
-            return False
+        # pid_exists, never signal 0: on Windows os.kill terminates the engine it probes.
+        return pid_exists(pid)
 
     first = _probe()
     if first:
@@ -979,9 +1211,14 @@ def park_engine_exit(task_id: str, tasks_dir: Path, *, reason: str) -> None:
     except Exception:
         pass
     try:
+        from okuro.orchestrator.state import waiting_on as _waiting_on
+
+        _kind = reason.split(":", 1)[1] if reason.startswith("park:") else ""
         append_log(task_id, {
             "type": "engine_parked",
             "reason": reason,
+            # machine | user — "paused, waiting for you" only when it is you.
+            "waiting_on": _waiting_on(_kind) or "user",
         }, tasks_dir)
     except Exception:
         pass
@@ -995,7 +1232,38 @@ def park_engine_exit(task_id: str, tasks_dir: Path, *, reason: str) -> None:
 _HUMAN_PARK_AWAITING_KINDS = frozenset({
     "blocked_review", "panel_confirmation", "capability_gap",
     "discussion_proceed", "decision_gate", "timeout_cap", "subtask_approval",
+    # O5 — not a human, but the same engineless park: a job step waits on a
+    # durable okuro.jobs unit and the API's job watcher resumes the engine.
+    "job",
 })
+
+
+def _leave_if_cancelled(task: Task, config: Config) -> None:
+    """Exit an engine whose run the owner stopped. Both work loops call this
+    on every pass, after re-reading task.yaml.
+
+    The stop door closes the run before it kills the engine
+    (``lifecycle.claim_stop``) and ``--resume`` refuses a closed run, so an
+    engine only meets a cancel here when it was already past those doors —
+    started a moment before the stop landed. It must not go on dispatching
+    parts of a stopped run. ``.exited`` so the launcher does not restart it;
+    the exit hook leaves a cancelled run alone (``halt_dead_engine``)."""
+    from okuro.orchestrator.state import is_cancelled, mark_engine_exited
+
+    if not is_cancelled({"status": task.status, "halt_reason": task.halt_reason}):
+        return
+    print(f"[STOPPED] {task.id}: the owner stopped this run — the engine leaves")
+    mark_engine_exited(task.id, config.tasks_dir, reason="cancelled")
+    try:
+        stop_orchestrator_heartbeat()
+    except Exception:  # noqa: BLE001
+        pass
+    clear_engine_lease(task.id, config.tasks_dir)
+    try:
+        append_log(task.id, {"type": "engine_left_stopped_run"}, config.tasks_dir)
+    except Exception:  # noqa: BLE001
+        pass
+    raise SystemExit(0)
 
 
 def _is_human_park(task: Task) -> bool:
@@ -1023,6 +1291,72 @@ def _park_on_human_wait(task: Task, config: Config) -> None:
     kind = getattr(awaiting, "kind", "") or "waiting_user"
     print(f"[PARKED] {kind} — engine exiting; resolve via API to resume")
     park_engine_exit(task.id, config.tasks_dir, reason=f"park:{kind}")
+
+
+def _start_job_step(task: Task, subtask: Subtask, config: Config) -> None:
+    """O5 — dispatch a job step: start its durable unit instead of an agent.
+
+    No future, no worktree, no wall clock: the subtask goes ``waiting_job``
+    and the loop's no-ready branch parks the engine once nothing else runs.
+    A spec the job runner refuses is a normal subtask failure.
+    """
+    from okuro.orchestrator import job_step
+
+    from okuro.orchestrator.replan import InvariantRefused
+
+    try:
+        run = job_step.start(task, subtask, config.tasks_dir)
+    except InvariantRefused as exc:
+        # Owner, 2026-10-12 — a download no answer covers is a question for
+        # the owner, never a failed part: the step's question is asked again,
+        # saying what changed, and the part waits for it. Both loops start
+        # job steps here, so both behave the same.
+        gid = job_step.reask_consent(task, subtask, exc, config.tasks_dir)
+        if gid:
+            print(f"\n[ASK] {subtask.id} — download not covered, asking again ({gid}): "
+                  f"{getattr(exc, 'why', '') or exc}")
+            return
+        print(f"\n[JOB] {subtask.id} — could not start: {exc}")
+        handle_failure(subtask, task, job_step.start_failure_result(exc), config)
+        return
+    except Exception as exc:  # noqa: BLE001 — refused spec / store error
+        print(f"\n[JOB] {subtask.id} — could not start: {exc}")
+        handle_failure(subtask, task, job_step.start_failure_result(exc), config)
+        return
+    print(f"\n[JOB] {subtask.id} | {run['kind']} job {run['id']} — {run['state']}")
+    append_log(task.id, {
+        "type": "orchestrator_state",
+        "state": "running",
+        "label": f"Job {subtask.id} · {run['kind']} — {run['state']}"[:300],
+    }, config.tasks_dir)
+
+
+def _settle_job_steps(task: Task, config: Config) -> bool:
+    """O5 — settle every ``waiting_job`` subtask whose job finished. True when
+    any settled (the caller reloads and loops). The API's job watcher does
+    the same for a PARKED engine; both go through job_step, so "settled" has
+    one definition. A failed / cancelled job is normal failure handling."""
+    from okuro.orchestrator import job_step
+
+    changed = False
+    for st in job_step.waiting(task):
+        cond = job_step.poll(task.id, st, config.tasks_dir)
+        if not cond.get("settled"):
+            continue
+        changed = True
+        fresh = _plan_subtask(load_task(task.id, config.tasks_dir), st.id) or st
+        if cond.get("state") == "done":
+            if job_step.settle_done(task, fresh, cond, config.tasks_dir):
+                print(f"[DONE] {fresh.id} — job {(fresh.job_run or {}).get('id')} done")
+                continue
+            handle_failure(fresh, task, job_step.failure_result(fresh, cond, no_deliverable=True),
+                           config)
+        elif job_step.settle_over_cap(task, fresh, cond, config.tasks_dir):
+            # O3 = C — stopped at the owner's byte cap: an owner question.
+            print(f"[ASK] {fresh.id} — the download is bigger than you allowed")
+        else:
+            handle_failure(fresh, task, job_step.failure_result(fresh, cond), config)
+    return changed
 
 
 def _terminate_recurring_run_failed(task: Task, config: Config) -> None:
@@ -1142,6 +1476,17 @@ def _enforce_engine_lease(task: Task, tasks_dir: Path) -> None:
     this is a warm start (prior lease present but dead).
     """
     prior = read_engine_lease(task.id, tasks_dir)
+    if prior and _lease_handed_to_me(prior):
+        # B8 (I03) — our predecessor left for new code and handed the lease
+        # to the launcher that started us: a planned restart, not a resume.
+        try:
+            append_log(task.id, {"type": "engine_restarted",
+                                 "prior_pid": int(prior.get("from_pid", 0) or 0),
+                                 "new_pid": os.getpid()}, tasks_dir)
+        except Exception as exc:
+            logger.warning("[%s] engine_restarted emit failed: %r", task.id, exc)
+        write_engine_lease(task.id, tasks_dir)
+        return
     if prior:
         prior_pid = int(prior.get("pid", 0) or 0)
         # Don't fight ourselves on retry-resume.
@@ -1239,15 +1584,15 @@ def _make_parser() -> argparse.ArgumentParser:
     parser.add_argument("--preferred-cli", metavar="CLI",
                         help="Override provider for this task")
     parser.add_argument("--intelligence", metavar="LEVEL",
-                        choices=["", "low", "balanced", "high", "max"],
+                        choices=list(INTELLIGENCE_LEVELS),
                         default="", help='Intelligence level: low/balanced/high are aliases for "" (default tiers); "max" forces strategic planner')
     parser.add_argument("--review-trigger", metavar="MODE",
-                        choices=["", "per_artifact", "closeout"], default="",
+                        choices=list(REVIEW_TRIGGERS), default="",
                         help='Review trigger for this task: "per_artifact" '
                              '(one review per artifact_write) or "closeout" '
                              '(one review per complete submission). Empty '
                              'inherits the global default.')
-    parser.add_argument("--mode", choices=["auto-execute", "deliberate"],
+    parser.add_argument("--mode", choices=list(MODES),
                         default="auto-execute", help="Task mode")
     parser.add_argument("--auto-execute", action="store_true", dest="auto_execute",
                         help="Explicit opt-out of M1 decision gates. Without "
@@ -1257,6 +1602,9 @@ def _make_parser() -> argparse.ArgumentParser:
     parser.add_argument("--enable-gates", action="store_true", dest="enable_gates",
                         help="Force-enable decision gates regardless of "
                              "intelligence tier. Useful for testing M1.")
+    parser.add_argument("--plan-gate", action="store_true", dest="plan_gate",
+                        help="The owner approves the plan before any subtask runs "
+                             "(a decision gate after decomposition; state.arm_plan_gate).")
     parser.add_argument("--required-roles", metavar="ROLES",
                         help="Comma-separated role IDs the decomposer must include")
     # Run a HAND-DRAWN workflow instead of decomposing with an LLM. The engine
@@ -1279,7 +1627,7 @@ def _make_parser() -> argparse.ArgumentParser:
                         help="If this task was spawned from an action-item embedded in a "
                              "thought, the thought id to mark resolved on task completion")
     parser.add_argument("--auto-approve-risk", metavar="LEVEL",
-                        choices=["none", "medium", "high"], default="none",
+                        choices=list(AUTO_APPROVE_RISKS), default="none",
                         help="Skip per-subtask approval prompts up to this risk level "
                              "(default 'none' preserves the wait_for_approval flow)")
     # ROCK-SOLID v5 P5.4 — the Stream C writer, at the layer that actually
@@ -1322,6 +1670,33 @@ def _make_parser() -> argparse.ArgumentParser:
                              "every human gate from the profile (high-risk gates "
                              "included); 'false' forces manual gates. Omit to "
                              "inherit the global orchestrator.autopilot default.")
+    # B9 — the rest of run_options.RunOptions, so every option a creator
+    # holds reaches create_task (RunOptions.engine_argv writes these).
+    parser.add_argument("--auto-replan", metavar="BOOL", dest="auto_replan",
+                        choices=["true", "false"], default=None,
+                        help="Re-plan from a step's findings: 'false' turns it "
+                             "off for this task. Omit for the workflow's "
+                             "declaration (else on).")
+    parser.add_argument("--replan-review", metavar="BOOL", dest="replan_review",
+                        choices=["true", "false"], default=None,
+                        help="The re-plan phase review at each settled phase: "
+                             "'false' turns it off for this task. Omit for the "
+                             "workflow's declaration (else on).")
+    parser.add_argument("--invariants", metavar="JSON", default=None,
+                        help="Extra owner invariants (JSON {name: {what, "
+                             "job_kinds, tools, option_flag}}); add-only.")
+    parser.add_argument("--source", metavar="KIND[:REF]", default=None,
+                        help="Who started this task (run_options.SOURCES), "
+                             "recorded as task.yaml source.")
+    parser.add_argument("--pre-consent", metavar="JSON", dest="pre_consent", default=None,
+                        help="The owner's advance download permission from Try "
+                             "(authority.validate_pre_consent record); stored as "
+                             "task.yaml pre_consent.")
+    parser.add_argument("--onboarding-request", metavar="ID", dest="onboarding_request",
+                        default=None,
+                        help="The onboarding request this planned run serves "
+                             "(onboarding_binding); stored as task.yaml "
+                             "onboarding_request_id.")
     return parser
 
 
@@ -1492,10 +1867,63 @@ def start_source_watcher(
     return t
 
 
+def _refuse_closed_task(task_id: str, tasks_dir: Path, verb: str) -> None:
+    """Exit before loading a task that ``state.revive_refusal`` keeps closed.
+
+    The engine CLI is the backstop under every revive path: the API routes
+    refuse first with a 409, but ``okuro orchestrator --resume``, a launcher
+    respawn or any future spawner lands here. ``.exited`` is stamped so the
+    launcher's respawn loop stops instead of retrying the refusal.
+    """
+    from okuro.orchestrator.state import mark_engine_exited, revive_refusal
+    from okuro.orchestrator.yamlfast import yload
+
+    try:
+        with open(Path(tasks_dir) / task_id / "task.yaml") as f:
+            data = yload(f) or {}
+    except Exception:  # noqa: BLE001 — missing or half-written yaml
+        return  # the load below reports a missing or broken task
+    reason = revive_refusal(data, verb) if isinstance(data, dict) else None
+    if not reason:
+        return
+    print(f"[REFUSED] {task_id}: {reason}")
+    try:
+        mark_engine_exited(task_id, Path(tasks_dir), reason=f"refused {verb}: closed task")
+    except Exception:  # noqa: BLE001 — the refusal stands either way
+        pass
+    sys.exit(2)
+
+
+def _respawn_as_resume(args, tasks_dir: Path) -> bool:
+    """B8 (I03) — a new-task argv whose ``--task-id`` already has a task.yaml
+    is a RESPAWN of that task's first engine (the launcher re-ran its argv
+    after a restart or a crash), never a second creation: route it to
+    ``--resume``. Before, create_task rewrote task.yaml (status pending, the
+    owner's answers gone) and the loop planned again over the plan — a restart
+    lost the run. Launchers written by B8 respawn with ``--resume`` themselves;
+    this covers the ones already running when it deployed."""
+    tid = getattr(args, "task_id", None)
+    if (getattr(args, "resume", None) or getattr(args, "continue_task", None)
+            or getattr(args, "dry_run", False)
+            or not getattr(args, "task", None) or not tid):
+        return False
+    if not (Path(tasks_dir) / tid / "task.yaml").exists():
+        return False
+    args.resume = tid
+    print(f"[RESPAWN] {tid} already exists — resuming it instead of creating it again")
+    try:
+        append_log(tid, {"type": "engine_respawned_as_resume",
+                         "respawn": os.environ.get("OKURO_ENGINE_RESPAWN", "")}, tasks_dir)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[%s] respawn row not written: %r", tid, exc)
+    return True
+
+
 def main():
     """Parse arguments and route to appropriate action."""
     parser = _make_parser()
     args = parser.parse_args()
+    install_signal_handlers()
     signal.signal(signal.SIGINT, signal_handler)
 
     try:
@@ -1515,11 +1943,14 @@ def main():
         list_tasks(config)
         return
 
+    _respawn_as_resume(args, config.tasks_dir)
+
     if args.resume:
         task_path = Path(args.resume)
         if not task_path.is_absolute():
             task_path = config.tasks_dir / task_path
         task_id = task_path.name
+        _refuse_closed_task(task_id, config.tasks_dir, "resume")
 
         try:
             task = load_task(task_id, config.tasks_dir)
@@ -1530,8 +1961,10 @@ def main():
             print(f"Status: {task.status}")
 
             reset_count = 0
+            # R8 — never revive another live engine's in-flight work.
+            _owned_elsewhere = _foreign_engine_owns(task.id, config.tasks_dir)
             for phase in task.phases:
-                for st in phase.subtasks:
+                for st in ([] if _owned_elsewhere else phase.subtasks):
                     if st.status in ("running", "waiting_approval"):
                         st.status = "pending"
                         st.error = ""
@@ -1542,7 +1975,7 @@ def main():
             # so d1.1-style orphans never make progress. Reset them alongside
             # subtasks so resume picks up where the crash left off.
             graph_reset = 0
-            if task.graph:
+            if task.graph and not _owned_elsewhere:
                 for n in task.graph.nodes:
                     if n.type in ("position", "execution") and n.status == "running":
                         n.status = "pending"
@@ -1575,6 +2008,7 @@ def main():
         if not args.task:
             print("[ERROR] Must provide continuation instructions as task argument")
             sys.exit(1)
+        _refuse_closed_task(task_id, config.tasks_dir, "continue")
 
         try:
             task = load_task(task_id, config.tasks_dir)
@@ -1586,6 +2020,18 @@ def main():
         if args.preferred_cli:
             task.preferred_cli = args.preferred_cli
         config = apply_cli_preference(config, task.preferred_cli)
+        # R1 — a continuation that names a level runs at it (POST /continue
+        # forwards --intelligence; this branch used to drop it). Gates are
+        # re-derived exactly as create derives them; '' keeps the task's own.
+        if args.intelligence:
+            task.intelligence = args.intelligence
+            task.gates_enabled = gates_for(
+                args.intelligence,
+                auto_execute=bool(getattr(args, "auto_execute", False)),
+                enable_gates=bool(getattr(args, "enable_gates", False)),
+                # O1 — a drawn gate stays armed across a level change.
+                workflow_id=task.workflow_id,
+            )
 
         if task.status in ("active", "planning"):
             if _is_orchestrator_running(task_id):
@@ -1618,6 +2064,7 @@ def main():
         # instead of dumping every subtask. Same compressor entry the
         # serial-dispatch brief path uses (_maybe_compress); best-effort,
         # never blocks continuation.
+        _bind_bridge_usage(task.id, config.tasks_dir)
         try:
             from okuro.sense.task_events import list_events, latest_compression
             from okuro.orchestrator.compressor import run_compression
@@ -1630,6 +2077,7 @@ def main():
                     task_description=task.description,
                     project_path=getattr(task, "project_path", "") or "",
                     adrs=list(getattr(task, "adrs", []) or []),
+                    task=task,
                 )
                 if _cres.get("ok"):
                     print(
@@ -1665,6 +2113,7 @@ def main():
                 print(f"[DRY-RUN] decompose preview failed: {e}")
             print_plan(task)
             print("\n[DRY-RUN] Continuation plan preview. Not executing.")
+            _mark_intended_end(task.id, config, "dry_run")
             return
 
         # Theme E — daemon source-watcher.
@@ -1687,49 +2136,31 @@ def main():
 
         print(f"[NEW TASK] {task_description}\n")
 
-        required_roles = [r.strip() for r in args.required_roles.split(",")] if args.required_roles else None
-        # M1 — intelligence=max routes through gates by default; --auto-execute
-        # is the explicit opt-out, --enable-gates forces gates on for testing.
-        gates_enabled = bool(
-            getattr(args, "enable_gates", False)
-            or (args.intelligence == "max" and not getattr(args, "auto_execute", False))
-        )
+        # B9 — the argv IS a RunOptions (RunOptions.engine_argv wrote it);
+        # read it back as one and hand it to the one creator. Gates are
+        # derived inside (M1 intelligence=max / --auto-execute opt-out /
+        # --enable-gates; O1 a drawn gate), never passed as a result.
+        _parse_workflow_params(getattr(args, "workflow_param", None))  # typo -> exit
+        try:
+            run_opts = RunOptions.from_engine_args(args).validated()
+        except ValueError as exc:
+            raise SystemExit(f"[ERROR] {exc}")
+        # R11 — validate the CLI preference BEFORE the task exists. It was
+        # applied after create_task, so an unknown CLI left a task.yaml that
+        # no engine would ever run.
+        config = apply_cli_preference(config, args.preferred_cli)
         task = create_task(
             task_description, config.tasks_dir,
             task_id=args.task_id,
-            preferred_cli=args.preferred_cli,
-            intelligence=args.intelligence,
-            review_trigger=args.review_trigger,
-            required_roles=required_roles,
-            mode=args.mode,
-            source_todo_id=args.source_todo_id,
-            source_thought_id=args.source_thought_id,
-            auto_approve_risk=args.auto_approve_risk,
-            verify_command=args.verify_command,
-            gates_enabled=gates_enabled,
-            fast_track=bool(getattr(args, "fast_track", False)),
-            audience=getattr(args, "audience", ""),
-            delivery_channel=getattr(args, "delivery_channel", ""),
-            delivery_brand_id=getattr(args, "delivery_brand", ""),
-            deliberate_continuations=(
-                None if getattr(args, "deliberate_continuations", None) is None
-                else args.deliberate_continuations == "true"
-            ),
-            autopilot=(
-                None if getattr(args, "autopilot", None) is None
-                else args.autopilot == "true"
-            ),
-            workflow_id=getattr(args, "workflow", None),
-            workflow_params=_parse_workflow_params(getattr(args, "workflow_param", None)),
+            **run_opts.create_kwargs(),
         )
         _set_active_task(task.id, config.tasks_dir)
-        config = apply_cli_preference(config, task.preferred_cli)
         print(f"[CREATED] Task ID: {task.id}\n")
 
         if args.dry_run:
             from okuro.orchestrator.workflow_run import phases_for_task
 
-            phases = phases_for_task(task)
+            phases = phases_for_task(task, tasks_dir=config.tasks_dir)
             if phases is None:
                 print("[DRY-RUN] Decomposing task...")
                 phases = decompose_task(task_description, config, required_roles=task.required_roles or None, intelligence=task.intelligence, task_id=task.id)
@@ -1741,6 +2172,7 @@ def main():
             print_plan(task)
             print(f"\n[DRY-RUN] Plan created. Not executing.")
             print(f"To execute: okuro orchestrator --resume {task.id}")
+            _mark_intended_end(task.id, config, "dry_run")
             return
 
         # Theme E — daemon source-watcher.
@@ -1796,6 +2228,112 @@ def _has_brain_artifact(task_id: str, subtask_id: str) -> bool:
         return False
 
 
+#: The reason a dispatch that left no deliverable is recorded with. Typed, so
+#: the failure path reads it as the engine's own verification, never as an
+#: outage (see the R2 notes in _finalize_subtask).
+FAILED_DISPATCH_KIND = "no_deliverable"
+
+
+def _deliverable_present(task_id: str, unit, tasks_dir: Path, *, output: str = "") -> bool:
+    """The return gate's one question (lesson 211): did this unit leave the
+    deliverable it was dispatched for?
+
+    Yes when there is a Stream B row for (task, unit), or the legacy disk file
+    with bytes in it (``_finalize_subtask`` Check 1 accepts the same two). A
+    position node's deliverable IS its stated position, which the engine saves
+    from stdout, so non-blank ``output`` counts for it too.
+    """
+    if _has_brain_artifact(task_id, unit.id):
+        return True
+    if (output or "").strip():
+        return True
+    try:
+        expected = _expected_artifact_path(task_id, unit, tasks_dir)
+        return expected.exists() and expected.stat().st_size > 0
+    except (OSError, AttributeError, TypeError):
+        return False
+
+
+def _record_failed_dispatch(task, unit, reason: str, tasks_dir: Path) -> None:
+    """Write the failed dispatch where the orchestrator's own records live
+    (log.jsonl), so a dispatch that ended without its deliverable is a fact
+    the parent can read — never a silent end."""
+    append_log(task.id, {
+        "type": "dispatch_failed",
+        "subtask": unit.id,
+        "role": getattr(unit, "role", ""),
+        "failure_kind": FAILED_DISPATCH_KIND,
+        "reason": reason,
+    }, tasks_dir)
+    logger.warning("[%s/%s] failed dispatch: %s", task.id, unit.id, reason)
+
+
+def _closeout_gap(task, subtask, result: dict) -> dict | None:
+    """The closeout block a returned subtask owes (okuro.sense.closeout.check_block): None when it carried one,
+    else the open finding that marks its return partial.
+
+    Read where a block can be: the final message (``final_message``, which the 8000-char ``output`` cuts off on a
+    long run), the whole output, and the block the subagent's session recorded through session_closeout or
+    session_report (contract_seams). Complements the return gate (lesson 211): that one fails a dispatch that left
+    no deliverable; this one marks a dispatch that left its deliverable but no account of it.
+    """
+    from okuro.sense.closeout import check_block
+
+    candidates = [result.get("final_message") or "", result.get("output") or ""]
+    best = None
+    for text in candidates:
+        if not text.strip():
+            continue
+        check = check_block(text)
+        if check.ok:
+            return None
+        if best is None or len(check.missing) < len(best.missing):
+            best = check
+    try:
+        from okuro.sense.contract_seams import recorded_closeout
+
+        recorded = recorded_closeout(task.id, subtask.id)
+    except Exception:  # noqa: BLE001 — a lookup fault leaves only the output to judge
+        recorded = None
+    if recorded and check_block(recorded).ok:
+        return None
+    gaps = (best.missing + best.problems) if best else ["the whole block (the final message is empty)"]
+    return {
+        "severity": "advisory",
+        "kind": "closeout_missing",
+        "summary": f"{subtask.id} returned without a valid closeout block — missing: {', '.join(gaps)}",
+    }
+
+
+def _position_return_gate(task, node, result: dict, config) -> dict:
+    """A position subagent that exited 0 with no artifact and no output cast no
+    vote. It used to be marked done with an empty position, and the discussion
+    counted it. Returns the result unchanged, or as a failed dispatch that the
+    deliberate loop's existing failure branch then records on the node."""
+    if not (result.get("success") and getattr(node, "type", "") == "position"):
+        return result
+    if _deliverable_present(task.id, node, config.tasks_dir,
+                            output=result.get("output") or ""):
+        return result
+    why = (f"failed dispatch: the {node.role} position ended without its "
+           "deliverable (no artifact row, empty output)")
+    _record_failed_dispatch(task, node, why, config.tasks_dir)
+    return {**result, "success": False, "error": why,
+            "failure_kind": FAILED_DISPATCH_KIND}
+
+
+def _position_closeout_check(task, node, result: dict, config) -> dict | None:
+    """The closeout block a returned position owes (todo fd65e211): the same check ``_finalize_subtask`` runs on a
+    role subtask (``_closeout_gap``), recorded the same way (a ``closeout_missing`` log row). The vote still counts —
+    its deliverable passed the return gate — and a DAG node carries no findings list, so the gap is a logged fact,
+    not a partial run. Returns the gap, or None."""
+    gap = _closeout_gap(task, node, result)
+    if gap:
+        append_log(task.id, {"type": "closeout_missing", "subtask": node.id,
+                             "summary": gap["summary"]}, config.tasks_dir)
+    return gap
+
+
 def _read_handover_outcome(
     task_id: str, subtask_id: str
 ) -> tuple[bool, str | None, dict | None]:
@@ -1822,7 +2360,93 @@ def _read_handover_outcome(
         return (False, None, None)
 
 
+def _record_owner_questions(task: Task, subtask: Subtask, config: Config) -> None:
+    """Record the questions this part's newest handover addresses to the
+    owner (``owner_questions``). Best-effort: a failure here never fails the
+    part — the prose stays in the handover either way."""
+    try:
+        from okuro.orchestrator.owner_questions import record_from_handover
+        from okuro.sense.role_handover import read_role_handover
+
+        ho = read_role_handover(subtask_id=subtask.id, task_id=task.id)
+        if ho:
+            rdir = getattr(config, "recurring_dir", None)
+            record_from_handover(task.id, subtask.id, config.tasks_dir,
+                                 handover=ho, recurring_dir=rdir)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[%s] recording owner questions failed: %r", subtask.id, exc)
+
+
+def _advise_phase_findings(task: Task, phase, subtasks: list, review_result: dict,
+                           config: Config) -> None:
+    """WP A4 — an ADVISORY phase check that did not pass: its findings become
+    caveats on each part (``open_findings``, which completion_caveats reads,
+    so the run ends ``completed_partial`` rather than a clean done) and one
+    log row says so. Nothing parks, nothing re-runs. A check that could not
+    run at all (reviewer unavailable) leaves that fact as the caveat."""
+    findings = [dict(f) for f in (review_result.get("critic_findings") or [])
+                if isinstance(f, dict)]
+    unavailable = bool(review_result.get("critic_infra_error"))
+    if unavailable or not findings:
+        findings.append({
+            "severity": "advisory",
+            "summary": ("the quality check could not run (reviewer unavailable) — "
+                        "this step was not reviewed" if unavailable else
+                        f"the quality check did not pass ({review_result.get('verdict')})"),
+        })
+    for st in subtasks:
+        sid = getattr(st, "id", "")
+        if not sid:
+            continue
+        prior = list(getattr(st, "open_findings", None) or [])
+        update_subtask(task.id, sid, {"open_findings": prior + findings}, config.tasks_dir)
+    append_log(task.id, {
+        "type": "review_advisory",
+        "phase_id": getattr(phase, "id", None),
+        "verdict": review_result.get("verdict"),
+        "subtasks": [getattr(st, "id", "") for st in subtasks],
+        "findings": len(findings),
+        "reviewer_unavailable": unavailable,
+    }, config.tasks_dir)
+    print(f"[M3 REVIEW] phase {getattr(phase, 'id', '?')} — advisory: "
+          f"{review_result.get('verdict')} recorded as {len(findings)} caveat(s), advancing")
+
+
 def _maybe_run_m3_review_gate(task: Task, phase, config: Config) -> list[str]:
+    """Run the M3 reviewer pipeline as a post-phase gate (``_m3_review_gate``)
+    and close its round with what the run does next (U3 r2): the reset
+    parts re-run (``fixing``), the step waits for the owner (``needs_you``,
+    blocked_review), a failed check the run went on with (``accepted``), or
+    ``passed``. Same return as ``_m3_review_gate``."""
+    from okuro.orchestrator.api.projection import review_outcome
+    from okuro.orchestrator.reviewer.pipeline import close_review_round
+
+    ctx: dict = {}
+    rerun_ids: list[str] = []
+    finished = False
+    try:
+        rerun_ids = _m3_review_gate(task, phase, config, ctx)
+        finished = True
+        return rerun_ids
+    finally:
+        if "out" in ctx:
+            out = ctx["out"] or {}
+            outcome = review_outcome(out.get("verdict") or "FAIL")
+            if outcome != "passed":
+                if not finished:
+                    outcome = "not_passed"
+                elif getattr(phase, "status", "") == "blocked_review":
+                    outcome = "needs_you"
+                elif rerun_ids:
+                    outcome = "fixing"
+                elif outcome != "needs_you":
+                    outcome = "accepted"      # the run went on with the failed check
+            close_review_round(task, ctx["review_phase"], config.tasks_dir, out,
+                               outcome=outcome, round_no=ctx["round"][0],
+                               max_rounds=ctx["round"][1])
+
+
+def _m3_review_gate(task: Task, phase, config: Config, ctx: dict) -> list[str]:
     """Run the M3 reviewer pipeline as a post-phase gate.
 
     Returns the list of subtask ids that were reset to pending because
@@ -1845,6 +2469,32 @@ def _maybe_run_m3_review_gate(task: Task, phase, config: Config) -> list[str]:
             getattr(phase, "id", "?"),
         )
         return []
+    # Re-plan primitive — a superseded step has no deliverable to judge (it
+    # signalled "cannot proceed here", or a re-plan replaced it). Reviewing it
+    # is the Orbit loop: FAIL on formalities until the cap. The reviewer sees
+    # a view of the phase without them; ``phase`` itself stays the object the
+    # status writes below act on.
+    _all_subs = list(getattr(phase, "subtasks", []) or [])
+    _reviewable = [st for st in _all_subs if getattr(st, "status", "") != "superseded"]
+    if not _reviewable:
+        logger.info("M3 review gate skipped for phase %s — every subtask superseded",
+                    getattr(phase, "id", "?"))
+        return []
+    # WP A4 — the drawn nodes' review mode (strictest wins: one part with
+    # today's reviewer keeps today's gate). ``off``: no check on this phase.
+    from okuro.orchestrator.reviewer.profiles import (
+        REVIEW_ADVISORY, REVIEW_OFF, phase_review_mode,
+    )
+    _review_mode = phase_review_mode(_reviewable)
+    if _review_mode == REVIEW_OFF:
+        logger.info("M3 review gate skipped for phase %s — its steps set review: off",
+                    getattr(phase, "id", "?"))
+        return []
+    review_phase = phase
+    if len(_reviewable) != len(_all_subs):
+        import copy as _copy
+        review_phase = _copy.copy(phase)
+        review_phase.subtasks = _reviewable
     # P0-5 — skip M3 on divergent-by-design phases. Multiperspective
     # research is supposed to surface disagreements across siblings (4
     # role positions on the same 7 decision axes will not agree by
@@ -1858,7 +2508,7 @@ def _maybe_run_m3_review_gate(task: Task, phase, config: Config) -> list[str]:
     # `dependencies` AND there are 2+ subtasks. A phase with even one
     # internal dep is sequential — convergence is part of its contract
     # — fire as usual.
-    subtasks = list(getattr(phase, "subtasks", []) or [])
+    subtasks = _reviewable
     if len(subtasks) >= 2 and all(
         not (getattr(st, "dependencies", []) or []) for st in subtasks
     ):
@@ -1882,18 +2532,8 @@ def _maybe_run_m3_review_gate(task: Task, phase, config: Config) -> list[str]:
     # the subtask's own activity. Tagged with the subtask's own id+role so
     # the feed's per-subtask filter (selectedSubtaskId) picks it up.
     task_dir = config.tasks_dir / task.id
-    for st in subtasks:
-        _append_activity_row(task_dir, {
-            "type": "review_starting",
-            "subtask_id": getattr(st, "id", "?"),
-            "role": getattr(st, "role", "?"),
-            "review_kind": "m3",
-            "phase_id": phase.id,
-            "message": (
-                f"M3 reviewer (critic + scorer) is reviewing phase {phase.id} "
-                "— your deliverables are being judged."
-            ),
-        })
+    # Round markers (review_starting / review_complete) are emitted by
+    # run_review itself — one owner for both review drivers.
 
     # WP7 — thread the engine's resolved tasks_dir so the reviewer's emit
     # helpers + deterministic file checks resolve against the SAME tasks
@@ -1908,11 +2548,19 @@ def _maybe_run_m3_review_gate(task: Task, phase, config: Config) -> list[str]:
     # prev_findings. Empty on a clean first review (no carried findings → fresh).
     # The verify pass self-corrects any stale item (resolved → dropped).
     _phase_prior_findings: list = []
-    for _st in getattr(phase, "subtasks", []) or []:
+    for _st in getattr(review_phase, "subtasks", []) or []:
         _phase_prior_findings.extend(getattr(_st, "review_findings", None) or [])
+    # U3 r2 — the round, for the owner: attempt = retries + 1 (the grain the
+    # convergence row below uses); a DAG run re-runs a failed check up to
+    # max_retries times, a phase-loop run asks the owner after one round.
+    _k = max((int(getattr(st, "retries", 0) or 0) for st in subtasks), default=0) + 1
+    _dag = bool(getattr(task, "graph", None) and getattr(task.graph, "nodes", None))
+    _n = (int(getattr(getattr(config, "execution", None), "max_retries", DEFAULT_MAX_RETRIES)
+              or 0) + 1) if _dag else _k
     review_result = run_review(
-        task=task, phase=phase, persist_event=True, strict=False,
-        tasks_dir=config.tasks_dir,
+        task=task, phase=review_phase, persist_event=True, strict=False,
+        tasks_dir=config.tasks_dir, round_no=_k, max_rounds=max(_n, _k),
+        defer_complete=True,
         prior_findings=_phase_prior_findings or None,
         # Reviewer runs on the task's provider (cli_default, set by
         # apply_cli_preference) so `preferred_cli=codex` reviews on openai too —
@@ -1924,7 +2572,17 @@ def _maybe_run_m3_review_gate(task: Task, phase, config: Config) -> list[str]:
         review_model_conceptual=getattr(
             getattr(config, "orchestrator", None), "review_model_conceptual", None
         ),
+        # S1/S5 gap 4 — the citation gate, armed per PHASE. `True` when the
+        # plan says so; `None` — NOT `False` — when it does not, because
+        # None is what makes run_review read
+        # `orchestrator.review_quote_verification`, and passing False would
+        # make a phase that merely stays silent DISARM the global switch
+        # the config owner turned on.
+        quote_verification=(
+            True if getattr(phase, "quote_verification", False) else None
+        ),
     )
+    ctx.update(out=review_result, review_phase=review_phase, round=(_k, max(_n, _k)))
     verdict = review_result.get("verdict", "FAIL")
     # Closing marker — emit one ``review_complete`` row per subtask, tagged
     # with the verdict so the per-subtask feed shows the outcome inline.
@@ -1934,17 +2592,6 @@ def _maybe_run_m3_review_gate(task: Task, phase, config: Config) -> list[str]:
         f for f in (review_result.get("critic_findings") or [])
         if (f or {}).get("severity") == "load_bearing"
     ])
-    for st in subtasks:
-        _append_activity_row(task_dir, {
-            "type": "review_complete",
-            "subtask_id": getattr(st, "id", "?"),
-            "role": getattr(st, "role", "?"),
-            "review_kind": "m3",
-            "phase_id": phase.id,
-            "verdict": verdict,
-            "load_bearing_findings": _load_bearing,
-            "message": f"Reviewer verdict: {verdict}.",
-        })
     # P3.9 — the phase-gate driver joins the round timeline.
     #
     # `convergence_telemetry` is the ONLY store keyed by (subtask, attempt);
@@ -2001,6 +2648,12 @@ def _maybe_run_m3_review_gate(task: Task, phase, config: Config) -> list[str]:
         f"event={review_result.get('verdict_event_id') or 'none'}"
     )
     if verdict not in ("FAIL", "NEEDS_USER"):
+        return []
+    if _review_mode == REVIEW_ADVISORY:
+        # WP A4 — an advisory check never parks on the owner and never
+        # re-runs work: its findings ride on the parts as caveats (the run
+        # reads completed_partial for them) and the phase advances.
+        _advise_phase_findings(task, phase, _reviewable, review_result, config)
         return []
     # Escalate-only for the auto-execute + session-loop path (post-WP3).
     # Session-loop is the authoritative per-artifact reviewer there — it
@@ -2093,7 +2746,20 @@ def _maybe_run_m3_review_gate(task: Task, phase, config: Config) -> list[str]:
                     pass
                 # Advance exactly like a PASS verdict: no park, no reset.
                 return []
+            # S1 = B (owner, 2026-10-10) — the autopilot may accept a failed
+            # check, in-engine and on the record (actor "autopilot"). A check
+            # that could not RUN (transport fault) is not a failed check.
+            if not reviewer_unavailable and _autopilot_accept_failed_check(
+                    task, phase, capped, review_result, config):
+                return []
             from okuro.orchestrator.state import set_awaiting, set_phase_status
+            # The check waits for the owner's answer to the AI's own question
+            # (reviewer NEEDS_USER on an open_question) — said so, with the
+            # question; the part that asked is the one a note re-runs.
+            asked = ([] if reviewer_unavailable or verdict != "NEEDS_USER"
+                     else [q for q in review_result.get("open_questions") or []
+                           if str(q.get("part_id")) in set(map(str, capped))])
+            asking = sorted({str(q["part_id"]) for q in asked}) or capped
             # C7 — set_phase_status flips phase.status, calls save_plan, AND
             # emits a canonical phase_status_changed event so FE consumers
             # see the transition through the state-change allowlist.
@@ -2105,8 +2771,10 @@ def _maybe_run_m3_review_gate(task: Task, phase, config: Config) -> list[str]:
                 "type": "phase_blocked_by_review_cap",
                 "phase_id": phase.id,
                 "verdict": verdict,
-                "capped_subtasks": capped,
+                "capped_subtasks": asking,
                 "critic_findings": len(review_result.get("critic_findings") or []),
+                **({"cause": "agent_question", "question": asked[0]["question"]}
+                   if asked else {}),
             }, config.tasks_dir)
             append_log(task.id, {
                 "type": "orchestrator_state",
@@ -2115,6 +2783,8 @@ def _maybe_run_m3_review_gate(task: Task, phase, config: Config) -> list[str]:
                 # red rows measured on task-20260730-233206).
                 "state": "waiting",
                 "label": (
+                    f"{_step(phase.id)} blocked — the AI asks you on "
+                    f"{', '.join(_part(p) for p in asking)}" if asked else
                     f"{_step(phase.id)} blocked — reviewer FAIL after "
                     f"{max_retries} retries on {', '.join(capped)}"
                 ),
@@ -2125,14 +2795,21 @@ def _maybe_run_m3_review_gate(task: Task, phase, config: Config) -> list[str]:
             )
             try:
                 from okuro.orchestrator.gate_messages import humanize_gate as _hg
-                _gm = _hg(
-                    "blocked_review",
-                    "infra" if reviewer_unavailable else "reviewer",
-                    {"phase_id": phase.id, "rounds": 1,
-                     "raw_reason": ("phase-level reviewer unavailable (transport fault)"
-                                    if reviewer_unavailable
-                                    else "phase-level reviewer flagged an issue across the completed work")},
-                )
+                if asked:
+                    _gm = _hg("blocked_review", "agent_question", {
+                        "phase_id": phase.id, "subtask_id": asking[0],
+                        "question": asked[0]["question"],
+                        "check_passed": bool(review_result.get("check_passed")),
+                        "raw_reason": "phase-level reviewer: an open question to the owner"})
+                else:
+                    _gm = _hg(
+                        "blocked_review",
+                        "infra" if reviewer_unavailable else "reviewer",
+                        {"phase_id": phase.id, "rounds": 1,
+                         "raw_reason": ("phase-level reviewer unavailable (transport fault)"
+                                        if reviewer_unavailable
+                                        else "phase-level reviewer flagged an issue across the completed work")},
+                    )
                 set_awaiting(
                     task, config.tasks_dir,
                     kind="blocked_review",
@@ -2141,7 +2818,11 @@ def _maybe_run_m3_review_gate(task: Task, phase, config: Config) -> list[str]:
                     payload={
                         "phase_id": phase.id,
                         "presentation": _gm.to_presentation(),
-                        "capped_subtasks": capped,
+                        "capped_subtasks": asking,
+                        **({"cause": "agent_question", "question": asked[0]["question"],
+                            "open_questions": asked,
+                            "check_passed": bool(review_result.get("check_passed"))}
+                           if asked else {}),
                         "verdict": verdict,
                         "critic_findings": review_result.get("critic_findings") or [],
                         # Raw findings are the reviewer's vocabulary, not the
@@ -2210,16 +2891,18 @@ def _maybe_run_m3_review_gate(task: Task, phase, config: Config) -> list[str]:
 
 
 def _pause_on_pending_gate(task: Task, config: Config) -> bool:
-    """M1 — block dispatch when any decision gate is pending in the plan.
+    """M1 + B3 — pose the first question that may be put to the owner NOW.
 
     Returns True when the engine paused (caller should `continue` its loop).
-    Returns False when no pending gates exist (caller proceeds to dispatch).
+    Returns False when no question is posable (caller proceeds to dispatch).
     Idempotent — if called repeatedly with the same pending gate, each call
     re-enters wait_for_decision which polls until status changes.
 
-    Strict semantics from the user contract: any pending gate parks the
-    whole task. Phase-N gate blocks phase 1..N-1 too. See
-    `pending_decision_gates` for the rationale.
+    B3 — a question is posed when it is POSABLE (``state.question_wait_reason``:
+    earlier steps finished, its basis exists, no plan change queued, no job in
+    flight earlier, task not ended), not merely pending. A later question no
+    longer parks the run before step 1 (matrix G01); its own step stays held
+    by the scheduler. The plan approval still blocks everything.
     """
     if not task.phases:
         return False
@@ -2227,8 +2910,248 @@ def _pause_on_pending_gate(task: Task, config: Config) -> bool:
     if not blocking:
         return False
     phase_id, gate = blocking[0]
+    # verdict-has-examples — a make-live question whose test made no result is
+    # never put to the owner: the run goes back to its agent (Onboard → Test →
+    # the question again), which retires this one. The caller's loop re-reads
+    # the plan and dispatches the round.
+    try:
+        from okuro.orchestrator.golive import route_back
+        if route_back(task, phase_id, gate, config.tasks_dir):
+            print(f"[VERDICT] gate {gate.id}: okuro's test had nothing to judge — "
+                  "back to the agent, the question comes after the next test")
+            return True
+    except Exception as exc:  # noqa: BLE001 — the question is posed as before
+        logger.warning("decision_gate %s: route back failed — %r", gate.id, exc)
+        # what got written before the failure decides: a question it already
+        # retired is never posed from this stale object
+        task = load_task(task.id, config.tasks_dir)
+        again = [(pid, g) for pid, g in pending_decision_gates(task) if pid == phase_id]
+        if not again:
+            return True
+        phase_id, gate = again[0]
     wait_for_decision(phase_id, gate, task, config)
     return True
+
+
+def _autopilot_accept_failed_check(task: Task, phase, capped: list, review_result: dict,
+                                   config: Config, *, part_failed: bool = False) -> bool:
+    """S1 = B — on a step's failed quality check the autopilot MAY accept
+    anyway (a recurring run always gets an answer: autopilot.never_parks).
+
+    O1 = B (owner, 2026-10-11) — the same path for a step whose part FAILED
+    for good (``part_failed``: it produced nothing). The part stays
+    ``failed`` with "failure accepted by autopilot"; nothing is marked as a
+    failed check, and the question names the failure instead.
+
+    On "override": the same accept core as the owner's route
+    (state.accept_capped_subtasks), an accept-anyway decision record with
+    actor "autopilot" / surface "engine" (authority.accept_anyway_adr), the
+    step closed, and a ``phase_override_blocked_review`` log row carrying the
+    actor — the feed shows "accepted by your autopilot". Returns True when it
+    accepted (the caller advances); False parks for the owner as before."""
+    from okuro.orchestrator import authority as _auth
+    from okuro.orchestrator.autopilot import autopilot_gate
+    from okuro.orchestrator.state import (
+        accept_capped_subtasks, save_plan, save_task_meta, set_phase_status,
+    )
+
+    findings = list(review_result.get("critic_findings") or [])
+    issue = "; ".join(str((f or {}).get("summary") or "") for f in findings[:3])
+    if part_failed:
+        errors = review_result.get("errors") or {}
+        message = (f"{_step(phase.id)}: {len(capped)} of {len(phase.subtasks)} parts failed: "
+                   + "; ".join(f"{k}: {v}" for k, v in errors.items()))[:600]
+    else:
+        # the review's FAIL is this branch's evidence (gate_messages words)
+        from okuro.orchestrator.gate_messages import CHECK_FAILED_SUBJECT
+
+        message = f"{CHECK_FAILED_SUBJECT.format(step=_step(phase.id))}: {issue}"[:600]
+    payload = {"phase_id": phase.id, "capped_subtasks": list(capped),
+               "verdict": review_result.get("verdict"), "message": message}
+    if part_failed:
+        payload["reason"] = "part_failed"
+    try:
+        chosen = autopilot_gate(
+            config, task, config.tasks_dir, kind="blocked_review", options=["override"],
+            payload=payload, ctx={"phase_id": phase.id},
+        )
+    except Exception as exc:  # noqa: BLE001 — no answer = park for the owner
+        logger.warning("autopilot on failed quality check failed: %r", exc)
+        return False
+    if chosen != "override":
+        return False
+    try:
+        _auth.check_accept_anyway(_auth.AUTOPILOT, _auth.ENGINE_SURFACE)
+    except _auth.AuthorityRefused:
+        return False
+
+    fresh = load_task(task.id, config.tasks_dir)
+    fp = next((p for p in fresh.phases if p.id == phase.id), None)
+    if fp is None:
+        return False
+    hit = {str(c) for c in capped}
+    for st in fp.subtasks or []:
+        if str(st.id) in hit and not part_failed:
+            st.review_state = "failed"           # the check failed on these parts
+    accepted = accept_capped_subtasks(
+        fp, lambda sid: _has_brain_artifact(task.id, sid), by="autopilot")
+    adr = _auth.accept_anyway_adr(fresh, phase.id, accepted or sorted(hit),
+                                  actor=_auth.AUTOPILOT, surface=_auth.ENGINE_SURFACE,
+                                  findings=findings,
+                                  cause="part_failed" if part_failed else "quality_check")
+    fresh.adrs = list(fresh.adrs or []) + [adr]
+    save_plan(fresh, config.tasks_dir)
+    save_task_meta(fresh, config.tasks_dir)
+    set_phase_status(fresh, fp, "done", config.tasks_dir)
+    append_log(task.id, {
+        "type": "phase_override_blocked_review", "phase_id": phase.id,
+        "reset_subtasks": accepted, "actor": _auth.AUTOPILOT,
+        "surface": _auth.ENGINE_SURFACE, "findings": len(findings),
+    }, config.tasks_dir)
+    # Mirror into the caller's in-memory task, so its next save_plan /
+    # save_task_meta does not write the old state back over this.
+    by_id = {str(st.id): st for st in fp.subtasks or []}
+    for st in phase.subtasks or []:
+        f = by_id.get(str(st.id))
+        if f is not None:
+            st.status, st.review_state = f.status, f.review_state
+            st.output_summary, st.error = f.output_summary, f.error
+    phase.status = fp.status
+    task.adrs = fresh.adrs
+    what = "failed part(s)" if part_failed else "failed quality check"
+    print(f"\n[AUTOPILOT] {_step(phase.id)}: {what} accepted anyway "
+          f"({', '.join(accepted) or 'no part'}) — recorded as the autopilot")
+    return True
+
+
+def _repark_failed_quality_check(task: Task, config: Config) -> bool:
+    """B3 (I01) backstop — a failed quality check whose park record a verb or
+    raw writer dropped is parked again, from its CAUSE.
+
+    The phase is still ``blocked_review`` (nothing answered it: try again and
+    accept anyway both move it), so the run must not go on. Before, the next
+    phase dispatched past the FAIL (probe E3). Returns True when it re-parked
+    (caller exits the engine like any human park)."""
+    from okuro.orchestrator.state import failed_quality_checks, set_awaiting
+
+    if getattr(task, "awaiting", None) is not None:
+        return False
+    checks = failed_quality_checks(task)
+    if not checks:
+        return False
+    c = checks[0]
+    from okuro.orchestrator.gate_messages import blocked_step_words, check_failed
+    from okuro.orchestrator.state import park_evidence
+
+    # the park record was dropped: what is left is the step's evidence — a
+    # review's findings, or a part that SHIPPED and whose review failed. A
+    # part that failed carries review_state "failed" too: no evidence alone.
+    phase = next((p for p in task.phases if p.id == c["phase_id"]), None)
+    shipped_but_failed = phase is not None and any(
+        st.status == "done" and getattr(st, "review_state", "") == "failed"
+        for st in phase.subtasks)
+    failed_check = check_failed(findings=c["findings"]) or shipped_but_failed
+    try:
+        from okuro.orchestrator.gate_messages import humanize_gate as _hg
+
+        _gm = _hg("blocked_review", "reviewer" if failed_check else "subagent_fail", {
+            "phase_id": c["phase_id"], "rounds": 1, "attempts": 1,
+            "raw_reason": ("the quality check of this step failed and is not answered yet"
+                           if failed_check else "a part of this step failed and is not "
+                                                "answered yet")})
+        message, presentation = _gm.to_message(), _gm.to_presentation()
+    except Exception:  # noqa: BLE001 — the park itself matters, not its wording
+        message = blocked_step_words(c["phase_id"], **park_evidence(c))["subject"]
+        presentation = {}
+    # B4 (I07) — a step parked because a part FAILED (no review on it) is
+    # re-parked as what it is, not as a quality check.
+    part_failed = (not failed_check and phase is not None and bool(c["subtask_ids"])
+                   and all(st.status == "failed" for st in phase.subtasks
+                           if st.id in set(c["subtask_ids"])))
+    set_awaiting(
+        task, config.tasks_dir, kind="blocked_review", message=message,
+        endpoint=f"/api/tasks/{task.id}/phases/{c['phase_id']}/override-blocked-review",
+        payload={"phase_id": c["phase_id"], "capped_subtasks": c["subtask_ids"],
+                 "critic_findings": c["findings"], "presentation": presentation,
+                 "restored": True, **({"reason": "part_failed"} if part_failed else {}),
+                 # the evidence the words read (gate_messages.check_failed)
+                 **({"verdict": "FAIL"} if failed_check else {})},
+    )
+    append_log(task.id, {"type": "quality_check_reparked", "phase_id": c["phase_id"],
+                         "findings": len(c["findings"])}, config.tasks_dir)
+    print(f"\n[BLOCKED-REVIEW] {_step(c['phase_id'])} still waits for an answer "
+          f"({'failed quality check' if failed_check else 'failed part'}) — parked again; "
+          "it is answered by try again, accept anyway or stop.")
+    return True
+
+
+def _park_unanswered_failure(task: Task, config: Config) -> Optional[str]:
+    """B4 (I07) — a step whose part failed for good asks the owner before the
+    run goes on: the phase goes ``blocked_review`` and the task parks on the
+    same answers as a failed quality check (try again, accept anyway, stop).
+
+    Fires once the step has SETTLED (every part finished, or stranded behind
+    the failure), so parallel siblings finish first. Before, the step closed
+    as done ("2/3 · DONE") and the next step dispatched (probe P6).
+
+    O1 = B / O2 = A (owner, 2026-10-11) — first the autopilot MAY accept the
+    failure (S1's path, ``_autopilot_accept_failed_check``; a recurring run
+    always gets an answer, autopilot.never_parks): the step closes and the run
+    goes on. Returns "accepted" (the caller reloads and continues), "parked"
+    (the caller exits) or None (nothing to do; a recurring run the autopilot
+    could not answer is left to the no-ready-work branch, which ends it
+    failed)."""
+    from okuro.orchestrator.state import (
+        CLOSED_PHASE_STATUSES, FINISHED_STATUSES, blocked_upstream_ids, set_awaiting,
+        set_phase_status, unanswered_failures,
+    )
+
+    if getattr(task, "awaiting", None) is not None:
+        return None
+    stranded = blocked_upstream_ids(task)
+    for phase in sorted(task.phases, key=lambda p: p.id):
+        if phase.status in CLOSED_PHASE_STATUSES or phase.status == "blocked_review":
+            continue
+        failed = unanswered_failures(phase)
+        if not failed:
+            continue
+        if not all(st.status in FINISHED_STATUSES or st.id in stranded
+                   for st in phase.subtasks):
+            return None    # its siblings still run — ask once they are done
+        by_id = {st.id: st for st in phase.subtasks}
+        errors = {sid: str(by_id[sid].error or "")[:300] for sid in failed}
+        if _autopilot_accept_failed_check(
+                task, phase, failed, {"verdict": "PART_FAILED", "errors": errors},
+                config, part_failed=True):
+            return "accepted"
+        if getattr(task, "task_type", "oneshot") == "recurring":
+            return None    # nobody to ask: the no-ready branch ends it failed
+        try:
+            from okuro.orchestrator.gate_messages import humanize_gate as _hg
+
+            _gm = _hg("blocked_review", "subagent_fail", {
+                "phase_id": phase.id, "subtask_id": failed[0],
+                "attempts": int(config.execution.max_retries) + 1,
+                "raw_reason": "; ".join(f"{k}: {v}" for k, v in errors.items())[:500]})
+            message, presentation = _gm.to_message(), _gm.to_presentation()
+        except Exception:  # noqa: BLE001 — the park matters, not its wording
+            message, presentation = f"{_step(phase.id)} failed", {}
+        set_phase_status(task, phase, "blocked_review", config.tasks_dir)
+        set_awaiting(
+            task, config.tasks_dir, kind="blocked_review", message=message,
+            endpoint=f"/api/tasks/{task.id}/phases/{phase.id}/override-blocked-review",
+            payload={"phase_id": phase.id, "capped_subtasks": failed, "reason": "part_failed",
+                     "errors": errors, "critic_findings": [], "presentation": presentation},
+        )
+        append_log(task.id, {"type": "step_failed", "phase_id": phase.id,
+                             "failed": failed}, config.tasks_dir)
+        notify_channel("needs_decision", task.id, task.description,
+                       error=f"{_step(phase.id)}: {len(failed)} of "
+                             f"{len(phase.subtasks)} parts failed")
+        print(f"\n[STEP FAILED] {_step(phase.id)} — {', '.join(failed)} failed; "
+              "parked: try again, accept anyway or stop.")
+        return "parked"
+    return None
 
 
 def _run_phase_review_gates(task: Task, config: Config) -> bool:
@@ -2244,11 +3167,18 @@ def _run_phase_review_gates(task: Task, config: Config) -> bool:
     returns the capped ids, which this helper surfaces as "reset" so the
     caller doesn't advance.
     """
+    from okuro.orchestrator.state import phase_review_due
+
     any_reset = False
     for phase in task.phases:
-        if phase.status in ("done", "blocked_review"):
-            continue
-        if not is_phase_complete(task, phase.id):
+        # THE one "check not settled" predicate (state.phase_review_due) —
+        # the same one the dispatch barrier holds the next step on, so a
+        # phase the barrier waits for is always a phase this pass reviews.
+        # It skips: closed / blocked_review; no parts (B4 P10: a plan-change
+        # question phase has no work to judge); parts not finished; only job
+        # steps (O5: settled by exit code, no LLM review); every part
+        # replaced; a planned reviewer; divergent-by-design siblings.
+        if not phase_review_due(task, phase):
             continue
         # Surface reviewer activity — the critic + scorer LLM call takes
         # several minutes and was previously invisible: the UI showed
@@ -2354,7 +3284,10 @@ def _append_activity_row(task_dir: Path, row: dict) -> None:
     """
     try:
         import json as _json
-        row = dict(row)
+
+        from okuro.keyring.redact import redact  # no secret value in activity
+
+        row = redact(dict(row))
         row.setdefault("ts", datetime.utcnow().isoformat())
         path = task_dir / ".activity.jsonl"
         with open(path, "a") as af:
@@ -2388,25 +3321,14 @@ def _reap_subagent_subprocess(task: Task, subtask: Subtask, config: Config,
         )
 
 
-# ROCK-SOLID v5 P5.7 — role hints, mirroring decomposer._is_build_shaped.
-#
-# Imported rather than redefined would be cleaner, but the decomposer pulls in
-# the LLM bridge at import time and the engine already carries enough startup
-# weight. Kept as a tuple in both places with this note in both, so a drift
-# between them is at least visible; a shared constants module for two tuples
-# would be the third place to look.
-_BUILD_SHAPED_ROLE_HINTS = (
-    "engineer", "developer", "frontend", "backend", "fullstack",
-    "designer", "writer", "author", "builder", "implementer",
+# ROCK-SOLID v5 P5.7 — role hints. One definition in write_intent, shared by
+# the decomposer's P5.7 warning, the finalize advisory and the P2.2 gate.
+from okuro.orchestrator.write_intent import (  # noqa: E402
+    BUILD_SHAPED_ROLE_HINTS as _BUILD_SHAPED_ROLE_HINTS,
+    declared_paths as _declared_paths,
+    is_build_shaped_role as _is_build_shaped_role,
+    writes_outside_workspace as _writes_outside_workspace,
 )
-
-
-def _is_build_shaped_role(role: str | None) -> bool:
-    """True when a role implies file-producing work. Shared by the P5.7
-    finalize warning and the P2.2 gate decision — one vocabulary, so the two
-    cannot disagree about which subtasks are expected to write."""
-    r = str(role or "").lower()
-    return bool(r) and any(h in r for h in _BUILD_SHAPED_ROLE_HINTS)
 
 
 def _warn_if_artifact_only_points_at(task: Task, subtask: Subtask,
@@ -2599,6 +3521,31 @@ def _finalize_subtask(task: Task, subtask: Subtask, result: dict, config: Config
     brain_ok = _has_brain_artifact(task.id, subtask.id)
     handover_ok, outcome, brief = _read_handover_outcome(task.id, subtask.id)
 
+    # Re-plan primitive — a step that signals it CANNOT proceed here is set
+    # aside (superseded) and its signal waits for the phase review. It never
+    # reaches the checks below: an impossible step reported as partial used
+    # to retry and loop the reviewer on formalities (Orbit, 2026-10-04).
+    from okuro.orchestrator import replan as _replan
+    _replan_req = (_replan.request_of(brief)
+                   if handover_ok and _replan.allowed(task, subtask) else None)
+    if handover_ok and getattr(subtask, "no_replan", False):
+        # WP A4 — a step that never changes the plan: its request is kept as
+        # an advisory finding, never a signal; the step goes on below.
+        _advisory_req = _replan.request_of(brief)
+        if _advisory_req:
+            _replan.record_advisory(task, subtask, _advisory_req, config.tasks_dir)
+    if _replan_req and _replan_req["kind"] == "blocked":
+        _replan.capture(task, subtask, _replan_req, config.tasks_dir)
+        _reap_subagent_subprocess(task, subtask, config, reason="replan_blocked")
+        print(f"[REPLAN] {subtask.id} cannot proceed here — signalled for the phase review")
+        return True
+
+    # Owner decision A (2026-10-12) — what the AI asks the OWNER becomes a
+    # real question on the task, once, before any check below can bury it in
+    # this part's error string (HR9 check 3).
+    if handover_ok:
+        _record_owner_questions(task, subtask, config)
+
     if not brain_ok:
         save_artifact(task.id, subtask.id, result["output"], config.tasks_dir,
                       artifact_name=subtask.artifact_name)
@@ -2619,6 +3566,10 @@ def _finalize_subtask(task: Task, subtask: Subtask, result: dict, config: Config
         )
         logger.warning("[%s] artifact verification failed: %s", subtask.id, synthetic_error)
         synthetic_result = {
+            # R2 — typed at source: the engine's own verification failed.
+            # Its message embeds the task id, which the substring matcher
+            # used to read as an API outage (a task created on 05-29 → "529").
+            "failure_kind": "no_deliverable",
             **result,
             "success": False,
             "error": synthetic_error,
@@ -2641,6 +3592,10 @@ def _finalize_subtask(task: Task, subtask: Subtask, result: dict, config: Config
         )
         logger.warning("[%s] handover verification failed: %s", subtask.id, synthetic_error)
         synthetic_result = {
+            # R2 — typed at source: the engine's own verification failed.
+            # Its message embeds the task id, which the substring matcher
+            # used to read as an API outage (a task created on 05-29 → "529").
+            "failure_kind": "no_deliverable",
             **result,
             "success": False,
             "error": synthetic_error,
@@ -2666,10 +3621,30 @@ def _finalize_subtask(task: Task, subtask: Subtask, result: dict, config: Config
         )
         logger.warning("[%s] outcome verification failed: %s", subtask.id, synthetic_error)
         synthetic_result = {
+            # R2 — typed at source: the engine's own verification failed.
+            # Its message embeds the task id, which the substring matcher
+            # used to read as an API outage (a task created on 05-29 → "529").
+            "failure_kind": "no_deliverable",
             **result,
             "success": False,
             "error": synthetic_error,
         }
+        # Owner decision 2026-10-12 (retries = A): a partial whose every open
+        # question only the owner can answer is put to the owner NOW — a
+        # blind retry cannot answer it (MEASURED: two retries, ~$2.9, on
+        # task-rec-20261012-080000). A partial with any other open question
+        # keeps the retry below (HR9 option a) — until a retry comes back
+        # asking the owner the same question: it could not answer it.
+        from okuro.orchestrator.owner_questions import (
+            asked_again, asks_only_the_owner, waits_on_owner)
+        # A part whose every question joined the plan's own download /
+        # make-live question waits on nothing of its own: parking it on
+        # those would leave a step no answer can move (owner, 2026-10-12).
+        _now_task = load_task(task.id, config.tasks_dir)
+        if waits_on_owner(_now_task, subtask.id) and (
+                asks_only_the_owner(brief) or asked_again(_now_task, subtask.id)):
+            _put_to_owner(subtask, task, synthetic_result, config)
+            return False
         handle_failure(subtask, task, synthetic_result, config)
         return False
 
@@ -2699,6 +3674,10 @@ def _finalize_subtask(task: Task, subtask: Subtask, result: dict, config: Config
         logger.warning("[%s] produced_files disk-verify failed: %s",
                        subtask.id, synthetic_error)
         synthetic_result = {
+            # R2 — typed at source: the engine's own verification failed.
+            # Its message embeds the task id, which the substring matcher
+            # used to read as an API outage (a task created on 05-29 → "529").
+            "failure_kind": "no_deliverable",
             **result,
             "success": False,
             "error": synthetic_error,
@@ -2733,15 +3712,45 @@ def _finalize_subtask(task: Task, subtask: Subtask, result: dict, config: Config
     # for is_phantom_event filtering on the API side.
     _reap_subagent_subprocess(task, subtask, config, reason="node_done")
 
-    update_subtask(task.id, subtask.id, {
+    _done_update = {
         "status": "done",
+        # A finished subtask leaves the recovery ladder.
+        "rereview": False,
+        "not_before": "",
         "completed_at": datetime.utcnow().isoformat(),
         "duration": result["duration"],
         "cli_used": result["cli"],
         "model_used": result["model"],
         "output_summary": result["output"][:500],
         "error": "",
-    }, config.tasks_dir)
+    }
+    # R9 — a review that passed is recorded. 'passed' had no writer, so every
+    # reviewed subtask read not_reviewed, indistinguishable from unreviewed
+    # work. A converged pass that still carries open findings is not a pass.
+    if (str(result.get("final_verdict") or "").upper() == "PASS"
+            and not result.get("unresolved_findings")):
+        _done_update["review_state"] = "passed"
+    if result.get("unresolved_findings"):
+        # R13 — the loop converged and advanced with findings still open. The
+        # dispatcher promised they would make the run completed_partial; the
+        # key had one writer and no reader. Recorded on the subtask, where
+        # completion_caveats reads it.
+        _done_update["open_findings"] = list(result["unresolved_findings"])
+    # The closeout block (owner decision 2026-11-24): a return that carries
+    # none is PARTIAL — done, its work kept, with an open finding that makes
+    # the run completed_partial (completion_caveats). Never a failure: the
+    # deliverable passed every check above.
+    _gap = _closeout_gap(task, subtask, result)
+    if _gap:
+        _done_update["open_findings"] = list(_done_update.get("open_findings") or []) + [_gap]
+        append_log(task.id, {"type": "closeout_missing", "subtask": subtask.id,
+                             "summary": _gap["summary"]}, config.tasks_dir)
+    update_subtask(task.id, subtask.id, _done_update, config.tasks_dir)
+
+    # Re-plan primitive — a FINISHED step whose findings question the rest of
+    # the plan: record the signal; the phase review decides.
+    if _replan_req and _replan_req["kind"] == "findings":
+        _replan.capture(task, subtask, _replan_req, config.tasks_dir)
 
     # P0-2 — M2 producer-event silence detector. Stream A + B capture the
     # deliverable surface; M2 captures cross-subtask reasoning. When a
@@ -2788,7 +3797,8 @@ def _maybe_tailor_user_artifact(task: Task, subtask: Subtask, config: Config) ->
         logger.debug("[%s] tailor: import failed (%s)", subtask.id, exc)
         return
     try:
-        res = run_tailor(task_id=task.id, subtask_id=subtask.id)
+        with _usage_scope(subtask.id):
+            res = run_tailor(task_id=task.id, subtask_id=subtask.id)
     except Exception as exc:
         logger.warning("[%s] tailor pass skipped: %s", subtask.id, exc)
         return
@@ -3020,14 +4030,12 @@ def _persist_declared_project_path(task: Task, config: Config, *, source: str) -
     ``project_path_declared`` log event. ``source`` identifies the
     caller (``finalize_handovers`` / ``user_picker`` / etc.) so the
     log row is auditable. Best-effort: caller catches OSError."""
-    import yaml as _yaml
-    task_yaml = config.tasks_dir / task.id / "task.yaml"
-    with open(task_yaml) as f:
-        td = yload(f) or {}
-    td["project_path"] = task.project_path
-    td.pop("project_path_inferred_none", None)
-    with open(task_yaml, "w") as f:
-        _yaml.safe_dump(td, f, default_flow_style=False)
+    # R7 — locked, atomic and C8-coupled (was a truncating unlocked dump).
+    from okuro.orchestrator.state import update_task_fields
+    update_task_fields(
+        task.id, config.tasks_dir, {"project_path": task.project_path},
+        unset=("project_path_inferred_none",),
+    )
     append_log(task.id, {
         "type": "project_path_declared",
         "project_path": task.project_path,
@@ -3189,7 +4197,372 @@ def _seed_continuation_council(task: Task, intervention, config: Config) -> bool
     return True
 
 
-def _drain_pending_continuations(task: Task, config: Config) -> bool:
+def _close_phases_before_finalize(task: Task, config: Config, *, review: bool) -> bool:
+    """The bottom-of-pass phase advance, run BEFORE a finalize: the M3 review
+    on every newly finished phase (``review``), then ``close_finished_phases``.
+
+    A task whose last step settles while the engine is parked (a job step;
+    the watcher resumes a FRESH engine) used to finalize at the top of the
+    first pass, so the bottom-of-pass advance never ran for the last phase:
+    it stayed ``pending`` (and unreviewed) on a ``done`` task
+    (task-20261010-010639, task-20261009-093533). Returns True when the
+    review reset or blocked a phase — the caller must NOT finalize then."""
+    from okuro.orchestrator.state import close_finished_phases
+
+    if review and _run_phase_review_gates(task, config):
+        return True
+    fresh = load_task(task.id, config.tasks_dir)
+    for pid in close_finished_phases(fresh, config.tasks_dir):
+        create_checkpoint(task.id, config.tasks_dir, checkpoint_type=CheckpointType.PHASE,
+                          reason=f"Phase {pid} complete", phase_id=pid)
+        print(f"\n[PHASE {pid} COMPLETE]")
+    return False
+
+
+# ── B10 — ONE pass discipline for both work loops ──────────────────────────
+#
+# The phase loop (orchestrator_loop) and the deliberate loop decide
+# "finished", "ask the owner" and "nothing to run" through the helpers below
+# and nothing else. Before B10 the deliberate loop kept its own copies: it
+# wrote ``done`` from is_graph_complete (C03), never re-parked a dropped
+# quality check or asked about a failed part, never finalized (no verify, no
+# caveats, no stopped), failed job steps outright and parked a plain "DAG
+# blocked" where the phase loop waits on jobs, backoffs and recurring rules.
+# tests/orchestrator/test_b10_deliberate_convergence.py sweeps for the copies.
+
+
+def _phase_review_on(task: Task) -> bool:
+    """Whether a finished phase gets the M3 review: gates on, or a deliberate
+    run (wired in deliberate mode since P0-1, whatever the gate setting)."""
+    from okuro.orchestrator.state import phase_review_on
+
+    return phase_review_on(task)
+
+
+def _finish_if_complete(task: Task, config: Config, active_futures: dict,
+                        brain_session_id, *, complete) -> Optional[str]:
+    """THE finish door: when ``complete(task)`` holds, close the finished
+    phases (review first, ``_phase_review_on``) and finalize through
+    ``_finalize_task`` — verify, caveats → completed_partial, a stop →
+    stopped, next steps, todo. "finalized" (the loop ends), "reload" (the
+    review reset or blocked a phase) or None (not complete)."""
+    if not complete(task):
+        return None
+    if _close_phases_before_finalize(task, config, review=_phase_review_on(task)):
+        return "reload"
+    _finalize_task(task, config, active_futures, brain_session_id)
+    return "finalized"
+
+
+def _pass_head(task: Task, config: Config, active_futures: dict, brain_session_id,
+               *, complete) -> tuple[str, Task]:
+    """THE head of a work-loop pass, before anything is dispatched — the same
+    rules in the same order for both loops. Returns ``(action, task)``:
+
+    * "park"      — a human answer is needed; the caller parks and exits;
+    * "reload"    — the task changed; the caller loops (``task`` reloaded);
+    * "finalized" — the run ended; the caller breaks;
+    * "go"        — dispatch from ``task``.
+
+    ``complete`` is the loop's completion predicate: ``state.is_task_complete``
+    (phase loop) or ``deliberation.run_complete`` (the same rule plus the
+    council)."""
+    # B3 (I01) — a failed quality check whose park record was dropped (a
+    # verb, a raw writer) parks again from its cause.
+    if not active_futures and _repark_failed_quality_check(task, config):
+        return "park", load_task(task.id, config.tasks_dir)
+
+    # B5 — the plan-change queue, in record order, BEFORE the completion
+    # check: queued follow-ups (continue-vs-resume race recovery — a --resume
+    # respawn that inherited an all-done plan materializes them instead of
+    # finalizing to done), step signals and review verdicts at their phase
+    # boundary (the only re-plan decision point), fan-outs whose items
+    # appeared, and a newer workflow revision offered as a question.
+    if not active_futures and _drain_plan_queue(task, config):
+        return "reload", load_task(task.id, config.tasks_dir)
+
+    # B4 (I07) — a step with a part that failed for good asks the owner
+    # before anything after it runs.
+    failure = None if active_futures else _park_unanswered_failure(task, config)
+    if failure == "accepted":
+        return "reload", load_task(task.id, config.tasks_dir)
+    if failure == "parked":
+        return "park", load_task(task.id, config.tasks_dir)
+
+    # B3 (G05) — completion is False while a question is open, so a question
+    # left at the end is posed below instead of the task finalizing with it
+    # unasked.
+    finished = _finish_if_complete(task, config, active_futures, brain_session_id,
+                                   complete=complete)
+    if finished == "finalized":
+        return "finalized", task
+    if finished == "reload":
+        return "reload", load_task(task.id, config.tasks_dir)
+
+    # M1 + B3 — the first question that may be put to the owner NOW.
+    if not active_futures and _pause_on_pending_gate(task, config):
+        return "reload", load_task(task.id, config.tasks_dir)
+
+    # PARKED ON JOB — release subtasks whose job settled, so they are in this
+    # pass's ready set (orchestrator/job_park.py).
+    from okuro.orchestrator import job_park as _job_park
+    if _job_park.parked(task) and _job_park.release_settled(task, config.tasks_dir):
+        task = load_task(task.id, config.tasks_dir)
+    return "go", task
+
+
+def _no_ready_work(task: Task, config: Config, active_futures: dict, brain_session_id,
+                   *, complete) -> tuple[str, Task]:
+    """THE "nothing ready, nothing running" branch of both loops. Returns
+    ``(action, task)``: "finalized" / "ended" (the loop ends), "reload" (loop
+    again), "park" (a job or a human: the caller parks and exits)."""
+    finished = _finish_if_complete(task, config, active_futures, brain_session_id,
+                                   complete=complete)
+    if finished == "finalized":
+        return "finalized", task
+    if finished == "reload":
+        return "reload", load_task(task.id, config.tasks_dir)
+    # Owner decision A (2026-10-12) — nothing is ready because the next step
+    # waits for an earlier step's quality check (the barrier's
+    # ``earlier_check_pending``): run it now — the bottom-of-pass advance,
+    # reached from here because a fresh engine (a job settled while parked)
+    # has nothing else to do — then dispatch on the next pass. Reload only
+    # when a check settled, so a check that cannot settle falls through to
+    # the surfaces below instead of looping.
+    from okuro.orchestrator.state import gate_in_force, phase_review_due
+
+    def _due(t: Task) -> set:
+        return {p.id for p in t.phases if phase_review_due(t, p) and not gate_in_force(t, p)}
+
+    due = _due(task)
+    if due:
+        task = _advance_finished_phases(task, config)
+        if due - _due(task):
+            return "reload", load_task(task.id, config.tasks_dir)
+    # O5 — job steps in flight are not "stuck". Settle any
+    # that finished; otherwise park engineless on an awaiting
+    # of kind `job` through the SAME exit a headless gate
+    # takes. The API's job watcher resumes a fresh engine.
+    from okuro.orchestrator import job_step as _job_step
+    if _job_step.waiting(task):
+        if _settle_job_steps(task, config):
+            return "reload", load_task(task.id, config.tasks_dir)
+        _job_step.park(task, config.tasks_dir)
+        return "park", load_task(task.id, config.tasks_dir)
+    # PARKED ON JOB — an agent waiting on a job that is not a
+    # job step of this task (one it started itself): poll the
+    # job instead of declaring the plan stuck. A job step's
+    # job parks the engine above; its watcher resumes us.
+    from okuro.orchestrator import job_park as _job_park
+    _park_wait = _job_park.wait_seconds(task)
+    if _park_wait is not None:
+        time.sleep(_park_wait)
+        return "reload", load_task(task.id, config.tasks_dir)
+    # R4 — a subtask waiting out a recovery backoff is not
+    # stuck: wait for it instead of parking the task.
+    _wait = recovery_wait_seconds(task)
+    if _wait is not None:
+        time.sleep(min(_wait, 5.0))
+        return "reload", load_task(task.id, config.tasks_dir)
+    # Fix A — recurring runs never wedge on a human gate.
+    # Reaching here means no ready work, nothing running, not
+    # complete: a failed/blocked subtask with retries
+    # exhausted. A recurring run has no human watching to
+    # resolve a blocked_review, and the schedule's next run
+    # supersedes it — so terminal-fail instead of parking on
+    # blocked_review/waiting_user (which the reconciler would
+    # otherwise re-park on every restart). Oneshot tasks keep
+    # the awaiting/blocked_review surface below.
+    if getattr(task, "task_type", "oneshot") == "recurring":
+        _terminate_recurring_run_failed(task, config)
+        return "ended", task
+    # Distinguish "awaiting the user" from "genuinely stuck".
+    # A retries-cap hit (reviewer FAIL or handle_failure)
+    # routes through set_awaiting, which flips task.status to
+    # "waiting_user" and populates task.awaiting. In that case
+    # get_ready_subtasks short-circuits to [] (the awaiting
+    # kind is in deliberation._HALT_AWAITING_KINDS) and we land
+    # here — but the task is NOT a silent failure: the user has
+    # a resolve endpoint. Surface it and stop the loop WITHOUT
+    # marking the task failed/blocked.
+    awaiting = getattr(task, "awaiting", None)
+    if awaiting is not None or task.status == "waiting_user":
+        reason = getattr(awaiting, "message", "") or (
+            "Task is awaiting your input."
+        )
+        kind = getattr(awaiting, "kind", "") or "awaiting_user"
+        print(
+            f"\n[AWAITING USER] Loop paused — {kind}: {reason}"
+        )
+        append_log(task.id, {
+            "type": "orchestrator_state",
+            # ROCK-SOLID v5 P1.1 — this site's own comment
+            # above says "the task is NOT a silent failure:
+            # the user has a resolve endpoint" — it was
+            # still emitting "error". Not in the evidence
+            # inventory's 12-site list; found by a live
+            # sweep for remaining state="error" emissions.
+            "state": "waiting",
+            "label": f"Awaiting you — {reason}"[:300],
+        }, config.tasks_dir)
+        # Park = engineless: write .exited + clear lease so the
+        # launcher doesn't respawn and the snapshot reads idle.
+        # The resolve endpoint respawns a fresh --resume engine.
+        park_engine_exit(
+            task.id, config.tasks_dir, reason=f"park:{kind}",
+        )
+        return "ended", task
+    # Genuinely stuck — no ready work, nothing running, no
+    # awaiting surface. This is a real block (e.g. an
+    # unsatisfiable dependency). Surface it via set_awaiting so
+    # the user sees a reason + can act, instead of a silent
+    # status="blocked" kill with nothing on screen.
+    print("\n[BLOCKED] No subtasks ready. Remaining subtasks are blocked or failed.")
+    from okuro.orchestrator.gate_messages import humanize_gate as _hg
+    from okuro.orchestrator.gate_messages import exit_continue_words as _exit_words
+    _gm = _hg("blocked_review", "stuck", {
+        "phase_id": "?",
+        "raw_reason": ("no subtasks ready and none running — unmet "
+                       "dependency or a subtask the scheduler refuses "
+                       "to dispatch"),
+    })
+    blocked_reason = _gm.to_message()
+    try:
+        from okuro.orchestrator.state import set_awaiting as _set_awaiting
+        _set_awaiting(
+            task, config.tasks_dir,
+            kind="blocked_review",
+            message=blocked_reason,
+            endpoint=f"/api/tasks/{task.id}/override-blocked-review",
+            payload={"reason": "no_subtasks_ready",
+                     "presentation": _gm.to_presentation(),
+                     # WP A4 — an exit card: its reason class and what
+                     # Continue costs ride in the card data; the task-level
+                     # answer endpoint takes continue / stop on it
+                     "cause": "stuck", "reason_class": "stuck",
+                     "options": list(_gm.options),
+                     "recommended_action": _gm.recommended,
+                     "continue_words": _exit_words("stuck", {})},
+        )
+    except Exception as exc:
+        logger.warning("blocked set_awaiting failed: %r", exc)
+        task.status = "blocked"
+        update_task_status(task, config.tasks_dir)
+    append_log(task.id, {
+        "type": "orchestrator_state",
+        # ROCK-SOLID v5 P1.1 — recoverable park, not a
+        # failure (evidence inventory mismatch #12/#13).
+        "state": "waiting",
+        "label": "Blocked — no parts ready",
+    }, config.tasks_dir)
+    notify_channel("needs_decision", task.id, task.description,
+                   error="No subtasks are ready to run")
+    # Park = engineless: write .exited so the launcher does not
+    # respawn this parked engine; /override-blocked-review
+    # respawns a fresh one when the user acts.
+    park_engine_exit(
+        task.id, config.tasks_dir, reason="park:blocked_review",
+    )
+    return "ended", task
+
+
+
+def _advance_finished_phases(task: Task, config: Config) -> Task:
+    """THE bottom-of-pass phase advance of both loops: the M3 review on every
+    newly finished phase (``_phase_review_on``), then every closable phase
+    (``state.phase_closable``) closed with its one closed status, a
+    checkpoint and ``current_phase`` moved on. Returns the fresh task."""
+    task = load_task(task.id, config.tasks_dir)
+    phase_advanced = False
+    # M3 phase review — shared helper. Returns True if any phase was
+    # reset/blocked, in which case this pass skips the advance.
+    m3_reset_any = False
+    if _phase_review_on(task):
+        m3_reset_any = _run_phase_review_gates(task, config)
+        if m3_reset_any:
+            task = load_task(task.id, config.tasks_dir)
+    if not m3_reset_any:
+        # C7 — set_phase_status pairs the flip with a canonical
+        # phase_status_changed event (persisted + emitted per phase).
+        from okuro.orchestrator.state import (
+            CLOSED_PHASE_STATUSES, closed_phase_status, phase_closable, set_phase_status,
+        )
+        for phase in task.phases:
+            # One closability predicate (state.phase_closable): an empty step
+            # with a question in force is not done.
+            if not phase_closable(task, phase):
+                continue
+            create_checkpoint(
+                task.id, config.tasks_dir,
+                checkpoint_type=CheckpointType.PHASE,
+                reason=f"Phase {phase.id} complete",
+                phase_id=phase.id,
+            )
+            # B4 — one closed status: replaced/stopped/skipped are never
+            # written done.
+            set_phase_status(task, phase, closed_phase_status(phase), config.tasks_dir)
+            print(f"\n[PHASE {phase.id} COMPLETE]")
+            for next_phase in task.phases:
+                if next_phase.status not in CLOSED_PHASE_STATUSES:
+                    task.current_phase = next_phase.id
+                    phase_advanced = True
+                    break
+            else:
+                task.current_phase = phase.id
+                phase_advanced = True
+    # A drawn workflow's fan-out cannot be planned up front — its item count
+    # only exists once an upstream phase has produced the list. B5: the queue
+    # drain at the loop top records it once its source artifact appears and
+    # applies it in order, compiled from the pinned workflow revision.
+    if phase_advanced:
+        update_task_status(task, config.tasks_dir)
+        save_plan(task, config.tasks_dir)
+    return task
+
+
+def _replan_phase_review(task: Task, config: Config) -> bool:
+    """Run the re-plan phase review (okuro.orchestrator.replan.phase_review)
+    when ``orchestrator.replan_review`` is on (default).
+
+    True when it changed the task (caller reloads and loops). A crash must
+    not kill the run or loop forever: the phase's signals are closed as
+    ``failed``, the phase is marked reviewed, and the loop goes on.
+    """
+    from okuro.orchestrator import replan as _replan
+
+    # Same switch shape as the tailor pass: a config without an orchestrator
+    # section (library callers, stub configs) runs no review.
+    try:
+        if not getattr(config.orchestrator, "replan_review", True):
+            return False
+    except AttributeError:
+        return False
+    try:
+        return _replan.phase_review(task, config)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[%s] re-plan phase review failed: %r", task.id, exc)
+        try:
+            _replan.fail_safe(task, config, exc)
+        except Exception as exc2:  # noqa: BLE001
+            logger.warning("[%s] re-plan fail-safe failed too: %r", task.id, exc2)
+            return False
+        return True
+
+
+def _drain_plan_queue(task: Task, config: Config) -> bool:
+    """B5 — the ONE place a running plan changes: apply the head of the
+    plan-change queue (``plan_queue.drain``) — the owner's follow-ups, step
+    signals and review verdicts (through the phase review), fan-outs and the
+    offer of a newer workflow revision, in record order. True when the task
+    changed (the caller reloads and loops)."""
+    from okuro.orchestrator import plan_queue
+
+    return plan_queue.drain(task, config, continuations=_drain_pending_continuations,
+                            review=_replan_phase_review)
+
+
+def _drain_pending_continuations(task: Task, config: Config,
+                                 only: Optional[list] = None) -> bool:
     """Decompose any continuation recorded but never turned into phases.
 
     Closes the continue-vs-resume race. When a continuation arrives for an
@@ -3203,14 +4576,21 @@ def _drain_pending_continuations(task: Task, config: Config) -> bool:
     engine reaches the work loop materialize it, so the race winner no longer
     matters.
 
-    Idempotent: ``decompose_continuation`` numbers new phases from
-    ``max(phase.id)+1``, so once appended, ``before_phase_id <= max`` and a
-    second pass returns no pending items. Mutates ``task`` in place with the
-    reloaded phases/graph/interventions. Returns True if phases were appended.
+    Idempotent: the applied follow-up is stamped on its phases
+    (``Phase.change_ids``) and marked applied, so a second pass finds nothing
+    pending. Mutates ``task`` in place with the reloaded
+    phases/graph/interventions. Returns True if phases were appended.
+
+    B5 — the queue's applier for follow-ups: ``only`` names the follow-ups at
+    the head of the queue (later ones wait behind any other entry), and the
+    phases are committed by ``plan_queue.commit`` (stamped, the entry closed,
+    a revision recorded — re-based when the plan moved since it was asked).
     """
     from okuro.orchestrator.state import pending_continuations
 
     pend = pending_continuations(task)
+    if only is not None:
+        pend = [i for i in pend if i.id in set(only)]
     if not pend:
         return False
 
@@ -3249,11 +4629,34 @@ def _drain_pending_continuations(task: Task, config: Config) -> bool:
         )
         task.status = "planning"
         update_task_status(task, config.tasks_dir)
+        plan_error = ""
         try:
             new_phases = decompose_continuation(instructions, task, config)
+            if not new_phases:
+                plan_error = "the planner produced no steps"
         except Exception as e:
             print(f"[ERROR] Pending-continuation decomposition failed: {e}")
             new_phases = []
+            plan_error = str(e) or e.__class__.__name__
+        if plan_error:
+            # R2 — a typed record, not just stdout: the user's follow-up must
+            # not vanish into a clean 'done' with nothing saying it failed.
+            try:
+                append_log(task.id, {
+                    "type": "continuation_planning_failed",
+                    "interventions": [i.id for i in plain_pend],
+                    "error": plan_error[:500],
+                }, config.tasks_dir)
+            except OSError as exc:  # a task built in memory has no log yet
+                logger.warning("[%s] planning failure row not written: %r", task.id, exc)
+            # B8 (P12) — one retry, then the owner is asked (try again /
+            # drop it). It was re-planned on every idle pass, and a run with
+            # nothing else left ended done with the follow-up never planned.
+            from okuro.orchestrator import plan_queue as _pq
+            try:
+                _pq.record_planning_failure(task, plain_pend, plan_error, config.tasks_dir)
+            except Exception as exc:  # noqa: BLE001 — recording never kills the run
+                logger.warning("[%s] follow-up planning failure not recorded: %r", task.id, exc)
         if new_phases:
             superseded = apply_supersedes(task, new_phases, config.tasks_dir)
             if superseded:
@@ -3261,7 +4664,13 @@ def _drain_pending_continuations(task: Task, config: Config) -> bool:
                     f"[SUPERSEDED] {len(superseded)} prior subtask(s) marked "
                     f"obsolete by drained correction: {', '.join(superseded)}"
                 )
-            append_phases(task, new_phases, config.tasks_dir)
+            # B4 + B5 (P02) — every follow-up is a plan change on the card
+            # ("Your follow-up was added"), recorded by the queue's writer.
+            from okuro.orchestrator import plan_queue
+            plan_queue.commit(task, plain_pend, new_phases, config.tasks_dir,
+                              kind="follow_up", by="owner", why=instructions,
+                              replaced=superseded,
+                              extra={"interventions": [i.id for i in plain_pend]})
             append_log(task.id, {
                 "type": "continuation_drained_on_resume",
                 "interventions": [i.id for i in plain_pend],
@@ -3282,6 +4691,7 @@ def _drain_pending_continuations(task: Task, config: Config) -> bool:
         task.phases = fresh.phases
         task.graph = fresh.graph
         task.interventions = fresh.interventions
+        task.revisions = fresh.revisions
     task.status = "active"
     update_task_status(task, config.tasks_dir)
 
@@ -3318,11 +4728,18 @@ def _finalize_task(task: Task, config: Config, active_futures: dict,
     # task_dir/artifacts.
     _adopt_declared_project_path(task, config)
 
+    # B4 (D6 / W1 = A) — a run the owner stopped (a rejected plan, an answer
+    # whose effect is stop) ends `stopped`: never `done`, nothing to verify,
+    # no next-step suggestions, its to-do stays open and no success notice
+    # goes out (matrix I05 / I06: it finalized `done` and closed the to-do).
+    from okuro.orchestrator.gate_effects import stop_in_effect as _stop_in_effect
+    _stop = _stop_in_effect(task)
+
     # Build/test gate. The reconciler's existing checks are structural
     # (Stream A+B presence, brief.outcome=="success") and trust the
     # subagent's self-attestation. verify_command is the answer to "the
     # subagents claimed success but does the code actually work?".
-    if task.verify_command:
+    if task.verify_command and not _stop:
         print(f"\n[VERIFY] running: {task.verify_command}")
         passed, output = _run_verify_command(task, config)
         if not passed:
@@ -3355,25 +4772,26 @@ def _finalize_task(task: Task, config: Config, active_futures: dict,
     # Pre-split this line hard-wrote "done" unconditionally, so a task whose
     # later phases had been cascade-skipped still reported a clean success
     # (task-20260724-110216 shipped two hollow phases that way).
-    _stranded = sorted(blocked_upstream_ids(task))
-    _failed = [
-        st.id for ph in task.phases for st in ph.subtasks if st.status == "failed"
-    ]
-    if _failed or _stranded:
+    # One derivation of "intact" (state.completion_caveats), shared with
+    # derive_task_status: failed, stranded, shipped unreviewed (Override,
+    # decision Q3), or advanced with open review findings.
+    from okuro.orchestrator.state import TASK_STOPPED, completion_caveats
+    _caveats = completion_caveats(task)
+    if _stop:
+        print(f"\n[STOPPED BY OWNER] gate {_stop.get('gate_id')} — "
+              f"{_stop.get('selected_label', '')}; skipped "
+              f"{len(_stop.get('skipped_subtasks') or [])} subtask(s)")
+        final_status = TASK_STOPPED
+    elif any(_caveats.values()):
         print(
-            f"\n[COMPLETE — PARTIAL] failed: {', '.join(_failed) or 'none'} · "
-            f"never ran (blocked upstream): {', '.join(_stranded) or 'none'}"
+            "\n[COMPLETE — PARTIAL] "
+            + " · ".join(f"{k.replace('_ids', '').replace('_', ' ')}: "
+                         f"{', '.join(v) or 'none'}" for k, v in _caveats.items())
         )
-        task.status = "completed_partial"
-        append_log(task.id, {
-            "type": "task_completed_partial",
-            "failed_ids": _failed,
-            "blocked_upstream_ids": _stranded,
-        }, config.tasks_dir)
+        final_status = "completed_partial"
     else:
         print("\n[COMPLETE] All subtasks finished!")
-        task.status = "done"
-    update_task_status(task, config.tasks_dir)
+        final_status = "done"
 
     try:
         from okuro.orchestrator.capabilities.harvester import harvest_capabilities
@@ -3394,20 +4812,45 @@ def _finalize_task(task: Task, config: Config, active_futures: dict,
     # _finalize_task, and any exception after that skipped suggestion
     # generation entirely. Calling here makes suggestions a first-class
     # completion side-effect that the UI can rely on.
-    append_log(task.id, {
-        "type": "orchestrator_state",
-        "state": "generating",
-        "label": "Generating 3 next steps…",
-    }, config.tasks_dir)
-    try:
-        _generate_continuation_suggestions(task, config)
-    except Exception as e:
-        logger.warning("Continuation suggestion generation failed (non-blocking): %s", e)
-    append_log(task.id, {
-        "type": "orchestrator_state",
-        "state": "idle",
-        "label": "",
-    }, config.tasks_dir)
+    if final_status != TASK_STOPPED:
+        append_log(task.id, {
+            "type": "orchestrator_state",
+            "state": "generating",
+            "label": "Generating 3 next steps…",
+        }, config.tasks_dir)
+        try:
+            _generate_continuation_suggestions(task, config)
+        except Exception as e:
+            logger.warning("Continuation suggestion generation failed (non-blocking): %s", e)
+        append_log(task.id, {
+            "type": "orchestrator_state",
+            "state": "idle",
+            "label": "",
+        }, config.tasks_dir)
+
+    # R12 — the terminal status is published LAST. It used to be written
+    # before harvest and suggestions, so an engine killed in that window left
+    # a 'done' task with no next steps (20 of 32 finished tasks since June).
+    # Until this write the task is still active and the daemon resumes it.
+    task.status = final_status
+    update_task_status(task, config.tasks_dir)
+    if final_status == "completed_partial":
+        append_log(task.id, {"type": "task_completed_partial", **_caveats},
+                   config.tasks_dir)
+    if final_status == TASK_STOPPED:
+        append_log(task.id, {"type": "task_stopped", "gate_id": _stop.get("gate_id", ""),
+                             "phase_id": _stop.get("phase_id"),
+                             "by": _stop.get("resolved_by", ""),
+                             "option": _stop.get("selected_label", "")},
+                   config.tasks_dir)
+        notify_channel("task_stopped", task.id, task.description,
+                       extra={"option": _stop.get("selected_label", "")})
+        try:
+            from okuro.orchestrator.state import mark_engine_exited
+            mark_engine_exited(task.id, config.tasks_dir, reason=f"finalize_{task.status}")
+        except Exception:
+            pass
+        return
 
     # Close the todo→task→done loop: if this task was spawned from a
     # registered todo (Now-page click), mark the todo done now that
@@ -3435,7 +4878,10 @@ def _finalize_task(task: Task, config: Config, active_futures: dict,
             logger.warning("Failed to resolve source thought %s: %s",
                            task.source_thought_id, exc)
 
-    notify_channel("task_complete", task.id, task.description)
+    # The notice says how the run ended (B4): "completed successfully" only
+    # for an intact run.
+    notify_channel("task_complete" if final_status == "done" else "task_completed_partial",
+                   task.id, task.description)
 
     # Theme E — write `.exited` so the launcher's respawn loop terminates.
     # Mirrors the existing panel-confirmation / capability-gap exit paths.
@@ -3694,6 +5140,17 @@ def _autopilot_resolve_timeout_cap(
             "status": "pending", "retries": 0, "error": "",
             "started_at": "", "completed_at": "",
         }, config.tasks_dir)
+    elif chosen == "mark_done" and not _deliverable_present(task.id, subtask, config.tasks_dir):
+        # Return gate (lesson 211): the autopilot chooses, it cannot make a
+        # dispatch that left nothing complete. The owner's own mark_done
+        # (/timeout-cap-resolve) is an override and stays theirs.
+        why = (f"failed dispatch: {subtask.role} timed out without its deliverable "
+               "— autopilot mark_done refused, recorded as failed")
+        _record_failed_dispatch(task, subtask, why, config.tasks_dir)
+        update_subtask(task.id, subtask.id, {
+            "status": "failed", "completed_at": now_iso, "error": why,
+        }, config.tasks_dir)
+        chosen = "permanent_fail"
     elif chosen == "mark_done":
         update_subtask(task.id, subtask.id, {
             "status": "done", "completed_at": now_iso, "error": "",
@@ -3837,7 +5294,8 @@ def deliberation_loop(task: Task, config: Config, args):
         logger.warning("[%s] heartbeat start raised: %r", task.id, exc)
 
     from okuro.orchestrator.deliberation import (
-        get_ready_nodes, is_graph_complete, is_graph_blocked,
+        get_ready_nodes, council_follow_ups, council_plan_state, council_in_progress,
+        run_complete,
         advance_discussion_state, build_execution_brief,
         propose_panel, create_position_nodes, create_execution_nodes,
     )
@@ -3864,6 +5322,14 @@ def deliberation_loop(task: Task, config: Config, args):
                 _role_index_text = format_role_index(load_role_index())
             except Exception:
                 _role_index_text = ""
+            # An LLM call (up to 60 s) before any other frame: say what runs,
+            # or the thinker pill stays silent and the task reads as stuck
+            # (todo da2b20f8 #2). The heartbeat re-emits it while it blocks.
+            _emit_orchestrator_state(
+                task, state="thinking",
+                label="Checking whether all required roles exist…",
+                tasks_dir=config.tasks_dir,
+            )
             named_gap = detect_named_role_gaps(
                 task.description, role_index_text=_role_index_text
             )
@@ -3947,6 +5413,13 @@ def deliberation_loop(task: Task, config: Config, args):
             print("\n[DELIBERATE] No panel confirmed yet.")
             print(f"[DELIBERATE] Proposing roles for: {task.description[:100]}")
 
+            # The role match and the panel fit check (an LLM judge) run next:
+            # one named frame for both (todo da2b20f8 #2).
+            _emit_orchestrator_state(
+                task, state="thinking",
+                label="Choosing the panel for this task…",
+                tasks_dir=config.tasks_dir,
+            )
             suggestions = propose_panel(task.description)
             if suggestions:
                 print(f"[DELIBERATE] Suggested panel ({len(suggestions)} roles):")
@@ -4101,6 +5574,13 @@ def deliberation_loop(task: Task, config: Config, args):
                         pass
                     return
 
+    # The owner's plan approval (Task.plan_gate) — armed on every engine
+    # start, as in the phase loop, so a council plan saved before the gate
+    # was armed cannot run unapproved. No-op until the council has a plan.
+    if arm_plan_gate(task):
+        save_plan(task, config.tasks_dir)
+        update_task_status(task, config.tasks_dir)
+
     cli_short = {"claude": "cc", "antigravity": "agy", "codex": "cdx"}.get(config.cli_default, config.cli_default[:3])
     brain_session_id = _brain_session_start(task.id, task.description, cli_short=cli_short)
 
@@ -4112,13 +5592,18 @@ def deliberation_loop(task: Task, config: Config, args):
     try:
         with ThreadPoolExecutor(max_workers=max_parallel) as executor:
             active_futures = {}
+            exec_trees: dict = {}   # execution future -> worktree path (or None)
+            exec_units: dict = {}   # execution future -> the Subtask dispatched
 
             while not shutdown_requested:
                 # P4.5 — a source change was seen by the watcher thread. Exit
                 # from the MAIN thread, between dispatches, so the launcher
                 # respawns against fresh modules. No mark_engine_exited: the
                 # absence of `.exited` is what tells the launcher to respawn.
-                if restart_requested:
+                # R8 — never abandon in-flight subagents: while a restart is
+                # pending no new work is dispatched (below), and the loop
+                # exits only once the running futures have drained.
+                if restart_requested and not active_futures:
                     logger.warning(
                         "[%s] restarting for fresh source (deliberation loop)",
                         task.id,
@@ -4126,6 +5611,7 @@ def deliberation_loop(task: Task, config: Config, args):
                     return
                 heartbeat_path.write_text(datetime.utcnow().isoformat())
                 task = load_task(task.id, config.tasks_dir)
+                _leave_if_cancelled(task, config)
 
                 # Park = engineless (deliberate mode). When the loop has set a
                 # HUMAN-blocking awaiting (discussion_proceed, blocked_review,
@@ -4139,10 +5625,10 @@ def deliberation_loop(task: Task, config: Config, args):
                     raise SystemExit(0)
 
                 if not task.graph:
-                    print("[DELIBERATE] Graph disappeared — halting.")
-                    task.status = "failed"
-                    save_task_meta(task, config.tasks_dir)
-                    break
+                    # B10 — not a finish of its own: an abnormal end goes
+                    # through the ONE crash door (the except below →
+                    # _crash_door), like every other engine crash (B8).
+                    raise RuntimeError("deliberate task lost its graph")
 
                 for node in task.graph.nodes:
                     if node.type == "discussion" and node.status in ("proposed", "positions_running"):
@@ -4194,12 +5680,9 @@ def deliberation_loop(task: Task, config: Config, args):
                 for node in task.graph.nodes:
                     if node.type != "discussion" or node.status != "resolved":
                         continue
-                    successor_ids = task.graph.get_successors(node.id)
-                    has_execution_children = any(
-                        (s := task.graph.get_node(sid)) and s.type == "execution"
-                        for sid in successor_ids
-                    )
-                    if has_execution_children:
+                    # B10 (O1) — only a council still to plan: not one already
+                    # planned, waiting on the owner's answer, or closed by it.
+                    if council_plan_state(task, node) != "plan":
                         continue
                     brief = build_execution_brief(task.graph, node.id)
                     if not brief:
@@ -4247,18 +5730,48 @@ def deliberation_loop(task: Task, config: Config, args):
                                 task_id=task.id,
                             )
                     except Exception as exc:
-                        print(f"[DECOMPOSE] failed: {exc}", flush=True)
+                        phases, _plan_error = None, str(exc)
+                    else:
+                        _plan_error = "" if any(p.subtasks for p in (phases or [])) \
+                            else "the planner returned no steps"
+                    if _plan_error:
+                        # B10 (B8 open point O1) — a budget and then the
+                        # owner, through the plan queue's own mechanism: a
+                        # follow-up council counts on its follow-ups (P12), a
+                        # first council on its discussion. It used to retry
+                        # on every pass — or, with nothing else open, end the
+                        # task `done` with zero steps.
+                        print(f"[DECOMPOSE] failed: {_plan_error}", flush=True)
                         append_log(task.id, {
                             "type": "decompose_failed",
                             "discussion": node.id,
-                            "error": str(exc),
+                            "error": _plan_error,
                         }, config.tasks_dir)
                         append_log(task.id, {
                             "type": "orchestrator_state",
                             "state": "error",
-                            "label": f"Decompose failed: {str(exc)[:80]}",
+                            "label": f"Decompose failed: {_plan_error[:80]}",
                         }, config.tasks_dir)
-                        continue
+                        from okuro.orchestrator import plan_queue as _pq
+                        _follow = council_follow_ups(task, node)
+                        if _follow:
+                            _pq.record_planning_failure(task, _follow, _plan_error,
+                                                        config.tasks_dir)
+                        else:
+                            _pq.record_council_planning_failure(task, node.id, _plan_error,
+                                                                config.tasks_dir)
+                        task = load_task(task.id, config.tasks_dir)
+                        break
+                    # B10 (O1) — a planning question the owner answered "try
+                    # again" sits before this plan: it is kept (his answer is
+                    # on record) and the plan follows it, renumbered.
+                    _asked = [p for p in task.phases if getattr(p, "kind", "") == "plan_change"]
+                    if _asked and not _is_cont_council:
+                        from okuro.orchestrator.replan import renumber_proposal
+                        from okuro.orchestrator.state import _phase_to_dict, _phases_from_plan
+                        phases = _phases_from_plan({"phases": renumber_proposal(
+                            [_phase_to_dict(p) for p in phases],
+                            max(p.id for p in _asked) + 1)}, task.id)
                     subtasks_for_dag = []
                     for phase in phases:
                         for st in phase.subtasks:
@@ -4273,11 +5786,27 @@ def deliberation_loop(task: Task, config: Config, args):
                             })
                     create_execution_nodes(task.graph, node.id, subtasks_for_dag)
                     if _is_cont_council:
-                        # Append — preserve the original plan's phases.
-                        task.phases.extend(phases)
+                        # Append — preserve the original plan's phases. B5:
+                        # through the queue's writer, so the council's
+                        # follow-up is stamped, closed and recorded like any.
+                        from okuro.orchestrator import plan_queue
+                        _entries = [i for i in task.interventions
+                                    if i.kind == "continuation"
+                                    and i.council_round == getattr(node, "round", None)]
+                        _sup = apply_supersedes(task, phases, config.tasks_dir)
+                        plan_queue.commit(task, _entries, phases, config.tasks_dir,
+                                          kind="follow_up", by="owner",
+                                          why=_cont_directive, replaced=_sup)
                     else:
-                        task.phases = phases
-                    save_plan(task, config.tasks_dir)
+                        task.phases = _asked + list(phases)
+                        save_plan(task, config.tasks_dir)
+                        # The owner's plan approval (Task.plan_gate) — armed
+                        # on the council's plan like on any plan: nothing runs
+                        # before he approves it. It never was in deliberate
+                        # mode (arm_plan_gate ran after this loop returned).
+                        if arm_plan_gate(task):
+                            save_plan(task, config.tasks_dir)
+                            update_task_status(task, config.tasks_dir)
                     print(f"[DECOMPOSE] {len(subtasks_for_dag)} execution nodes added downstream of {node.id}")
 
                 # R4 — Phase 0 completion: when role-researcher +
@@ -4297,105 +5826,64 @@ def deliberation_loop(task: Task, config: Config, args):
                         f"GET /api/tasks/{task.id}/proposed-panel."
                     )
                     _brain_session_end(brain_session_id, task=task)
+                    # B10 — an end on purpose: without `.exited` the launcher
+                    # respawned --resume, which re-ran this check in a loop.
+                    _mark_intended_end(task.id, config, "phase0_complete")
                     break
 
-                # Continue-vs-resume race recovery (DELIBERATE mode). The
-                # phase loop drains pending continuations before its
-                # completion check; this loop historically did NOT, so a
-                # --resume respawn that inherited an all-done DAG fell
-                # straight through to is_graph_complete, marked the task
-                # `done`, and stranded the queued continuation forever
-                # (the daemon reconciler never resumes `done`). Mirror the
-                # phase-loop guard here so deliberate-mode continuations
-                # materialize instead of vanishing. Idempotent + no-op when
-                # empty; append_phases extends the DAG for deliberate tasks.
-                if not active_futures and _drain_pending_continuations(task, config):
-                    task = load_task(task.id, config.tasks_dir)
+                # B10 — THE pass head, the phase loop's own: a dropped failed
+                # check parks again, the plan-change queue (B5, deliberate
+                # mode too), a failed part asks the owner, completion through
+                # the one finish door (deliberation.run_complete = the council
+                # is over AND state.is_task_complete), then the question that
+                # may be put to the owner now.
+                _action, task = _pass_head(task, config, active_futures,
+                                           brain_session_id, complete=run_complete)
+                if _action == "park":
+                    _park_on_human_wait(task, config)
+                    raise SystemExit(0)
+                if _action == "reload":
                     continue
-
-                if is_graph_complete(task.graph):
-                    task.status = "done"
-                    save_task_meta(task, config.tasks_dir)
-                    print("\n[COMPLETE] All DAG nodes resolved.")
-                    # Clear the busy pill — terminal. Without an explicit
-                    # frame the InlineThinker stuck on the last running label.
+                if _action == "finalized":
+                    # Clear the busy pill — terminal.
                     _emit_orchestrator_state(
                         task, state="complete", label="", tasks_dir=config.tasks_dir,
                     )
                     _brain_session_end(brain_session_id, task=task)
                     break
 
-                # Gate 2 §C5 — pass the task + retries cap so awaiting /
-                # halted / phase.blocked_review / retries-cap halts are
-                # enforced in one composite guard (deliberation.is_dispatchable).
+                # Gate 2 §C5 + B10 (X06) — the graph-side guard reads the
+                # plan-side ready decision (deliberation.is_dispatchable).
                 ready = get_ready_nodes(
                     task.graph, task,
                     max_retries=getattr(getattr(config, "execution", None), "max_retries", DEFAULT_MAX_RETRIES),
                 )
                 running_ids = {n.id for n in active_futures.values()}
                 ready = [n for n in ready if n.id not in running_ids]
+                if restart_requested and active_futures:
+                    ready = []   # drain in-flight work before restarting
 
                 if not ready and not active_futures:
-                    if is_graph_blocked(task.graph):
-                        # C6 — a deliberate-mode DAG deadlock previously set a
-                        # bare status="blocked" with NO awaiting surface: the
-                        # daemon won't auto-resume `blocked` and the UI had no
-                        # actionable CTA (silent dead-end). Surface it via
-                        # set_awaiting (mirrors the auto-execute fallback) so the
-                        # user SEES it needs them and can override/abort — honest
-                        # about needing intervention.
-                        print("\n[BLOCKED] DAG is blocked — no nodes ready or waiting.")
-                        from okuro.orchestrator.gate_messages import humanize_gate as _hg
-                        _gm = _hg("blocked_review", "stuck", {
-                            "phase_id": "?",
-                            "raw_reason": ("deliberate-mode DAG blocked — no graph "
-                                           "nodes ready or running (unmet dependency "
-                                           "or all remaining nodes failed)"),
-                        })
-                        blocked_reason = _gm.to_message()
-                        try:
-                            from okuro.orchestrator.state import set_awaiting as _set_awaiting
-                            _set_awaiting(
-                                task, config.tasks_dir,
-                                kind="blocked_review",
-                                message=blocked_reason,
-                                endpoint=f"/api/tasks/{task.id}/override-blocked-review",
-                                payload={"reason": "dag_blocked",
-                                         "presentation": _gm.to_presentation()},
-                            )
-                        except Exception as exc:
-                            logger.warning(
-                                "deliberate blocked set_awaiting failed: %r", exc,
-                            )
-                            task.status = "blocked"
-                            save_task_meta(task, config.tasks_dir)
-                        # Parked for the user — drop the busy pill so it
-                        # doesn't read "running" while we wait on a human.
-                        _emit_orchestrator_state(
-                            task, state="idle", label="", tasks_dir=config.tasks_dir,
-                        )
-                        # Park = engineless: write .exited so the launcher
-                        # does NOT respawn this parked engine; the user's
-                        # /override-blocked-review respawns a fresh one.
-                        park_engine_exit(
-                            task.id, config.tasks_dir, reason="park:blocked_review",
-                        )
-                        break
-                    else:
-                        # Waiting on in-flight deps / futures with nothing new
-                        # to dispatch — emit idle ONCE (dedupe-guarded) so the
-                        # pill reflects "waiting", not a stale "running", then
-                        # park. The next dispatch re-lights it with a label.
+                    # The council's own waits (not plan work): a council node
+                    # still in its lifecycle, or a council plan to retry on
+                    # the next pass (its budget is not used up yet).
+                    if council_in_progress(task):
                         _emit_orchestrator_state(
                             task, state="idle", label="", tasks_dir=config.tasks_dir,
                         )
                         time.sleep(2)
                         continue
-
-                # M1 strict — shared helper. See _pause_on_pending_gate.
-                if not active_futures and _pause_on_pending_gate(task, config):
-                    task = load_task(task.id, config.tasks_dir)
-                    continue
+                    # B10 — THE no-ready branch, the phase loop's own (job
+                    # steps settle or park, backoffs wait, a recurring run
+                    # ends, a parked or genuinely stuck run says so).
+                    _action, task = _no_ready_work(task, config, active_futures,
+                                                   brain_session_id, complete=run_complete)
+                    if _action == "park":
+                        _park_on_human_wait(task, config)
+                        raise SystemExit(0)
+                    if _action == "reload":
+                        continue
+                    break
 
                 slots = max_parallel - len(active_futures)
                 for node in ready[:slots]:
@@ -4458,37 +5946,52 @@ def deliberation_loop(task: Task, config: Config, args):
                             task.status = "active"
                             save_task_meta(task, config.tasks_dir)
                         brief = build_execution_brief(task.graph, node.authority_from) if node.authority_from else ""
-                        # Carry plan.yaml subtask state into the dispatch
-                        # struct so the dispatcher's per-role timeout
-                        # bump (_wall_clock_seconds in dispatcher.py:99)
-                        # sees the real retry count. Pre-fix this
-                        # constructor omitted `retries`, so it defaulted
-                        # to 0 on every dispatch — the +300 s/retry
-                        # budget bump never engaged. Live evidence:
-                        # task-20260527-233731 subtask 1.1 timed out at
-                        # 600 s on retries 0 AND 1 AND 2; "Timed out
-                        # after 600s" written every time.
-                        _retries_for_dispatch = 0
-                        for _ph in task.phases:
-                            for _st in _ph.subtasks:
-                                if _st.id == node.id:
-                                    _retries_for_dispatch = int(getattr(_st, "retries", 0) or 0)
-                                    break
-                            if _retries_for_dispatch:
-                                break
-                        subtask = Subtask(
-                            id=node.id, role=node.role, description=node.description,
-                            risk=node.risk, complexity=node.complexity, status="running",
-                            artifact_name=node.artifact_name,
-                            retries=_retries_for_dispatch,
-                        )
+                        # R15 (system map rows E6, A9, W5) — an execution node
+                        # dispatches the PLAN's subtask through the same gate
+                        # and tree policy as the auto loop. It used to rebuild a
+                        # Subtask from the node with only id/role/description/
+                        # risk/complexity, dropping dependencies (no
+                        # handovers), acceptance criteria, outputs,
+                        # target_paths, the retry worklist and the no-artifact
+                        # corrective — and it skipped the approval gate and
+                        # the worktree.
+                        plan_st = _plan_subtask(task, node.id)
+                        if plan_st is not None:
+                            subtask = copy.copy(plan_st)
+                        else:
+                            subtask = Subtask(
+                                id=node.id, role=node.role, description=node.description,
+                                risk=node.risk, complexity=node.complexity,
+                                artifact_name=node.artifact_name,
+                                retries=int(getattr(node, "retries", 0) or 0),
+                            )
                         if brief:
-                            subtask.description = f"{node.description}\n\n{brief}"
+                            subtask.description = f"{subtask.description}\n\n{brief}"
+                        _go, task = _approval_gate(subtask, task, config, args)
+                        if not _go:
+                            continue
+                        if plan_st is not None and getattr(plan_st, "job", None):
+                            # B10 (X06) — a job step runs as a job, through the
+                            # phase loop's door (the shared no-ready branch
+                            # settles or parks it). The planner rider teaches
+                            # every tier `role: job`, so a council's plan may
+                            # hold one; it used to fail with "job steps run in
+                            # auto-execute mode only".
+                            _start_job_step(task, plan_st, config)
+                            continue
+                        if _shared_tree_in_use(task, max_parallel, exec_trees, exec_trees):
+                            continue
+                        wt_path = _setup_subtask_worktree(task, subtask, max_parallel)
+                        if wt_path is None and exec_trees and _uses_worktrees(task, max_parallel):
+                            append_log(task.id, {
+                                "type": "dispatch_serialized_no_worktree",
+                                "subtask": subtask.id,
+                            }, config.tasks_dir)
+                            continue
+                        subtask.status = "running"
                         print(f"\n[EXECUTE] {node.id} | {node.role} | {node.description[:60]}")
                         # Surface dispatch on InlineThinker — orchestrator_loop
-                        # emits the same event at its dispatch site (line ~2002);
-                        # deliberation_loop omitted it, so the global activity
-                        # pill stayed idle while exec subtasks were running.
+                        # emits the same event at its dispatch site.
                         _desc_preview = (node.description or "")[:48]
                         if node.description and len(node.description) > 48:
                             _desc_preview += "…"
@@ -4497,11 +6000,22 @@ def deliberation_loop(task: Task, config: Config, args):
                             "state": "running",
                             "label": f"Running {node.id} · {node.role} — {_desc_preview}",
                         }, config.tasks_dir)
+                        _started = utc_now_naive().isoformat()
+                        if plan_st is not None:
+                            update_subtask(task.id, subtask.id, {
+                                "status": "running", "started_at": _started,
+                            }, config.tasks_dir)
                         update_node(task.id, node.id, {
-                            "status": "running", "started_at": datetime.utcnow().isoformat(),
+                            "status": "running", "started_at": _started,
                         }, config.tasks_dir)
-                        future = executor.submit(dispatch_subtask_streaming, subtask, task, config, session_id=brain_session_id)
+                        future = executor.submit(
+                            dispatch_subtask_streaming, subtask, task, config,
+                            session_id=brain_session_id,
+                            effective_project_path=wt_path,
+                        )
                         active_futures[future] = node
+                        exec_trees[future] = wt_path
+                        exec_units[future] = subtask
 
                 if active_futures:
                     done_futures = set()
@@ -4514,7 +6028,37 @@ def deliberation_loop(task: Task, config: Config, args):
                             except Exception as e:
                                 result = {"success": False, "output": "", "duration": 0, "cli": "", "model": "", "error": str(e)}
 
-                            if result["success"]:
+                            _unit = exec_units.pop(future, None)
+                            _cleanup_subtask_worktree(exec_trees.pop(future, None))
+                            result = _position_return_gate(task, node, result, config)
+                            if result["success"] and node.type == "execution" and _unit is not None:
+                                # R15 (row E5) — the same completion contract as
+                                # the auto loop: Stream B artifact, Stream A
+                                # handover and outcome=success, or the failure
+                                # path. It used to mark the node done on the
+                                # dispatcher's word alone.
+                                if _finalize_subtask(task, _unit, result, config):
+                                    update_node(task.id, node.id, {
+                                        "status": "done",
+                                        "completed_at": utc_now_naive().isoformat(),
+                                        "duration": result["duration"],
+                                        "cli_used": result["cli"],
+                                        "model_used": result["model"],
+                                        "output_summary": result["output"][:500],
+                                        "error": "",
+                                    }, config.tasks_dir)
+                                    print(f"[DONE] {node.id} (execution) completed in {result['duration']:.1f}s")
+                                    try:
+                                        _maybe_compress(task, node, config)
+                                    except Exception as exc:
+                                        logger.warning("[compressor] post-resolution hook raised %r for %s",
+                                                       exc, node.id)
+                                else:
+                                    print(f"[GHOST] {node.id} returned success but failed finalize — routed to retry/escalation")
+                                    _mirror_plan_state_to_node(task, node, result, config)
+                            elif result["success"]:
+                                if node.type == "position":
+                                    _position_closeout_check(task, node, result, config)
                                 artifact_path = f"artifacts/{node.id}-{node.role}-position.md" if node.type == "position" else ""
                                 update_node(task.id, node.id, {
                                     "status": "done",
@@ -4600,28 +6144,7 @@ def deliberation_loop(task: Task, config: Config, args):
                                             retries=getattr(node, "retries", 0) or 0,
                                         )
                                     handle_failure(plan_subtask, task, result, config)
-                                    # Mirror the plan.yaml decision back onto
-                                    # the DAG node so deliberation's
-                                    # get_ready_nodes picks up the retry /
-                                    # skip transitions on the next iteration.
-                                    task_after = load_task(task.id, config.tasks_dir)
-                                    for ph in task_after.phases:
-                                        for st in ph.subtasks:
-                                            if st.id != node.id:
-                                                continue
-                                            if st.status == "pending":
-                                                update_node(task.id, node.id, {
-                                                    "status": "pending",
-                                                    "error": "",
-                                                    "started_at": "",
-                                                    "retries": getattr(st, "retries", 0) or 0,
-                                                }, config.tasks_dir)
-                                            elif st.status in ("failed", "skipped"):
-                                                update_node(task.id, node.id, {
-                                                    "status": st.status,
-                                                    "error": st.error or result.get("error", "unknown"),
-                                                    "output_summary": result.get("output", "")[:500],
-                                                }, config.tasks_dir)
+                                    _mirror_plan_state_to_node(task, node, result, config)
                                 else:
                                     # Position / discussion failures keep
                                     # legacy semantics — no retry/cascade
@@ -4649,44 +6172,21 @@ def deliberation_loop(task: Task, config: Config, args):
                     }, config.tasks_dir)
                     time.sleep(1)
 
-                # M3 review gate — deliberate mode. Phases are populated by
-                # decompose_task above; each execution node is bound to a
-                # subtask in task.phases by id. When every subtask in a
-                # phase is terminal, run the reviewer pipeline. On FAIL
-                # the gate resets implicated subtasks AND their DAG nodes
-                # to pending, so this loop re-picks them on the next
-                # iteration. The verdict event is persisted regardless of
-                # PASS / CONDITIONAL / FAIL so M2 always has one row per
-                # phase per task (closes the deliberate-mode 0-verdict
-                # gap that auto-execute already covered).
-                # M3 phase review — shared helper. See _run_phase_review_gates.
-                task = load_task(task.id, config.tasks_dir)
-                if not _run_phase_review_gates(task, config):
-                    # Every complete phase passed — advance each as done.
-                    # C7 — set_phase_status pairs the flip with a
-                    # phase_status_changed event so the FE state pool sees
-                    # the transition (closes Gate 2 §C7 silent-transition
-                    # class; engine.py:2064 used to flip + save_plan with
-                    # no event).
-                    from okuro.orchestrator.state import set_phase_status
-                    for phase in task.phases:
-                        if phase.status in ("done", "blocked_review"):
-                            continue
-                        if not is_phase_complete(task, phase.id):
-                            continue
-                        set_phase_status(task, phase, "done", config.tasks_dir)
-                        print(f"\n[PHASE {phase.id} COMPLETE]")
+                # M3 review gate + phase close — B10: THE bottom-of-pass
+                # advance of both loops (_advance_finished_phases). On FAIL the
+                # gate resets implicated subtasks AND their DAG nodes to
+                # pending, so this loop re-picks them on the next pass. The
+                # verdict event is persisted regardless of PASS / CONDITIONAL /
+                # FAIL so M2 always has one row per phase per task.
+                task = _advance_finished_phases(task, config)
 
     except Exception as e:
         import traceback
         tb = traceback.format_exc()
         print(f"\n[FATAL] Deliberation loop crashed: {e}\n{tb}")
-        try:
-            task = load_task(task.id, config.tasks_dir)
-            task.status = "failed"
-            save_task_meta(task, config.tasks_dir)
-        except Exception:
-            pass
+        # B8 (I02) — a crash is resumable, through the one door (it wrote
+        # `failed` here, which nothing ever resumed).
+        _crash_door(task.id, config, e, tb)
         raise
     finally:
         try:
@@ -4723,22 +6223,46 @@ def _engine_version() -> str:
     this banner, mismatched-engine bugs look identical to working-engine
     bugs in the dashboard.
     """
-    import subprocess as _sp
     try:
-        result = _sp.run(
-            ["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "--short", "HEAD"],
-            capture_output=True, text=True, timeout=2,
-        )
-        if result.returncode == 0:
-            return result.stdout.strip() or "unknown"
+        from okuro.system.serving import code_sha
+
+        return code_sha(short=True) or "unknown"
     except Exception:
-        pass
-    return "unknown"
+        return "unknown"
+
+
+def _mark_intended_end(task_id: str, config: Config, reason: str) -> None:
+    """B8 (I03) — an engine that ends ON PURPOSE before the work loop (a dry
+    run, a run that cannot start) writes ``.exited``: a respawn runs
+    ``--resume`` now, and would have turned a dry run into a real one."""
+    try:
+        from okuro.orchestrator.state import mark_engine_exited
+
+        mark_engine_exited(task_id, config.tasks_dir, reason=reason)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[%s] .exited not written: %r", task_id, exc)
+
+
+def _crash_door(task_id: str, config: Config, exc: BaseException, tb: str) -> None:
+    """B8 (I02) — an exception escaped a work loop: the run is halted through
+    the ONE crash door (``lifecycle.halt_dead_engine``) as ``engine_crash`` —
+    the daemon restarts it (budget per progress point), exactly as after a
+    SIGTERM. The ``orchestrator_crashed`` row carries the error."""
+    try:
+        from okuro.orchestrator import lifecycle
+
+        lifecycle.halt_dead_engine(task_id, config.tasks_dir, source="engine_loop",
+                                   error=str(exc)[:500], log_type="orchestrator_crashed",
+                                   detail={"error": str(exc)[:500], "traceback": tb[:2000]})
+    except Exception as door_exc:  # noqa: BLE001 — the atexit hook is the backstop
+        logger.warning("[%s] crash door failed: %r", task_id, door_exc)
 
 
 def orchestrator_loop(task: Task, config: Config, args):
     """The core orchestration loop."""
     global shutdown_requested
+
+    _bind_bridge_usage(task.id, config.tasks_dir)
 
     # Persist `--yes` onto the task the FIRST time an engine observes it.
     # `--yes` was the only launch flag with no home on the Task dataclass, so
@@ -4863,7 +6387,7 @@ def orchestrator_loop(task: Task, config: Config, args):
             # None when there is no workflow, which is the normal path.
             from okuro.orchestrator.workflow_run import describe_workflow, phases_for_task
 
-            phases = phases_for_task(task)
+            phases = phases_for_task(task, tasks_dir=config.tasks_dir)
             if phases is None:
                 print("\n[DECOMPOSING] Sending task to LLM for decomposition...")
                 phases = decompose_task(task.description, config, required_roles=task.required_roles or None, intelligence=task.intelligence, task_id=task.id)
@@ -4911,6 +6435,7 @@ def orchestrator_loop(task: Task, config: Config, args):
             }, config.tasks_dir)
             task.status = "failed"
             update_task_status(task, config.tasks_dir)
+            _mark_intended_end(task.id, config, "decompose_failed")
             return
 
         print()
@@ -4920,21 +6445,41 @@ def orchestrator_loop(task: Task, config: Config, args):
             print()
             response = input("Proceed with this plan? [Y/n/edit]: ").strip().lower()
             if response in ("n", "no"):
-                print("\n[HALTED] Plan rejected by user.")
-                task.status = "halted"
-                update_task_status(task, config.tasks_dir)
+                # B10 (B8 open point O7) — a rejected plan is a STOP (B4, D6 =
+                # A), through the one stop door: `stopped`, `.exited` so no
+                # launcher respawns it. It wrote `halted`, which a --resume
+                # respawn would have run.
+                from okuro.orchestrator import lifecycle
+
+                print("\n[STOPPED] Plan rejected by user.")
+                lifecycle.stop_task(task.id, config.tasks_dir,
+                                    note="the plan was rejected at the terminal")
                 return
             if response == "edit":
                 print(f"\n[INFO] Edit: {config.tasks_dir / task.id / 'plan.yaml'}")
                 print(f"Then resume with: okuro orchestrator --resume {task.id}")
                 task.status = "halted"
                 update_task_status(task, config.tasks_dir)
+                # B10 — a pause on purpose: a launcher respawn must not run
+                # the plan the owner is about to edit.
+                _mark_intended_end(task.id, config, "plan_edit")
                 return
+        elif task.plan_gate:
+            print("\n[PLAN GATE] The owner approves this plan before anything runs")
         elif not args.yes:
             print("\n[HEADLESS] No TTY detected — auto-approving plan")
 
-        print("\n[APPROVED] Starting execution...")
+        if not task.plan_gate:
+            print("\n[APPROVED] Starting execution...")
         task.status = "active"
+        update_task_status(task, config.tasks_dir)
+
+    # The owner's plan approval (Task.plan_gate) — armed after a fresh
+    # decomposition AND on every resume, so an engine that died between
+    # saving the plan and arming the gate cannot run the plan unapproved.
+    # The gate pause in the loop below then parks the run until he answers.
+    if arm_plan_gate(task):
+        save_plan(task, config.tasks_dir)
         update_task_status(task, config.tasks_dir)
 
     cli_short = {"claude": "cc", "antigravity": "agy", "codex": "cdx"}.get(config.cli_default, config.cli_default[:3])
@@ -4953,6 +6498,7 @@ def orchestrator_loop(task: Task, config: Config, args):
         print("\n[ERROR] Task has no phases. Cannot execute.")
         task.status = "failed"
         update_task_status(task, config.tasks_dir)
+        _mark_intended_end(task.id, config, "no_phases")
         return
 
     total_subtasks = sum(len(p.subtasks) for p in task.phases)
@@ -4960,6 +6506,7 @@ def orchestrator_loop(task: Task, config: Config, args):
         print("\n[ERROR] Task has phases but no subtasks. Cannot execute.")
         task.status = "failed"
         update_task_status(task, config.tasks_dir)
+        _mark_intended_end(task.id, config, "no_subtasks")
         return
 
     start_time = datetime.now()
@@ -4999,7 +6546,7 @@ def orchestrator_loop(task: Task, config: Config, args):
 
             while not shutdown_requested:
                 # P4.5 — see the deliberation loop's twin above.
-                if restart_requested:
+                if restart_requested and not active_futures:
                     logger.warning(
                         "[%s] restarting for fresh source (orchestrator loop)",
                         task.id,
@@ -5007,6 +6554,7 @@ def orchestrator_loop(task: Task, config: Config, args):
                     return
                 heartbeat_path.write_text(datetime.utcnow().isoformat())
                 task = load_task(task.id, config.tasks_dir)
+                _leave_if_cancelled(task, config)
 
                 # Park = engineless (auto-execute mode). If the task is parked
                 # on a HUMAN gate (decision_gate, blocked_review, waiting_user,
@@ -5019,23 +6567,16 @@ def orchestrator_loop(task: Task, config: Config, args):
                     _park_on_human_wait(task, config)
                     raise SystemExit(0)
 
-                # Continue-vs-resume race recovery: drain any continuation
-                # recorded but never decomposed (before_phase_id > max phase id)
-                # BEFORE the completion check, so a --resume respawn that
-                # inherited an all-done plan materializes the queued phases
-                # instead of finalizing to done. Idempotent + no-op when empty.
-                if not active_futures and _drain_pending_continuations(task, config):
-                    task = load_task(task.id, config.tasks_dir)
+                # B10 — THE pass head (shared with the deliberate loop).
+                _action, task = _pass_head(task, config, active_futures,
+                                           brain_session_id, complete=is_task_complete)
+                if _action == "park":
+                    _park_on_human_wait(task, config)
+                    raise SystemExit(0)
+                if _action == "reload":
                     continue
-
-                if is_task_complete(task):
-                    _finalize_task(task, config, active_futures, brain_session_id)
+                if _action == "finalized":
                     break
-
-                # M1 — shared helper. See _pause_on_pending_gate.
-                if not active_futures and _pause_on_pending_gate(task, config):
-                    task = load_task(task.id, config.tasks_dir)
-                    continue
 
                 # Gate 2 §C5 — auto-execute work loop also consumes the
                 # composite halt set. max_retries threads through so the
@@ -5047,157 +6588,25 @@ def orchestrator_loop(task: Task, config: Config, args):
                 )
                 running_ids = {st.id for st in active_futures.values()}
                 ready = [st for st in ready if st.id not in running_ids]
+                if restart_requested and active_futures:
+                    ready = []   # drain in-flight work before restarting
 
                 if not ready and not active_futures:
-                    if is_task_complete(task):
-                        _finalize_task(task, config, active_futures, brain_session_id)
-                        break
-                    # Fix A — recurring runs never wedge on a human gate.
-                    # Reaching here means no ready work, nothing running, not
-                    # complete: a failed/blocked subtask with retries
-                    # exhausted. A recurring run has no human watching to
-                    # resolve a blocked_review, and the schedule's next run
-                    # supersedes it — so terminal-fail instead of parking on
-                    # blocked_review/waiting_user (which the reconciler would
-                    # otherwise re-park on every restart). Oneshot tasks keep
-                    # the awaiting/blocked_review surface below.
-                    if getattr(task, "task_type", "oneshot") == "recurring":
-                        _terminate_recurring_run_failed(task, config)
-                        break
-                    # Distinguish "awaiting the user" from "genuinely stuck".
-                    # A retries-cap hit (reviewer FAIL or handle_failure)
-                    # routes through set_awaiting, which flips task.status to
-                    # "waiting_user" and populates task.awaiting. In that case
-                    # get_ready_subtasks short-circuits to [] (the awaiting
-                    # kind is in deliberation._HALT_AWAITING_KINDS) and we land
-                    # here — but the task is NOT a silent failure: the user has
-                    # a resolve endpoint. Surface it and stop the loop WITHOUT
-                    # marking the task failed/blocked.
-                    awaiting = getattr(task, "awaiting", None)
-                    if awaiting is not None or task.status == "waiting_user":
-                        reason = getattr(awaiting, "message", "") or (
-                            "Task is awaiting your input."
-                        )
-                        kind = getattr(awaiting, "kind", "") or "awaiting_user"
-                        print(
-                            f"\n[AWAITING USER] Loop paused — {kind}: {reason}"
-                        )
-                        append_log(task.id, {
-                            "type": "orchestrator_state",
-                            # ROCK-SOLID v5 P1.1 — this site's own comment
-                            # above says "the task is NOT a silent failure:
-                            # the user has a resolve endpoint" — it was
-                            # still emitting "error". Not in the evidence
-                            # inventory's 12-site list; found by a live
-                            # sweep for remaining state="error" emissions.
-                            "state": "waiting",
-                            "label": f"Awaiting you — {reason}"[:300],
-                        }, config.tasks_dir)
-                        # Park = engineless: write .exited + clear lease so the
-                        # launcher doesn't respawn and the snapshot reads idle.
-                        # The resolve endpoint respawns a fresh --resume engine.
-                        park_engine_exit(
-                            task.id, config.tasks_dir, reason=f"park:{kind}",
-                        )
-                        break
-                    # Genuinely stuck — no ready work, nothing running, no
-                    # awaiting surface. This is a real block (e.g. an
-                    # unsatisfiable dependency). Surface it via set_awaiting so
-                    # the user sees a reason + can act, instead of a silent
-                    # status="blocked" kill with nothing on screen.
-                    print("\n[BLOCKED] No subtasks ready. Remaining subtasks are blocked or failed.")
-                    from okuro.orchestrator.gate_messages import humanize_gate as _hg
-                    _gm = _hg("blocked_review", "stuck", {
-                        "phase_id": "?",
-                        "raw_reason": ("no subtasks ready and none running — unmet "
-                                       "dependency or a subtask the scheduler refuses "
-                                       "to dispatch"),
-                    })
-                    blocked_reason = _gm.to_message()
-                    try:
-                        from okuro.orchestrator.state import set_awaiting as _set_awaiting
-                        _set_awaiting(
-                            task, config.tasks_dir,
-                            kind="blocked_review",
-                            message=blocked_reason,
-                            endpoint=f"/api/tasks/{task.id}/override-blocked-review",
-                            payload={"reason": "no_subtasks_ready",
-                                     "presentation": _gm.to_presentation()},
-                        )
-                    except Exception as exc:
-                        logger.warning("blocked set_awaiting failed: %r", exc)
-                        task.status = "blocked"
-                        update_task_status(task, config.tasks_dir)
-                    append_log(task.id, {
-                        "type": "orchestrator_state",
-                        # ROCK-SOLID v5 P1.1 — recoverable park, not a
-                        # failure (evidence inventory mismatch #12/#13).
-                        "state": "waiting",
-                        "label": "Blocked — no parts ready",
-                    }, config.tasks_dir)
-                    notify_channel("needs_decision", task.id, task.description,
-                                   error="No subtasks are ready to run")
-                    # Park = engineless: write .exited so the launcher does not
-                    # respawn this parked engine; /override-blocked-review
-                    # respawns a fresh one when the user acts.
-                    park_engine_exit(
-                        task.id, config.tasks_dir, reason="park:blocked_review",
-                    )
+                    # B10 — THE no-ready branch (shared with the deliberate loop).
+                    _action, task = _no_ready_work(task, config, active_futures,
+                                                   brain_session_id, complete=is_task_complete)
+                    if _action == "park":
+                        _park_on_human_wait(task, config)
+                        raise SystemExit(0)
+                    if _action == "reload":
+                        continue
                     break
 
                 slots_available = max_parallel - len(active_futures)
                 for subtask in ready[:slots_available]:
-                    # task.auto_approve_risk (audit #23) lets the caller
-                    # short-circuit per-subtask approval prompts at create-time
-                    # — "medium" auto-approves LOW+MED, "high" auto-approves
-                    # everything (LOW+MED+HIGH). Default "none" preserves the
-                    # existing wait_for_approval / handle_approval flow so the
-                    # current behavior is intact for callers that don't opt in.
-                    auto_at_or_below = _risk_auto_threshold(task.auto_approve_risk, subtask.risk)
-                    if subtask.status == "approved":
-                        pass
-                    elif auto_at_or_below:
-                        print(f"[AUTO-APPROVED] {subtask.id} ({subtask.risk}, auto_approve_risk={task.auto_approve_risk})")
-                    elif (config.execution.risk_enforcement
-                          and subtask.risk in ("MED", "HIGH")
-                          and not _writes_outside_its_workspace(
-                              subtask, task, config)):
-                        # P2.2 — blast radius, not risk score. The subtask
-                        # scored MED or HIGH but declares nothing outside its
-                        # own task folder, so there is no change for a human
-                        # to approve. This is the two-day comprehension-step
-                        # stall class, closed.
-                        print(f"[NO-GATE] {subtask.id} ({subtask.risk} risk) — "
-                              "writes nothing outside its own task folder")
-                        _emit_no_gate_decision(task, subtask, config)
-                    elif config.execution.risk_enforcement and subtask.risk in ("MED", "HIGH"):
-                        # Read the PERSISTED flag, not argv: a respawned engine
-                        # (every park → `_resume_engine_if_idle` → bare
-                        # `--resume`) has args.yes False even for a task the
-                        # user launched with --yes. task.auto_approve_yes is
-                        # stamped at loop entry, so both spellings agree.
-                        _yes = getattr(args, "yes", False) or task.auto_approve_yes
-                        if _yes and subtask.risk == "MED":
-                            print(f"[AUTO-APPROVED] {subtask.id} (MED risk, --yes flag)")
-                        elif _yes and subtask.risk == "HIGH":
-                            print(f"[SKIPPED] {subtask.id} (HIGH risk, --yes flag)")
-                            update_subtask(task.id, subtask.id, {"status": "skipped"}, config.tasks_dir)
-                            continue
-                        elif sys.stdin.isatty():
-                            if subtask.risk == "MED":
-                                if not handle_approval(subtask, task):
-                                    print(f"[SKIPPED] {subtask.id} - User declined approval")
-                                    update_subtask(task.id, subtask.id, {"status": "skipped"}, config.tasks_dir)
-                                    continue
-                            else:
-                                handle_high_risk(subtask, task, config)
-                                task = load_task(task.id, config.tasks_dir)
-                                continue
-                        else:
-                            skipped = wait_for_approval(subtask, task, config)
-                            task = load_task(task.id, config.tasks_dir)
-                            if skipped:
-                                continue
+                    _go, task = _approval_gate(subtask, task, config, args)
+                    if not _go:
+                        continue
 
                     create_checkpoint(
                         task.id, config.tasks_dir,
@@ -5205,6 +6614,20 @@ def orchestrator_loop(task: Task, config: Config, args):
                         reason=f"Before dispatch {subtask.id}",
                         subtask_id=subtask.id,
                     )
+
+                    # O5 — a job step runs no agent: start its durable unit,
+                    # mark it waiting_job, and move on. Approval gate above
+                    # still applies; no worktree, no future, no wall clock.
+                    if getattr(subtask, "job", None):
+                        _start_job_step(task, subtask, config)
+                        continue
+
+                    # R14 / ORCH-PARALLEL-TREE — a subtask running in the
+                    # SHARED project tree (its worktree could not be made) is
+                    # exclusive: nothing else starts until it finishes.
+                    if _shared_tree_in_use(task, max_parallel, active_futures,
+                                           worktree_paths):
+                        continue
 
                     print(f"\n[DISPATCH] {subtask.id} | {subtask.role} | {subtask.description}")
                     update_subtask(task.id, subtask.id, {
@@ -5244,24 +6667,19 @@ def orchestrator_loop(task: Task, config: Config, args):
                     # parallel + git repo. setup_worktree returns None on
                     # any failure (no git, dirty tree, branch race) and we
                     # fall through to shared-tree dispatch (pre-G18 behavior).
-                    wt_path = None
-                    try:
-                        from okuro.orchestrator.worktree import (
-                            should_use_worktree, setup_worktree,
-                        )
-                        if should_use_worktree(getattr(task, "project_path", ""),
-                                                 max_parallel):
-                            wt_path = setup_worktree(
-                                task.project_path, task.id, subtask.id,
-                            )
-                            if wt_path is not None:
-                                print(f"[WORKTREE] {subtask.id} → {wt_path}")
-                    except Exception as exc:
-                        logger.warning(
-                            "[worktree] setup raised %r for %s — using shared tree",
-                            exc, subtask.id,
-                        )
-                        wt_path = None
+                    wt_path = _setup_subtask_worktree(task, subtask, max_parallel)
+                    # R14 — no isolated tree: this subtask may only share the
+                    # project tree ALONE. With others in flight it waits.
+                    if wt_path is None and active_futures and _uses_worktrees(
+                            task, max_parallel):
+                        update_subtask(task.id, subtask.id, {
+                            "status": "pending", "started_at": "",
+                        }, config.tasks_dir)
+                        append_log(task.id, {
+                            "type": "dispatch_serialized_no_worktree",
+                            "subtask": subtask.id,
+                        }, config.tasks_dir)
+                        continue
 
                     future = executor.submit(
                         dispatch_subtask_streaming, subtask, task, config,
@@ -5341,80 +6759,18 @@ def orchestrator_loop(task: Task, config: Config, args):
                     # damage this used to do to the user's inbox.
                     sentinel.log_observations(task_dir, suggestions)
 
-                task = load_task(task.id, config.tasks_dir)
-                phase_advanced = False
-                # M3 phase review — shared helper. Returns True if any
-                # phase was reset/blocked, in which case this iteration
-                # skips advance. Otherwise advance every newly-complete
-                # phase to done with a checkpoint.
-                m3_reset_any = False
-                if getattr(task, "gates_enabled", False):
-                    m3_reset_any = _run_phase_review_gates(task, config)
-                    if m3_reset_any:
-                        task = load_task(task.id, config.tasks_dir)
-                if not m3_reset_any:
-                    # C7 — set_phase_status pairs the flip with a canonical
-                    # phase_status_changed event; engine.py:2535 used to
-                    # mutate phase.status in-memory + save_plan at the bottom
-                    # with no event. The helper persists + emits per phase.
-                    from okuro.orchestrator.state import set_phase_status
-                    for phase in task.phases:
-                        if phase.status in ("done", "blocked_review"):
-                            continue
-                        if not is_phase_complete(task, phase.id):
-                            continue
-                        create_checkpoint(
-                            task.id, config.tasks_dir,
-                            checkpoint_type=CheckpointType.PHASE,
-                            reason=f"Phase {phase.id} complete",
-                            phase_id=phase.id,
-                        )
-                        set_phase_status(task, phase, "done", config.tasks_dir)
-                        print(f"\n[PHASE {phase.id} COMPLETE]")
-                        for next_phase in task.phases:
-                            if next_phase.status != "done":
-                                task.current_phase = next_phase.id
-                                phase_advanced = True
-                                break
-                        else:
-                            task.current_phase = phase.id
-                            phase_advanced = True
-                # A drawn workflow's fan-out cannot be planned up front — its
-                # item count only exists once an upstream phase has produced the
-                # list. Now that a phase has closed, expand any fan-out whose
-                # source artifact has appeared. No-op for every task without a
-                # workflow, and for a workflow whose list is not written yet.
-                try:
-                    from okuro.orchestrator.workflow_run import auto_expand
-
-                    if auto_expand(task, config.tasks_dir):
-                        task = load_task(task.id, config.tasks_dir)
-                        phase_advanced = True
-                except Exception as exc:  # noqa: BLE001 — expansion must not kill the run
-                    print(f"\n[WORKFLOW] fan-out expansion failed: {exc}")
-                    append_log(task.id, {
-                        "type": "workflow_fanout_failed",
-                        "error": str(exc)[:500],
-                    }, config.tasks_dir)
-
-                if phase_advanced:
-                    update_task_status(task, config.tasks_dir)
-                    save_plan(task, config.tasks_dir)
+                # B10 — THE bottom-of-pass phase advance (shared with the
+                # deliberate loop).
+                task = _advance_finished_phases(task, config)
 
     except Exception as e:
         import traceback
         tb = traceback.format_exc()
         print(f"\n[FATAL] Orchestrator crashed: {e}\n{tb}")
+        # B8 (I02) — a crash is resumable, through the one door (it wrote
+        # `failed` here, which nothing ever resumed).
+        _crash_door(task.id, config, e, tb)
         try:
-            task = load_task(task.id, config.tasks_dir)
-            task.status = "failed"
-            update_task_status(task, config.tasks_dir)
-            append_log(task.id, {
-                "type": "orchestrator_crashed",
-                "error": str(e),
-                "traceback": tb[:2000],
-            }, config.tasks_dir)
-
             latest_cp = get_latest_checkpoint(task.id, config.tasks_dir)
             if latest_cp:
                 print(f"\n[RECOVERY] Latest checkpoint: {latest_cp.id} ({latest_cp.reason})")
@@ -5547,24 +6903,94 @@ def wait_for_decision(phase_id: int, gate, task: Task, config: Config) -> bool:
     # and can re-check it before offering an approve button.
     from okuro.orchestrator.gate_subject import (
         basis_moved as _basis_moved,
+        bind_late_subject as _bind_late_subject,
         is_basis_refusal as _is_basis_refusal,
         subject_title,
+        SubjectError as _SubjectError,
     )
+
+    # S5 gap 3 — LATE BINDING, and this is the only place it can happen.
+    # A gate written by a planner or drawn on a canvas may name the PHASE
+    # whose deliverable the decision is about instead of an artifact id,
+    # because when the plan was written that artifact did not exist. Pose
+    # time is the first moment it does. Resolving here and pinning the
+    # id+hash pair means every consumer downstream — the event, the
+    # awaiting payload, the resolve-time check, the ADR — reads an
+    # ordinary pinned subject and needs to know nothing about this.
+    #
+    # The plan is SAVED immediately: the resolver runs in a different
+    # process (POST /gates/{id}/resolve on a fresh --resume engine), so a
+    # pair that lives only in this process's memory is a pair the
+    # resolver will not see, and it would re-pin a different artifact.
+    bind_error = ""
+    try:
+        if _bind_late_subject(task, gate):
+            save_plan(task, config.tasks_dir)
+    except _SubjectError as exc:
+        # The gate is NOT posed. Falls through to the park below carrying
+        # this sentence, which the awaiting payload already knows how to
+        # show: `basis_refusal` means "why this gate cannot be resolved
+        # right now", and a basis that was never produced is an instance
+        # of that, not a new concept.
+        bind_error = str(exc)
+        logger.warning("decision_gate %s: subject not bound — %s", gate.id, exc)
+
+    # O7 — a Recipe subject is late-bound the same way: the newest version
+    # is pinned NOW and saved, so the resolver (another process) decides
+    # about the exact version the owner was shown.
+    try:
+        from okuro.orchestrator.gate_effects import (
+            has_recipe_subject as _has_recipe_subject,
+            pin_recipe_subject as _pin_recipe_subject,
+        )
+        if _has_recipe_subject(gate) and _pin_recipe_subject(gate, task=task):
+            save_plan(task, config.tasks_dir)
+    except Exception as exc:  # noqa: BLE001 — resolve re-pins / refuses
+        logger.warning("decision_gate %s: recipe subject not pinned — %s", gate.id, exc)
+
+    # A download question's size is read NOW, like its subject: the plan's
+    # words were written before research named the files (args_file). Saved
+    # so the feed and the resolver read the same words.
+    try:
+        from okuro.orchestrator.plan_contract import pose_size_line as _pose_size_line
+        if _pose_size_line(task, phase_id, gate):
+            save_plan(task, config.tasks_dir)
+    except Exception as exc:  # noqa: BLE001 — the plan's words stay
+        logger.warning("decision_gate %s: size line not re-read — %s", gate.id, exc)
+    # Its licence line too: read from the TASK's records (the licence the
+    # owner accepted, its request, the pulls that ran), never the plan's text
+    # — a re-plan after the download has no pull step to name the model.
+    try:
+        from okuro.orchestrator.plan_contract import pose_licence_line as _pose_licence_line
+        if _pose_licence_line(task, phase_id, gate):
+            save_plan(task, config.tasks_dir)
+    except Exception as exc:  # noqa: BLE001 — the plan's words stay
+        logger.warning("decision_gate %s: licence line not re-read — %s", gate.id, exc)
 
     subject_id = getattr(gate, "subject_artifact_id", "") or ""
     subject_sha = getattr(gate, "subject_sha256", "") or ""
     subject_name = subject_title(subject_id) if subject_id else ""
-    # Set by the autopilot branch below when it was the basis that refused.
-    basis_refusal = ""
+    # Set above by a failed late binding, or by the autopilot branch below
+    # when it was the basis that refused.
+    basis_refusal = bind_error
 
-    # Always emit the event so the web UI / log consumers can react.
+    # Always emit the event so the web UI / log consumers can react. A gate
+    # whose subject could not be bound emits a DIFFERENT type: consumers
+    # treat `await_user_decision` as "ask the user now", and asking for an
+    # approval with no basis is the approval-attached-to-nothing this
+    # whole subject mechanism exists to refuse.
     append_log(task.id, {
-        "type": "await_user_decision",
+        "type": "gate_subject_unbound" if bind_error else "await_user_decision",
         "phase_id": phase_id,
         "gate_id": gate.id,
         "prompt": gate.prompt,
         "subject_artifact_id": subject_id,
         "subject_sha256": getattr(gate, "subject_sha256", "") or "",
+        **({"subject_from_phase": getattr(gate, "subject_from_phase", ""),
+            "reason": bind_error} if bind_error else {}),
+        **({"subject_recipe_id": gate.subject_recipe_id,
+            "subject_recipe_version": gate.subject_recipe_version}
+           if getattr(gate, "subject_recipe_id", "") else {}),
         "options": [
             {"id": o.id, "label": o.label, "recommended": bool(o.recommended)}
             for o in gate.options
@@ -5585,6 +7011,8 @@ def wait_for_decision(phase_id: int, gate, task: Task, config: Config) -> bool:
     update_task_status(task, config.tasks_dir)
 
     print(f"\n[GATE] phase {phase_id} — {gate.prompt}")
+    if bind_error:
+        print(f"  NOT POSED — {bind_error}")
     if subject_id:
         # Named before the options on purpose: the first thing a reader
         # needs is WHAT they are deciding about, and a gate whose basis
@@ -5601,24 +7029,73 @@ def wait_for_decision(phase_id: int, gate, task: Task, config: Config) -> bool:
         if opt.cons:
             print(f"       cons: {opt.cons}")
 
-    if sys.stdin.isatty():
-        while not shutdown_requested:
-            raw = input(
-                f"\n[DECIDE] choose option [1-{len(gate.options)}], "
-                "'s' to skip, 'a' to abort: "
-            ).strip().lower()
-            if raw in ("a", "abort"):
-                print("[ABORTED] gate decision aborted by user")
-                task.status = "halted"
-                update_task_status(task, config.tasks_dir)
-                shutdown_requested = True
-                return True
-            if raw in ("s", "skip"):
+    # An unbound subject skips BOTH answer paths — the TTY prompt here and
+    # the autopilot below — and goes straight to the park. Neither a human
+    # at a terminal nor the profile may answer a question whose basis the
+    # engine could not produce.
+    # B1 (D1=B) — the owner's PRE-CONSENT answers a download question it
+    # covers (named model, within budget, licence ticked at start) before
+    # anyone is asked. Downloads only: make-live is never answered this way.
+    # resolve_decision_gate re-verifies the cover itself.
+    if not bind_error:
+        from okuro.orchestrator import authority as _auth
+
+        _pc_option = _auth.pre_consent_option(task, phase_id, gate)
+        if _pc_option:
+            try:
                 resolve_decision_gate(
-                    task.id, phase_id, "", "", config.tasks_dir, skipped=True,
+                    task.id, phase_id, _pc_option,
+                    f"pre-consent {(task.pre_consent or {}).get('id', '')}: you allowed "
+                    "this download in advance", config.tasks_dir,
+                    actor=_auth.OWNER, surface=_auth.SURFACE_PRE_CONSENT,
                 )
                 task.status = "active"
                 update_task_status(task, config.tasks_dir)
+                print(f"[PRE-CONSENT] gate {gate.id} → {_pc_option} (phase {phase_id})")
+                return False
+            except ValueError as exc:
+                logger.warning("gate %s: pre-consent not applied — %s", gate.id, exc)
+
+    if not bind_error and sys.stdin.isatty():
+        from okuro.orchestrator.gate_effects import stop_option as _stop_option
+        from okuro.orchestrator.state import REPLAN_GATE_PREFIX as _RP_PREFIX
+        # B3 (D3=B) — a plan-change question has no Skip.
+        _no_skip = str(gate.id).startswith(_RP_PREFIX)
+        _skip_hint = ("no skip on a plan change" if _no_skip
+                      else "'s' to skip (= stop the run)" if _stop_option(gate)
+                      else "'s' to skip (step runs undecided)")
+        while not shutdown_requested:
+            raw = input(
+                f"\n[DECIDE] choose option [1-{len(gate.options)}], "
+                f"{_skip_hint}, 'a' to abort: "
+            ).strip().lower()
+            if raw in ("a", "abort"):
+                # Owner decision 2026-10-12 (1 = A): an abort at a terminal
+                # question is a STOP, like a plan rejected at the terminal
+                # (O7) — through the one stop door: `stopped`, never
+                # `halted`, `.exited` so no respawn runs past the question.
+                from okuro.orchestrator import lifecycle
+
+                print("[STOPPED] gate decision aborted by user")
+                lifecycle.stop_task(task.id, config.tasks_dir,
+                                    note="the owner aborted at a terminal question")
+                shutdown_requested = True
+                return True
+            if raw in ("s", "skip") and _no_skip:
+                print("[?] a plan-change question has no Skip — choose use, keep or stop")
+                continue
+            if raw in ("s", "skip"):
+                # F1 — on a gate with a stop option the skip IS that stop.
+                _adr = resolve_decision_gate(
+                    task.id, phase_id, "", "", config.tasks_dir, skipped=True,
+                    actor="owner", surface="tty",
+                )
+                task.status = "active"
+                update_task_status(task, config.tasks_dir)
+                if _adr.get("resolved_via") == "skip":
+                    print(f"[STOPPED] gate {gate.id} — skip means stop here: "
+                          f"{_adr.get('selected_label', '')}")
+                    return False
                 print(f"[SKIPPED] gate {gate.id} — phase will proceed without ADR")
                 return True
             # The try covers the PARSE and nothing else. It used to wrap the
@@ -5637,12 +7114,17 @@ def wait_for_decision(phase_id: int, gate, task: Task, config: Config) -> bool:
                 continue
 
             option = gate.options[idx]
+            # O9 = A — "allow up to M GB more" carries the owner's number.
+            amount = None
+            if getattr(option, "amount", ""):
+                amount = input("[DECIDE] how many GB more (a number above 0): ").strip()
             rationale = input(
                 "[DECIDE] rationale (optional, enter to skip): "
             ).strip()
             try:
                 resolve_decision_gate(
                     task.id, phase_id, option.id, rationale, config.tasks_dir,
+                    actor="owner", surface="tty", amount_gb=amount,
                 )
             except ValueError as exc:
                 # Said in full, then ask again: the option list is still
@@ -5661,8 +7143,23 @@ def wait_for_decision(phase_id: int, gate, task: Task, config: Config) -> bool:
     # low confidence falls through to the headless park below.
     try:
         from okuro.orchestrator.autopilot import autopilot_gate as _autopilot_gate
-        _opt_ids = [o.id for o in gate.options]
-        _chosen = _autopilot_gate(
+        # Empty on an unbound subject — see the comment at the TTY branch.
+        # Expressed as "no options to choose from" rather than a second
+        # early return, so this function keeps its single exit shape.
+        # O7 — nor on a Recipe subject: keeping a Recipe version is the
+        # owner's call, never the profile's (the live pointer must not move
+        # on an agent's say-so).
+        # B1 (D1) — nor on a download / make-live question: only the owner
+        # answers those; without a pre-consent the run parks "needs you".
+        from okuro.orchestrator.authority import owner_only as _owner_only
+        # B5 — nor on a plan change of a drawn workflow (D4 = A) or the offer
+        # of a newer workflow revision: never applied without the owner.
+        from okuro.orchestrator.replan import owner_asks as _owner_asks
+
+        _opt_ids = ([] if bind_error or getattr(gate, "subject_recipe_id", "")
+                    or _owner_only(gate) or _owner_asks(task, gate)
+                    else [o.id for o in gate.options])
+        _chosen = _opt_ids and _autopilot_gate(
             config, task, config.tasks_dir,
             kind="decision_gate",
             options=_opt_ids,
@@ -5671,6 +7168,7 @@ def wait_for_decision(phase_id: int, gate, task: Task, config: Config) -> bool:
                 "phase_id": phase_id,
                 "prompt": gate.prompt,
                 "message": gate.prompt,
+                "owner_only": _owner_only(gate),
                 "options": [
                     {"id": o.id, "label": o.label, "description": o.description,
                      "pros": o.pros, "cons": o.cons, "recommended": o.recommended}
@@ -5683,6 +7181,7 @@ def wait_for_decision(phase_id: int, gate, task: Task, config: Config) -> bool:
             resolve_decision_gate(
                 task.id, phase_id, _chosen,
                 "autopilot: auto-answered from profile", config.tasks_dir,
+                actor="autopilot", surface="engine",
             )
             task.status = "active"
             update_task_status(task, config.tasks_dir)
@@ -5727,9 +7226,14 @@ def wait_for_decision(phase_id: int, gate, task: Task, config: Config) -> bool:
         _moved = bool(basis_refusal) or (
             _basis_moved(subject_id, subject_sha) if subject_id else False
         )
+        # Go-live per Recipe: the payload says what the owner is asked — the
+        # Recipe asked now, live / improve it / drop, nothing recommended —
+        # never the plan's own live / stop (MEASURED 2026-10-17).
+        from okuro.orchestrator.golive import awaiting_fields as _per_recipe_fields
+        _per_recipe = _per_recipe_fields(task, gate)
         _gm = _hg("decision_gate", "", {
             "phase_id": phase_id,
-            "prompt": gate.prompt,
+            "prompt": _per_recipe.get("prompt") or gate.prompt,
             "raw_reason": f"gate {gate.id}",
             "subject_artifact_id": subject_id,
             "subject_title": subject_name,
@@ -5763,6 +7267,7 @@ def wait_for_decision(phase_id: int, gate, task: Task, config: Config) -> bool:
                     }
                     for o in gate.options
                 ],
+                **_per_recipe,
             },
         )
         _emit_orchestrator_state(
@@ -5832,63 +7337,153 @@ def _emit_no_gate_decision(subtask_task, subtask: Subtask, config: Config) -> No
 
 def _writes_outside_its_workspace(subtask: Subtask, task: Task,
                                   config: Config) -> bool:
-    """P2.2 — does this subtask write anything outside its own task folder?
+    """P2.2 — gate on BLAST RADIUS, not on a risk score. The definition lives
+    in ``write_intent.writes_outside_workspace`` (shared with fast-track);
+    the engine knows max_parallel, so relative paths resolve exactly where
+    the subagent will run. Returns True when the gate should be kept."""
+    return _writes_outside_workspace(
+        subtask, task, config.tasks_dir,
+        max_parallel=getattr(getattr(config, "execution", None),
+                             "max_parallel", 1),
+    )
 
-    THE DECISION THIS REPLACES. Approval used to gate on a risk SCORE, so a
-    read-only comprehension step scored MED and parked for two days waiting
-    on a human. Approval exists to protect against CHANGES; a step that
-    changes nothing outside its own workspace has nothing to protect.
 
-    "Read-only" turned out to be the wrong property to chase — there is no
-    trustworthy signal for it. Measured 2026-08-01: the role catalogue's
-    `domain: research` is not one (researcher.yaml grants `filesystem` and
-    `tm-launcher`), and `load_role_index` returns `tools=None` for all 93
-    roles, so tool grants are not visible at plan time either.
+#: The owner's standing boundaries — "NEVER without asking: delete files, make
+#: the system vulnerable, expose ports" (profile, 2026-10-05). Matched on the
+#: subtask's own description and declared paths, as ACTIONS: a noun alone
+#: ("a permission problem", "the port it listens on") is how a read-only
+#: diagnosis reads. Measured live 2026-10-05 (task-20261005-234321): a nouns
+#: list floored the read-only step "name the class … (missing path,
+#: permission, bad glob)" to HIGH.
+_OWNER_BOUNDARY_RE = re.compile(
+    # deleting
+    r"\b(delete[sd]?|deleting|remov(?:e|es|ed|ing)|rm|rmdir|unlink|purge|wipe|"
+    r"truncate|shred"
+    # loosening security
+    r"|chmod|chown|setfacl|sudo|ufw|iptables|nftables"
+    r"|(?:disabl(?:e|es|ed|ing)|turn(?:s|ed|ing)? off|weaken(?:s|ed|ing)?|loosen(?:s|ed|ing)?|"
+    r"grant(?:s|ed|ing)?|relax(?:es|ed|ing)?)\W+(?:\w+\W+){0,3}?"
+    r"(?:firewall|selinux|apparmor|auth\w*|ssh\w*|passwords?|credentials?|keyring|"
+    r"permissions?|security|tls|https?)"
+    # exposing ports
+    r"|0\.0\.0\.0|expos(?:e|es|ed|ing)"
+    r"|(?:open(?:s|ed|ing)?|bind(?:s|ing)?|listen(?:s|ing)? on|publish(?:es|ed|ing)?|"
+    r"forward(?:s|ed|ing)?)\W+(?:\w+\W+){0,3}?ports?)\b",
+    re.IGNORECASE,
+)
 
-    BLAST RADIUS is visible. Since P5.7 the decomposer requires
-    outputs/target_paths on build-shaped subtasks at plan time, so what a
-    subtask intends to write is declared, checkable, and exactly what
-    approval protects.
 
-    THE UNKNOWN CASE, stated plainly because it is where this could go wrong.
-    A subtask that declares nothing is ambiguous: for a researcher that is
-    normal and correct, and for an engineer it is the plan defect P5.7
-    already warns about. So the role shape breaks the tie — build-shaped and
-    silent still asks; anything else does not. A subtask that lies about its
-    outputs defeats this, and that is a real limitation, not a covered case.
+def _floor_risk_by_owner_boundary(subtask: Subtask, task: Task,
+                                  config: Config) -> bool:
+    """A plan the owner approved is not consent to cross his boundaries.
 
-    Returns True when the gate should be kept.
-    """
-    declared: list[str] = []
-    for src in (getattr(subtask, "outputs", None),
-                getattr(subtask, "target_paths", None)):
-        if isinstance(src, (list, tuple)):
-            declared.extend(str(x) for x in src if isinstance(x, str) and x.strip())
-
-    if not declared:
-        return _is_build_shaped_role(getattr(subtask, "role", ""))
-
-    workspace = (Path(config.tasks_dir) / task.id).resolve()
-    project_path = str(getattr(task, "project_path", "") or "").strip()
-    for raw in declared:
-        candidate = Path(raw.strip())
-        # A relative path belongs to the task's own workspace — that is where
-        # a subagent's cwd puts it, and where the preview proposer looks.
-        if not candidate.is_absolute():
-            continue
-        try:
-            resolved = candidate.resolve()
-        except OSError:
-            return True  # unresolvable: treat as outside, ask
-        if resolved == workspace or workspace in resolved.parents:
-            continue
-        # The task's declared project_path is the user's OWN target for this
-        # task. Writing there is the point of the task, and it is exactly
-        # what a human should still be asked about.
-        if project_path:
-            return True
+    On a task whose plan he approves (``Task.plan_gate``), a subtask whose own
+    description touches deleting, permissions/security or ports is raised to
+    HIGH before the approval decision. HIGH is never auto-approved by --yes
+    (Q4) and only by ``auto_approve_risk=high``, so it parks for a second,
+    explicit approval of THAT step — and the blast-radius NO-GATE waiver
+    ("declares nothing outside its task folder") does not apply to it: a
+    `systemctl`/`ufw`/`rm` step declares no path and still changes the host.
+    A floor like the blast-radius one: the unit is the subtask — the
+    orchestrator has no per-tool-call gate. Persisted. Returns True when the
+    subtask crosses a boundary (raised now or already HIGH)."""
+    if not getattr(task, "plan_gate", False):
+        return False
+    text = " ".join([str(subtask.description or ""), *_declared_paths(subtask)])
+    hit = _OWNER_BOUNDARY_RE.search(text)
+    if not hit:
+        return False
+    if subtask.risk == "HIGH":
         return True
-    return False
+    print(f"[RISK-FLOOR] {subtask.id} {subtask.risk} → HIGH — owner boundary "
+          f"({hit.group(0)!r}) on a plan-approved task")
+    subtask.risk = "HIGH"
+    update_subtask(task.id, subtask.id, {"risk": "HIGH"}, config.tasks_dir)
+    return True
+
+
+def _floor_risk_by_blast_radius(subtask: Subtask, task: Task,
+                                config: Config) -> bool:
+    """THE RISK FLOOR, where the task folder is known (R1).
+
+    The planner floors only UNDECLARED writes — it cannot know the task
+    folder. A LOW subtask that DECLARES writes outside its own task folder is
+    raised to MED here, before approval is decided, so neither the approval
+    gate nor fast-track treats it as LOW. Persisted. Returns True if raised.
+    """
+    if not (subtask.risk == "LOW" and _declared_paths(subtask)
+            and _writes_outside_its_workspace(subtask, task, config)):
+        return False
+    print(f"[RISK-FLOOR] {subtask.id} LOW → MED — declares writes outside "
+          "its task folder")
+    subtask.risk = "MED"
+    update_subtask(task.id, subtask.id, {"risk": "MED"}, config.tasks_dir)
+    return True
+
+
+def _approval_gate(subtask: Subtask, task: Task, config: Config, args):
+    """The ONE pre-dispatch approval decision, shared by both loops (R15).
+
+    Blast-radius risk floor, auto_approve_risk, the no-gate rule for
+    task-folder writers, --yes (LOW+MED only), TTY prompts and the engineless
+    park. The deliberate loop used to dispatch execution nodes with none of
+    this (system map row A9). Returns ``(dispatch?, task)`` — ``task`` is
+    reloaded when a human decision may have changed it.
+    """
+    _floor_risk_by_blast_radius(subtask, task, config)
+    boundary = _floor_risk_by_owner_boundary(subtask, task, config)
+    # task.auto_approve_risk (audit #23) lets the caller
+    # short-circuit per-subtask approval prompts at create-time
+    # — "medium" auto-approves LOW+MED, "high" auto-approves
+    # everything (LOW+MED+HIGH). Default "none" preserves the
+    # existing wait_for_approval / handle_approval flow so the
+    # current behavior is intact for callers that don't opt in.
+    auto_at_or_below = _risk_auto_threshold(task.auto_approve_risk, subtask.risk)
+    if subtask.status == "approved":
+        pass
+    elif auto_at_or_below:
+        print(f"[AUTO-APPROVED] {subtask.id} ({subtask.risk}, auto_approve_risk={task.auto_approve_risk})")
+    elif (config.execution.risk_enforcement
+          and subtask.risk in ("MED", "HIGH")
+          and not boundary
+          and not _writes_outside_its_workspace(
+              subtask, task, config)):
+        # P2.2 — blast radius, not risk score. The subtask
+        # scored MED or HIGH but declares nothing outside its
+        # own task folder, so there is no change for a human
+        # to approve. This is the two-day comprehension-step
+        # stall class, closed.
+        print(f"[NO-GATE] {subtask.id} ({subtask.risk} risk) — "
+              "writes nothing outside its own task folder")
+        _emit_no_gate_decision(task, subtask, config)
+    elif config.execution.risk_enforcement and subtask.risk in ("MED", "HIGH"):
+        # Read the PERSISTED flag, not argv: a respawned engine
+        # (every park → `_resume_engine_if_idle` → bare
+        # `--resume`) has args.yes False even for a task the
+        # user launched with --yes. task.auto_approve_yes is
+        # stamped at loop entry, so both spellings agree.
+        _yes = getattr(args, "yes", False) or task.auto_approve_yes
+        # Q4 (decided 2026-09-29): auto-approve covers LOW+MED.
+        # HIGH falls through to the human approval below — it
+        # used to be SKIPPED here, silently dropping the work.
+        if _yes and subtask.risk == "MED":
+            print(f"[AUTO-APPROVED] {subtask.id} (MED risk, --yes flag)")
+        elif sys.stdin.isatty():
+            if subtask.risk == "MED":
+                if not handle_approval(subtask, task):
+                    print(f"[SKIPPED] {subtask.id} - User declined approval")
+                    update_subtask(task.id, subtask.id, {"status": "skipped"}, config.tasks_dir)
+                    return False, task
+            else:
+                handle_high_risk(subtask, task, config)
+                task = load_task(task.id, config.tasks_dir)
+                return False, task
+        else:
+            skipped = wait_for_approval(subtask, task, config)
+            task = load_task(task.id, config.tasks_dir)
+            if skipped:
+                return False, task
+    return True, task
 
 
 def wait_for_approval(subtask: Subtask, task: Task, config: Config) -> bool:
@@ -5984,6 +7579,25 @@ def wait_for_approval(subtask: Subtask, task: Task, config: Config) -> bool:
     return True
 
 
+def _next_session_clock(subtask: Subtask, task: Task, config: Config) -> str:
+    """WP A4 — the clock the step's next session would get, as the owner
+    reads it: what is left of a drawn node's wall budget, else the streaming
+    dispatcher's default session clock (what one more try costs)."""
+    from okuro.orchestrator.dispatcher_streaming import (
+        _DEFAULT_SESSION_WALL_CLOCK_S, _budget_label,
+    )
+
+    budget = float(getattr(subtask, "wall_budget_s", 0.0) or 0.0)
+    if budget <= 0:
+        return _budget_label(_DEFAULT_SESSION_WALL_CLOCK_S)
+    try:
+        fresh = _plan_subtask(load_task(task.id, config.tasks_dir), subtask.id) or subtask
+    except Exception:  # noqa: BLE001 — the in-memory copy is good enough
+        fresh = subtask
+    used = float((getattr(fresh, "budget_run", None) or {}).get("used_s") or 0.0)
+    return _budget_label(max(budget - used, 60.0))
+
+
 def _flip_phase_to_blocked_review_for_session_loop(
     subtask: Subtask, task: Task, result: dict, config: Config, *,
     verdict: str,
@@ -6021,7 +7635,9 @@ def _flip_phase_to_blocked_review_for_session_loop(
     # here: this path is only reached AFTER the retry budget is exhausted, so a
     # re-run is what already failed — the guard maps it to abstain → park.
     # Abstain / low confidence also falls through to the human-park flow below.
-    if owning_phase is not None:
+    # WP A4 — the spent-budget moment is the owner's alone: Continue spends
+    # another budget, Stop ends the run. The autopilot never answers it.
+    if owning_phase is not None and verdict != "BUDGET":
         try:
             from okuro.orchestrator.autopilot import autopilot_gate as _autopilot_gate
             from okuro.orchestrator.state import set_phase_status as _set_phase_status
@@ -6058,6 +7674,27 @@ def _flip_phase_to_blocked_review_for_session_loop(
                 subtask.status = _new_status
                 subtask.review_state = "overridden"
                 subtask.completed_at = _completed
+                if _chosen == "override":
+                    # S1 = B — an accept by the autopilot is on the record as
+                    # the autopilot: decision record + answer row (the feed
+                    # shows "accepted by your autopilot").
+                    try:
+                        from okuro.orchestrator import authority as _auth
+                        from okuro.orchestrator.state import save_task_meta as _save_meta
+
+                        _t = load_task(task.id, config.tasks_dir)
+                        _t.adrs = list(_t.adrs or []) + [_auth.accept_anyway_adr(
+                            _t, owning_phase.id, [subtask.id], actor=_auth.AUTOPILOT,
+                            surface=_auth.ENGINE_SURFACE, findings=[])]
+                        _save_meta(_t, config.tasks_dir)
+                        task.adrs = _t.adrs
+                        append_log(task.id, {
+                            "type": "phase_override_blocked_review",
+                            "phase_id": owning_phase.id, "reset_subtasks": [subtask.id],
+                            "actor": _auth.AUTOPILOT, "surface": _auth.ENGINE_SURFACE,
+                        }, config.tasks_dir)
+                    except Exception as exc:  # noqa: BLE001 — the accept stands
+                        logger.warning("autopilot accept record failed: %r", exc)
                 try:
                     _fresh = load_task(task.id, config.tasks_dir)
                     _fp = next(
@@ -6069,7 +7706,9 @@ def _flip_phase_to_blocked_review_for_session_loop(
                         st.status in ("done", "skipped", "failed")
                         for st in _fp.subtasks
                     ):
-                        _set_phase_status(_fresh, _fp, "done", config.tasks_dir)
+                        from okuro.orchestrator.state import closed_phase_status
+                        _set_phase_status(_fresh, _fp, closed_phase_status(_fp),
+                                          config.tasks_dir)
                 except Exception as exc:
                     logger.warning("autopilot blocked_review advance failed: %r", exc)
                 print(
@@ -6112,16 +7751,18 @@ def _flip_phase_to_blocked_review_for_session_loop(
     subtask.review_state = "failed"
     subtask.error = err
     subtask.completed_at = completed_at
-    append_log(task.id, {
-        # A shipped subtask whose review could not settle is NOT a permanent
-        # subtask failure — name the event for what it is so the log stops
-        # asserting something the plan no longer says.
-        "type": "subtask_review_unresolved" if shipped else "subtask_failed_permanently",
-        "subtask": subtask.id,
-        "error": err,
-        "shipped_deliverable": shipped,
-        "retries": int(getattr(subtask, "retries", 0) or 0),
-    }, config.tasks_dir)
+    # WP A4 — a spent budget is neither (subtask_budget_spent says what it is).
+    if verdict != "BUDGET":
+        append_log(task.id, {
+            # A shipped subtask whose review could not settle is NOT a
+            # permanent subtask failure — name the event for what it is so the
+            # log stops asserting something the plan no longer says.
+            "type": "subtask_review_unresolved" if shipped else "subtask_failed_permanently",
+            "subtask": subtask.id,
+            "error": err,
+            "shipped_deliverable": shipped,
+            "retries": int(getattr(subtask, "retries", 0) or 0),
+        }, config.tasks_dir)
 
     if owning_phase is None:
         logger.warning(
@@ -6171,6 +7812,19 @@ def _flip_phase_to_blocked_review_for_session_loop(
             task.id, exc,
         )
 
+    _rounds = int(result.get("rounds", 0) or 0)
+    _reason = (result.get("error") or "").strip()
+    _is_infra = (verdict == "INFRA") or bool(result.get("infra_error"))
+    _is_decision = verdict == "NEEDS_USER"
+    _is_subagent_fail = verdict == "SUBAGENT_FAIL"
+    _is_permanent = verdict == "PERMANENT"
+    _is_owner_question = verdict == "OWNER_QUESTION"
+    _is_budget = verdict == "BUDGET"
+    # The check waits for the owner's answer to this part's own open question
+    # (reviewer NEEDS_USER on an open_question) — not "the same issue N times".
+    _asked = ([] if _is_infra or not _is_decision else
+              [q for q in result.get("open_questions") or []
+               if str(q.get("part_id")) == str(subtask.id)])
     append_log(task.id, {
         "type": "phase_blocked_review",
         "phase_id": owning_phase.id,
@@ -6178,29 +7832,42 @@ def _flip_phase_to_blocked_review_for_session_loop(
         "subtask": subtask.id,
         "rounds": int(result.get("rounds", 0) or 0),
         "source": "session_loop",
+        **({"cause": "agent_question", "question": _asked[0]["question"]} if _asked else {}),
     }, config.tasks_dir)
     # Cause-aware user surface — a transient API/server error and a reviewer
     # FAIL are DIFFERENT problems with DIFFERENT fixes, and the block must say
     # which one it is + what to do. Pre-fix both read "session-loop <verdict>
     # after N review round(s)", so an API 500 looked like a reviewer problem.
-    _rounds = int(result.get("rounds", 0) or 0)
-    _reason = (result.get("error") or "").strip()
-    _is_infra = (verdict == "INFRA") or bool(result.get("infra_error"))
-    _is_decision = verdict == "NEEDS_USER"
-    _is_subagent_fail = verdict == "SUBAGENT_FAIL"
     _max = int(getattr(getattr(config, "execution", None), "max_retries", 0) or 0)
     # Coarse cause bucket → plain-language surface. The raw reviewer/error string
     # (_reason) is engineer diagnostics; it is quarantined into the gate's
     # technical_details and NEVER spliced into the sentence the user reads.
-    if _is_infra:
+    if _is_budget:
+        cause = "budget"
+    elif _is_infra:
         cause = "infra"
+    elif _is_permanent:
+        cause = "permanent"
+    elif _is_owner_question:
+        cause = "owner_question"
+    elif _asked:
+        cause = "agent_question"
     elif _is_decision:
         cause = "decision"
     elif _is_subagent_fail:
         cause = "subagent_fail"
     else:
         cause = "reviewer"
-    from okuro.orchestrator.gate_messages import humanize_gate
+    from okuro.orchestrator.gate_messages import exit_continue_words, humanize_gate
+
+    _exit_class = "budget" if _is_budget else "infra" if verdict == "INFRA" else ""
+    _exit_ctx: dict = {}
+    if _is_budget:
+        _exit_ctx = {"budget_label": result.get("budget_label") or "",
+                     "deliverable": getattr(subtask, "deliverable", "") or ""}
+    elif _exit_class == "infra":
+        _exit_ctx = {"infra_source": "agent",
+                     "clock_label": _next_session_clock(subtask, task, config)}
     _gate_msg = humanize_gate(
         "blocked_review", cause,
         {
@@ -6209,6 +7876,23 @@ def _flip_phase_to_blocked_review_for_session_loop(
             "rounds": _rounds,
             "attempts": _max + 1,
             "raw_reason": _reason,
+            # F4 — the classifier's authored reason and cause (permanent only)
+            **({"permanent_cause": result.get("permanent_cause") or "",
+                "plain_reason": _reason,
+                # a plan change is offered only where the step may be re-planned
+                "can_replan": _replan_allowed(task, subtask)} if _is_permanent else {}),
+            # a failed job step: the job's OWN reason (job_step.failure_result
+            # — its kind's words, never the runner's "exit 1")
+            **({"plain_reason": str(result.get("plain_reason") or "")}
+               if _is_subagent_fail and result.get("plain_reason") else {}),
+            **({"question": _asked[0]["question"],
+                "check_passed": bool(result.get("check_passed"))} if _asked else {}),
+            # WP A4 — the exit cards' own words: the spent budget names the
+            # budget and the drawn node's deliverable; verdict INFRA is the
+            # part's OWN session failing on the AI service (handle_failure's
+            # transient path), not the checker — its card says so and names
+            # the clock one more try gets (cause stays "infra").
+            **_exit_ctx,
         },
     )
     _message = _gate_msg.to_message()
@@ -6219,7 +7903,10 @@ def _flip_phase_to_blocked_review_for_session_loop(
         "state": "waiting",
         "label": (
             f"{_step(owning_phase.id)} blocked — "
-            + ("transient API error" if _is_infra
+            + ("its time budget is used up" if _is_budget
+               else "transient API error" if _is_infra
+               else "cannot run, not retried" if _is_permanent
+               else "the AI asks you" if (_is_owner_question or _asked)
                else "the part failed" if _is_subagent_fail
                else f"reviewer {verdict}")
             + f" on {_part(subtask.id)}"
@@ -6241,7 +7928,21 @@ def _flip_phase_to_blocked_review_for_session_loop(
                 "verdict": verdict,
                 "cause": cause,
                 "reason": _reason[:500],
-                "recommended_action": "retry",
+                # WP A4 — an exit card's reason class and what Continue
+                # costs ride in the card data (the feed words Continue with
+                # it; the answer endpoint accepts continue / stop on it)
+                **({"reason_class": _exit_class,
+                    "continue_words": exit_continue_words(_exit_class, _exit_ctx),
+                    **({"budget_label": result.get("budget_label") or "",
+                        "budget_s": result.get("budget_s")} if _is_budget else {})}
+                   if _exit_class else {}),
+                **({"question": _asked[0]["question"], "open_questions": _asked,
+                    "check_passed": bool(result.get("check_passed"))} if _asked else {}),
+                # An owner question: answering it runs the part again; of the
+                # step's own answers, accepting the work as it is fits.
+                # the card's own recommendation (gate_messages): it follows
+                # the failure class — never Retry for what Retry cannot fix
+                "recommended_action": _gate_msg.recommended,
                 "options": _options,
                 # Structured plain-language surface for the UI: headline +
                 # explanation + action + collapsed technical_details. The flat
@@ -6278,7 +7979,261 @@ def _flip_phase_to_blocked_review_for_session_loop(
         )
 
 
+# R4 — the recovery ladder. Failures that say nothing about the WORK are
+# retried automatically on their own budget, with backoff, before a human is
+# asked: a reviewer that could not judge (re-review the existing deliverable,
+# nothing regenerated), an API/transport fault, a lease refusal while another
+# session still owns the subtask. Measured on task-20260927-113730: three
+# reviewer faults in a row each became a human click, and Retry discarded the
+# shipped work each time.
+RECOVERABLE_KINDS = frozenset({"reviewer", "infra", "refused"})
+RECOVERY_BUDGET = 3
+RECOVERY_BACKOFF_S = (30, 120, 300)
+
+
+def _failure_kind(result: dict) -> str:
+    kind = str(result.get("failure_kind") or "")
+    if kind:
+        return kind
+    # Untyped (legacy) shape of a critic infra fault.
+    if result.get("infra_error") and (result.get("final_verdict") or "").upper() == "NEEDS_USER":
+        return "reviewer"
+    return "infra" if result.get("infra_error") else ""
+
+
+def _schedule_recovery(subtask: Subtask, task: Task, result: dict,
+                       config: Config, kind: str) -> bool:
+    """Put the subtask back on the recovery ladder; False when exhausted."""
+    attempt = int(getattr(subtask, "recovery_attempts", 0) or 0)
+    if kind not in RECOVERABLE_KINDS or attempt >= RECOVERY_BUDGET:
+        return False
+    delay = RECOVERY_BACKOFF_S[min(attempt, len(RECOVERY_BACKOFF_S) - 1)]
+    from datetime import timedelta
+    not_before = (utc_now_naive() + timedelta(seconds=delay)).isoformat()
+    rereview = kind == "reviewer" and _has_brain_artifact(task.id, subtask.id)
+    update_subtask(task.id, subtask.id, {
+        "status": "pending",
+        "recovery_attempts": attempt + 1,
+        "not_before": not_before,
+        "rereview": rereview,
+        "error": result.get("error", ""),
+    }, config.tasks_dir)
+    append_log(task.id, {
+        "type": "subtask_recovery_scheduled",
+        "subtask": subtask.id,
+        "kind": kind,
+        "attempt": attempt + 1,
+        "budget": RECOVERY_BUDGET,
+        "backoff_s": delay,
+        "rereview": rereview,
+    }, config.tasks_dir)
+    print(f"\n[RECOVERY] {subtask.id} — {kind} fault; "
+          f"{'re-review' if rereview else 're-dispatch'} in {delay}s "
+          f"(attempt {attempt + 1}/{RECOVERY_BUDGET})")
+    return True
+
+
+def _replan_allowed(task: Task, subtask: Subtask) -> bool:
+    """May the owner's "Change the plan" re-plan this step (replan.allowed)."""
+    try:
+        from okuro.orchestrator.replan import allowed
+
+        return bool(allowed(task, subtask))
+    except Exception:  # noqa: BLE001 — unknown: do not offer it
+        return False
+
+
+def _fail_permanently(subtask: Subtask, task: Task, result: dict, config: Config,
+                      verdict) -> None:
+    """F4 — a failure no retry can change (``okuro.jobs.failure``): end the
+    subtask on THIS attempt, with the plain cause in the task log and on the
+    blocked card. Pre-fix a 401 or "no acquirable variant" was retried 3×
+    within seconds and then read "failed after 3 retries: exit 1"."""
+    raw = str(result.get("job_error") or result.get("error") or "")
+    reason = verdict.reason or raw
+    print(f"\n[FAILED-PERMANENT] {subtask.id} — {verdict.cause or 'permanent'}: {reason}")
+    append_log(task.id, {
+        "type": "subtask_failed_fast",
+        "subtask": subtask.id,
+        "cause": verdict.cause,
+        "reason": reason[:500],
+        "attempt": int(getattr(subtask, "retries", 0) or 0) + 1,
+        "error": raw[:500],
+    }, config.tasks_dir)
+    if verdict.cause == "auth":
+        # The job unit / execute_command already filed it; the streaming
+        # (bridge) dispatch path does not. Deduped against the open signal.
+        from okuro.orchestrator.unattended_auth import report_login_failure
+        report_login_failure()
+    notify_channel("task_failed", task.id, task.description,
+                   error=f"Subtask {subtask.id} cannot run: {reason}")
+    _flip_phase_to_blocked_review_for_session_loop(
+        subtask, task, {**result, "error": reason, "permanent_cause": verdict.cause},
+        config, verdict="PERMANENT",
+    )
+
+
+def _put_to_owner(subtask: Subtask, task: Task, result: dict, config: Config) -> None:
+    """Retries = A — end this attempt without a retry and park the step on
+    the AI's question to the owner (blocked_review, cause owner_question).
+    The autopilot may still accept the work (S1 = B); the question stays the
+    owner's. Answering it runs the part again with the answer."""
+    print(f"\n[ASKS-OWNER] {subtask.id} — reported partial; its questions are the "
+          f"owner's — not retried")
+    append_log(task.id, {
+        "type": "subtask_asks_owner",
+        "subtask": subtask.id,
+        "attempt": int(getattr(subtask, "retries", 0) or 0) + 1,
+        "error": str(result.get("error") or "")[:500],
+    }, config.tasks_dir)
+    _flip_phase_to_blocked_review_for_session_loop(
+        subtask, task, result, config, verdict="OWNER_QUESTION",
+    )
+
+
+def _requeue_after_restart(subtask: Subtask, task: Task, result: dict,
+                           config: Config) -> bool:
+    """B8 (I03) — give the part back without spending a try when okuro
+    restarted under it; bounded by ``lifecycle.RESTART_REQUEUE_MAX``."""
+    from okuro.orchestrator import lifecycle
+
+    # A verdict on the work, a broken plan entry or a job's own exit is not
+    # something a restart causes (a job outlives restarts by design).
+    if (str(result.get("failure_kind") or "") in ("job", "review_content", "config", "budget")
+            or str(result.get("final_verdict") or "").upper() in ("CAP", "NEEDS_USER")):
+        return False
+    try:
+        fresh = _plan_subtask(load_task(task.id, config.tasks_dir), subtask.id) or subtask
+    except Exception:  # noqa: BLE001 — the in-memory copy is good enough
+        fresh = subtask
+    used = int(getattr(fresh, "restart_requeues", 0) or 0)
+    if used >= lifecycle.RESTART_REQUEUE_MAX:
+        return False
+    started = str(getattr(fresh, "started_at", "") or getattr(subtask, "started_at", "") or "")
+    why = ("engine_restart" if restart_requested
+           else "api_restart" if lifecycle.api_restarted_since(config.tasks_dir, started)
+           else "")
+    if not why:
+        return False
+    update_subtask(task.id, subtask.id, {
+        "status": "pending", "error": "", "restart_requeues": used + 1,
+    }, config.tasks_dir)
+    append_log(task.id, {
+        "type": "subtask_interrupted_by_restart", "subtask": subtask.id, "cause": why,
+        "error": str(result.get("error") or "")[:500], "requeue": used + 1,
+        "retries": int(getattr(fresh, "retries", 0) or 0),
+    }, config.tasks_dir)
+    print(f"\n[RESTART] {subtask.id} broke while okuro restarted ({why}) — runs again, "
+          f"no try spent ({used + 1}/{lifecycle.RESTART_REQUEUE_MAX})")
+    return True
+
+
+def _budget_spent(subtask: Subtask, result: dict) -> bool:
+    """WP A4 — this failure is a spent wall budget: typed ``budget`` by the
+    dispatcher, or a plain timeout of a budgeted subtask (its session clock
+    WAS the rest of the budget)."""
+    kind = str(result.get("failure_kind") or "")
+    if kind == "budget":
+        return True
+    return kind == "timeout" and float(getattr(subtask, "wall_budget_s", 0.0) or 0.0) > 0
+
+
+def _end_on_spent_budget(subtask: Subtask, task: Task, result: dict, config: Config) -> None:
+    """End a step whose wall budget is spent: the budget account is stamped
+    ``exhausted_at`` and the step waits for the owner on the spent-budget
+    moment (blocked_review cause ``budget``, its own words): Continue gives
+    exactly the same budget again and the agent resumes from where it
+    stopped (api ``continue``; the dispatcher renews on the stamp); Stop
+    ends the run. Never a ``timeout_cap`` question, never a retry."""
+    budget_s = float(getattr(subtask, "wall_budget_s", 0.0) or 0.0)
+    try:
+        fresh = _plan_subtask(load_task(task.id, config.tasks_dir), subtask.id) or subtask
+    except Exception:  # noqa: BLE001 — the in-memory copy is good enough
+        fresh = subtask
+    run = dict(getattr(fresh, "budget_run", None) or {})
+    run["exhausted_at"] = utc_now_naive().isoformat()
+    update_subtask(task.id, subtask.id, {"budget_run": run}, config.tasks_dir)
+    from okuro.orchestrator.dispatcher_streaming import _budget_spent_words
+
+    plain = (str(result.get("error") or "") if result.get("failure_kind") == "budget"
+             else _budget_spent_words(budget_s))
+    append_log(task.id, {"type": "subtask_budget_spent", "subtask": subtask.id,
+                         "budget_s": budget_s, "used_s": run.get("used_s"),
+                         "retries": int(getattr(subtask, "retries", 0) or 0)},
+               config.tasks_dir)
+    print(f"[BUDGET] {subtask.id} — {plain}; waits for the owner (Continue / Stop)")
+    from okuro.orchestrator.dispatcher_streaming import _budget_label
+
+    _flip_phase_to_blocked_review_for_session_loop(
+        subtask, task, {**result, "error": plain, "budget_s": budget_s,
+                        "budget_label": _budget_label(budget_s)},
+        config, verdict="BUDGET")
+
+
 def handle_failure(subtask: Subtask, task: Task, result: dict, config: Config):
+    # PARKED ON JOB — the session ended to wait on a background job. Not a
+    # failure of the work: park the subtask (no retry spent) and let the loop
+    # re-dispatch it when the job settles. Past its park cap (job_park.park_cap_of) it falls
+    # through to the normal ladder below. See orchestrator/job_park.py.
+    from okuro.orchestrator import job_park
+    if result.get("failure_kind") == job_park.FAILURE_KIND:
+        info = result.get("parked_on_job") or {}
+        if job_park.park(task.id, subtask, info, result.get("output", ""), config.tasks_dir):
+            print(f"\n[PARKED-ON-JOB] {subtask.id} — waiting for job {info.get('job_id')} "
+                  f"({info.get('source')}); retries stay at {subtask.retries}")
+            return
+        # the real count (WP A4: the cap is per node — job_park.park_cap_of)
+        _nth = int(getattr(subtask, "park_count", 0) or 0) + 1
+        result = {**result, "failure_kind": "no_deliverable",
+                  "error": (f"subagent parked on job {info.get('job_id')} for the "
+                            f"{_nth}th time without writing an artifact")}
+
+    # B8 (I03) — a part that broke while okuro restarted under it (this engine
+    # is leaving for new code, or the API that serves its tools came back up
+    # during the attempt) did not fail on its merits: it runs again and the try
+    # does not count. MEASURED 005040: a deploy killed a running part, it was
+    # counted as retry 2 and the successor parked at the cap.
+    if _requeue_after_restart(subtask, task, result, config):
+        return
+
+    # F4 — a PERMANENT failure (bad login, nothing to download, invalid args,
+    # licence / consent refused) is not retried: retrying runs the same thing
+    # into the same wall. One classification point: okuro.jobs.failure. A
+    # session-loop CAP / NEEDS_USER verdict keeps its own route below.
+    if ((result.get("final_verdict") or "").upper() not in {"CAP", "NEEDS_USER"}
+            and not _budget_spent(subtask, result)):
+        from okuro.jobs.failure import classify_result
+        _perm = classify_result(result)
+        if _perm.permanent:
+            _fail_permanently(subtask, task, result, config, _perm)
+            return
+
+    # R4 — recover automatically first when the failure is not about the work.
+    if _schedule_recovery(subtask, task, result, config, _failure_kind(result)):
+        return
+
+    # R2 — the review verdict is a typed outcome and is honoured FIRST. The
+    # kill-after-ship recovery below used to run before it and infer success
+    # from brain rows, so a CAPPED review whose subagent had written
+    # outcome=success was marked done and the reviewer's verdict dropped.
+    # Theme F — session-loop terminal verdict (CAP / NEEDS_USER)
+    # short-circuits the retry ladder and routes straight to
+    # blocked_review. The subagent already declared "this is as far as
+    # the session-loop can get" — spinning up retries-then-fail wastes
+    # the budget and leaves phase.status='pending' while task.status
+    # flips to blocked, breaking the /override-blocked-review contract
+    # (which requires phase.status='blocked_review' first).
+    final_verdict = (result.get("final_verdict") or "").upper()
+    # Owner decision A — a part that ends here (not through _finalize_subtask)
+    # may still have asked the owner something in its handover. Idempotent.
+    _record_owner_questions(task, subtask, config)
+    if final_verdict in {"CAP", "NEEDS_USER"}:
+        print(f"\n[FAILED] {subtask.id} - {result['error']}")
+        _flip_phase_to_blocked_review_for_session_loop(
+            subtask, task, result, config, verdict=final_verdict,
+        )
+        return
+
     # Wave-6 G16 — kill-after-ship recovery. The subagent may have shipped
     # both streams just before the harness killed it (timeout, SIGKILL,
     # post-finalize-but-before-exit-code-0). Pre-fix every such case
@@ -6319,18 +8274,11 @@ def handle_failure(subtask: Subtask, task: Task, result: dict, config: Config):
 
     print(f"\n[FAILED] {subtask.id} - {result['error']}")
 
-    # Theme F — session-loop terminal verdict (CAP / NEEDS_USER)
-    # short-circuits the retry ladder and routes straight to
-    # blocked_review. The subagent already declared "this is as far as
-    # the session-loop can get" — spinning up retries-then-fail wastes
-    # the budget and leaves phase.status='pending' while task.status
-    # flips to blocked, breaking the /override-blocked-review contract
-    # (which requires phase.status='blocked_review' first).
-    final_verdict = (result.get("final_verdict") or "").upper()
-    if final_verdict in {"CAP", "NEEDS_USER"}:
-        _flip_phase_to_blocked_review_for_session_loop(
-            subtask, task, result, config, verdict=final_verdict,
-        )
+    # WP A4 — a drawn node's wall budget is spent: no retry (nothing is
+    # left to run on) and no timeout question — the step ends as a failure
+    # with its plain cause, and the owner's Retry starts a fresh budget.
+    if _budget_spent(subtask, result):
+        _end_on_spent_budget(subtask, task, result, config)
         return
 
     # Retry invariant (single source of truth — see state.get_ready_subtasks
@@ -6374,21 +8322,30 @@ def handle_failure(subtask: Subtask, task: Task, result: dict, config: Config):
     # mark done, or skip.
     # ------------------------------------------------------------------
     raw_err = (result.get("error") or "")
-    is_timeout = (
-        raw_err.startswith("Timed out")
-        or "timeout" in raw_err.lower()
-        or "timed out" in raw_err.lower()
-    )
+    # R2 — route on the typed failure kind the dispatcher set at source. The
+    # substring guess survives only for untyped (legacy) results, and never
+    # overrides an explicit infra flag: "504 Gateway Timeout" is an API fault,
+    # not a subagent that needed a longer wall clock.
+    kind = str(result.get("failure_kind") or "")
+    if kind:
+        is_timeout = kind == "timeout"
+    else:
+        is_timeout = not result.get("infra_error") and (
+            raw_err.startswith("Timed out")
+            or "timeout" in raw_err.lower()
+            or "timed out" in raw_err.lower()
+        )
     if is_timeout:
-        # Resolve the timeout that *would* have been applied next so the
-        # UI can show "timed out N× at Ms" honestly. Falls back to
-        # config.execution.subtask_timeout if the per-role helper is
-        # unimportable for some reason (defensive).
-        try:
-            from okuro.orchestrator.dispatcher import _wall_clock_seconds
-            timeout_budget = _wall_clock_seconds(subtask.role or "", subtask.retries)
-        except Exception:
-            timeout_budget = getattr(config.execution, "subtask_timeout", 600)
+        # The wall clock that actually ran, so the card says "timed out N× at
+        # Ms" honestly — dispatcher_streaming reports it. The legacy ladder's
+        # budget is the fallback only for results that do not carry one.
+        timeout_budget = result.get("wall_clock_s")
+        if not timeout_budget:
+            try:
+                from okuro.orchestrator.dispatcher import _wall_clock_seconds
+                timeout_budget = _wall_clock_seconds(subtask.role or "", subtask.retries)
+            except Exception:
+                timeout_budget = getattr(config.execution, "subtask_timeout", 600)
         attempts = config.execution.max_retries + 1
         from okuro.orchestrator.gate_messages import humanize_gate as _hg
         _gm = _hg("timeout_cap", "", {
@@ -6459,7 +8416,10 @@ def handle_failure(subtask: Subtask, task: Task, result: dict, config: Config):
     # is healthy. Mirrors the Critic-stage infra_error contract + the
     # timeout_cap recoverable routing above. (task-20260616: subtask 2.1 died
     # 3x on "API Error: 500 Internal server error" and cascade-blocked the task.)
-    is_infra = bool(result.get("infra_error")) or is_transient_infra_error(raw_err)
+    is_infra = (
+        kind == "infra" or bool(result.get("infra_error"))
+        or (not kind and is_transient_infra_error(raw_err))
+    )
     if is_infra:
         print(
             f"[INFRA-CAP] {subtask.id} — transient infra/API error after "
@@ -6574,7 +8534,6 @@ def _generate_continuation_suggestions(task: Task, config: Config):
     code change.
     """
     try:
-        import yaml
         from okuro.orchestrator.suggestions import (
             generate_continuation_suggestions as _gen,
         )
@@ -6589,14 +8548,11 @@ def _generate_continuation_suggestions(task: Task, config: Config):
         )
 
         if suggestions:
-            task_yaml_path = config.tasks_dir / task.id / "task.yaml"
-            with open(task_yaml_path) as f:
-                task_data = yload(f)
-            task_data["continuation_suggestions"] = suggestions
-            tmp = task_yaml_path.with_suffix(".tmp")
-            with open(tmp, "w") as f:
-                yaml.dump(task_data, f, default_flow_style=False)
-            tmp.rename(task_yaml_path)
+            # R7 — locked + atomic (was an unlocked fixed-name .tmp rename).
+            from okuro.orchestrator.state import update_task_fields
+            update_task_fields(task.id, config.tasks_dir,
+                               {"continuation_suggestions": suggestions})
+            task.continuation_suggestions = list(suggestions)
 
             print(f"\n[SUGGEST] {len(suggestions)} continuation suggestion(s)")
             for s in suggestions:

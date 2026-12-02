@@ -1,0 +1,242 @@
+# okuro key catalog — the SEMANTIC layer over the keyring.
+#
+# The keyring (okuro.keyring.KeyringStorage) is the technical container: it
+# holds every secret under an arbitrary name. This file says which of those
+# names mean something to okuro, what each one unlocks, where a user gets it,
+# and when it is worth asking for. Adding a key type is adding an entry here —
+# no code change. `okuro.keys.catalog` loads + validates it; `okuro.keys.resolver`
+# is the only place a consumer looks a catalog key up.
+#
+# Entry fields
+#   id          stable identifier (API path segment, test/consumer handle)
+#   category    one of `categories[].id`
+#   label       short product name shown to the user
+#   unlocks     one line: what okuro can do once the key is present
+#   keyring     canonical: the name okuro WRITES; aliases: legacy names it
+#               still READS (canonical first, then aliases in order)
+#   get_url     where the user creates the key (required unless internal)
+#   get_hint    optional one-liner when the key is produced by a command
+#   docs_url    optional reference page
+#   cost        optional pricing note — verified date in the trailing comment
+#   relevance   editions: [air|advanced|pro] (absent = every edition)
+#               cli: a binary that must be on PATH (provider condition)
+#   necessity   required | optional
+#   order       chain position inside its category (1 = tried first)
+#   probe       optional cheap authenticated check (see okuro.keys.probes);
+#               the key travels ONLY in a header, never in the URL
+#   managed_by  optional {label, route}: another panel owns writes for this key
+#   internal    true = okuro's own plumbing, never shown to or written by users
+#
+# Deliberately NOT here: per-instance repository / corpus tokens
+# (managed_repos.token_key, corpus confluence token_key). Their keyring names
+# are chosen per instance by the user and live in those rows; the Repos and
+# Corpora pages own them. Modelling them here would need a DB read per status
+# call for no semantic gain.
+
+version: 1
+
+categories:
+  - id: llm_provider
+    label: AI providers
+    description: Credentials for the AI CLIs okuro drives. Relevant on every edition.
+  - id: web_search
+    label: Web search
+    description: >-
+      Lets local agents search the web. okuro uses the first key that is set,
+      in the order shown; with none set it falls back to a bundled SearXNG.
+    fallback: Bundled SearXNG (no key needed)
+  - id: model_source
+    label: Model sources
+    description: Model hubs okuro discovers and downloads local models from.
+  - id: voice
+    label: Voice
+    description: Cloud speech services for voice mode and dictation.
+  - id: messaging
+    label: Messaging
+    description: Chat channels that can reach okuro.
+
+keys:
+  # No AI-provider credential is offered (owner ruling 2026-10-13): headless
+  # runs use each CLI's own login and okuro injects none (e4764d04a), so the
+  # former claude_code_oauth entry offered a token nothing read. A value
+  # already in the keyring under CLAUDE_CODE_OAUTH_TOKEN is left where it is.
+
+  # ── Web search (chain: brave → tavily → exa → bundled SearXNG) ───────
+  - id: brave_search
+    category: web_search
+    label: Brave Search API
+    unlocks: Web search on Brave's independent index.
+    keyring:
+      canonical: BRAVE_API_KEY
+      aliases: [BRAVE_SEARCH_API_KEY]
+    get_url: https://api-dashboard.search.brave.com/register
+    docs_url: https://brave.com/search/api/
+    cost: $5 monthly credit (about 1,000 queries), then $5 per 1,000 requests. No free tier since Feb 2026.  # verified 2026-09-22
+    relevance:
+      editions: [advanced, pro]
+    necessity: optional
+    order: 1
+    probe:
+      method: GET
+      url: https://api.search.brave.com/res/v1/web/search
+      params: {q: okuro, count: 1}
+      auth: header
+      header: X-Subscription-Token
+      billable: Uses one search query from your Brave credit.
+
+  - id: tavily
+    category: web_search
+    label: Tavily
+    unlocks: Web search tuned for AI agents (search + extract).
+    keyring:
+      canonical: TAVILY_API_KEY
+    get_url: https://app.tavily.com
+    docs_url: https://docs.tavily.com/documentation/api-credits
+    cost: 1,000 free credits per month, then $0.008 per credit.  # verified 2026-09-22
+    relevance:
+      editions: [advanced, pro]
+    necessity: optional
+    order: 2
+    probe:
+      method: GET
+      url: https://api.tavily.com/usage
+      auth: bearer
+
+  - id: exa
+    category: web_search
+    label: Exa
+    unlocks: Neural web search that finds pages by meaning.
+    keyring:
+      canonical: EXA_API_KEY
+    get_url: https://dashboard.exa.ai/api-keys
+    docs_url: https://exa.ai/docs/reference/search
+    cost: $20 free credit for new accounts plus $10 each month; search is $7 per 1,000 requests.  # verified 2026-09-22 (exa.ai/pricing)
+    relevance:
+      editions: [advanced, pro]
+    necessity: optional
+    order: 3
+    probe:
+      method: POST
+      url: https://api.exa.ai/search
+      json: {query: okuro, numResults: 1}
+      auth: header
+      header: x-api-key
+      billable: Uses one search request (about $0.007) from your Exa credit.
+
+  # ── Model sources (local models only — off on air) ───────────────────
+  - id: huggingface
+    category: model_source
+    label: Hugging Face
+    unlocks: Gated and private models, and higher download rate limits.
+    keyring:
+      canonical: HF_TOKEN
+      aliases: [HUGGINGFACE_HUB_TOKEN]
+    get_url: https://huggingface.co/settings/tokens
+    docs_url: https://huggingface.co/docs/hub/security-tokens
+    cost: Free.
+    relevance:
+      editions: [advanced, pro]
+    necessity: optional
+    order: 1
+    probe:
+      method: GET
+      url: https://huggingface.co/api/whoami-v2
+      auth: bearer
+
+  - id: civitai
+    category: model_source
+    label: Civitai
+    unlocks: Authenticated Civitai downloads.
+    keyring:
+      # an installed extension may add this machine's own names for the same
+      # token, tried first (okuro.extensions.add_key_names)
+      canonical: CIVITAI_API_KEY
+      aliases: [CIVITAI_API_TOKEN]
+    get_url: https://civitai.com/user/account
+    docs_url: https://developer.civitai.com/site/guide/authentication
+    cost: Free.
+    relevance:
+      editions: [advanced, pro]
+    necessity: optional
+    order: 2
+    probe:
+      method: GET
+      url: https://civitai.com/api/v1/me
+      auth: bearer
+
+  # ── Voice ────────────────────────────────────────────────────────────
+  - id: deepgram
+    category: voice
+    label: Deepgram
+    unlocks: Speech-to-text for okuro voice mode (Nova-3 streaming).
+    keyring:
+      canonical: deepgram_api_key
+    get_url: https://console.deepgram.com/signup
+    docs_url: https://developers.deepgram.com/reference/manage/projects/list
+    cost: $200 free credit for new accounts; Nova-3 streaming from $0.0048 per minute.  # verified 2026-09-22
+    necessity: optional
+    order: 1
+    probe:
+      method: GET
+      url: https://api.deepgram.com/v1/projects
+      auth: token
+
+  - id: elevenlabs
+    category: voice
+    label: ElevenLabs
+    unlocks: Text-to-speech for okuro voice mode (Flash v2.5).
+    keyring:
+      canonical: elevenlabs_api_key
+    get_url: https://elevenlabs.io/app/sign-up
+    docs_url: https://elevenlabs.io/docs/api-reference/user/get
+    cost: Free to start; Starter is $6 per month for 20,000 characters.  # verified 2026-09-22
+    necessity: optional
+    order: 2
+    probe:
+      method: GET
+      url: https://api.elevenlabs.io/v1/user
+      auth: header
+      header: xi-api-key
+
+  - id: groq
+    category: voice
+    label: Groq
+    unlocks: Cloud dictation fallback (Whisper large-v3) when local transcription is not installed, and Telegram voice notes.
+    keyring:
+      canonical: groq_api_key
+    get_url: https://console.groq.com/keys
+    docs_url: https://console.groq.com/docs/model/whisper-large-v3
+    cost: Free tier without a card (rate-limited); paid Whisper large-v3 is $0.111 per audio hour.  # verified 2026-09-22
+    necessity: optional
+    order: 3
+    probe:
+      method: GET
+      url: https://api.groq.com/openai/v1/models
+      auth: bearer
+
+  # ── Messaging ────────────────────────────────────────────────────────
+  - id: telegram_bot
+    category: messaging
+    label: Telegram bot
+    unlocks: Talk to okuro from Telegram.
+    keyring:
+      canonical: integration/telegram/bot_token
+    get_url: https://core.telegram.org/bots/tutorial
+    get_hint: Create a bot with @BotFather, then paste its token in the Integrations panel.
+    cost: Free.
+    necessity: optional
+    order: 1
+    managed_by:
+      label: Settings → Integrations
+      route: /system/settings?tab=integrations
+
+  # ── Internal plumbing (never shown, never user-written) ──────────────
+  - id: okuro_api_token
+    category: llm_provider
+    label: okuro API bearer token
+    unlocks: Authenticates okuro's own web UI and daemon calls to the orchestrator.
+    keyring:
+      canonical: okuro/api_token
+    necessity: required
+    order: 99
+    internal: true

@@ -3,12 +3,15 @@ import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-quer
 import { BrowserRouter, Routes, Route, Navigate, Outlet } from "react-router";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Toaster } from "@/components/ui/toast";
+import { MakeWatcher } from "@/components/produce/make-watch";
 import { DownloadsProvider } from "@/lib/downloads-context";
 import { DownloadsTray } from "@/components/models/downloads-tray";
 import { ErrorBoundary } from "@/components/error-boundary";
+import { SystemHealth } from "@/components/system-health";
 import { FeaturesProvider } from "@/lib/features-context";
 import { lazyWithRetry } from "@/lib/lazy-with-retry";
 import { openExternal, api } from "@/lib/api";
+import { watchAnswerTokens } from "@/lib/answer-token";
 import { applyPulseOutlineOverrideFromProfile } from "@/lib/theme";
 import { Frame } from "@/shell/Frame";
 
@@ -73,6 +76,14 @@ const InlineChatPage = lazyWithRetry(() =>
 //
 // They sit INSIDE OnboardingGate, so a user who has not finished the wizard is
 // still redirected, exactly as before.
+//
+// `/chat` USED TO JOIN THEM AND NO LONGER DOES — the owner ruled it 2026-09-24
+// (WORK/CHAT). It was unreachable in the desktop app, which is WebKitGTK with
+// no address bar: an unlisted route can only be typed and there is nowhere to
+// type it. It is now a leaf, its loader lives in `shell/views/registry.ts`, and
+// `/chat` and `/chat/{id}` redirect there through `LEGACY` and
+// `LEGACY_PREFIXES`. No route is declared for it here on purpose: a route above
+// the splat would shadow the redirect and quietly restore the second home.
 const SparringPage = lazyWithRetry(() =>
   import("@/pages/sparring").then((m) => ({ default: m.SparringPage })),
 );
@@ -89,6 +100,8 @@ const queryClient = new QueryClient({
     },
   },
 });
+// B8 (X01) — every answer sends back the state its screen showed.
+watchAnswerTokens(queryClient);
 
 /** The fallback for the four full-page routes outside the shell. */
 function PageLoader() {
@@ -255,6 +268,14 @@ export function App() {
         <Toaster />
         <DownloadsTray />
         <BrowserRouter>
+          {/* PRODUCE · Make: follows every request app-wide and raises one
+              notice when it is done, wherever the user went (p3 M11). */}
+          <MakeWatcher />
+          {/* SYSTEM HEALTH: the cause panel the bottom-right bell opens (owner
+              rules 2026-10-05; the bell itself is in shell/components/Corner;
+              no toasts — memory 5aa7ef6f). Inside the router because a cause
+              can link to the page where its fix happens. */}
+          <SystemHealth />
           {/* This Suspense covers the four non-leaf routes only. Every leaf has
               its own, per pane, inside the shell — and that one renders nothing
               rather than a loader, for the reason LeafView gives. */}

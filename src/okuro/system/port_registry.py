@@ -2,7 +2,7 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: Canonical port allocation for okuro long-running services.
-# index: imports | constants | def orchestrator_port | def embed_port | def wizard_port_preferred | def wizard_fallback_range | def embed_url
+# index: imports | constants | def orchestrator_port | def embed_port | def local_gateway_port | def searxng_port | def wizard_port_preferred | def wizard_fallback_range | def embed_url
 # AGENT_HEADER_END -->
 """Canonical port allocation for okuro long-running services.
 
@@ -18,6 +18,11 @@ Allocation (LAN-only, 127.0.0.1 binds):
     13300–13332 local inference tenants (llama-server / vLLM / ComfyUI, dynamic)
     13335       wizard (transient, only during ``okuro init``)
     13336–13399 wizard fallback range when 13335 is busy
+    13337       local-model gateway (inside okuro-gpu once okuro-gpu-gateway.socket
+                is installed, else okuro-daemon; loopback only) —
+                reserved, so the wizard fallback skips it
+    13338       bundled SearXNG (okuro-searxng unit; loopback only, installed
+                on demand) — reserved for the same reason
 
 Why three separate ports rather than one shared port:
 
@@ -62,6 +67,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import socket
 from typing import Optional
 
@@ -81,6 +87,14 @@ ALT_INSTALL_RANGE = range(13400, 13500)
 # bind here so every okuro-owned engine lands in the 133xx band, below the
 # orchestrator (13333) and clear of embed/wizard — predictable for LAN policy.
 LOCAL_INFERENCE_RANGE = range(13300, 13333)
+#: okuro's stable loopback gateway for ACTIVATED local models (OpenAI + Anthropic
+#: compatible, hosted by okuro-daemon, starts engines on demand). The bridge's
+#: ``local`` provider and any local client (Claude Code, OpenCode, Continue,
+#: aider) point here; per-engine ports in LOCAL_INFERENCE_RANGE stay internal.
+LOCAL_GATEWAY_PORT_DEFAULT = 13337
+#: okuro's bundled SearXNG (web-search fallback when no search key is set).
+#: Loopback only; the okuro-searxng unit exists only after an explicit install.
+SEARXNG_PORT_DEFAULT = 13338
 
 
 def pick_free_port(port_range: range = LOCAL_INFERENCE_RANGE,
@@ -160,6 +174,58 @@ def _config_mcp_http_port() -> Optional[int]:
         return None
 
 
+def _unit_port(var: str) -> Optional[int]:
+    """The port THIS INSTALL's own service unit declares, if one does.
+
+    THE RUNG BETWEEN CONFIG AND THE HOST-WIDE DEFAULT — added 2026-09-20.
+    Measured on a second install: its units carried ``OKURO_PORT=13433`` /
+    ``OKURO_EMBED_PORT=13434`` and ran on them, while `config.yaml` declared
+    no ``ports`` block at all. Every caller OUTSIDE the units therefore
+    resolved 13333/13334 — the host-wide default — and answered about an
+    install that was not the one running:
+
+      * `update.sh` probed the wrong port for embed readiness, got
+        "connection refused", and silently skipped the vector heal; three
+        populated vec_* tables stayed at the wrong dimension and role
+        matching ran on dead vectors;
+      * `okuro doctor` reported a port conflict that did not exist.
+
+    The split is structural, not a one-off: ``ensure_install_ports`` persists
+    the block, and it is called from ``okuro init`` ONLY. Any install that
+    predates per-install ports, or that never re-ran onboarding, has units
+    that know their ports and a config that does not.
+
+    READING THE UNIT IS STRICTLY BETTER THAN GUESSING THE DEFAULT, because
+    the unit is this install's own declaration and it is what systemd is
+    actually running. It sits BELOW config on purpose: config is the value a
+    person or `ports reassign` chose, and a stale unit must never outrank it.
+    Absent unit, unreadable unit, or no assignment in it — all fall through
+    to the default, which is the behaviour every single-install host has
+    always had.
+    """
+    from okuro.db.engine import okuro_home
+
+    unit_for = {
+        "OKURO_PORT": "okuro-orchestrator",
+        "OKURO_EMBED_PORT": "okuro-embed",
+        "OKURO_MCP_HTTP_PORT": "okuro-daemon",
+    }.get(var)
+    if not unit_for:
+        return None
+    unit = okuro_home().parent / ".config" / "systemd" / "user" / f"{unit_for}.service"
+    try:
+        text = unit.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    match = re.search(
+        rf'^Environment="{re.escape(var)}=(\d+)"', text, re.MULTILINE
+    )
+    if not match:
+        return None
+    port = int(match.group(1))
+    return port if 1 <= port <= 65535 else None
+
+
 def _port_from_env(var: str, default: int) -> int:
     """Read a port override from the environment, falling back to ``default``.
 
@@ -189,23 +255,27 @@ def _port_from_env(var: str, default: int) -> int:
 def orchestrator_port() -> int:
     """Port the persistent orchestrator API binds (and the wizard avoids).
 
-    env ``OKURO_PORT`` → config ``ports.orchestrator`` → 13333.
+    env ``OKURO_PORT`` → config ``ports.orchestrator`` → this
+    install's unit file → 13333.
     """
     env = os.environ.get("OKURO_PORT")
     if env is not None and env.strip():
         return _port_from_env("OKURO_PORT", ORCHESTRATOR_PORT_DEFAULT)
-    return _config_port("orchestrator") or ORCHESTRATOR_PORT_DEFAULT
+    return (_config_port("orchestrator") or _unit_port("OKURO_PORT")
+            or ORCHESTRATOR_PORT_DEFAULT)
 
 
 def embed_port() -> int:
     """Port the embedding service binds.
 
-    env ``OKURO_EMBED_PORT`` → config ``ports.embed`` → 13334.
+    env ``OKURO_EMBED_PORT`` → config ``ports.embed`` → this
+    install's unit file → 13334.
     """
     env = os.environ.get("OKURO_EMBED_PORT")
     if env is not None and env.strip():
         return _port_from_env("OKURO_EMBED_PORT", EMBED_PORT_DEFAULT)
-    return _config_port("embed") or EMBED_PORT_DEFAULT
+    return (_config_port("embed") or _unit_port("OKURO_EMBED_PORT")
+            or EMBED_PORT_DEFAULT)
 
 
 def mcp_http_port() -> Optional[int]:
@@ -235,6 +305,28 @@ def service_ports() -> dict:
     }
 
 
+def local_gateway_port() -> int:
+    """Port the loopback local-model gateway binds.
+
+    env ``OKURO_LOCAL_GATEWAY_PORT`` → config ``ports.local_gateway`` → 13337.
+    """
+    env = os.environ.get("OKURO_LOCAL_GATEWAY_PORT")
+    if env is not None and env.strip():
+        return _port_from_env("OKURO_LOCAL_GATEWAY_PORT", LOCAL_GATEWAY_PORT_DEFAULT)
+    return _config_port("local_gateway") or LOCAL_GATEWAY_PORT_DEFAULT
+
+
+def searxng_port() -> int:
+    """Port the bundled SearXNG binds (127.0.0.1 only).
+
+    env ``OKURO_SEARXNG_PORT`` → config ``ports.searxng`` → 13338.
+    """
+    env = os.environ.get("OKURO_SEARXNG_PORT")
+    if env is not None and env.strip():
+        return _port_from_env("OKURO_SEARXNG_PORT", SEARXNG_PORT_DEFAULT)
+    return _config_port("searxng") or SEARXNG_PORT_DEFAULT
+
+
 def wizard_port_preferred() -> int:
     """First port the transient onboarding wizard tries."""
     return _port_from_env("OKURO_WIZARD_PORT", WIZARD_PORT_DEFAULT)
@@ -258,4 +350,4 @@ def reserved_okuro_ports() -> set[int]:
     for the transient wizard would block the persistent service from
     starting at /complete or after a restart.
     """
-    return {orchestrator_port(), embed_port()}
+    return {orchestrator_port(), embed_port(), local_gateway_port(), searxng_port()}

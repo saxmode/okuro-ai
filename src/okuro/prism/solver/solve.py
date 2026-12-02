@@ -35,22 +35,60 @@ from okuro.prism.solver.families import get_family
 from okuro.prism.solver.geometry_lint import LintReport
 from okuro.prism.solver.schema import Claim, SlidePlan, validate_or_raise
 
-# Overflow cap (px). Composed slides render auto-height in the ZoomStage (nothing
-# is clipped -> truncation is structurally 0), so the real, falsifiable failure is
-# READABILITY: the ZoomStage fit-scales a slide into the 16:9 stage, and past ~2x
-# the 1600x900 canvas height (1800px) the fit scale drops text below legibility on
-# a large display. That is the overflow ceiling — a single, principled cap for all
-# levels; the L1<L2<L3 density LADDER is enforced separately by the per-family
-# density_ceilings (score.py) + the fixture monotonicity test, not by a px budget.
-READABILITY_CAP_PX = 1800.0
+# THE STAGE (px). `kit/board/tokens.css --canvas-h` — the box the deck2 viewer
+# actually gives a slide. `.zoom-canvas` is that tall and `.zoom-stage` is
+# `overflow:hidden`, so a composed slide taller than this has its excess cut off
+# the top AND the bottom (`justify-content: safe center` puts the cut at the
+# bottom once it no longer fits). This is the ONLY height a slide is judged by.
+STAGE_H_PX = 900.0
+# P3.3 — the comment that used to sit here said composed slides render auto-height
+# in the ZoomStage so "nothing is clipped -> truncation is structurally 0", and
+# capped the solve at 2x the canvas on READABILITY grounds alone. Both halves were
+# wrong, and measured so on the saved strict deck (P2.3, run b95c9469d39a): the
+# canvas is a FIXED 900px box inside an overflow:hidden stage, 13 of 17 cells
+# exceeded it, and t4.L3 lost 3100px off the bottom with no trace anywhere. A
+# height cap that is twice the display box is not a cap on anything a reader sees.
+#
+# THE LEGIBILITY FLOOR (px). `kit/board/theme.css --fs-eyebrow` — the smallest
+# type size the kit itself declares. A slide taller than the stage is scaled down
+# to fit it, which scales the WHOLE type scale down with it, so the eyebrow lands
+# at `MIN_LEGIBLE_PX * STAGE_H_PX / height`. Below the kit's own minimum the slide
+# is no longer being shown in the kit's type scale at all.
+#
+# The consequence is the point: at 900px the scale is 1.0 and the floor is exactly
+# met, so THE LEGIBILITY FLOOR AND THE STAGE FIT ARE THE SAME CONSTRAINT. There is
+# no band in which scaling down is acceptable, because the kit's smallest step is
+# already at its floor when the slide fits. That is why STAGE_H_PX is the only
+# ceiling here and why the old 1800px "readability cap" — 2x the canvas, chosen
+# rather than derived — could never have been one: it licensed exactly the slides
+# that make the kit's 11px eyebrow render at 5.5px.
+MIN_LEGIBLE_PX = 11.0
 # Per-level SOFT targets — the measure-guard prefers a candidate under these when
-# one exists, but exceeding a soft target is not overflow (only > cap is).
-SOFT_TARGET_PX: dict[str, float] = {"L1": 900.0, "L2": 1300.0, "L3": 1750.0}
+# one exists. Kept BELOW the stage so the tiebreak still has room to move a
+# near-tie toward the shorter composition rather than being pinned at the gate.
+SOFT_TARGET_PX: dict[str, float] = {"L1": 640.0, "L2": 780.0, "L3": 880.0}
 # The soft target is a TIEBREAK, not a filter: a shorter candidate only displaces the
 # design-best when their total scores are within this epsilon (a near-tie). Keeps a
 # ~2% height saving from discarding a meaningfully-better composition.
 SOFT_TIEBREAK_EPS = 0.03
 _ORPHAN_MIN_PX = 24.0                    # a content cell shorter than this is an orphan
+
+
+def shown_type_px(slide_height_px: float) -> float:
+    """What the kit's smallest type measures once the stage has scaled this slide.
+
+    The severity of an over-stage slide, derived rather than banded: 912px puts
+    the eyebrow at 10.9px (a near-miss nobody would notice) and 4000px puts it at
+    2.5px (hopeless). The fit-scale is exactly ``stage / height``, so this is that
+    scale applied to the type scale. Checked against the smallest painted text on
+    all 13 over-stage cells of the saved strict deck: agrees to within 1.0px. (For
+    a cell that already fits it returns the floor, which is a statement about the
+    kit rather than about that cell — a cell whose smallest text happens to be
+    13px is reported at 11px, and nothing acts on the difference.)
+    """
+    if slide_height_px <= STAGE_H_PX:
+        return MIN_LEGIBLE_PX
+    return MIN_LEGIBLE_PX * STAGE_H_PX / slide_height_px
 
 
 @dataclass(frozen=True)
@@ -168,16 +206,16 @@ def solve(
             arrangement_rows=label_rows(a.placement, fam_name),
         )
 
-    cap = READABILITY_CAP_PX
-    soft = SOFT_TARGET_PX.get(plan.level, 1300.0)
+    cap = STAGE_H_PX
+    soft = SOFT_TARGET_PX.get(plan.level, 780.0)
     readable: list[tuple[int, ScoredPlacement, MeasureReport]] = []
     rendered: list[tuple[int, ScoredPlacement, MeasureReport]] = []
     # Render the design-best winner once; the measure-guard only WALKS the beam on a
-    # real failure — an orphan or exceeding the readability CAP. The soft target is
-    # NOT a filter (a candidate 2% over soft but well under cap is perfectly
-    # readable); it is a TIEBREAK applied below, so a small height saving can never
-    # discard the composition-best layout. Bounded: design-best readable candidate +
-    # one lookahead for a shorter near-tie, capped by the re-solve budget.
+    # real failure — an orphan, or a render taller than THE STAGE. The soft target is
+    # NOT a filter (a candidate a little over soft but still inside the stage is
+    # perfectly fine); it is a TIEBREAK applied below, so a small height saving can
+    # never discard the composition-best layout. Bounded: design-best fitting
+    # candidate + one lookahead for a shorter near-tie, capped by the re-solve budget.
     for idx, sp in enumerate(ranked):
         m = measure_fn(sp.placement, plan, claims, brand)
         over_cap = m.overflow or m.slide_height_px > cap
@@ -225,9 +263,12 @@ def solve(
             arrangement_rows=label_rows(a.placement, fam_name),
         )
 
-    # nothing fit the readability cap within the re-solve budget: pick the
-    # shortest rendered (fail-soft; auto-height container => still no truncation)
-    # and report overflow + non-convergence.
+    # Nothing fit the STAGE within the re-solve budget. Pick the shortest rendered
+    # and report overflow + non-convergence — the packing this solve can reach is
+    # exhausted, so the fix is fewer or lighter blocks on the level, which is an
+    # AUTHORING move, not a layout one. `overflow=True` on the returned report is
+    # what `to_deckdoc._compose_all` refuses on under strict; it used to be written
+    # into the deck and read by nothing, which is how 13 of 17 cells shipped clipped.
     idx, a, a_report = min(rendered, key=lambda t: t[2].slide_height_px)
     return SolveResult(
         fam_name, plan.level, brand, seed, a,
@@ -240,5 +281,5 @@ def solve(
 
 __all__ = [
     "MeasureReport", "SolveResult", "MeasureFn", "solve",
-    "READABILITY_CAP_PX", "SOFT_TARGET_PX",
+    "STAGE_H_PX", "MIN_LEGIBLE_PX", "shown_type_px", "SOFT_TARGET_PX",
 ]

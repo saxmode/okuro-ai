@@ -2,7 +2,7 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: Gemini CLI transcript ingester — walks ~/.gemini/tmp/**/chats/session-*.json.
-# index: imports | constants | _flatten_content | _event_to_row | ingest_file | ingest
+# index: imports | constants | _flatten_content | MULTI_CALL_LOSS | _first_tool_name | _event_to_row | ingest_file | ingest
 # AGENT_HEADER_END -->
 """Ingest Gemini CLI session transcripts into ``agent_sessions`` / ``agent_events``.
 
@@ -25,10 +25,40 @@ document per session::
     }
 
 We surface each message as one ``agent_events`` row, mapping ``type`` ∈
-{user → user, gemini → assistant, system → system}. Token counts and tool
-calls aren't reliably present in the chat-history format — gemini CLI keeps
-those in separate ``logs.json`` files which we don't currently parse (the
-chat archive is the durable, user-facing record).
+{user → user, gemini → assistant, system → system}.
+
+TOOL CALLS ARE IN THIS FILE, AND THIS MODULE USED TO DROP THEM. An earlier
+version of this docstring said tool calls "aren't reliably present in the
+chat-history format" and hardcoded ``tool_name`` to None. Measured against
+every chat file on disk 2026-09-30: 4,505 of 6,221 messages carry a
+``toolCalls`` key, holding 4,787 calls under 43 distinct names, each
+``{"id": …, "name": "run_shell_command", "args": {…}, "result": […]}``.
+Nothing had to be parsed that was not already being opened. The cost of the
+omission was structural, not partial: ``trace/stats.py`` filters every
+tool-shaped aggregation on ``tool_name IS NOT NULL``, so gemini returned zero
+from all of them no matter how healthy ingestion was.
+
+ONE NAME PER MESSAGE, AND THE LOSS IS BIGGER HERE THAN ANYWHERE ELSE.
+A message with several calls contributes its FIRST name — the counting
+contract ``trace/stats.py`` already documents for claude-code, kept identical
+here on purpose, because an event that meant "one call" on one provider and
+"all calls" on another would break the cross-provider comparison this work
+exists to make valid. The unit has to be the same unit.
+
+But gemini hits that approximation an order of magnitude harder: 196 of 4,505
+messages (4.3%) carry more than one call, against 50 of 296,836 events (0.02%)
+on claude-code. So 282 of 4,787 calls — 5.9% — are not counted. That is a
+KNOWN, MEASURED, ONE-DIRECTIONAL bias against gemini in any call-count
+comparison, and it is stated in :data:`MULTI_CALL_LOSS` rather than left for
+someone to rediscover as an anomaly. Adoption RATES (did this session ever
+call the tool) are unaffected; only call COUNTS are.
+
+Emitting one event per call would fix the count and cost the shared unit; the
+honest trade is to keep the unit and publish the number.
+
+Token counts are still dropped. ``tokens`` is present on 5,142 messages and
+``tokens_in``/``tokens_out`` remain hardcoded None — the same root cause as
+the tool names, deliberately left for its own change.
 
 Idempotent: keyed by message ``id`` (uuid). Re-running on an unchanged file
 is cheap (``source_mtime`` is compared and the file is skipped).
@@ -71,6 +101,42 @@ def _flatten_content(content: Any) -> str:
             if isinstance(t, str):
                 parts.append(t)
     return "\n".join(p for p in parts if p)[:_TEXT_TRUNCATE]
+
+
+# Measured 2026-09-30 across all 165 chat files under ~/.gemini/tmp. Pinned by
+# tests/trace/test_ingest_gemini.py so the bias cannot drift unnoticed.
+MULTI_CALL_LOSS = {
+    "messages_with_calls": 4505,
+    "total_calls": 4787,
+    "messages_with_more_than_one": 196,
+    "calls_not_counted": 282,
+    "share_not_counted": 0.0589,
+    "measured": "2026-09-30",
+}
+
+
+def _first_tool_name(msg: dict) -> str | None:
+    """The name of the first tool call on a gemini message, if any.
+
+    Shape on disk (all 4,787 calls measured 2026-09-30 are dicts carrying
+    ``name``)::
+
+        "toolCalls": [{"id": "save_memory-1764…", "name": "save_memory",
+                       "args": {…}, "result": [{"functionResponse": …}]}]
+
+    Anything that is not a list of dicts with a non-empty ``name`` yields None
+    rather than raising: a gemini release that changes this shape must lose the
+    name, never the event.
+    """
+    calls = msg.get("toolCalls")
+    if not isinstance(calls, list):
+        return None
+    for call in calls:
+        if isinstance(call, dict):
+            name = call.get("name")
+            if isinstance(name, str) and name:
+                return name
+    return None
 
 
 _TYPE_MAP = {
@@ -124,7 +190,7 @@ def _event_to_row(
         "model": None,
         "text": text,
         "content_json": content_blob,
-        "tool_name": None,
+        "tool_name": _first_tool_name(msg),
         "tokens_in": None,
         "tokens_out": None,
     }

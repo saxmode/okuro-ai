@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import platform
 import shlex
 import shutil
@@ -58,7 +59,7 @@ def _resolve_user_binary(binary: str) -> Optional[str]:
 
       1. ``shutil.which(binary)`` — orchestrator's current PATH (fast,
          covers everything the plist baked in at install time).
-      2. ``shutil.which(binary, path=":".join(_user_path_dirs()))`` —
+      2. ``shutil.which(binary, path=os.pathsep.join(_user_path_dirs()))`` —
          dynamic probe of nvm-newest, fnm/asdf shims, Homebrew, user
          local bins, etc. Picks up tools installed since the plist
          was rendered.
@@ -73,7 +74,7 @@ def _resolve_user_binary(binary: str) -> Optional[str]:
     # access when service_manager isn't otherwise needed.
     from okuro.system.service_manager import _user_path_dirs
 
-    extra = ":".join(_user_path_dirs())
+    extra = os.pathsep.join(_user_path_dirs())  # ";" on Windows
     if extra:
         p = shutil.which(binary, path=extra)
         if p:
@@ -99,6 +100,7 @@ def list_inference_clis() -> list[dict]:
         path = _resolve_user_binary(binary)
         installed = path is not None
         authenticated = _check_auth(tid, home) if installed else None
+        broken_detail = _broken_detail(tid) if installed else None
         out.append({
             "tool_id": tid,
             "name": tool.get("name", tid),
@@ -110,6 +112,10 @@ def list_inference_clis() -> list[dict]:
             "installed": installed,
             "path": path,
             "authenticated": authenticated,
+            **_switched_off(binary, installed),
+            # On PATH but cannot start: the wizard offers Reinstall, not Sign in.
+            "broken": broken_detail is not None,
+            "broken_detail": broken_detail,
             # Expose OS-specific install block so the frontend can show a
             # preview of what will run in the terminal.
             "install_preview": _install_preview(tool),
@@ -135,12 +141,27 @@ def detect_state(tool_id: str) -> dict:
     binary = tool.get("binary") or tool_id
     path = _resolve_user_binary(binary)
     installed = path is not None
+    broken_detail = _broken_detail(tool_id) if installed else None
     return {
         "tool_id": tool_id,
         "installed": installed,
         "path": path,
         "authenticated": _check_auth(tool_id, Path.home()) if installed else None,
+        **_switched_off(binary, installed),
+        "broken": broken_detail is not None,
+        "broken_detail": broken_detail,
     }
+
+
+def _switched_off(binary: str, installed: bool) -> dict:
+    """``{off, off_detail}`` for an installed CLI okuro must not use — agy
+    until the install switches the route on (Google's terms,
+    okuro.system.agy_terms). The wizard shows the words instead of a Sign-in
+    button that could only be refused."""
+    from okuro.system import agy_terms
+
+    off = bool(installed and agy_terms.is_agy([binary]) and not agy_terms.enabled())
+    return {"off": off, "off_detail": agy_terms.OFF_DETAIL if off else None}
 
 
 def install_cli(tool_id: str) -> dict:
@@ -280,6 +301,14 @@ def authenticate_cli(tool_id: str) -> dict:
     command = auth.get("command")
     if not command:
         return {"status": "no_auth_command", "tool_id": tool_id}
+    # Signing agy in for okuro while the route is switched off (Google's
+    # terms, okuro.system.agy_terms) is a run of agy okuro started: refused,
+    # with how to turn the route on. `agy` in the user's own terminal is theirs.
+    from okuro.system import agy_terms
+
+    off = agy_terms.refusal(command)
+    if off:
+        return {"status": "off", "tool_id": tool_id, "message": off}
 
     full_cmd = command + "; echo; echo '[ Auth step finished — you can close this window ]'; read -r _"
     return _spawn_terminal(full_cmd, title=f"okuro — authenticate {tool_id}")
@@ -334,6 +363,24 @@ def _check_darwin_keychain_item(service: str) -> bool:
         return False
 
 
+def _broken_detail(tool_id: str) -> Optional[str]:
+    """Why an installed CLI cannot start, or None when it can (or we cannot tell).
+
+    Reuses ``cli_probe.detect`` (cached right after ``_check_auth`` asked), so
+    it costs no extra subprocess.
+    """
+    try:
+        from okuro.sense.providers._instruction_ledger import PROVIDER_TO_ADAPTER
+        from okuro.system.cli_probe import detect as _detect
+        name = PROVIDER_TO_ADAPTER.get(tool_id, tool_id)
+        state = _detect(name)
+    except Exception:  # noqa: BLE001 — unknown tool or probe failure: no claim
+        return None
+    if not state.broken:
+        return None
+    return state.run_error or "cannot start"
+
+
 def _check_auth(tool_id: str, home: Path) -> Optional[bool]:
     """Per-CLI auth probe — delegates to the canonical ``cli_probe`` module.
 
@@ -360,10 +407,13 @@ def _check_auth(tool_id: str, home: Path) -> Optional[bool]:
     cli_probe always reads from ``Path.home()``. Returns True/False/None
     matching the pre-existing contract.
     """
-    # Translate the canon's tool_id → cli_probe canonical name. Canon uses
-    # "claude-code" for the Anthropic CLI; cli_probe uses "claude" because
-    # that's the binary name. Other ids match.
-    name = {"claude-code": "claude"}.get(tool_id, tool_id)
+    # Translate the canon's tool_id → cli_probe canonical name (the adapter
+    # name): canon says "claude-code" / "antigravity-cli", cli_probe "claude" /
+    # "antigravity". A private one-entry map here missed agy, so its auth state
+    # was always None (todo b1c6f922).
+    from okuro.sense.providers._instruction_ledger import adapter_for
+
+    name = adapter_for(tool_id) or tool_id
     try:
         from okuro.system.cli_probe import detect as _detect
     except Exception:

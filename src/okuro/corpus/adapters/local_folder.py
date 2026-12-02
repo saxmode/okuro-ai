@@ -4,7 +4,8 @@
 # purpose: Local-folder corpus adapter — register a directory of documents as a
 #   cortex project in place. Non-materializing: nothing is copied, the user's
 #   folder IS the corpus path.
-# index: class LocalFolderAdapter | class LocalFolderAdapter
+# index:
+#   class LocalFolderAdapter (enumerate / enumerate_images / enumerate_attachments / _walk)
 # AGENT_HEADER_END -->
 """Make a folder of documents searchable without moving it.
 
@@ -26,6 +27,18 @@ every listing pass would cost a full read of the tree, which is exactly the
 expense the two-phase interface exists to avoid. cortex re-hashes content
 anyway before it re-embeds, so a false "changed" from a touched-but-identical
 file costs one hash, not one embedding.
+
+IMAGES (``enumerate_images``) are listed separately: cortex cannot read a
+picture, so they are never handed to its walk. The corpus lifecycle captions
+them through okuro.vision and writes the caption text into okuro's OWN state
+dir, never next to the image — see :mod:`okuro.corpus.captions` for why that
+path and not a sidecar or an overlay.
+
+ATTACHMENTS (``enumerate_attachments``) are the files cortex cannot read and
+okuro.files can: PDFs, Office/ODF documents and decks, audio, video, zips.
+They go through the files pipeline (:mod:`okuro.corpus.attachments`), keyed to
+the folder they sit in. The user's folder is only READ; the files pipeline
+keeps its own copy of each original in the blob store, by design.
 """
 
 from __future__ import annotations
@@ -35,7 +48,7 @@ import logging
 from pathlib import Path
 from typing import Iterable
 
-from okuro.corpus.adapters.base import CorpusAdapter, CorpusItem, ItemRef
+from okuro.corpus.adapters.base import AttachmentRef, CorpusAdapter, CorpusItem, ItemRef
 
 log = logging.getLogger(__name__)
 
@@ -48,6 +61,9 @@ _DEFAULT_EXTENSIONS = {
     ".yaml", ".yml", ".toml", ".json", ".csv",
     ".sh", ".bash", ".sql", ".css", ".scss", ".html",
 }
+
+#: Images captioned into searchable text (okuro.vision accepts exactly these).
+_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 
 _DEFAULT_EXCLUDES = [
     "**/.git/**", "**/node_modules/**", "**/.venv/**", "**/venv/**",
@@ -145,6 +161,37 @@ class LocalFolderAdapter(CorpusAdapter):
         return build_matcher(self.root, extra_deny=list(self.exclude))
 
     def enumerate(self) -> Iterable[ItemRef]:
+        refs = self._walk(self.extensions, skip_exhaust=True)
+        log.info("local_folder: enumerated %d files under %s", len(refs), self.root)
+        return refs
+
+    def enumerate_images(self) -> list[ItemRef]:
+        """Images under the folder, same include/exclude rules as ``enumerate``.
+        Read-only: the caller reads bytes to caption them, nothing is written here."""
+        return self._walk(_IMAGE_EXTENSIONS, skip_exhaust=False)
+
+    def enumerate_attachments(self) -> list[AttachmentRef]:
+        """Files the files pipeline reads and cortex does not: everything with
+        a okuro.files reader that is neither in this corpus's text extension
+        set (cortex indexes those) nor an image (captioned instead). Same
+        include/exclude rules as ``enumerate``; ``item_key`` = the containing
+        directory ('' for the root). Read-only — the download callable reads
+        the file, nothing is written here."""
+        from okuro.files.extract import supported_extensions
+
+        exts = set(supported_extensions()) - set(self.extensions) - _IMAGE_EXTENSIONS
+        out: list[AttachmentRef] = []
+        for ref in self._walk(exts, skip_exhaust=False):
+            path = self.root / ref.key
+            out.append(AttachmentRef(
+                key=ref.key, filename=path.name, version=ref.version,
+                size=int(ref.version.rsplit(":", 1)[-1]) if ":" in ref.version else None,
+                url=ref.url, item_key="/".join(ref.segments),
+                download=(lambda path=path: path.read_bytes()),
+            ))
+        return out
+
+    def _walk(self, extensions: set[str], *, skip_exhaust: bool) -> list[ItemRef]:
         self.validate()
         matcher = self._cortex_matcher()
         from okuro.cortex.exclusions import is_data_exhaust
@@ -153,7 +200,7 @@ class LocalFolderAdapter(CorpusAdapter):
         for p in sorted(self.root.rglob("*")):
             if not p.is_file() or p.is_symlink():
                 continue
-            if p.suffix.lower() not in self.extensions:
+            if p.suffix.lower() not in extensions:
                 continue
             rel_path = p.relative_to(self.root)
             rel = rel_path.as_posix()
@@ -163,7 +210,7 @@ class LocalFolderAdapter(CorpusAdapter):
             # skipped by cortex at index time; counting them here would inflate
             # item_count with rows that never become searchable.
             try:
-                if is_data_exhaust(p):
+                if skip_exhaust and is_data_exhaust(p):
                     continue
             except Exception:  # noqa: BLE001 — heuristic, never fatal to a listing
                 pass
@@ -182,7 +229,6 @@ class LocalFolderAdapter(CorpusAdapter):
                     url=p.as_uri(),
                 )
             )
-        log.info("local_folder: enumerated %d files under %s", len(refs), self.root)
         return refs
 
     def fetch(self, ref: ItemRef) -> CorpusItem:

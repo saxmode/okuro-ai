@@ -36,6 +36,19 @@ export function togglePanel(s: PanelState): PanelState {
   return s === "open" ? "collapsed" : "open";
 }
 
+/**
+ * WHAT THE SHELL SHOWS while a page holds the chrome switch (lib/chrome-context —
+ * a page's "Full screen": okuro·studio, the design engine, okuro·flow's Esc).
+ * `hidden` is the shell's content-max mode, as Frame.tsx has always said it is: the
+ * closed bars and the gutter give their room to the page. It is never persisted —
+ * `saved` (the owner's own two axes, saveChrome) is not touched — and the panel axis
+ * is the owner's alone. When the page shows the chrome again (show(), or it unmounts
+ * and calls show()), the saved mode is what is shown again.
+ */
+export function shownChrome(saved: ChromeState, pageHidden: boolean): ChromeState {
+  return pageHidden && saved.content !== "max" ? { ...saved, content: "max" } : saved;
+}
+
 export function toggleContent(s: ContentState): ContentState {
   return s === "normal" ? "max" : "normal";
 }
@@ -131,5 +144,63 @@ export function rememberLocation(location: string): void {
   } catch {
     // A viewer who blocks storage lands on /start/now every time, which is the
     // correct degradation: a fixed destination, never a broken one.
+  }
+}
+
+/**
+ * THE OPEN SIDE-PANEL ROW — chrome, so it persists like `panel` and `content`.
+ *
+ * The owner, 2026-11-02: the SYSTEM drawer should *"stay all the time"*. The
+ * accordion is one-row-at-a-time (`Sidebar.tsx`), so the whole memory is one
+ * name or nothing. Per viewer, never in the URL — the same reason as the two
+ * axes above: a pasted link must not open someone else's drawer.
+ */
+export const SIDEBAR_ROWS = ["briefs", "messages", "activity", "system"] as const;
+export type SidebarRow = (typeof SIDEBAR_ROWS)[number];
+
+const ROW_KEY = "okuro.shell.sidebarRow";
+
+export function loadOpenRow(): SidebarRow | null {
+  try {
+    const raw = localStorage.getItem(ROW_KEY);
+    return (SIDEBAR_ROWS as readonly string[]).includes(raw ?? "") ? (raw as SidebarRow) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveOpenRow(row: SidebarRow | null): void {
+  try {
+    if (row === null) localStorage.removeItem(ROW_KEY);
+    else localStorage.setItem(ROW_KEY, row);
+  } catch {
+    // see saveChrome
+  }
+}
+
+/**
+ * THE BOTTOM-RIGHT CORNER — open or collapsed, chrome like the axes above.
+ *
+ * The owner, 2026-11-04: the bar remembers whether it was open or closed across
+ * a reload, a browser restart and an okuro restart. localStorage covers all
+ * three: the desktop window keeps its storage (`web_launcher.py`,
+ * `private_mode=False` + `~/.okuro/webview`). Per viewer, never in the URL.
+ * Anything but "collapsed" is open — the 2026-09-19 ruling made open the default.
+ */
+const CORNER_KEY = "okuro.shell.corner";
+
+export function loadCornerOpen(): boolean {
+  try {
+    return localStorage.getItem(CORNER_KEY) !== "collapsed";
+  } catch {
+    return true;
+  }
+}
+
+export function saveCornerOpen(open: boolean): void {
+  try {
+    localStorage.setItem(CORNER_KEY, open ? "open" : "collapsed");
+  } catch {
+    // see saveChrome
   }
 }

@@ -247,10 +247,13 @@ def signal_discard(signal_id: str, *, reason: Optional[str] = None) -> dict:
     return signal_get(signal_id)
 
 
-def signal_ignore(signal_id: str) -> dict:
+def signal_ignore(signal_id: str, *, expires_at: Optional[str] = None) -> dict:
     """Mark a signal ignored — will expire on the next sweep.
 
     Same precondition (status='open') and idempotence as discard.
+    ``expires_at`` (SQLite datetime, UTC) records until when — a snooze. The
+    sweep never reads it on an ignored row; the producer that snoozed decides
+    what the end of the snooze means (okuro.system.health_triage).
     """
     sig = signal_get(signal_id)
     if sig["status"] != "open":
@@ -262,8 +265,8 @@ def signal_ignore(signal_id: str) -> dict:
 
     db = get_db()
     db.execute(
-        "UPDATE signals SET status = 'ignored' WHERE id = ?",
-        (signal_id,),
+        "UPDATE signals SET status = 'ignored', expires_at = COALESCE(?, expires_at) WHERE id = ?",
+        (expires_at, signal_id),
     )
     return signal_get(signal_id)
 

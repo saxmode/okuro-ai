@@ -42,7 +42,7 @@ so; if it disappears, the test says that too. Source stays free of I/O.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from . import colour as c
 from . import scale
@@ -51,6 +51,7 @@ from .schema import (
     BrandColours,
     BorderSettings,
     CaseAssignment,
+    DockMotion,
     EffectIntensity,
     EffectSettings,
     FontSettings,
@@ -202,7 +203,6 @@ class Kit:
     """
 
     brand: Brand
-    font_sources: dict[str, str] = field(default_factory=dict)
     notes: tuple[str, ...] = ()
 
     def flags(self) -> list[c.Flag]:
@@ -299,13 +299,15 @@ def okuro_ds() -> Kit:
             signature=OKURO_SIGNATURE_CURVE,
             default_curve="signature",
             default_speed="medium",
+            # the Dock's motion, his artifact's numbers (owner A4A, 2026-11-26)
+            dock=DockMotion(fly=300, enter=200, leave=100, stagger=35,
+                            curve="cubic-bezier(0.55, -0.15, 0.35, 1.2)"),
         ),
     )
     return Kit(
         brand=brand,
-        # No URLs: the family is installed, so `local()` resolves every face and
-        # a shipped sheet carries no absolute machine path.
-        font_sources={},
+        # NO FONT URLS ON THE KIT: the server resolves every family's files at
+        # emit time (`font_serving.sources`), so a kit never carries a path.
         notes=(SIGNAL_DIVERGENCE, BRAND_ADAPTATION_NOTE, CANONICAL_TAKES_WHITE_NOTE),
     )
 

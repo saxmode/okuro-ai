@@ -6,9 +6,19 @@
 //   folder to file it, a folder on a folder to re-parent, empty space to root.
 //   Notes support multiselect — plain click opens, Shift+click range-selects,
 //   Cmd/Ctrl+click toggles; a drag carries the whole selection. No DnD library.
+//   `dock` (the notes page's Dock, component.dock): note rows are the Dock's
+//   elements — a plain click selects one for the Dock (data-dock-key, read by
+//   useDockSelection) and never opens it; the Dock's Open does, its Rename opens
+//   the row's title box (renameNoteId), its folder tool opens a folder and brings it
+//   into view (goFolder). Double-click still renames. Folder rows are elements too
+//   (`folder:<id>`): a click still opens / closes the folder and picks it, a right-click picks it;
+//   its New note · New subfolder · Rename · Delete are the Dock's line — never hover icons on the
+//   row, nor a right-click menu (that menu stays only for a tree used without the Dock).
 // index: types | NoteTree | FolderRow | NoteRow
 // AGENT_HEADER_END -->
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useCopresenceRevealer, useCopresenceTarget } from "@/shell/chat/copresence";
+import { CoMark } from "@/shell/components/CoMark";
 import {
   ChevronDown,
   ChevronRight,
@@ -105,6 +115,17 @@ interface Props {
   /** Folder just created — the matching row opens straight into rename. */
   newFolderId?: string | null;
   onFolderRenameConsumed?: () => void;
+  /** The page's Dock owns the rows: a plain click selects (never opens). */
+  dock?: boolean;
+  /** A modifier click made a multi-selection: the Dock lets go of its one note. */
+  onMultiSelect?: () => void;
+  /** The Dock's Rename: this note's row opens its title box. */
+  renameNoteId?: string | null;
+  onNoteRenameConsumed?: () => void;
+  /** The Dock's folder tool: open this folder and the ones above it, bring it into view. */
+  goFolder?: { id: string; seq: number } | null;
+  /** The list's scroller (the Dock's selection goes home when the person scrolls it). */
+  scrollerRef?: React.RefObject<HTMLDivElement | null>;
 }
 
 function readExpanded(): Set<string> {
@@ -133,8 +154,17 @@ export function NoteTree({
   onDeleteNotes,
   newFolderId,
   onFolderRenameConsumed,
+  dock = false,
+  onMultiSelect,
+  renameNoteId,
+  onNoteRenameConsumed,
+  goFolder,
+  scrollerRef,
 }: Props) {
   const [expanded, setExpanded] = useState<Set<string>>(readExpanded);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  // the folder the Dock just went to: lit for a moment, so the jump is never silent
+  const [landed, setLanded] = useState<string | null>(null);
   // folder id currently under a drag hover (highlight); "" = the root zone.
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   // Multiselect: the set of highlighted note ids + the range anchor.
@@ -189,7 +219,63 @@ export function NoteTree({
     });
   };
 
+  // CO-PRESENCE REVEAL: okuro goes to a note inside a collapsed folder — open
+  // the folder and every folder above it, as the user would. A note not in
+  // this list (archived, unknown) is not ours to show: its page opens it.
+  useCopresenceRevealer("note", (id) => {
+    const note = notes.find((n) => n.id === id);
+    if (!note) return false;
+    const parentOf = new Map(folders.map((f) => [f.id, f.parent_id ?? null]));
+    const chain: string[] = [];
+    for (let f = note.folder_id ?? null; f && !chain.includes(f); f = parentOf.get(f) ?? null) chain.push(f);
+    if (chain.every((f) => expanded.has(f))) return true;
+    setExpanded((prev) => {
+      const next = new Set([...prev, ...chain]);
+      try {
+        localStorage.setItem(EXPAND_KEY, JSON.stringify([...next]));
+      } catch {
+        /* ignore */
+      }
+      return next;
+    });
+    return true;
+  });
+
+  // THE DOCK'S FOLDER TOOL: the folder and every folder above it open, and its row
+  // comes to the top of the list (the person's own scroll is untouched otherwise).
+  const goSeq = goFolder?.seq;
+  useEffect(() => {
+    if (!goFolder) return undefined;
+    const parentOf = new Map(folders.map((f) => [f.id, f.parent_id ?? null]));
+    const chain: string[] = [goFolder.id];
+    for (let f = parentOf.get(goFolder.id) ?? null; f && !chain.includes(f); f = parentOf.get(f) ?? null) chain.push(f);
+    setExpanded((prev) => {
+      if (chain.every((f) => prev.has(f))) return prev;
+      const next = new Set([...prev, ...chain]);
+      try {
+        localStorage.setItem(EXPAND_KEY, JSON.stringify([...next]));
+      } catch {
+        /* ignore */
+      }
+      return next;
+    });
+    setLanded(goFolder.id);
+    const off = window.setTimeout(() => setLanded(null), 1200);
+    return () => window.clearTimeout(off);
+    // the go is the seq: a second pick of the same folder goes there again
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [goSeq]);
+  // ...after the render that opened it: the row exists now
+  useEffect(() => {
+    if (!landed) return;
+    const sc = rootRef.current;
+    const row = sc?.querySelector<HTMLElement>(`[data-folder-row="${CSS.escape(landed)}"]`);
+    if (sc && row) sc.scrollTop += row.getBoundingClientRect().top - sc.getBoundingClientRect().top;
+  }, [landed]);
+
   // Resolve a click on a note into a selection change (+ open on a plain click).
+  // With the Dock, a plain click is the Dock's (it selects the row) and opens nothing;
+  // a modifier click is a multi-selection here, and the Dock lets go of its one note.
   const onNoteClick = (id: string, e: ClickMods) => {
     if (e.shiftKey && anchorId) {
       const a = visibleNoteIds.indexOf(anchorId);
@@ -198,7 +284,8 @@ export function NoteTree({
         const [lo, hi] = a < b ? [a, b] : [b, a];
         setSelected(new Set(visibleNoteIds.slice(lo, hi + 1)));
       }
-      onSelect(id);
+      if (dock) onMultiSelect?.();
+      else onSelect(id);
       return;
     }
     if (e.metaKey || e.ctrlKey) {
@@ -209,11 +296,19 @@ export function NoteTree({
         return next;
       });
       setAnchorId(id);
+      if (dock) onMultiSelect?.();
+      else onSelect(id);
+      return;
+    }
+    setAnchorId(id);
+    if (dock) {
+      // one row is the Dock's selection, never a second highlight here — and the click still OPENS
+      // the note (owner 2026-11-27: "the click moves the action-bar, but it doesn't open the note")
+      setSelected(new Set());
       onSelect(id);
       return;
     }
     setSelected(new Set([id]));
-    setAnchorId(id);
     onSelect(id);
   };
 
@@ -236,7 +331,7 @@ export function NoteTree({
     if (!selected.has(id)) {
       setSelected(new Set([id]));
       setAnchorId(id);
-      onSelect(id);
+      if (!dock) onSelect(id);
     }
   };
 
@@ -263,10 +358,24 @@ export function NoteTree({
 
   return (
     <div
+      ref={(el) => {
+        rootRef.current = el;
+        if (scrollerRef) scrollerRef.current = el;
+      }}
       className={cn(
-        "min-h-0 flex-1 overflow-y-auto pb-8",
+        "min-h-0 flex-1 overflow-y-auto",
         dropTarget === "" && "bg-accent-subtle",
       )}
+      // The list's END clears the corner plate (`--sh-canvas-foot`, set by the
+      // notes page's `data-fills-frame`; 0px elsewhere). With the chat panel
+      // docked the plate slides left over this rail, and `pb-8` alone left the
+      // last row under it (measured 2026-11-17, 1440x900 and 1280x800). The
+      // page's Dock sits at the bottom too (`--dock-room`, from the notes page).
+      // …and the list ENDS above the page's Dock (`--dock-room`, published by the Dock): a margin, not
+      // padding — a short list cannot scroll its last rows out from under the bar (measured 2026-11-27)
+      // (the plate's reserve only where the Dock's room does not already clear it: the bar is lifted
+      // above the plate, so a list that ends above the bar ends above the plate too)
+      style={{ paddingBottom: "calc(var(--spacing) * 8 + max(0px, var(--sh-canvas-foot, 0px) - var(--dock-room, 0px)))", marginBottom: "var(--dock-room, 0px)" }}
       onDragOver={(e) => {
         if (e.dataTransfer.types.includes(DND_MIME)) {
           e.preventDefault();
@@ -312,6 +421,10 @@ export function NoteTree({
               deleteTargets={deleteTargets}
               onDeleteNotes={onDeleteNotes}
               onContextSelect={selectForContextMenu}
+              dock={dock}
+              renameNoteId={renameNoteId}
+              onNoteRenameConsumed={onNoteRenameConsumed}
+              landed={landed}
             />
           ))}
           {rootNotes.map((n) => (
@@ -319,6 +432,9 @@ export function NoteTree({
               key={n.id}
               note={n}
               depth={0}
+              dock={dock}
+              renameNoteId={renameNoteId}
+              onNoteRenameConsumed={onNoteRenameConsumed}
               dateField={dateField}
               active={activeId === n.id}
               selected={selected.has(n.id)}
@@ -364,6 +480,11 @@ interface FolderRowProps {
   onContextSelect: (id: string) => void;
   newFolderId?: string | null;
   onFolderRenameConsumed?: () => void;
+  dock: boolean;
+  renameNoteId?: string | null;
+  onNoteRenameConsumed?: () => void;
+  /** the folder the Dock just went to */
+  landed: string | null;
 }
 
 function FolderRow({
@@ -391,6 +512,10 @@ function FolderRow({
   onContextSelect,
   newFolderId,
   onFolderRenameConsumed,
+  dock,
+  renameNoteId,
+  onNoteRenameConsumed,
+  landed,
 }: FolderRowProps) {
   const [renaming, setRenaming] = useState(false);
   const [draft, setDraft] = useState(folder.name);
@@ -433,129 +558,125 @@ function FolderRow({
     setRenaming(true);
   };
 
+  // the row; with the page's Dock its functions are the Dock's (a right-click picks it), so the
+  // right-click menu stays only for a tree used without the Dock
+  const row = (
+    <div
+      draggable={!renaming}
+      onDragStart={(e) => {
+        e.dataTransfer.setData(DND_MIME, `folder:${folder.id}`);
+        e.dataTransfer.effectAllowed = "move";
+      }}
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes(DND_MIME)) {
+          e.preventDefault();
+          e.stopPropagation();
+          onSetDropTarget(folder.id);
+        }
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onApplyDrop(e.dataTransfer.getData(DND_MIME), folder.id);
+      }}
+      style={{ paddingLeft: depth * INDENT + 6 }}
+      // an element of the page's Dock: a click still opens / closes the folder AND picks it —
+      // not while its name is edited (the selection's Space / Enter would not reach the field)
+      data-dock-key={dock && !renaming ? `folder:${folder.id}` : undefined}
+      data-dock-element={dock ? "" : undefined}
+      data-folder-row={folder.id}
+      className={cn(
+        "group flex items-center gap-1.5 border-b border-border-subtle py-1.5 pr-2 text-left transition-colors hover:bg-surface-elevated",
+        (dropTarget === folder.id || landed === folder.id) && "bg-accent-subtle ring-1 ring-inset ring-accent",
+      )}
+    >
+      {/* fixed chevron column so folder + note icons line up as tree columns */}
+      <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+        {count > 0 && (
+          <button
+            onClick={() => onToggle(folder.id)}
+            className="text-tertiary hover:text-fg"
+            title={isOpen ? "Collapse" : "Expand"}
+          >
+            {isOpen ? (
+              <ChevronDown className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5" />
+            )}
+          </button>
+        )}
+      </span>
+      {isOpen ? (
+        <FolderOpen className="h-3.5 w-3.5 shrink-0 text-accent" />
+      ) : (
+        <FolderClosed className="h-3.5 w-3.5 shrink-0 text-tertiary" />
+      )}
+      {renaming ? (
+        <input
+          autoFocus
+          onFocus={(e) => e.currentTarget.select()}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={commitRename}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") commitRename();
+            if (e.key === "Escape") {
+              setDraft(folder.name);
+              setRenaming(false);
+            }
+          }}
+          className="min-w-0 flex-1 rounded border border-border bg-surface px-1 text-sm text-fg outline-none focus:border-accent"
+        />
+      ) : (
+        <button
+          onClick={() => {
+            if (clickTimer.current) clearTimeout(clickTimer.current);
+            clickTimer.current = setTimeout(() => {
+              clickTimer.current = null;
+              onToggle(folder.id);
+            }, DBLCLICK_MS);
+          }}
+          onDoubleClick={startRename}
+          className="min-w-0 flex-1 truncate text-left text-sm text-fg"
+          title="Double-click to rename"
+        >
+          {folder.name}
+        </button>
+      )}
+      {/* the folder's functions (New note · New subfolder · Rename · Delete) are the page
+          Dock's when the row is picked — no hover-revealed icons on the row */}
+      {count > 0 && !renaming && (
+        <span className="text-3xs tabular-nums text-tertiary">
+          {count}
+        </span>
+      )}
+    </div>
+  );
+
   return (
     <>
-      <ContextMenu>
-        <ContextMenuTrigger asChild>
-          <div
-            draggable={!renaming}
-            onDragStart={(e) => {
-              e.dataTransfer.setData(DND_MIME, `folder:${folder.id}`);
-              e.dataTransfer.effectAllowed = "move";
-            }}
-            onDragOver={(e) => {
-              if (e.dataTransfer.types.includes(DND_MIME)) {
-                e.preventDefault();
-                e.stopPropagation();
-                onSetDropTarget(folder.id);
-              }
-            }}
-            onDrop={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              onApplyDrop(e.dataTransfer.getData(DND_MIME), folder.id);
-            }}
-            style={{ paddingLeft: depth * INDENT + 6 }}
-            className={cn(
-              "group flex items-center gap-1.5 border-b border-border-subtle py-1.5 pr-2 text-left transition-colors hover:bg-surface-elevated",
-              dropTarget === folder.id && "bg-accent-subtle ring-1 ring-inset ring-accent",
-            )}
-          >
-            {/* fixed chevron column so folder + note icons line up as tree columns */}
-            <span className="flex h-4 w-4 shrink-0 items-center justify-center">
-              {count > 0 && (
-                <button
-                  onClick={() => onToggle(folder.id)}
-                  className="text-tertiary hover:text-fg"
-                  title={isOpen ? "Collapse" : "Expand"}
-                >
-                  {isOpen ? (
-                    <ChevronDown className="h-3.5 w-3.5" />
-                  ) : (
-                    <ChevronRight className="h-3.5 w-3.5" />
-                  )}
-                </button>
-              )}
-            </span>
-            {isOpen ? (
-              <FolderOpen className="h-3.5 w-3.5 shrink-0 text-accent" />
-            ) : (
-              <FolderClosed className="h-3.5 w-3.5 shrink-0 text-tertiary" />
-            )}
-            {renaming ? (
-              <input
-                autoFocus
-                onFocus={(e) => e.currentTarget.select()}
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                onBlur={commitRename}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") commitRename();
-                  if (e.key === "Escape") {
-                    setDraft(folder.name);
-                    setRenaming(false);
-                  }
-                }}
-                className="min-w-0 flex-1 rounded border border-border bg-surface px-1 text-sm text-fg outline-none focus:border-accent"
-              />
-            ) : (
-              <button
-                onClick={() => {
-                  if (clickTimer.current) clearTimeout(clickTimer.current);
-                  clickTimer.current = setTimeout(() => {
-                    clickTimer.current = null;
-                    onToggle(folder.id);
-                  }, DBLCLICK_MS);
-                }}
-                onDoubleClick={startRename}
-                className="min-w-0 flex-1 truncate text-left text-sm text-fg"
-                title="Double-click to rename"
-              >
-                {folder.name}
-              </button>
-            )}
-            {count > 0 && !renaming && (
-              <span className="text-3xs tabular-nums text-tertiary group-hover:hidden">
-                {count}
-              </span>
-            )}
-            <button
+      {dock ? row : (
+        <ContextMenu>
+          <ContextMenuTrigger asChild>{row}</ContextMenuTrigger>
+          <ContextMenuContent>
+            <ContextMenuItem onClick={() => onCreateNote(folder.id)}>
+              <FilePlus className="mr-2 h-3.5 w-3.5" /> New note
+            </ContextMenuItem>
+            <ContextMenuItem
               onClick={() => {
                 if (!isOpen) onToggle(folder.id);
                 onCreateFolder(folder.id);
               }}
-              title="New subfolder"
-              className="hidden shrink-0 items-center rounded p-0.5 text-tertiary hover:bg-surface hover:text-fg group-hover:inline-flex"
             >
-              <FolderPlus className="h-3 w-3" />
-            </button>
-            <button
-              onClick={() => onDeleteFolder(folder.id)}
-              title="Delete folder (notes fall back to root)"
-              className="hidden shrink-0 items-center rounded p-0.5 text-tertiary hover:bg-surface hover:text-error group-hover:inline-flex"
-            >
-              <Trash2 className="h-3 w-3" />
-            </button>
-          </div>
-        </ContextMenuTrigger>
-        <ContextMenuContent>
-          <ContextMenuItem onClick={() => onCreateNote(folder.id)}>
-            <FilePlus className="mr-2 h-3.5 w-3.5" /> New note
-          </ContextMenuItem>
-          <ContextMenuItem
-            onClick={() => {
-              if (!isOpen) onToggle(folder.id);
-              onCreateFolder(folder.id);
-            }}
-          >
-            <FolderPlus className="mr-2 h-3.5 w-3.5" /> New subfolder
-          </ContextMenuItem>
-          <ContextMenuSeparator />
-          <ContextMenuItem variant="destructive" onClick={() => onDeleteFolder(folder.id)}>
-            <Trash2 className="mr-2 h-3.5 w-3.5" /> Delete folder
-          </ContextMenuItem>
-        </ContextMenuContent>
-      </ContextMenu>
+              <FolderPlus className="mr-2 h-3.5 w-3.5" /> New subfolder
+            </ContextMenuItem>
+            <ContextMenuSeparator />
+            <ContextMenuItem variant="destructive" onClick={() => onDeleteFolder(folder.id)}>
+              <Trash2 className="mr-2 h-3.5 w-3.5" /> Delete folder
+            </ContextMenuItem>
+          </ContextMenuContent>
+        </ContextMenu>
+      )}
 
       {isOpen && (
         <>
@@ -586,6 +707,10 @@ function FolderRow({
               onFolderRenameConsumed={onFolderRenameConsumed}
               onSetDropTarget={onSetDropTarget}
               onApplyDrop={onApplyDrop}
+              dock={dock}
+              renameNoteId={renameNoteId}
+              onNoteRenameConsumed={onNoteRenameConsumed}
+              landed={landed}
             />
           ))}
           {childNotes.map((n) => (
@@ -593,6 +718,9 @@ function FolderRow({
               key={n.id}
               note={n}
               depth={depth + 1}
+              dock={dock}
+              renameNoteId={renameNoteId}
+              onNoteRenameConsumed={onNoteRenameConsumed}
               dateField={dateField}
               active={activeId === n.id}
               selected={selected.has(n.id)}
@@ -634,6 +762,11 @@ interface NoteRowProps {
   onCreateNoteHere: () => void;
   /** Context menu "New folder" — pre-bound to this note's folder as parent. */
   onCreateFolderHere: () => void;
+  /** the row is one of the page Dock's elements (data-dock-key) */
+  dock?: boolean;
+  /** the Dock's Rename names this note: its title box opens */
+  renameNoteId?: string | null;
+  onNoteRenameConsumed?: () => void;
 }
 
 function NoteRow({
@@ -650,9 +783,14 @@ function NoteRow({
   deleteLabel,
   onCreateNoteHere,
   onCreateFolderHere,
+  dock = false,
+  renameNoteId,
+  onNoteRenameConsumed,
 }: NoteRowProps) {
   const [renaming, setRenaming] = useState(false);
   const [draft, setDraft] = useState("");
+  // CO-PRESENCE (spike): okuro's blob can come to this row; its mark says what it did.
+  const { ref: coRef } = useCopresenceTarget(`note:${note.id}`);
   // What the box opened with, so committing an untouched title stays a no-op
   // instead of pinning a derived name the user never chose.
   const seed = useRef("");
@@ -683,6 +821,15 @@ function NoteRow({
     onRename(note.id, next);
   };
 
+  // the Dock's Rename: the title becomes editable here (Enter saves, Esc cancels)
+  useEffect(() => {
+    if (renameNoteId !== note.id) return;
+    startRename();
+    onNoteRenameConsumed?.();
+    // startRename reads only this row's note
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [renameNoteId, note.id]);
+
   const rowClass = cn(
     "flex w-full select-none items-center gap-1.5 border-b border-border-subtle py-1.5 pr-3 text-left transition-colors hover:bg-surface-elevated",
     active && !selected && "bg-surface-elevated shadow-[inset_2px_0_0_0_var(--color-accent)]",
@@ -700,7 +847,7 @@ function NoteRow({
         {renaming ? (
           // A div, not the row button — an <input> inside a <button> is invalid
           // nesting and the button swallows the clicks meant for the field.
-          <div className={rowClass} style={rowStyle}>
+          <div ref={coRef} className={rowClass} style={rowStyle}>
             <span className="h-4 w-4 shrink-0" />
             <FileText className="h-3.5 w-3.5 shrink-0 text-tertiary" />
             <input
@@ -737,6 +884,10 @@ function NoteRow({
               }, DBLCLICK_MS);
             }}
             onDoubleClick={startRename}
+            ref={coRef}
+            // the page's Dock: this row is an element it flies to (useDockSelection)
+            data-dock-key={dock ? `note:${note.id}` : undefined}
+            data-dock-element={dock ? "" : undefined}
             style={rowStyle}
             title={`${noteDatesTitle(note)}\nDouble-click to rename`}
             className={rowClass}
@@ -745,6 +896,7 @@ function NoteRow({
             <span className="h-4 w-4 shrink-0" />
             <FileText className="h-3.5 w-3.5 shrink-0 text-tertiary" />
             <span className="flex-1 truncate text-left text-sm text-fg">{note.title || "Untitled"}</span>
+            <CoMark entity={`note:${note.id}`} />
             {/* Age matches the active sort key; hover reveals both full timestamps. */}
             <span className="shrink-0 text-3xs tabular-nums text-tertiary">
               {relTime(note[dateField])}

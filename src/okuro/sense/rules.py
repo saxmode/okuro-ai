@@ -350,6 +350,14 @@ def auto_enrich_async(*, provider: str | None = None) -> bool:
         if not targets:
             _AUTO_ENRICH_LOCK.release()
             return False
+        # Same back-off as the daemon pass (daemon/_handlers.profile_enrich):
+        # a save that leaves the unenriched rules unchanged is not a new call.
+        from okuro.system import attempt_backoff
+
+        key = attempt_backoff.input_key(targets)
+        if not attempt_backoff.may_try("profile-enrich", key):
+            _AUTO_ENRICH_LOCK.release()
+            return False
     except Exception:
         _AUTO_ENRICH_LOCK.release()
         return False
@@ -357,6 +365,9 @@ def auto_enrich_async(*, provider: str | None = None) -> bool:
     def _run() -> None:
         try:
             result = enrich(provider=provider, dry_run=False)
+            if not result.get("refused"):   # a refusal is deferred, never an attempt
+                attempt_backoff.record("profile-enrich", key,
+                                       productive=bool(result.get("updated")) and not result.get("error"))
             logger.info(
                 "auto_enrich: targets=%s updated=%s persisted=%s model=%s",
                 result.get("targets"),
@@ -405,12 +416,17 @@ def enrich(*, provider: str | None = None, dry_run: bool = False) -> dict:
         ),
     )
     if not result.get("success"):
+        from okuro.bridge import spend_guard
+
         return {
             "targets": sum(len(v) for v in targets.values()),
             "updated": 0,
             "persisted": False,
             "model": result.get("model"),
             "error": result.get("error") or "invoke failed",
+            # The spend guard's bound, not the provider: deferred work for the
+            # next run, never an attempt for the failure back-off to count.
+            "refused": spend_guard.refused(result),
         }
 
     output = result.get("output", "")

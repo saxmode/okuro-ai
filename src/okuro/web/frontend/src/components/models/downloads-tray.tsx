@@ -15,7 +15,7 @@ export function DownloadsTray() {
   const { jobs, dismiss } = useDownloads();
   if (jobs.length === 0) return null;
   return (
-    <div className="fixed bottom-4 right-4 z-50 flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-2">
+    <div data-lane="bottom-float" className="fixed bottom-4 right-4 z-50 flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-2">
       {jobs.map((job) => (
         <DownloadCard
           key={job.catalog_id}

@@ -10,13 +10,19 @@
 //   Transition is a full PUSH: the outgoing slide slides entirely off-screen
 //   along the travel axis while the incoming slide slides in from the opposite
 //   edge (vertical for topic moves ↓/↑, horizontal for rung moves →/←).
+//   ELEMENT MODE (owner 2026-11-27): under a page that hosts the Dock (the prism reader) a
+//   slide with an alternative carries no A / B / Keep of its own — a click picks the slide and
+//   Versions ▸ (A · B · Keep) is the Dock's line at it; without a host (the exported deck) the
+//   slide keeps its own switch.
 // index: buildTopics | GridDeck
 // AGENT_HEADER_END -->
-import { ChevronDown, ChevronRight } from "lucide-react";
+import { BadgeCheck, ChevronDown, ChevronRight, Columns2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion, type Variants } from "motion/react";
 
 import { BlockGrid } from "@/components/prism/blocks";
+import { dockRow } from "@/components/ui/dock-row";
+import { useDockFunctions, type DockFunctionsOf } from "@/hooks/dock-functions";
 import { DeckIndex, type DeckMeta } from "@/components/prism/deck-index";
 import { RUNG_LABEL } from "@/components/prism/detail-facet";
 import { TemplateSlide, brandStyle, hasTemplate, type BoundTemplate } from "@/components/prism/templates/slide-templates";
@@ -211,6 +217,9 @@ export function GridDeck({
   const contentTopics = useMemo(() => buildTopics(facets), [facets]);
   // Per-slide A/B view: key `${t}:${s}` → -1 (A / primary) or an alt index.
   const [altView, setAltView] = useState<Record<string, number>>({});
+  // the shown slide's Dock line (set below, once the slide is known)
+  const slideFns = useRef<DockFunctionsOf>(() => null);
+  const host = useDockFunctions((k) => slideFns.current(k));
   // Two deck-level slides lead: row 0 = HERO (the title / takeaway cover), row 1 =
   // INDEX (the agenda matrix). Content topics follow, so facet i lives at grid
   // topic index i+2.
@@ -320,6 +329,9 @@ export function GridDeck({
     return () => window.removeEventListener("keydown", onKey);
   }, [down, up, left, right, advance, retreat, onOpenFacet, topics, t, T]);
 
+  // another slide on screen: the picked one is gone, the bar goes home
+  useEffect(() => { host?.clear("slide changed"); }, [host, t, s]);
+
   const onWheel = useCallback((e: React.WheelEvent) => {
     // Debounced snap — one slide per gesture, no scroll-jacking mid-momentum.
     // A tall slide scrolls internally first (its own overflow), so only fire
@@ -346,6 +358,19 @@ export function GridDeck({
   const showAlt = av >= 0 && !!slide.altBlocks;
   const shownBlocks = showAlt ? slide.altBlocks! : slide.blocks;
   const shownLayout = showAlt ? slide.altLayout : slide.layout;
+  const dockKey = `gslide:${slideKey}`;
+  const asElement = !!host && !!slide.altBlocks && !topic.isHero && !topic.isIndex;
+  slideFns.current = (k) => (asElement && k === dockKey ? [
+    { id: "el:versions", icon: Columns2, label: `Versions — ${showAlt ? "B" : "A"} shown`, primary: true, member: "ui:prism.section-actions",
+      open: () => ({ kind: "items", items: [
+        { id: "alt:a", icon: Columns2, text: "A", label: "Version A", selected: !showAlt,
+          onSelect: () => setAltView((v) => ({ ...v, [slideKey]: -1 })) },
+        { id: "alt:b", icon: Columns2, text: "B", label: "Version B — an alternative design", selected: showAlt,
+          onSelect: () => setAltView((v) => ({ ...v, [slideKey]: 0 })) },
+        ...(onPickAlt && slide.altRung ? [{ id: "alt:keep", icon: BadgeCheck, label: "Keep the shown version and drop the other",
+          closeOnAnswer: true, onSelect: () => onPickAlt(topic.facet!.id, slide.altRung!, showAlt ? 0 : undefined) }] : []),
+      ] }) },
+  ] : null);
 
   return (
     <div
@@ -358,6 +383,8 @@ export function GridDeck({
       <AnimatePresence custom={dir} initial={false}>
         <motion.div
           key={`${t}-${s}`}
+          // a named group, not a button: a whole slide (headings, blocks, a template) is no button name
+          {...(asElement ? dockRow(dockKey, { shape: "group", label: slide.label || topic.facet?.title || "Slide" }) : {})}
           custom={dir}
           className="absolute inset-0 overflow-y-auto"
           style={canvasStyle}
@@ -393,7 +420,7 @@ export function GridDeck({
                       ))}
                     </span>
                   )}
-                  {slide.altBlocks && (
+                  {slide.altBlocks && !asElement && (
                     <span className="ml-auto flex items-center gap-1 rounded border border-current/20 px-1.5 py-0.5 text-[10px]">
                       <button onClick={() => setAltView((v) => ({ ...v, [slideKey]: -1 }))} className={av < 0 ? "font-bold" : "opacity-40 hover:opacity-80"} style={av < 0 ? { color: accent } : undefined} title="Version A">A</button>
                       <span className="opacity-30">/</span>

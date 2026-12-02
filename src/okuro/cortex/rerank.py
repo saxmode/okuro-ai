@@ -55,6 +55,12 @@ class Reranker(Protocol):
         ...
 
 
+#: A cross-encoder on a GPU: the estimate until the GPU owner measured it.
+_RERANK_VRAM_GB = 2.0
+#: How long a rerank load waits for GPU room before it runs on the CPU.
+_RERANK_GPU_WAIT_S = 5.0
+
+
 class CrossEncoderReranker:
     """sentence-transformers CrossEncoder wrapper. Lazy-loads the model."""
 
@@ -74,12 +80,24 @@ class CrossEncoderReranker:
 
                 # bf16 weights on CUDA halve weight VRAM with negligible ranking
                 # impact; CPU stays fp32. Same footprint discipline as embed/server.
-                model_kwargs = None
-                if torch.cuda.is_available():
-                    model_kwargs = {"dtype": torch.bfloat16}
-                self._model = CrossEncoder(
-                    self.model_name, model_kwargs=model_kwargs
-                )
+                # R1 (slotline step 3a): onto the GPU only under a lease the
+                # GPU owner granted BEFORE the load — else the CPU
+                from okuro.inference import gpu_hold
+
+                device, lease = gpu_hold.device_for(
+                    f"rerank:{self.model_name}", estimate_gb=_RERANK_VRAM_GB,
+                    caller="cortex rerank", wait_s=_RERANK_GPU_WAIT_S,
+                    cuda=bool(torch.cuda.is_available()))
+                model_kwargs = {"dtype": torch.bfloat16} if device == "cuda" else None
+                try:
+                    self._model = CrossEncoder(
+                        self.model_name, device=device, model_kwargs=model_kwargs
+                    )
+                except BaseException:
+                    if lease:
+                        gpu_hold.release(f"rerank:{self.model_name}")
+                    raise
+                gpu_hold.ready(lease)
         return self._model
 
     def score(self, query: str, passages: list[str]) -> list[float]:

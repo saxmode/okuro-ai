@@ -116,8 +116,14 @@ def find_continuations(
     written = 0
     errors: dict[str, str] = {}
 
+    from okuro.bridge import spend_guard
+
     for proj in projects:
         ref = f"continuation:{proj['id']}"
+        if spend_guard.exhausted():
+            # A refused call: every later one is refused too — next run's.
+            verdicts[proj["id"]] = {"status": "deferred"}
+            continue
         if ref in open_refs:
             verdicts[proj["id"]] = {"status": "dedupe_skipped"}
             continue
@@ -136,6 +142,9 @@ def find_continuations(
         try:
             raw = _ask_llm(bundle, provider=provider, timeout=timeout)
         except Exception as exc:
+            if spend_guard.exhausted():      # this call was the refused one
+                verdicts[proj["id"]] = {"status": "deferred"}
+                continue
             log.exception("LLM call failed for %s: %s", proj["id"], exc)
             errors[proj["id"]] = f"llm: {exc}"
             continue

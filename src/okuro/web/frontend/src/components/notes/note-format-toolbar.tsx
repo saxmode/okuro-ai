@@ -1,10 +1,26 @@
-import { useRef, useState, type RefObject } from "react";
+// <!-- AGENT_HEADER
+// role: code
+// purpose: THE NOTES EDITOR'S FORMATTING, AS DOCK ITEMS (component.dock, plan e4390f7c
+//   §2.7 "Notes editor · text selection": the formatting commands, flown to the
+//   selection; owner K1A D3). No bar of its own any more: with a text selection the
+//   page's one Dock flies to it (above the words) holding these. One line of five
+//   icons — the two most used (Bold, Italic) act at once; Heading, List and More open
+//   their commands in the line and close on the answer; More holds Link, which opens
+//   an address field in the line. Five fit the phone's 356 px leaf without a swipe
+//   (six did not: round 2, D2). The editor owns the mapping to Milkdown
+//   commands (wysiwyg-editor.tsx runCmd); this file only names and groups them.
+//   Commands that only insert at a caret (Divider, an empty [[ ]]) left with the old
+//   bar: with a selection they would replace the selected text; Crepe's / menu keeps
+//   the divider, and Wikilink wraps the selection.
+// index: ToolbarCmd | formatDockItems
+// AGENT_HEADER_END -->
 import {
+  Baseline,
   Bold,
   Braces,
   Brackets,
   Code,
-  GripVertical,
+  Heading,
   Heading1,
   Heading2,
   Heading3,
@@ -12,7 +28,6 @@ import {
   Link as LinkIcon,
   List,
   ListOrdered,
-  Minus,
   Quote,
   Redo2,
   Strikethrough,
@@ -20,10 +35,9 @@ import {
   type LucideIcon,
 } from "lucide-react";
 
-import "./note-toolbar.css";
+import type { DockItem, DockLevel } from "@/components/ui/dock";
 
-/** Formatting actions the bar can emit. The editor owns the mapping to
- *  concrete Milkdown commands — the bar stays presentational. */
+/** The formatting commands the Dock can send. The editor maps each to Milkdown. */
 export type ToolbarCmd =
   | "bold"
   | "italic"
@@ -38,165 +52,62 @@ export type ToolbarCmd =
   | "codeblock"
   | "link"
   | "wikilink"
-  | "hr"
   | "undo"
   | "redo";
 
-type Dock = "top" | "bottom" | "left" | "right";
-
-const DOCK_KEY = "notes-tb-dock";
-
-interface Item {
-  cmd?: ToolbarCmd;
-  icon?: LucideIcon;
-  label?: string;
-  sep?: boolean;
+interface FormatOpts {
+  /** run one command on the editor's selection; `arg` = the link's address */
+  run(cmd: ToolbarCmd, arg?: string): void;
+  /** the Link field's words, kept by the page while the field is open */
+  link: string;
+  setLink(v: string): void;
+  /** the co-presence group these controls belong to */
+  member?: string;
 }
 
-const ITEMS: Item[] = [
-  { cmd: "bold", icon: Bold, label: "Bold" },
-  { cmd: "italic", icon: Italic, label: "Italic" },
-  { cmd: "strike", icon: Strikethrough, label: "Strikethrough" },
-  { cmd: "code", icon: Code, label: "Inline code" },
-  { sep: true },
-  { cmd: "h1", icon: Heading1, label: "Heading 1" },
-  { cmd: "h2", icon: Heading2, label: "Heading 2" },
-  { cmd: "h3", icon: Heading3, label: "Heading 3" },
-  { sep: true },
-  { cmd: "bullet", icon: List, label: "Bullet list" },
-  { cmd: "ordered", icon: ListOrdered, label: "Numbered list" },
-  { cmd: "quote", icon: Quote, label: "Quote" },
-  { cmd: "codeblock", icon: Braces, label: "Code block" },
-  { sep: true },
-  { cmd: "link", icon: LinkIcon, label: "Link" },
-  { cmd: "wikilink", icon: Brackets, label: "Wikilink [[ ]]" },
-  { cmd: "hr", icon: Minus, label: "Divider" },
-  { sep: true },
-  { cmd: "undo", icon: Undo2, label: "Undo" },
-  { cmd: "redo", icon: Redo2, label: "Redo" },
-];
-
-function readDock(): Dock {
-  try {
-    const v = localStorage.getItem(DOCK_KEY);
-    if (v === "top" || v === "bottom" || v === "left" || v === "right") return v;
-  } catch {
-    /* private mode / quota */
-  }
-  return "bottom";
-}
-
-interface Props {
-  onCmd: (cmd: ToolbarCmd) => void;
-  disabled?: boolean;
-  /** The position:relative editor wrapper the bar floats inside and snaps to. */
-  containerRef: RefObject<HTMLElement | null>;
-}
-
-/** Floating, draggable formatting bar. Drag the grip and drop near any edge
- *  to re-dock top / bottom / left / right; the chosen dock persists. Mirrors
- *  okuro-flow's floating toolbar, extended to all four edges. */
-export function NoteFormatToolbar({ onCmd, disabled, containerRef }: Props) {
-  const [dock, setDock] = useState<Dock>(readDock);
-  // {x,y} viewport coords while a drag is in flight; null when docked.
-  const [drag, setDrag] = useState<{ x: number; y: number } | null>(null);
-  // Edge the pointer is currently closest to — drives the LIVE orientation
-  // preview so the bar turns vertical near the left/right edge before dropping.
-  const [previewDock, setPreviewDock] = useState<Dock | null>(null);
-  const movedRef = useRef(false);
-
-  // Whichever editor edge the pointer is closest to.
-  const nearestDock = (x: number, y: number): Dock => {
-    const rect = containerRef.current?.getBoundingClientRect();
-    if (!rect) return dock;
-    const dl = x - rect.left;
-    const dr = rect.right - x;
-    const dt = y - rect.top;
-    const db = rect.bottom - y;
-    const min = Math.min(dl, dr, dt, db);
-    return min === dl ? "left" : min === dr ? "right" : min === dt ? "top" : "bottom";
+/** The selection's functions, left → right (no primary: the text is edited in place). */
+export function formatDockItems({ run, link, setLink, member }: FormatOpts): DockItem[] {
+  const cmd = (id: ToolbarCmd, icon: LucideIcon, label: string): DockItem => ({
+    id: `fmt:${id}`, icon, label, member, closeOnAnswer: true, onSelect: () => run(id),
+  });
+  const tool = (id: string, icon: LucideIcon, label: string, items: DockItem[]): DockItem => ({
+    id: `fmt:${id}`, icon, label, member, open: () => ({ kind: "items", items }),
+  });
+  // Link: an address field in the line (inside More, drilled as "fmt:link"; ✓ or Enter links)
+  const linkLevel = (): DockLevel => ({
+    kind: "search", value: link, placeholder: "https://…", label: "Link address", onChange: setLink,
+    onSubmit: (v) => { const href = v.trim(); if (href) run("link", href); },
+  });
+  const linkItem: DockItem = {
+    id: "fmt:link", icon: LinkIcon, label: "Link — the selection links to an address", member,
+    onSelect: () => setLink(""), open: linkLevel,
   };
-
-  const onPointerDown = (e: React.PointerEvent) => {
-    e.preventDefault();
-    try {
-      e.currentTarget.setPointerCapture?.(e.pointerId);
-    } catch {
-      /* pointer already released — ignore */
-    }
-    movedRef.current = false;
-    setDrag({ x: e.clientX, y: e.clientY });
-  };
-  const onPointerMove = (e: React.PointerEvent) => {
-    if (!drag) return;
-    movedRef.current = true;
-    setDrag({ x: e.clientX, y: e.clientY });
-    setPreviewDock(nearestDock(e.clientX, e.clientY));
-  };
-  const onPointerUp = (e: React.PointerEvent) => {
-    if (!drag) return;
-    if (movedRef.current) {
-      const next = nearestDock(e.clientX, e.clientY);
-      setDock(next);
-      try {
-        localStorage.setItem(DOCK_KEY, next);
-      } catch {
-        /* keep in-memory dock */
-      }
-    }
-    setDrag(null);
-    setPreviewDock(null);
-  };
-
-  const style: React.CSSProperties | undefined = drag
-    ? {
-        position: "fixed",
-        left: drag.x,
-        top: drag.y,
-        transform: "translate(-50%, -50%)",
-        bottom: "auto",
-        right: "auto",
-      }
-    : undefined;
-
-  return (
-    <div
-      className={"nft nft-" + (drag ? (previewDock ?? dock) : dock) + (drag ? " nft-dragging" : "")}
-      style={style}
-      role="toolbar"
-      aria-label="Formatting"
-    >
-      <button
-        type="button"
-        className="nft-grip"
-        title="Drag to move (any edge)"
-        aria-label="Move toolbar"
-        onPointerDown={onPointerDown}
-        onPointerMove={onPointerMove}
-        onPointerUp={onPointerUp}
-        onPointerCancel={onPointerUp}
-      >
-        <GripVertical size={16} />
-      </button>
-      {ITEMS.map((it, i) =>
-        it.sep ? (
-          <span key={`s${i}`} className="nft-sep" />
-        ) : (
-          <button
-            key={it.cmd}
-            type="button"
-            title={it.label}
-            aria-label={it.label}
-            disabled={disabled}
-            // Keep focus in the editor so the command acts on the live selection.
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => onCmd(it.cmd as ToolbarCmd)}
-            className="nft-btn"
-          >
-            {it.icon ? <it.icon size={16} /> : null}
-          </button>
-        ),
-      )}
-    </div>
-  );
+  const moreItems: DockItem[] = [
+    linkItem,
+    cmd("strike", Strikethrough, "Strikethrough"),
+    cmd("code", Code, "Inline code"),
+    cmd("wikilink", Brackets, "Wikilink — [[ the selection ]]"),
+    cmd("undo", Undo2, "Undo (Ctrl+Z)"),
+    cmd("redo", Redo2, "Redo (Ctrl+Shift+Z)"),
+  ];
+  return [
+    cmd("bold", Bold, "Bold (Ctrl+B)"),
+    cmd("italic", Italic, "Italic (Ctrl+I)"),
+    tool("heading", Heading, "Heading — 1, 2 or 3", [
+      cmd("h1", Heading1, "Heading 1"),
+      cmd("h2", Heading2, "Heading 2"),
+      cmd("h3", Heading3, "Heading 3"),
+    ]),
+    tool("block", List, "List, quote or code block", [
+      cmd("bullet", List, "Bullet list"),
+      cmd("ordered", ListOrdered, "Numbered list"),
+      cmd("quote", Quote, "Quote"),
+      cmd("codeblock", Braces, "Code block"),
+    ]),
+    {
+      id: "fmt:more", icon: Baseline, label: "More — link, strikethrough, inline code, wikilink, undo, redo", member,
+      // the drilled path "fmt:link" is Link's field; anything else is More's own line
+      open: (level) => (level === "fmt:link" ? linkLevel() : { kind: "items", items: moreItems }),
+    },
+  ];
 }

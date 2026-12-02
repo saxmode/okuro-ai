@@ -5,6 +5,8 @@
 # index:
 #   PROVIDER_TO_ADAPTER
 #   ADAPTER_TO_PROVIDER
+#   PROVIDER_ALIASES / RETIRED_PROVIDERS / KNOWN_AGENT_LABELS / CLI_PROGRAMS
+#   def canonical_provider / def adapter_for / def labels_naming
 #   BUNDLE_LEN
 #   def note_version
 #   def seed_from_manifest
@@ -73,6 +75,66 @@ PROVIDER_TO_ADAPTER: dict[str, str] = {
 ADAPTER_TO_PROVIDER: dict[str, str] = {
     adapter: provider for provider, adapter in PROVIDER_TO_ADAPTER.items()
 }
+
+#: Labels the same agents ALSO arrive under. agy's MCP entry sets
+#: OKURO_PROVIDER="antigravity-cli" (cli/mcp_config.py) while the AGENTS.md
+#: okuro writes for it says bootstrap(provider="antigravity"): both are agy.
+PROVIDER_ALIASES: dict[str, str] = {"antigravity-cli": "antigravity"}
+
+#: A retired provider whose label stays on stored rows, which are never
+#: rewritten (todo 48e3d80e). Recognised, never written for a new session.
+RETIRED_PROVIDERS: frozenset[str] = frozenset({"gemini"})
+
+#: EVERY label okuro recognises as one of its agent providers — the one list
+#: telemetry (_KNOWN_PROVIDERS), the people-writer check
+#: (work_identity.known_agent_provider) and the nested-CLI rule
+#: (session_state.NON_CLAUDE_CLIENTS) read. Each used to carry its own copy;
+#: telemetry's knew "antigravity-cli" but not "antigravity", so an agy session
+#: whose bootstrap label reached the gate became "unknown" and could not write.
+KNOWN_AGENT_LABELS: frozenset[str] = (
+    frozenset(PROVIDER_TO_ADAPTER) | frozenset(PROVIDER_ALIASES) | RETIRED_PROVIDERS
+)
+
+#: The program each agent CLI runs as (``/proc/<pid>/comm``) and the provider
+#: it is. Measured 2026-11-28 on this host as the parents of the running okuro
+#: shims. inference/door_caller.CLI_PROGRAMS still carries its own copy (the
+#: real-load merge gate guards inference/); tests/sense/test_agent_provider_
+#: vocabulary.py pins it to this one until it reads it.
+CLI_PROGRAMS: dict[str, str] = {"claude": "claude-code", "codex": "codex", "agy": "antigravity"}
+
+
+def canonical_provider(label: str | None) -> str | None:
+    """The provider label (a :data:`PROVIDER_TO_ADAPTER` key, or a retired one)
+    that ``label`` names — itself, an alias, an adapter name or a program name.
+    None for anything that names no okuro agent.
+
+    The one place the four vocabularies meet; a module that needs "which agent
+    is this" asks here instead of keeping its own two-entry dict (todo
+    b1c6f922: five such dicts each knew part of this and disagreed on agy).
+    """
+    if not label:
+        return None
+    if label in PROVIDER_TO_ADAPTER or label in RETIRED_PROVIDERS:
+        return label
+    return (PROVIDER_ALIASES.get(label) or ADAPTER_TO_PROVIDER.get(label)
+            or CLI_PROGRAMS.get(label))
+
+
+def adapter_for(label: str | None) -> str | None:
+    """The registered adapter name (``sense.providers.get_provider``) of the
+    agent ``label`` names, or None."""
+    return PROVIDER_TO_ADAPTER.get(canonical_provider(label) or "")
+
+
+def labels_naming(provider: str) -> frozenset[str]:
+    """Every label that names ``provider``: itself, its aliases, its adapter
+    name and its program name."""
+    return frozenset(
+        {provider}
+        | {a for a, p in PROVIDER_ALIASES.items() if p == provider}
+        | ({PROVIDER_TO_ADAPTER[provider]} if provider in PROVIDER_TO_ADAPTER else set())
+        | {prog for prog, p in CLI_PROGRAMS.items() if p == provider}
+    )
 
 # Length of the bundle digest. Short enough to read in a table row, long
 # enough that a collision across a few thousand versions is not a concern.
@@ -302,7 +364,14 @@ def timeline(adapter: str | None = None, limit: int = 50) -> list[dict]:
 __all__ = [
     "ADAPTER_TO_PROVIDER",
     "BUNDLE_LEN",
+    "CLI_PROGRAMS",
+    "KNOWN_AGENT_LABELS",
+    "PROVIDER_ALIASES",
     "PROVIDER_TO_ADAPTER",
+    "RETIRED_PROVIDERS",
+    "adapter_for",
+    "canonical_provider",
+    "labels_naming",
     "bundle_at",
     "bundle_of",
     "note_version",

@@ -234,16 +234,15 @@ def scan_aging_thought(db) -> Iterable[CandidateSignal]:
 def scan_sysinfo_disk(_db) -> Iterable[CandidateSignal]:
     """Yield one candidate per mount over 85% used.
 
-    Source: ``okuro.system.storage.get_storage_status``. Failures
-    (no psutil, permission denied) yield nothing — the scanner is
-    best-effort.
+    Source: ``okuro.system.storage.get_storage_status``. A failure to read
+    storage RAISES: this scanner is exhaustive, and a silent empty yield
+    would read as "no mount breaches" and retract every open disk signal.
     """
-    try:
-        from okuro.system.storage import get_storage_status
-        status = get_storage_status(alert_threshold=_DISK_WARN_PERCENT)
-    except Exception as exc:
-        log.debug("disk scanner unavailable: %s", exc)
-        return
+    from okuro.system.storage import get_storage_status
+
+    status = get_storage_status(alert_threshold=_DISK_WARN_PERCENT)
+    if status.get("error"):
+        raise RuntimeError(f"storage status unreadable: {status['error']}")
     for mount in status.get("mounts", []):
         pct = mount.get("usage_percent", 0)
         if pct < _DISK_WARN_PERCENT:
@@ -281,19 +280,21 @@ def scan_sysinfo_disk(_db) -> Iterable[CandidateSignal]:
 def scan_sysinfo_vram(_db) -> Iterable[CandidateSignal]:
     """Yield one candidate per GPU whose VRAM utilization > 90%.
 
-    Source: ``okuro.system.gpu.get_gpu_status``. Skips silently when
-    nvidia-smi is missing (Mac, CI). P1 reads instantaneous values;
-    sustained-window detection is deferred to P2.
+    Source: ``okuro.system.gpu.get_gpu_status``. No nvidia-smi (Mac, CI) =
+    nothing to scan. nvidia-smi present but failing RAISES: a silent empty
+    yield would retract open VRAM signals on a host that could not look.
+    P1 reads instantaneous values; sustained-window detection is deferred
+    to P2.
     """
-    try:
-        from okuro.system.gpu import get_gpu_status
-        status = get_gpu_status()
-    except Exception as exc:
-        log.debug("vram scanner unavailable: %s", exc)
+    import shutil
+
+    if shutil.which("nvidia-smi") is None:
         return
+    from okuro.system.gpu import get_gpu_status
+
+    status = get_gpu_status()
     if status.get("error"):
-        log.debug("vram scanner: %s", status["error"])
-        return
+        raise RuntimeError(f"nvidia-smi failed: {status['error']}")
 
     for gpu in status.get("gpus", []):
         vram = gpu.get("vram", {}) or {}
@@ -354,8 +355,7 @@ def scan_session_failures(db) -> Iterable[CandidateSignal]:
         )
         baseline_total = int(row_baseline["c"]) if row_baseline else 0
     except Exception as exc:
-        log.debug("session-failures scanner skipped: %s", exc)
-        return
+        raise RuntimeError(f"session-failures query failed: {exc}") from exc
 
     baseline_per_day = baseline_total / 13.0 if baseline_total else 0.0
 
@@ -436,14 +436,12 @@ def scan_disk_smart(_db) -> Iterable[CandidateSignal]:
     the raw normalized attributes — the why-drilldown. ``source_ref`` is
     keyed on the drive serial so the verify-on-fix re-check
     (``smart.recheck_disk_health``) can reconcile the exact device.
-    Best-effort: missing backend / privilege yields nothing.
+    No SMART backend / no privilege yields nothing (the report says so); a
+    report that cannot be produced at all RAISES, so the run is not "ok".
     """
-    try:
-        from okuro.system.smart import get_disk_health
-        report = get_disk_health()
-    except Exception as exc:
-        log.debug("disk-smart scanner unavailable: %s", exc)
-        return
+    from okuro.system.smart import get_disk_health
+
+    report = get_disk_health()
 
     for dev in report.get("devices", []):
         if dev.get("health") not in ("warn", "fail"):

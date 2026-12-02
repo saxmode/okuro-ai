@@ -3,11 +3,12 @@
 # role: source
 # purpose: Preset/style catalog — the curation layer that makes okuro's Studio
 #          OUTCOME-based instead of model-based. A user picks "Photo" or "Anime",
-#          NOT "RealVisXL" or "a text-to-image workflow". A preset resolves an
-#          outcome -> (modality, model family, task, quality-tier params, style
-#          prompt conventions), so the Studio never exposes checkpoints, graphs,
-#          samplers, or negatives. This is DATA (curated seed + register()), like
-#          family conventions — the keystone the Studio UI/REST builds on.
+#          NOT a model or "a text-to-image workflow". A preset resolves an
+#          outcome -> (modality, task, quality-tier params, style prompt
+#          conventions), so the Studio never exposes checkpoints, graphs,
+#          samplers, or negatives. Styles + the cloud choice only: okuro ships
+#          no curated local model (owner D6, Onboarding v2 P5, decision Q2 = A) —
+#          a local picture model is onboarded in Discoveries.
 # index:
 #   Preset / TIER_DEFAULTS / PRESETS (curated seed)
 #   list_presets / get_preset / register
@@ -18,13 +19,13 @@
 The value of okuro here is radical simplicity (DP02): the user selects what they
 want to MAKE, not which model runs it. A ``Preset`` is the curated mapping from a
 human outcome ("Photo", "Illustration", "Anime", "Logo", "Cinematic") to
-everything the generation stack needs — family (graph topology + prompt dialect),
-task, quality-tier parameters, and style prompt conventions layered on top of the
-model's own. Quality is chosen as ``fast|balanced|high``, never as steps/CFG.
+everything the generation stack needs — task, quality-tier parameters, and style
+prompt conventions layered on top of the model's own. Its only model choice is
+the cloud one; okuro names no local model. Quality is chosen as ``fast|balanced|high``, never as steps/CFG.
 
 Presets are data: a curated seed plus ``register()`` for extension. Resolution is
-pure and testable; the Studio REST layer binds a preset's family to a concrete
-installed model and feeds ``resolve()`` output into the generation facade.
+pure and testable; the Studio REST layer feeds ``resolve()`` output into the
+cloud provider (or, for an explicitly named model, its registered workflow).
 """
 
 from __future__ import annotations
@@ -77,8 +78,8 @@ class ModelChoice:
     never shows this; a power user opens the panel to see and switch.
     """
 
-    family: str                 # graph topology + prompt dialect this choice runs on
-    label: str                  # human name shown in the picker ("FLUX.1-dev")
+    family: str                 # prompt dialect this choice runs on
+    label: str                  # human name shown in the picker
     rationale: str              # why THIS model suits THIS style (one line)
     model_hint: str = ""        # preferred bundle name, fuzzy-matched to installed
     recommended: bool = False   # okuro's default pick for this style
@@ -130,77 +131,42 @@ class Preset:
         return ENGINE_CLOUD not in self.engines
 
 
-# Curated seed. Families reference okuro's existing graph builders + family
-# conventions; model_hint guides the first download but is not load-bearing.
+# Curated seed: styles + the cloud choice. No local model is named here —
+# okuro ships no produce model knowledge (owner D6, Onboarding v2 P5).
 PRESETS: dict[str, Preset] = {
     "photo": Preset(
         id="photo", label="Photo", description="Photorealistic images", modality=IMAGE,
-        icon="📷", family="sdxl", model_hint="RealVisXL",
+        icon="📷", family=CLOUD_FAMILY,
         style_positive="photorealistic, detailed, natural lighting",
         style_negative="cartoon, anime, illustration, 3d render",
-        choices=[
-            ModelChoice("sdxl", "RealVisXL", "Sharpest photoreal skin & texture; fast on your GPUs",
-                        model_hint="RealVisXL", recommended=True),
-            ModelChoice("flux", "FLUX.1-dev", "Best prompt-adherence, coherent hands & signage; slower, ~24GB VRAM",
-                        model_hint="FLUX.1-dev"),
-            cloud_choice("Strong photoreal with no GPU and nothing to download; daily cap"),
-        ]),
+        choices=[cloud_choice("Strong photoreal with no GPU and nothing to download; daily cap",
+                              recommended=True)]),
     "illustration": Preset(
         id="illustration", label="Illustration", description="Digital painting & illustration",
-        modality=IMAGE, icon="🎨", family="sdxl", model_hint="DreamShaperXL",
+        modality=IMAGE, icon="🎨", family=CLOUD_FAMILY,
         style_positive="digital illustration, painterly, concept art",
         style_negative="photo, photograph",
-        choices=[
-            ModelChoice("sdxl", "DreamShaperXL", "Versatile painterly concept-art look",
-                        model_hint="DreamShaper", recommended=True),
-            ModelChoice("flux", "FLUX.1-dev", "Cleaner composition from natural-language briefs",
-                        model_hint="FLUX.1-dev"),
-            cloud_choice("Plain-language briefs, no GPU; daily cap"),
-        ]),
+        choices=[cloud_choice("Plain-language briefs, no GPU; daily cap", recommended=True)]),
     "anime": Preset(
         id="anime", label="Anime", description="Anime & manga style", modality=IMAGE,
-        icon="✨", family="illustrious", model_hint="Illustrious",
+        icon="✨", family=CLOUD_FAMILY,
         style_positive="anime style", style_negative="photo, realistic, 3d",
-        choices=[
-            ModelChoice("illustrious", "Illustrious", "Booru-native; strongest anime coherence & tags",
-                        model_hint="Illustrious", recommended=True),
-            ModelChoice("pony", "Pony Diffusion XL", "Fine character & pose control via score tags",
-                        model_hint="Pony"),
-            cloud_choice("No GPU needed, but weaker anime coherence than the booru models"),
-        ]),
+        choices=[cloud_choice("Anime look with no GPU needed", recommended=True)]),
     "logo": Preset(
         id="logo", label="Logo", description="Clean vector-style logos & marks", modality=IMAGE,
-        icon="🏷️", family="sdxl", model_hint="SDXL",
+        icon="🏷️", family=CLOUD_FAMILY,
         style_positive="vector logo, flat design, minimal, clean, centered",
         style_negative="photo, realistic, texture, busy, gradient noise",
         tier_overrides={"balanced": {"resolution_buckets": ["1024x1024"]}},
-        choices=[
-            ModelChoice("sdxl", "SDXL base", "Flat, clean marks without photo over-detailing",
-                        model_hint="SDXL", recommended=True),
-            ModelChoice("flux", "FLUX.1-schnell", "Sharper, legible text inside the mark",
-                        model_hint="FLUX.1-schnell"),
-            cloud_choice("Best legible lettering inside a mark; no GPU, daily cap"),
-        ]),
+        choices=[cloud_choice("Legible lettering inside a mark; no GPU, daily cap",
+                              recommended=True)]),
     "cinematic": Preset(
         id="cinematic", label="Cinematic", description="Film-still, natural-language prompts",
-        modality=IMAGE, icon="🎬", family="flux", model_hint="FLUX.1-schnell",
+        modality=IMAGE, icon="🎬", family=CLOUD_FAMILY,
         style_positive="cinematic lighting, film still, shallow depth of field",
         default_tier="fast",
-        choices=[
-            ModelChoice("flux", "FLUX.1-schnell", "Natural-language film prompts, fast turnaround",
-                        model_hint="FLUX.1-schnell", recommended=True),
-            ModelChoice("sdxl", "Juggernaut XL", "Filmic color grade with tight parameter control",
-                        model_hint="Juggernaut"),
-            cloud_choice("Filmic look with no GPU; no seed or sampler control"),
-        ]),
-    # "poster" is cloud-ONLY, and that is a statement about capability, not about
-    # engines: the cloud model renders legible, correctly-kerned type (verified —
-    # a headline with a correct German umlaut), which no local SDXL/Flux
-    # checkpoint reliably does. Offering a local choice here would be offering a
-    # worse result under the same promise. Contrast the deleted "scene" preset,
-    # which was photoreal-via-cloud and therefore just "photo" with a different
-    # renderer — that one was engine leakage and is now a choice under "photo".
-    #
+        choices=[cloud_choice("Filmic look with no GPU; no seed or sampler control",
+                              recommended=True)]),
     # style_positive fights a measured failure mode: without it the model renders
     # a PHOTOGRAPH of a poster hanging on a wall (paper edges, drop shadow) rather
     # than the artwork. Fixed, verified across live runs. The separate invented-
@@ -217,10 +183,7 @@ PRESETS: dict[str, Preset] = {
             "balanced": {"resolution_buckets": ["1024x1024"]},
             "high": {"resolution_buckets": ["1376x768"]},
         },
-        choices=[
-            cloud_choice("Renders real, legible type — local checkpoints garble it",
-                         recommended=True),
-        ]),
+        choices=[cloud_choice("Renders real, legible type", recommended=True)]),
 }
 
 
@@ -254,9 +217,8 @@ def resolve(preset_id: str, *, tier: Optional[str] = None,
     style_positive, style_negative}``. ``params`` is the tier default merged with
     the preset's per-tier overrides. Raises ``KeyError`` for an unknown preset.
 
-    ``choice`` binds the resolution to one option: its engine and family win, so
-    picking the cloud option under "Photo" yields the natural-language family
-    rather than sdxl. Without it, the preset's own defaults apply.
+    ``choice`` binds the resolution to one option: its engine and family win.
+    Without it, the preset's own defaults apply.
 
     Note when the resolved engine is cloud: the sampler/steps/cfg in ``params``
     are meaningless to a bridge provider, which exposes no such controls — only

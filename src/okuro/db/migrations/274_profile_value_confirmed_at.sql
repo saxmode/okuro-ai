@@ -1,0 +1,26 @@
+-- <!-- AGENT_HEADER
+-- role: code
+-- purpose: 274_profile_value_confirmed_at — the date the owner last said
+--   "still true" about a profile v2 value (interview mode, plan c5cd5218 §4).
+-- index: content
+-- AGENT_HEADER_END -->
+--
+-- Interview mode about a person (owner decision e2c7245b) re-checks the
+-- owner's own answers once they are older than 3 months. A "Still true"
+-- keeps the value and refreshes its date — without a history row (the op
+-- CHECK of person_profile_history allows add/update/delete only, and the
+-- value did not change; the interview session row is the record).
+--
+--   confirmed_at  NULL until the owner confirms the value; set to
+--                 datetime('now') by survey_about.confirm; set back to NULL
+--                 by every store.write_values upsert (a write refreshes
+--                 updated_at, which is then the newer date).
+--
+-- How old a value is = coalesce(confirmed_at, updated_at), same text format
+-- as updated_at. Person merge, import Remove and the survey's not-sure
+-- restore carry the column (tests/peer/test_interview_mode.py guards the
+-- merge copy against PRAGMA table_info, so the next new column is caught).
+--
+-- Rollback: ALTER TABLE person_profile_values DROP COLUMN confirmed_at;
+
+ALTER TABLE person_profile_values ADD COLUMN confirmed_at TEXT;

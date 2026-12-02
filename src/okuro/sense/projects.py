@@ -9,8 +9,10 @@
 #   def register_project
 #   def update_project
 #   def update_project_agent
+#   def retire_project
 #   def scan_projects
 #   def _detect_stack
+#   def project_for_path
 # AGENT_HEADER_END -->
 """Project registry — CRUD for projects table.
 
@@ -18,6 +20,7 @@ Ported from tm-launcher brain/projects.py.
 """
 
 import json
+import re
 import os
 from pathlib import Path
 
@@ -79,8 +82,64 @@ def list_projects(active_only: bool = True, include_provisional: bool = True) ->
     return "\n".join(lines)
 
 
-def get_project(slug_or_path: str) -> str | None:
-    """Get project details including project-scoped memories."""
+# Width of one Learnings pointer's body excerpt (chars). Same order as the
+# system memory pointers (sections._POINTER_BODY_SYSTEM): enough to judge
+# whether to open it, the handle carries the rest.
+LEARNING_POINTER_CHARS = 80
+LEARNINGS_POINTER_HEADING = (
+    "### Learnings (pointers — open with `read_memory(memory_id='<→handle>')`)"
+)
+
+
+#: Subagent charter: the charter's first paragraph (its purpose statement), cut
+#: here, plus a pointer to the full text. MEASURED 2026-10-08: the okuro-produce
+#: charter was 7,943 of a 14,549-char project section — re-read on each of the
+#: 42-60 API calls of a subagent spawn.
+CHARTER_LEAD_MAX_CHARS = 600
+CHARTER_POINTER_MARK = "full charter on demand:"
+
+
+def render_charter(pid: str, charter: str | None, mode: str = "full") -> list[str]:
+    """The ``### Charter`` block as lines; [] when there is no charter.
+
+    ``mode="full"`` (every human/direct caller) renders it whole, as before.
+    ``mode="lead"`` (the subagent slice) renders the first paragraph — every
+    charter opens with what the project is FOR, the line that steers a
+    judgement call — and a pointer to ``get_project_charter``. A charter no
+    longer than its lead renders whole: there is nothing to point at.
+    """
+    text = (charter or "").strip()
+    if not text:
+        return []
+    lines = ["### Charter"]
+    if mode != "lead":
+        return lines + [text]
+    lead = next((p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()), "")
+    if len(lead) > CHARTER_LEAD_MAX_CHARS:
+        lead = lead[:CHARTER_LEAD_MAX_CHARS - 1].rstrip() + "…"
+    if lead == text:
+        return lines + [text]
+    return lines + [
+        lead,
+        f"_Lead only ({len(lead):,} of {len(text):,} chars) — {CHARTER_POINTER_MARK} "
+        f"`get_project_charter(slug='{pid}')`_",
+    ]
+
+
+def get_project(slug_or_path: str, learnings: str = "full",
+                charter: str = "full") -> str | None:
+    """Get project details including project-scoped memories.
+
+    ``learnings`` picks how the project's top-10 memories render:
+      * ``"full"`` (default, every human/direct caller) — topic + body cut at
+        500 chars, exactly as before;
+      * ``"pointers"`` — one line per memory, ``[topic] <first ~80 chars>
+        →<8-char handle>``. For a headless dispatched subagent that re-reads
+        its packet on every call: the same 10 memories stay visible, bodies
+        come on demand, and the handle makes each one openable by id (the
+        full form carries no id, so a body cut at 500 chars was reachable
+        only by guessing a semantic query).
+    """
     from okuro.db import get_db
 
     db = get_db()
@@ -130,26 +189,41 @@ def get_project(slug_or_path: str) -> str | None:
     # doctrine (architecture, core job, axioms). Rendered high (right after
     # the identity fields, before churn-y learnings) so it anchors the
     # agent's model of the project before task-specific noise.
-    if row.get("charter"):
+    charter_lines = render_charter(pid, row.get("charter"), charter)
+    if charter_lines:
         lines.append("")
-        lines.append("### Charter")
-        lines.append(row["charter"].strip())
+        lines.extend(charter_lines)
 
     # Project-scoped memories
     memories = db.fetchall(
-        "SELECT topic, content, confidence FROM agent_memory "
+        "SELECT id, topic, content, confidence, authority, owner_quote, quote_status FROM agent_memory "
         "WHERE project = ? AND confidence > 0.3 "
         "ORDER BY confidence DESC, created_at DESC LIMIT 10",
         (pid,),
     )
-    if memories:
+    from okuro.sense.provenance import POINTER_QUOTE_MAX as _POINTER_QUOTE_MAX, label as _prov_label
+
+    if memories and learnings == "pointers":
+        lines.append("")
+        lines.append(LEARNINGS_POINTER_HEADING)
+        for m in memories:
+            body = " ".join((m["content"] or "").split())
+            if len(body) > LEARNING_POINTER_CHARS:
+                body = body[:LEARNING_POINTER_CHARS - 1].rstrip() + "…"
+            mid = (m.get("id") or "")[:8]
+            handle = f" →{mid}" if mid else ""
+            prov = _prov_label(m.get("authority"), m.get("owner_quote"), m.get("quote_status"),
+                               quote_max=_POINTER_QUOTE_MAX)
+            lines.append(f"- [{m['topic']}] {body}{handle} · {prov}")
+    elif memories:
         lines.append("")
         lines.append("### Learnings")
         for m in memories:
             content = m['content']
             if len(content) > 500:
                 content = content[:500] + "..."
-            lines.append(f"- [{m['topic']}] {content}")
+            prov = _prov_label(m.get("authority"), m.get("owner_quote"), m.get("quote_status"))
+            lines.append(f"- [{m['topic']}] {content} · {prov}")
 
     # Last progress
     progress = db.fetchone(
@@ -461,6 +535,93 @@ def update_project_agent(slug: str, **fields) -> str:
     return update_project(slug, **fields)
 
 
+# Tables whose project-tagged rows are the index itself, not knowledge. They
+# are reclaimed by retirement, never a reason to refuse it.
+_INDEX_TABLE_PREFIXES = ("cortex_", "vec_cortex")
+
+
+def retire_project(slug: str, *, force: bool = False, dry_run: bool = False) -> dict:
+    """Retire a project on BOTH axes and retract its cortex index.
+
+    The lifecycle path for a local root that should never have been a project
+    (an agent-registered vendor tree, a test fixture). ``deactivate_root``
+    is the wrong tool for that: it stops scanning only, so the project keeps
+    resolving in bootstraps and its docs keep answering searches.
+
+    Sets ``active = 0`` and ``indexed = 0`` (agents stop seeing it, cortex
+    stops scanning it), then tombstones every live doc of the project that no
+    other configured root covers. Nothing on disk is touched; the row stays,
+    so ``okuro cortex add <path>`` brings it back.
+
+    Refuses when an ACTIVE project owns rows outside the index — memories,
+    progress, artifacts, sessions. Retiring hides all of them from every
+    bootstrap (the 2026-07-13 amnesia), so that takes ``force=True`` after a
+    human has looked at the returned ``tagged`` counts.
+    """
+    from okuro.cortex.reclaim import (
+        count_live_docs,
+        find_unregistered_live_docs,
+        reconcile_unregistered,
+    )
+    from okuro.db import get_db
+    from okuro.sense.subjects import _project_tag_tables, _tag_counts
+
+    db = get_db()
+    row = db.fetchone(
+        "SELECT id, active, indexed FROM projects WHERE id = ?", (slug,)
+    )
+    if not row:
+        return {"slug": slug, "action": "not_found"}
+
+    counts = _tag_counts(db, _project_tag_tables(db), slug)
+    tagged = {
+        t: n for t, n in counts.items() if not t.startswith(_INDEX_TABLE_PREFIXES)
+    }
+    result = {
+        "slug": slug,
+        "was": {"active": row["active"], "indexed": row["indexed"]},
+        "tagged": tagged,
+    }
+    # Only a flip from active=1 hides anything; an already-hidden project
+    # (a removed managed repo, an old fixture) loses nothing by retiring.
+    if tagged and row["active"] and not force:
+        result["action"] = "refused"
+        result["reason"] = (
+            f"{slug} owns {sum(tagged.values())} row(s) outside the index "
+            f"({', '.join(f'{t}={n}' for t, n in sorted(tagged.items()))}). "
+            "Retiring hides them from every bootstrap — re-run with force once "
+            "that is intended."
+        )
+        return result
+
+    if dry_run:
+        # The flags have not flipped yet, so the project's own root still
+        # covers its docs; measure against the configuration as it WILL be.
+        from okuro.cortex.reclaim import configured_root_paths
+
+        own = db.fetchone("SELECT path FROM projects WHERE id = ?", (slug,))["path"]
+        roots = [
+            p for p in (configured_root_paths(db) or [])
+            if not own or (str(p) != os.path.normpath(own)
+                           and str(p) != str(Path(own).resolve(strict=False)))
+        ]
+        result["action"] = "dry_run"
+        result["docs_to_tombstone"] = count_live_docs(
+            db, find_unregistered_live_docs(db, roots, project=slug)
+        )
+        return result
+
+    db.execute(
+        "UPDATE projects SET active = 0, indexed = 0, updated_at = datetime('now') "
+        "WHERE id = ?",
+        (slug,),
+    )
+    db.conn.commit()
+    result["reclaimed"] = reconcile_unregistered(db, project=slug)
+    result["action"] = "retired"
+    return result
+
+
 def get_project_charter(slug: str) -> str | None:
     """Return the RAW charter text for a project (None if unset).
 
@@ -558,3 +719,65 @@ def _detect_stack(project_path: str) -> list[str]:
     if (p / "docker-compose.yml").exists() or (p / "docker-compose.yaml").exists():
         stack.append("docker")
     return stack or ["unknown"]
+
+
+# ── which project owns a path ──────────────────────────────────────────
+
+
+def project_for_path(path: str | None, projects: list[dict] | None = None,
+                     db=None) -> str | None:
+    """The registered project that OWNS ``path``, or None — THE one resolver.
+
+    The project whose own ``projects.path`` equals ``path`` or is its longest
+    ancestor wins: a task working in ``<repo>/src/x`` belongs to the repo's
+    project. Owner ruling 2026-10-29 unified three copies on this rule; the two
+    older ones matched the path exactly, which resolved 7 of 31 live task
+    paths, this rule 27 of 32.
+
+    Two things it never does, both measured:
+
+    * ``observes_path`` is never read. Watching a tree is not owning it — an
+      observer must not capture work in the owner's tree (migration 131,
+      tests/sense/test_project_path_ownership.py) — and as a fallback for
+      unowned trees it resolved zero extra task paths.
+    * A project registered AT the home directory or an ancestor of it owns that
+      exact path only, never by prefix. A provisional row whose id and path
+      are the home directory exists; by prefix it would have "owned" 8 task
+      paths (other repos, the Desktop, okuro's own task dirs) — a guess
+      posing as a fact.
+
+    Active and inactive projects both count: ownership does not lapse when a
+    project goes quiet. ``projects`` may be passed (rows with ``id``, ``path``)
+    to resolve many paths against one read; otherwise it is read from ``db``
+    (default: the okuro DB). Never raises on a bad row.
+    """
+    if not path:
+        return None
+    if projects is None:
+        if db is None:
+            from okuro.db import get_db
+
+            db = get_db()
+        projects = db.fetchall("SELECT id, path FROM projects") or []
+    target = os.path.normpath(str(path))
+    home = os.path.normpath(os.path.expanduser("~"))
+    best_id, best_len = None, -1
+    for p in projects:
+        root = p.get("path") if isinstance(p, dict) else None
+        if not root or not os.path.isabs(str(root)):
+            continue        # "unknown/<slug>" placeholders own nothing
+        root = os.path.normpath(str(root))
+        if target == root:
+            hit = len(root)
+        elif target.startswith(root.rstrip(os.sep) + os.sep) and not _too_broad(root, home):
+            hit = len(root)
+        else:
+            continue
+        if hit > best_len:
+            best_id, best_len = p["id"], hit
+    return best_id
+
+
+def _too_broad(root: str, home: str) -> bool:
+    """A root that is the home directory or one of its ancestors ("/", "/home")."""
+    return root == home or home.startswith(root.rstrip(os.sep) + os.sep) or root == os.sep

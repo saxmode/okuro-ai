@@ -25,11 +25,17 @@
  * okuro-prism's own history to be read first. So no GALLERY section is declared
  * and the page stays reachable at its legacy path, named in `routes.ts::UNHOMED`
  * where an unplaced leaf is supposed to be named rather than swallowed.
+ *
+ * THE SWITCH (DOCUMENTS · DECK · REDLINE) IS PUBLISHED HERE, not by a page:
+ * none of the three pages publishes into the plate, so the mount owns the slot
+ * and every section stays reachable without typing its URL.
  */
 
-import { lazy } from "react";
+import { lazy, useMemo } from "react";
 import { Route, Routes } from "react-router";
 import { retryOnce } from "@/lib/lazy-with-retry";
+import { useSectionTitle } from "../components/PageTitle";
+import { SectionSwitch } from "../components/SectionSwitch";
 import type { LeafViewProps } from "../views/registry";
 import { sectionSlugs } from "../views/sections";
 
@@ -47,7 +53,23 @@ const SLUGS = sectionSlugs("deliver", "prism");
 const DECK = SLUGS.indexOf("deck");
 const REDLINE = SLUGS.indexOf("redline");
 
-export default function DeliverPrism({ id, view }: LeafViewProps) {
+export default function DeliverPrism({ id, view, onSelectView }: LeafViewProps) {
+  const header = useMemo(
+    () => ({
+      actions: (
+        <SectionSwitch
+          topic="deliver"
+          leaf="prism"
+          view={view}
+          onSelectView={onSelectView}
+          ariaLabel="Prism"
+        />
+      ),
+    }),
+    [view, onSelectView],
+  );
+  useSectionTitle(header);
+
   if (REDLINE >= 0 && view === REDLINE) {
     if (!id) return <RedlinePage />;
     return (

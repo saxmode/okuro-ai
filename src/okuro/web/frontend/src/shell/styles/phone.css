@@ -1,0 +1,320 @@
+/* SPDX-License-Identifier: Apache-2.0
+   ============================================================================
+   THE PHONE FORM OF THE FRAME — `phone/PhoneShell.tsx`, option A (2026-09-25).
+   ============================================================================
+
+   Every rule is scoped under `.ph`, which only exists when `usePhoneShell()`
+   matches, so nothing here can reach the desktop plane.
+
+   UNITS. The root is 50% (tokens.css), so 1rem = 8px and every `--sh-s-N` is N
+   pixels. Touch sizes are `--sh-s-*` sums: 44 = s-32 + s-12, 56 = s-48 + s-8.
+
+   HEIGHT. `100dvh`, not `100vh`: on iOS `100vh` is the height with the toolbar
+   hidden, which would put the footer under the toolbar. SAFE AREAS.
+   `viewport-fit=cover` (index.html) lets the ground reach the notch and the
+   home indicator; the blob and the footer pad themselves out of both.
+   ============================================================================ */
+
+.ph{
+  --ph-tap:calc(var(--sh-s-32) + var(--sh-s-12));      /* 44 */
+  --ph-tabs-h:calc(var(--sh-s-48) + var(--sh-s-12) + var(--sh-s-4)); /* 64 */
+  --ph-chips-h:calc(var(--ph-tap) + var(--sh-s-8));    /* 52: chips + 4px each side */
+  --ph-foot-h:calc(var(--ph-chips-h) + var(--ph-tabs-h) + env(safe-area-inset-bottom));
+  --ph-gutter:var(--sh-s-16);
+  --ph-top:calc(var(--sh-s-12) + env(safe-area-inset-top));
+  position:fixed;inset:0;height:100dvh;overflow:hidden;
+  /* The shell's own typography and ground — the same four values `.app` sets. */
+  background:var(--sh-ground);color:var(--sh-ink);
+  font-family:var(--sh-font);font-size:var(--font-size-sm,14px);
+  line-height:var(--type-body-line,1.6)}
+
+.ph-chip:focus-visible,.ph-tab:focus-visible,.ph-row:focus-visible{
+  outline:2px solid var(--sh-accent);outline-offset:-2px}
+
+/* ------------------------------------------------------------------- main */
+.ph-main{position:absolute;inset:0;overflow-y:auto;overflow-x:hidden;
+  /* the browser keeps vertical pan and pinch; a horizontal drag is the section
+     swipe (`useSectionSwipe`). An inner scroller keeps its own pan: touch-action
+     is only intersected up to the nearest scrolling box. */
+  touch-action:pan-y pinch-zoom;
+  overscroll-behavior-y:contain;-webkit-overflow-scrolling:touch;
+  display:flex;flex-direction:column}
+
+/* THE HEIGHT CHAIN — why NOTES works now.
+   ---------------------------------------------------------------------------
+   Full-height pages (notes, chat, flow, workflows, people, slides) size their
+   root `h-full` and put their own scroller inside it. A percentage height only
+   resolves against a DEFINITE parent height; an `auto`-height pane gives it
+   nothing, and measured on /know/notes the editor's column came out 164px tall
+   and clipped the note away. `flex:1 0 0` at every level makes each box's
+   post-flex size definite (css-flexbox §9.8) — the viewport, less the paddings
+   and the title — while `min-height:auto` still lets a long page grow past it
+   and scroll `.ph-main` as before. One rule for the class of page, no page edit. */
+.ph-leaf{flex:1 0 0;display:flex;flex-direction:column;min-width:0;
+  padding:var(--ph-top) max(var(--ph-gutter), env(safe-area-inset-right))
+          calc(var(--ph-foot-h) + var(--sh-s-16)) max(var(--ph-gutter), env(safe-area-inset-left))}
+.ph .c-panes{flex:1 0 0;display:flex;flex-direction:column;overflow:visible}
+.ph .c-panes > .pane{flex:1 0 0;opacity:1;pointer-events:auto}
+
+/* A topic change slides the incoming leaf in from the side its topic sits on —
+   the desktop direction law, read on one axis with one leaf. */
+.ph-leaf[data-dir=next]{animation:ph-in-next var(--motion-fast,350ms) var(--sh-curve-clamped) backwards}
+.ph-leaf[data-dir=prev]{animation:ph-in-prev var(--motion-fast,350ms) var(--sh-curve-clamped) backwards}
+@keyframes ph-in-next{from{transform:translateX(24%);opacity:0}to{transform:none;opacity:1}}
+@keyframes ph-in-prev{from{transform:translateX(-24%);opacity:0}to{transform:none;opacity:1}}
+
+/* THE TITLE SLOT. `.c-slot` is the desktop track's class — reused so the portal
+   target is the same element — but none of the track's geometry applies: it is
+   a plain block at the top of the scroll. */
+.ph .ph-title{position:static;inset:auto;transform:none;opacity:1;transition:none;
+  width:auto;height:auto;flex:0 0 auto;margin:0 0 var(--sh-s-16)}
+.ph .ph-title .c-band{height:auto;padding:0;overflow:visible;align-items:flex-start}
+.ph .ph-title .c-band-row{align-items:center;row-gap:var(--sh-s-8)}
+.ph .ph-title .c-title{font-size:var(--font-size-xl,20px);line-height:1.25;
+  white-space:normal;overflow-wrap:anywhere;text-box:normal}
+/* The leaf's own controls take their own line under the title and wrap. */
+.ph .ph-title .c-band-actions{flex:1 0 100%;margin-left:0;
+  flex-wrap:wrap;gap:var(--sh-s-8);font-size:var(--font-size-sm,14px)}
+.ph .ph-title .c-band-actions button,
+.ph .ph-title .c-band-actions input,
+.ph .ph-title .c-band-actions [role="radiogroup"] > *{
+  height:auto;min-height:var(--ph-tap);font-size:var(--font-size-sm,14px)}
+/* 16px in a focused input is what stops iOS zooming the page. */
+.ph .ph-title .c-band-actions input{flex:1 1 12rem;min-width:0;font-size:16px}
+.ph .ph-title .c-band-actions svg{width:var(--sh-s-16);height:var(--sh-s-16)}
+.ph .ph-title .c-band-back{width:var(--ph-tap);height:var(--ph-tap);flex:0 0 auto;
+  justify-content:center;
+  /* the desktop band hangs the arrow in the gutter (negative margin); a phone's
+     gutter is 16px, so the arrow comes back into the row */
+  margin-left:calc(-1 * var(--sh-s-12))}
+
+/* ------------------------------------------------------------- the footer
+   BOTH LEVELS, BOTTOM UP: leaf chips, then topics. It overlays the leaf rather
+   than taking a row, so hiding it gives the leaf the whole screen; the leaf's
+   bottom padding keeps its last row reachable while it is shown. */
+.ph-foot{position:absolute;left:0;right:0;bottom:0;z-index:2;
+  display:flex;flex-direction:column;
+  padding:0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  background:color-mix(in srgb, var(--sh-ground) 88%, transparent);
+  -webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
+  border-top:1px solid var(--sh-hairline);
+  transform:translateY(0);
+  transition:transform var(--motion-fast,350ms) var(--sh-curve-clamped)}
+.ph[data-foot-hidden] .ph-foot{transform:translateY(100%)}
+
+/* The leaf chips: ONE row, scrolled sideways, never wrapped. */
+.ph-chips{display:flex;align-items:center;gap:var(--sh-s-4);height:var(--ph-chips-h);
+  padding:0 var(--sh-s-8);
+  overflow-x:auto;overscroll-behavior-x:contain;scroll-snap-type:x proximity;
+  scrollbar-width:none;
+  /* the fade tells a thumb there is more to the side */
+  mask-image:linear-gradient(to right, transparent 0, #000 var(--sh-s-8),
+                             #000 calc(100% - var(--sh-s-16)), transparent 100%)}
+.ph-chips::-webkit-scrollbar{display:none}
+.ph-chip{flex:0 0 auto;scroll-snap-align:center;
+  display:inline-flex;align-items:center;gap:var(--sh-s-8);
+  height:var(--ph-tap);padding:0 var(--sh-s-12);border-radius:var(--radius-full,9999px);
+  font-size:var(--font-size-xs,12px);letter-spacing:.08em;text-transform:uppercase;
+  color:var(--sh-ink-dim);white-space:nowrap}
+.ph-chip svg{width:var(--sh-s-16);height:var(--sh-s-16)}
+.ph-chip[aria-current=page]{color:var(--sh-ink);background:var(--sh-overlay-hover);
+  box-shadow:inset 0 0 0 1px var(--sh-hairline)}
+
+.ph-tabs{display:grid;grid-template-columns:repeat(6, minmax(0, 1fr));
+  border-top:1px solid var(--sh-hairline)}
+
+/* THE BLOB, FIRST IN THE BAR. The desktop `.sb-blob` is centred in a 230px
+   panel by offsets and a translate; here it is a square in the middle of
+   its tab cell, and the engine sizes its buffer from that box. No background of
+   its own and none on the button — the footer's ground is the only surface.
+   Under reduced motion the canvas does not mount and `.sb-blob` paints its
+   static gradient instead; at 36px that reads as the blob, not as a disc that
+   fills the cell. */
+.ph-tab.ph-blob{position:relative;justify-content:center;padding-top:0}
+/* 56px — the owner: "blobb bigger". It fills the cell's height and reads as the
+   bar's anchor rather than a sixth icon. */
+.ph-blob .sb-blob{position:relative;left:auto;top:auto;transform:none;margin:0;
+  width:calc(var(--sh-s-48) + var(--sh-s-8));height:calc(var(--sh-s-48) + var(--sh-s-8));flex:0 0 auto;
+  transition:opacity var(--motion-fast,350ms) ease}
+/* One blob at a time: while the panel is up, its own blob IS this one. */
+.ph[data-panel-open] .ph-tabs .ph-blob .sb-blob{opacity:0}
+.ph-blob .sb-blob:not(:has(> canvas)){width:calc(var(--sh-s-32) + var(--sh-s-8));height:calc(var(--sh-s-32) + var(--sh-s-8))}
+.ph-blob .sb-orb{pointer-events:none}
+.ph-tab{display:flex;flex-direction:column;align-items:center;justify-content:flex-start;gap:var(--sh-s-4);
+  height:var(--ph-tabs-h);min-width:0;
+  /* THE ICON SITS 14px BELOW THE BAR'S TOP EDGE — the owner, 2026-09-25:
+     "double the distance between icon and top end of the bottom bar". It was
+     7 (centred in 56). 13 + the bar's 1px hairline = 14. */
+  padding-top:calc(var(--sh-s-12) + 1px);
+  font-size:var(--font-size-2xs,10px);font-weight:700;letter-spacing:.14em;
+  color:var(--sh-ink-dim)}
+.ph-tab svg{width:var(--sh-s-24);height:var(--sh-s-24)}
+.ph-tab span{max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.ph-tab[aria-current=true]{color:var(--sh-ink)}
+.ph-tab[aria-current=true] svg{stroke-width:2.4}
+
+@media (prefers-reduced-motion: reduce){
+  .ph-leaf[data-dir]{animation:none}
+  .ph-foot{transition:none}}
+
+/* ------------------------------------------------- landscape: one row
+   A phone held sideways has ~390px of height; chips over tabs would be 28% of
+   it. So the footer becomes one row — topic icons, then the leaf chips — and
+   still hides on scroll. */
+@media (max-height: 500px){
+  .ph{--ph-foot-h:calc(var(--ph-tap) + var(--sh-s-8) + env(safe-area-inset-bottom))}
+  .ph-foot{flex-direction:row-reverse;align-items:center}
+  .ph-chips{flex:1 1 auto;min-width:0}
+  .ph-tabs{display:flex;border-top:0;border-right:1px solid var(--sh-hairline);
+    padding:0 var(--sh-s-4) 0 max(var(--sh-s-4), env(safe-area-inset-left))}
+  .ph-tab{position:relative;width:var(--ph-tap);height:var(--ph-tap)}
+  .ph-tab span{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+  .ph-tab[aria-current=true]{background:var(--sh-overlay-hover);border-radius:var(--radius-md,2rem)}
+}
+
+/* ------------------------------------------------------------- the panel
+   THE DESKTOP SIDE PANEL (`Sidebar`), UNCHANGED, IN A BOTTOM SHEET. Its own
+   stylesheet already lays it out as a column — head, blob centred in the free
+   space, the bottom-anchored stack — so the sheet only has to give it a box:
+   the full width, most of the height, and the panel's ground. The two width
+   names it reads (`--sh-sidebar-open`, `--sh-sidebar-w`) are bound to the
+   sheet's width so the picker and the insets follow. */
+.ph-panel{--sh-sidebar-open:100vw;--sh-sidebar-w:100vw;
+  /* the sheet portals to <body>, outside `.ph`, so it restates the one size it reads */
+  --ph-tap:calc(var(--sh-s-32) + var(--sh-s-12));
+  /* Derived at :root from the desktop's 300px, so they are restated against
+     the sheet's width: the stack's width, and the pin row's pitch, which here
+     spreads the five pins across the panel instead of bunching them left. */
+  --sh-sb-picker-w:calc(100vw - 2 * var(--sh-sb-inset));
+  --sh-sb-icon-pitch:calc((100vw - 2 * var(--sh-sb-inset) - var(--sh-icon)) / 4);
+  /* The desktop hairlines bleed through the frame's own 16px left inset to the
+     window edge; the sheet has no such inset, so the bleed is the panel's own. */
+  --sh-sb-bleed:var(--sh-sb-inset);
+  height:min(92dvh, 100%);max-height:none;
+  padding:0 0 env(safe-area-inset-bottom);gap:0;
+  background:var(--sh-ground);color:var(--sh-ink);
+  font-family:var(--sh-font);font-size:var(--font-size-sm,14px);line-height:var(--type-body-line,1.6);
+  border-top:1px solid var(--sh-hairline);border-radius:var(--sh-s-16) var(--sh-s-16) 0 0;
+  overflow-y:auto;overscroll-behavior:contain;
+  animation-duration:380ms !important;animation-timing-function:cubic-bezier(0.32, 0.72, 0, 1) !important}
+.ph-panel > .sidebar{flex:1 1 0;width:100%;min-height:0;position:relative}
+/* THE BLOB TAKES THE SPACE THAT IS LEFT. The desktop anchors it on 50% of a
+   ~1000px panel, which leaves the stack clear. A sheet is ~700px, and at 50%
+   the 230px blob landed on the quote (measured: blob 313..543, quote from 458).
+   Here it is a flex item between the head and the stack instead: it asks for
+   230, centres in what is free, and shrinks when a row opens — the same
+   "sizes itself from the space that is left" the desktop column documents. */
+/* The desktop slot is a positioning box; here the blob itself is the flex
+   item, so the slot steps out of the box tree. */
+.ph-panel .sb-blob-slot{display:contents}
+.ph-panel .sb-blob{position:relative;left:auto;top:auto;transform:none;
+  flex:0 1 var(--sh-blob-open, 230px);min-height:0;width:auto;height:auto;
+  aspect-ratio:1;margin:auto}
+/* The arrow says what it does here: the panel goes DOWN, not left. */
+.ph-panel .sb-arrow{transform:rotate(-90deg)}
+.ph-panel .sb-head{padding-top:var(--sh-s-16);height:auto;min-height:var(--ph-tap)}
+.ph-panel-grip{width:var(--sh-s-48);height:var(--sh-s-4);border-radius:var(--sh-s-4);
+  margin:var(--sh-s-8) auto 0;background:var(--sh-hairline);flex:0 0 auto}
+/* The corner plate's actions, bottom right where the desktop keeps them. */
+.ph-panel-actions{display:flex;justify-content:flex-end;gap:var(--sh-s-4);
+  padding:var(--sh-s-8) var(--sh-s-16) var(--sh-s-16);border-top:1px solid var(--sh-hairline)}
+.ph-panel-actions > *{width:var(--ph-tap);height:var(--ph-tap);display:inline-flex;
+  align-items:center;justify-content:center;color:var(--sh-ink-dim)}
+.ph-panel-actions svg{width:var(--sh-s-24);height:var(--sh-s-24)}
+
+/* HEALTH ON A PHONE. The bell rides the panel's action row and the count also
+   sits on the blob tab, the panel's door, so the closed frame still shows it.
+   The panel renders in the frame's overlay layer (`#sh-overlay`, inside `.ph`)
+   and opens after the sheet closes (PhoneShell): a card one gap above the
+   footer (`--sh-overlay-bottom`, which drops to the safe area when the footer
+   hides), the gutter on the sides, the frame's top inset (`--ph-top`) above.
+   Until 2026-10-06 it sat on <body>, could not read the footer's edge, and ran
+   102px under the footer at 390x844. */
+.ph-blob .sh-alert-count{top:var(--sh-s-4);right:auto;left:calc(50% + var(--sh-s-8))}
+.ph-panel-actions .sh-health-bell{position:relative}
+.ph-panel-actions .sh-alert-count{top:var(--sh-s-4);right:var(--sh-s-4)}
+.sh-health-host[data-frame=phone]{position:fixed;z-index:8;
+  left:max(var(--sh-s-16), env(safe-area-inset-left));
+  right:max(var(--sh-s-16), env(safe-area-inset-right));
+  bottom:calc(var(--sh-overlay-bottom) + var(--sh-s-16));
+  width:auto;max-height:calc(100dvh - var(--ph-top) - var(--sh-overlay-bottom) - var(--sh-s-16))}
+
+/* ---------------------------------------------------------------- sheets */
+.ph-sheet{font-family:var(--sh-font);gap:var(--sh-s-16);overflow-y:auto;
+  width:min(85vw, 42rem);
+  padding:calc(var(--sh-s-16) + env(safe-area-inset-top)) max(var(--sh-s-16), env(safe-area-inset-right))
+          max(var(--sh-s-16), env(safe-area-inset-bottom)) var(--sh-s-16)}
+.ph-sheet-title{font-size:var(--font-size-lg,18px);letter-spacing:.18em}
+.ph-sheet-sec{display:flex;flex-direction:column;gap:var(--sh-s-8)}
+.ph-sheet-h{font-size:var(--font-size-xs,12px);letter-spacing:.14em;color:var(--sh-ink-dim);margin:0}
+.ph-meter{min-height:var(--sh-s-48)}
+.ph-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
+.ph-row,.ph-row-feedback{display:flex;align-items:center;gap:var(--sh-s-12);width:100%;
+  min-height:var(--ph-tap);padding:0 var(--sh-s-8);border-radius:var(--radius-md,2rem);
+  font-size:var(--font-size-sm,14px);color:var(--sh-ink);text-align:left}
+.ph-row svg{width:var(--sh-s-24);height:var(--sh-s-24);color:var(--sh-ink-dim)}
+.ph-row:active{background:var(--sh-overlay-hover)}
+.ph-row-feedback > :first-child{width:var(--ph-tap);height:var(--ph-tap);
+  display:inline-flex;align-items:center;justify-content:center}
+
+/* THE CONFIG OPENER ON A PHONE — above the footer while it shows, down to the
+   corner when it hides on scroll (the owner: "if scrolled, it goes down and
+   stays bottom right"). It rides `--sh-overlay-bottom`, which is ALSO what a
+   page's own bottom drawer reads, so both clear the footer the same way. */
+.ph{--sh-overlay-bottom:var(--ph-foot-h)}
+.ph[data-foot-hidden]{--sh-overlay-bottom:env(safe-area-inset-bottom)}
+.ph .sh-fab-mount{position:absolute;z-index:3;
+  right:max(var(--ph-gutter), env(safe-area-inset-right));
+  bottom:calc(var(--sh-overlay-bottom) + var(--sh-s-12))}
+.ph[data-panel-open] .sh-fab-mount{visibility:hidden}
+
+/* THE CHAT'S PEEK (shell/chat/peek.ts) — while okuro works on the page the chat
+   sheet is down to a slim bar at the bottom edge (chat-panel.css). The footer
+   steps aside for it, the way it hides on scroll, and everything that rides the
+   lane (config opener, a page's bottom drawer) clears the peek instead. After
+   the foot-hidden rule: same specificity, the peek wins. */
+.ph[data-chat-peek] .ph-foot{transform:translateY(100%)}
+.ph[data-chat-peek]{--sh-overlay-bottom:var(--ph-peek-h)}
+
+/* A PAGE'S OWN BOTTOM SHEET RIDES THE SAME LANE — class rule, one attribute.
+   A leaf that pins something to the screen bottom (`fixed bottom-0`: the task
+   decision sheet, the downloads tray) marks it `data-lane="bottom"` (flush) or
+   `data-lane="bottom-float"` (a card with a gap) and the frame lifts it above
+   the footer, and back down when the footer hides. Measured 2026-09-27 before
+   this rule: on a task waiting for a decision, "Override & continue" sat at
+   736..768px under the footer (top 726) — elementFromPoint hit the footer, so
+   the one action the page exists for could not be tapped. Scoped to `.ph`, so
+   the desktop plane keeps the page's own `md:` placement. Guarded by
+   test_no_parked_control_under_the_footer. */
+.ph [data-lane=bottom]{bottom:var(--sh-overlay-bottom)}
+.ph [data-lane=bottom-float]{bottom:calc(var(--sh-overlay-bottom) + var(--sh-s-12))}
+
+/* ONE SCROLLER. A bounded page (`.sh-bounded`, globals.css) flows on a phone
+   and its inner region (`.sh-bounded-scroll`) stands down, so `.ph-main` is
+   the only thing a thumb scrolls. Measured before, /work/tasks/{id}: the
+   pipeline scrolled inside 346px of a 708px box that itself scrolled 120px.
+   Guarded by test_bounded_pages_flow_on_a_phone. */
+.ph .sh-bounded{height:auto}
+.ph .sh-bounded-scroll{overflow:visible}
+
+/* WHILE AN OPENER IS UP, THE LEAF RESERVES ITS LANE — for every leaf, not per
+   page. The leaf's bottom padding grows by the opener's lane, which lifts a
+   full-height leaf's own corner controls clear of it (measured before: on
+   /work/flow/{id} react-flow's Fit View and Interactivity buttons sat under the
+   opener at 307..359 x 671..697) and lets a page's last row scroll out from
+   under it. Guarded by test_side_panels_open_from_the_config_opener. */
+.ph:has(.sh-fab) .ph-leaf{
+  padding-bottom:calc(var(--ph-foot-h) + var(--sh-s-16) + var(--sh-fab-clear))}
+
+/* THE LEAF BOX ON A PHONE — the same two names the desktop frame publishes
+   (shell.css, "THE LEAF BOX"), from this frame's own chrome. `.ph-main` is the
+   scroller and carries no padding, so a sticky element clears the top inset
+   only by its own `top`; the visible height is the window less that inset and
+   the bottom reserve `.ph-leaf` pads (footer + gap, + the opener's lane). */
+/* The phone's footer is real chrome, already outside its leaf height: no
+   reserve is kept inside a box (shell.css, `--sh-leaf-foot`). */
+.ph{--sh-leaf-foot:0px}
+.ph{--sh-leaf-top:var(--ph-top);
+  --sh-leaf-height:calc(100dvh - var(--ph-top) - var(--ph-foot-h) - var(--sh-s-16))}
+.ph:has(.sh-fab){
+  --sh-leaf-height:calc(100dvh - var(--ph-top) - var(--ph-foot-h) - var(--sh-s-16) - var(--sh-fab-clear))}

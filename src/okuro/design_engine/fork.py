@@ -76,7 +76,7 @@ def fork_kit(
     a faithful copy under a new name, which is the correct answer for "start
     from okuro-ds and edit it in the UI".
 
-    `font_faces` and `font_quad` come from `api.installed_families()` for the
+    `font_faces` and `font_quad` come from `font_inventory.find()` for the
     target family. When they are absent the parent's font block is kept whole,
     because a family with no measured faces is one the engine cannot describe --
     better to keep a font that renders than to name slots that do not exist.
@@ -158,22 +158,32 @@ def fork_kit(
 
 
 def shade_for_own_colour(brand: Brand) -> Brand:
-    """A brand whose shade is computed FROM ITS OWN COLOUR, or left absent.
+    """A brand whose UNAUTHORED poles are shaded from its own colour.
 
     The owner, 2026-09-06: *"color calculation can never be based on a
     calculation of another color."*
 
-    THE ONE RECIPE FOR THAT RULE, so the two places a canonical can change --
-    a fork, and the Settings accent picker -- cannot answer it differently.
-    Both used to drop the poles and keep the AMOUNTS, which is the rule broken
-    in the least visible way: a picked yellow came back re-derived through
-    okuro's own 39 %, a number computed to lift a mint over the threshold.
+    THE ONE RECIPE FOR THAT RULE, and since 2026-10-04 it runs on EVERY write
+    (`store.save`), not only on a fork -- and since 2026-11-28 on every load
+    (`store.load`) too, computed and never written back. A canonical edit in the editor drops the
+    four derived slots so the engine re-proposes -- and nothing did: the save
+    wrote the nulls, `Brand.adaptation` collapsed both poles onto canonical, and
+    kit `standard` (#ffffff) painted its branded plates white on white while the
+    editor displayed the 44 % shade the engine had proposed. Measured: two UI
+    saves at 15:54/15:55 also wiped the ratified dark-pole shade the same way.
 
-    IT ONLY SHADES WHERE THE ENGINE SAYS ONE IS NEEDED. The lint decides, not
-    this function -- a brand colour that already stands on white gets nothing,
-    and the amount comes from `propose_adaptation`, which walks toward the
-    brand's own black and stops at the first step that clears 0.675. The least
-    change that works.
+    BOTH POLES. It used to shade the light pole only (fork.py:184/193 before),
+    so every forked or re-coloured kit left its dark pole to collapse -- the
+    defect that shipped `standard` with brand text at 1.02:1 on dark.
+
+    IT ONLY FILLS WHAT NOBODY AUTHORED. A pole with a shade amount, or with a
+    literal colour, is a decision and is left alone -- including an explicit
+    shade of 0, which is how a brand keeps an unreadable figure on purpose
+    ("Even if the contrast isn't high enough. It's brand decision."). And it
+    only shades where the lint flags the pole, so a colour that already stands
+    on a ground gets nothing. The amount is `propose_adaptation`'s: the least
+    step toward the brand's own black (light) or white (dark) that clears the
+    threshold.
 
     TWO-COLOUR MODE IS RETURNED UNTOUCHED: there the poles are independently
     authored colours rather than a calculation, so there is nothing to re-derive
@@ -182,16 +192,20 @@ def shade_for_own_colour(brand: Brand) -> Brand:
     authored = brand.brand
     if authored.two_colour_mode:
         return brand
-    if not any(f.where == "brand.on_light" for f in lint(brand)):
+
+    flagged = {f.where for f in lint(brand)}
+    shades: dict[str, float] = {}
+    for pole in ("light", "dark"):
+        if getattr(authored, f"shade_{pole}") is not None:
+            continue
+        if getattr(authored, f"on_{pole}") is not None:
+            continue
+        if f"brand.on_{pole}" not in flagged:
+            continue
+        proposal = growth.propose_adaptation(authored.canonical, pole, brand.neutrals)
+        shades[f"shade_{pole}"] = proposal.amount
+    if not shades:
         return brand
 
-    proposal = growth.propose_adaptation(authored.canonical, "light", brand.neutrals)
     data = brand.model_dump(mode="json")
-    shaded = {
-        k: v for k, v in data["brand"].items() if k not in ("on_light", "on_dark")
-    }
-    shaded["shade_light"] = proposal.amount
-    return Brand.model_validate({**data, "brand": shaded})
-
-
-__all__ = ["fork_kit", "shade_for_own_colour", "BASE_KIT", "SANS_STACK"]
+    return Brand.model_validate({**data, "brand": {**data["brand"], **shades}})

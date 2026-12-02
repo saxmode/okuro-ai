@@ -1,0 +1,24 @@
+-- <!-- AGENT_HEADER
+-- role: code
+-- purpose: 166 — a user-facing title on an inline session, so the chat page can
+--   list and rename conversations.
+-- index: content
+-- AGENT_HEADER_END -->
+-- Migration 166 — sessions_inline.title
+--
+-- Inline sessions were only ever reached from a todo's Solve button, so the
+-- todo's own title named them. The chat surface (C1) opens sessions with no
+-- todo behind them — sessions_inline.todo_id has been nullable since 060 — and
+-- a conversation list of bare hex ids is not a list anybody can read.
+--
+-- NULL is not "untitled": it means nobody has named this conversation yet, and
+-- the API derives a display name from the todo (when there is one) or from the
+-- first user turn in the transcript. Renaming writes the column, which is what
+-- makes the name stick over a derivation that would otherwise change as the
+-- conversation grows.
+--
+-- An ADD COLUMN, not the 12-step rebuild 165 needed: no CHECK constraint is
+-- being altered, so SQLite takes this directly. Existing rows read NULL.
+-- Idempotent via the _migrations ledger. No machine paths.
+
+ALTER TABLE sessions_inline ADD COLUMN title TEXT;

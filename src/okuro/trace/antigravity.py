@@ -2,7 +2,7 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: Antigravity (agy) transcript ingester — reads per-conversation SQLite trajectory DBs into the raw-trace store.
-# index: imports | PROVIDER | STEP_TYPES | _varint | _walk_fields | _extract_texts | _extract_timestamp | _conversation_dbs | ingest_file | ingest_antigravity
+# index: imports | PROVIDER | STEP_TYPES | _varint | _walk_fields | _extract_texts | _extract_timestamp | _conversation_dbs | transcript_path | transcript_rows | ingest_file | ingest_antigravity
 # AGENT_HEADER_END -->
 """Antigravity transcript ingester — closes okuro's biggest trace blind spot.
 
@@ -36,6 +36,17 @@ This is a *lossy* read by construction. It recovers the conversational content
 not attempt to reconstruct antigravity's full object model. If Google ships
 the schema, this module should be replaced rather than extended.
 
+The JSON transcript comes first (todo 3c7aeb44)
+-----------------------------------------------
+agy also writes ``brain/<conversation>/.system_generated/logs/transcript_full.jsonl`` (518 of 536 conversations on
+2026-11-28, back to 2026-08-27): one JSON object per step, its ``step_index`` the same number as ``steps.idx``, typed
+(USER_INPUT, PLANNER_RESPONSE, GENERIC, SYSTEM_MESSAGE, ...), a PLANNER_RESPONSE carrying ``content`` (the reply),
+``thinking`` (reasoning, kept out) and ``tool_calls`` apart. :func:`transcript_rows` reads it, so an agy session gets
+assistant replies with ``content_json`` the facet reader understands, tool calls with a ``tool_name``, reasoning
+that never passes for prose, and no protobuf framing bytes in front of a user turn. The protobuf walk below stays as
+the fallback for a conversation without that file. Rows keep the uuid ``<session>:<idx>``, so a re-read upserts the
+protobuf-era rows instead of adding a second copy.
+
 Step-type mapping is EMPIRICAL
 ------------------------------
 The ``step_type`` integers below were derived by sampling 40 conversation DBs
@@ -48,7 +59,9 @@ classify so the drift is visible rather than silent.
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 import sqlite3
 from pathlib import Path
 from okuro.db.sentinels import armed_executemany
@@ -90,6 +103,8 @@ STEP_TYPES: dict[int, str] = {
     138: "system",
 }
 
+# A stored text body is capped like the sibling ingesters cap theirs.
+_TEXT_CAP = 200_000
 # Text shorter than this is an id, an enum label or a fragment — not content.
 _MIN_TEXT = 24
 # Guard against a pathological blob recursing forever.
@@ -207,6 +222,101 @@ def _extract_timestamp(buf: bytes) -> str | None:
     )
 
 
+# The block on its own line: the preamble sentence before it names the tag too ("The following is a
+# <SYSTEM_MESSAGE> not actually sent by the user").
+_SYSTEM_WRAPPED = re.compile(r"(?:\A|\n)<SYSTEM_MESSAGE>\n(?P<inner>.*?)\n?</SYSTEM_MESSAGE>", re.S)
+# What the person typed; agy appends metadata blocks (<ADDITIONAL_METADATA>, <USER_SETTINGS_CHANGE>) after it.
+_USER_WRAPPED = re.compile(r"<USER_REQUEST>\n?(?P<inner>.*?)\n?</USER_REQUEST>", re.S)
+
+
+def transcript_path(db_path: Path) -> Path:
+    """The conversation's JSON transcript, next to agy's brain dir for it (it may not exist)."""
+    return db_path.parent.parent / "brain" / db_path.stem / ".system_generated" / "logs" / "transcript_full.jsonl"
+
+
+def _int(value) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _tool_row_parts(call: dict) -> tuple[str, str]:
+    """(tool_name, text) of one PLANNER_RESPONSE tool call; an MCP call is named mcp__<server>__<tool>, the
+    envelope okuro.trace.toolnames strips for every provider."""
+    name = str(call.get("name") or "")
+    args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    if name == "call_mcp_tool" and args.get("ToolName"):
+        name = f"mcp__{args.get('ServerName') or 'mcp'}__{args['ToolName']}"
+    return name, json.dumps(args, ensure_ascii=False)[:_TEXT_CAP]
+
+
+def transcript_rows(session_id: str, path: Path) -> list[tuple] | None:
+    """agent_events rows from agy's JSON transcript, or None when there is none to read.
+
+    One row per step at uuid ``<session>:<idx>`` (ord = idx): USER_INPUT -> user (its <USER_REQUEST> wrapper
+    dropped); a SYSTEM message carrying "[Message] ... sender=... content=..." -> user, since it is the input an
+    agent receives from another (a subagent's brief, a worker's reply to its parent); any other system, ephemeral,
+    checkpoint or error step -> system; GENERIC -> tool_result; PLANNER_RESPONSE -> its reply as an assistant row
+    with a text content block, else its first tool call, else a progress row (a thinking-only step: reasoning is
+    never stored as text). A response's further tool calls follow at ``<session>:<idx>:<n>``.
+    """
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    rows: list[tuple] = []
+    for line in lines:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        idx = _int(d.get("step_index"))
+        if idx is None:
+            continue
+        kind = d.get("type")
+        content = d.get("content") if isinstance(d.get("content"), str) else ""
+        ts = d.get("created_at")
+        uid = f"{session_id}:{idx}"
+
+        def row(etype, text="", content_json=None, tool=None, model=None, t_in=None, t_out=None, uuid=uid):
+            role = etype if etype in ("user", "assistant", "system") else ("user" if etype == "tool_result" else None)
+            return (uuid, session_id, None, idx, etype, role, ts, model, text[:_TEXT_CAP],
+                    json.dumps(content_json, ensure_ascii=False) if content_json is not None else None,
+                    tool, t_in, t_out)
+
+        if kind == "USER_INPUT":
+            m = _USER_WRAPPED.search(content)
+            rows.append(row("user", m.group("inner") if m else content))
+        elif kind == "PLANNER_RESPONSE":
+            calls = [c for c in d.get("tool_calls") or [] if isinstance(c, dict)]
+            model, t_in, t_out = d.get("model"), _int(d.get("input_tokens")), _int(d.get("output_tokens"))
+            if content.strip():
+                rows.append(row("assistant", content, {"role": "assistant",
+                                                       "content": [{"type": "text", "text": content}]},
+                                model=model, t_in=t_in, t_out=t_out))
+                rest = calls
+            elif calls:
+                name, text = _tool_row_parts(calls[0])
+                rows.append(row("assistant", text, {"tool_call": calls[0]}, tool=name, model=model,
+                                t_in=t_in, t_out=t_out))
+                rest = calls[1:]
+            else:
+                rows.append(row("progress", "[reasoning]", model=model, t_in=t_in, t_out=t_out))
+                rest = []
+            for n, call in enumerate(rest, 1):
+                name, text = _tool_row_parts(call)
+                rows.append(row("assistant", text, {"tool_call": call}, tool=name, model=model,
+                                uuid=f"{uid}:{n}"))
+        elif kind == "GENERIC":
+            rows.append(row("tool_result", content))
+        else:
+            m = _SYSTEM_WRAPPED.search(content)
+            inner = m.group("inner") if m else content
+            rows.append(row("user" if inner.startswith("[Message] ") else "system", inner))
+    return rows or None
+
+
 def _conversation_dbs(root: Path | None = None) -> list[Path]:
     """Conversation DBs, excluding sqlite -wal/-shm sidecars."""
     base = root or TRANSCRIPT_ROOT
@@ -241,6 +351,11 @@ def ingest_file(db_path: Path, *, force: bool = False) -> dict:
         mtime = db_path.stat().st_mtime
     except OSError:
         return {"session_id": session_id, "skipped": "stat failed"}
+    transcript = transcript_path(db_path)
+    try:
+        mtime = max(mtime, transcript.stat().st_mtime)
+    except OSError:
+        transcript = None
 
     if not force:
         # A read, so it takes no writer lock. The old walk held one for the
@@ -255,15 +370,26 @@ def ingest_file(db_path: Path, *, force: bool = False) -> dict:
         if recorded is not None and abs(recorded - mtime) < 1e-6:
             return {"session_id": session_id, "skipped": "unchanged"}
 
-    try:
-        src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    except sqlite3.Error as exc:
-        return {"session_id": session_id, "skipped": f"open failed: {exc}"}
-
     rows: list[tuple] = []
     unknown_types: set[int] = set()
     first_ts = last_ts = None
     counts = {"user": 0, "assistant": 0}
+
+    from_transcript = transcript_rows(session_id, transcript) if transcript is not None else None
+    if from_transcript:
+        rows = from_transcript
+        stamps = [r[6] for r in rows if r[6]]
+        first_ts, last_ts = (min(stamps), max(stamps)) if stamps else (None, None)
+        for r in rows:
+            if r[4] in counts:
+                counts[r[4]] += 1
+        return _write(db, db_path, session_id, mtime, rows, first_ts, last_ts, counts, unknown_types,
+                      source="transcript")
+
+    try:
+        src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    except sqlite3.Error as exc:
+        return {"session_id": session_id, "skipped": f"open failed: {exc}"}
 
     try:
         steps = src.execute(
@@ -302,7 +428,12 @@ def ingest_file(db_path: Path, *, force: bool = False) -> dict:
 
     if not rows:
         return {"session_id": session_id, "skipped": "no steps"}
+    return _write(db, db_path, session_id, mtime, rows, first_ts, last_ts, counts, unknown_types, source="protobuf")
 
+
+def _write(db, db_path: Path, session_id: str, mtime: float, rows: list[tuple], first_ts, last_ts, counts: dict,
+           unknown_types: set[int], *, source: str) -> dict:
+    """The three writes of one conversation, in one transaction (see below)."""
     # ONE transaction per source file, opened only now that the decode is
     # done. The three statements below stay atomic together, and that
     # grouping is the safety property the walk relies on: the
@@ -339,7 +470,10 @@ def ingest_file(db_path: Path, *, force: bool = False) -> dict:
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(uuid) DO UPDATE SET
             type = excluded.type, role = excluded.role,
-            timestamp = excluded.timestamp, text = excluded.text
+            timestamp = excluded.timestamp, text = excluded.text,
+            model = excluded.model, content_json = excluded.content_json,
+            tool_name = excluded.tool_name, tokens_in = excluded.tokens_in,
+            tokens_out = excluded.tokens_out
         """,
             rows,
         )
@@ -356,6 +490,7 @@ def ingest_file(db_path: Path, *, force: bool = False) -> dict:
     return {
         "session_id": session_id,
         "events": len(rows),
+        "source": source,
         "unknown_step_types": sorted(unknown_types),
     }
 
@@ -374,8 +509,9 @@ def ingest_antigravity(root: Path | None = None, *, force: bool = False) -> dict
     ``errors`` is counted SEPARATELY from ``skipped``, and that separation is
     the point. Both used to land in ``skipped``, so a walk that crashed on
     every one of 265 files returned the same summary as a walk where every
-    file was already up to date. The daemon reads this dict, not the log —
-    a run that fails totally must not be able to look healthy in it.
+    file was already up to date. The daemon task (``okuro.trace:ingest_task``)
+    turns ``errors`` into a partial/skipped run record — a run that fails
+    totally must not be able to look healthy.
     """
     files = _conversation_dbs(root)
     if not files:

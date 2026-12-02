@@ -10,6 +10,7 @@
 #   def backup_restore
 #   def backup_export
 #   def backup_import
+#   def backup_dir
 # AGENT_HEADER_END -->
 """okuro backup — snapshot and restore okuro state (DB + keyring)."""
 
@@ -127,7 +128,7 @@ def backup_export(dest, from_id):
 @click.option("--restore", is_flag=True, help="Restore immediately after import.")
 @click.option("--yes", is_flag=True, help="Skip the restore confirmation.")
 def backup_import(tgz, restore, yes):
-    """Unpack an exported .tgz into ~/.okuro/backups/ (optionally restore)."""
+    """Unpack an exported .tgz into the backup dir (optionally restore)."""
     from pathlib import Path
 
     from okuro.system import backup as bk
@@ -147,3 +148,38 @@ def backup_import(tgz, restore, yes):
         ok(f"Restored from {r['restored_from']}")
     else:
         console.print(f"[dim]restore with:  okuro backup restore {res['id']}[/dim]")
+
+
+@backup.command("dir")
+@click.argument("path", required=False)
+@click.option("--move", is_flag=True,
+              help="Move the backups okuro already wrote to the new directory.")
+def backup_dir(path, move):
+    """Show, or set, where okuro writes its backups.
+
+    Without PATH, prints the current directory (plain — scripts read it).
+    With PATH, writes ``backup.dir`` to config.yaml. Full backups,
+    pre-migration snapshots and table snapshots all follow it.
+    """
+    from okuro.system import backup as bk
+
+    if not path:
+        click.echo(str(bk.backups_dir()))
+        return
+    try:
+        res = bk.set_backup_dir(path, move=move)
+    except ValueError as e:
+        fail(str(e))
+        raise SystemExit(1)
+    ok(f"Backups now go to {res['dir']}")
+    if res["moved"]:
+        console.print(f"[dim]moved {len(res['moved'])} item(s) from {res['previous']}[/dim]")
+    if res["left_behind"]:
+        console.print(
+            f"[dim]{len(res['left_behind'])} older backup(s) still in {res['previous']} — "
+            f"not listed or restorable from here; re-run with --move to bring them[/dim]"
+        )
+    if res["env_override"]:
+        console.print(
+            f"[yellow]OKURO_BACKUP_DIR={res['env_override']} is set and wins over config.yaml[/yellow]"
+        )

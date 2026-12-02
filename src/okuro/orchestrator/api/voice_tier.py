@@ -45,9 +45,9 @@ class STTTierOption(BaseModel):
 
 class STTTiersResponse(BaseModel):
     tiers: list[STTTierOption]
-    recommended: str  # highest tier this hardware can run
+    recommended: str  # the level this host's edition gives (model_for)
     recommended_device: str  # e.g. "cuda:1" | "cpu" | "mps"
-    entitled: str  # subscription ceiling (okuro-pro seam)
+    entitled: str  # OKURO_ENTITLEMENT stub ceiling (no billing exists)
     effective: str  # what dictation will actually use right now
     reason: str  # env-override | settings | auto
     selected: str | None  # the user's saved choice, or null (= auto)
@@ -67,16 +67,18 @@ class STTTierResult(BaseModel):
 
 
 def _require_localhost(request: Request) -> None:
-    client = request.client
-    host = client.host if client else None
-    if host not in {"127.0.0.1", "::1", "localhost"}:
-        raise HTTPException(403, "STT tier writes are localhost-only")
+    # address alone let a same-box reverse proxy count as local (2026-10-04)
+    from okuro.keys.proxy_trust import require_local_or_owner
+
+    require_local_or_owner(request, "STT tier writes are localhost-only")
 
 
 def _tiers_response() -> STTTiersResponse:
+    from okuro.ai_models.model_for import DICTATION, model_for
+
     detection = stt_tier._detection()
     effective, reason = stt_tier.resolve_tier(detection)
-    from okuro.capability import recommended_device
+    choice = model_for(DICTATION, detection)
 
     saved = stt_tier.load()
     stream_b = stt_tier.resolve_stt("stream")
@@ -94,8 +96,8 @@ def _tiers_response() -> STTTiersResponse:
             )
             for s in stt_tier.TIERS.values()
         ],
-        recommended=stt_tier.hardware_tier(detection),
-        recommended_device=recommended_device(detection),
+        recommended=choice.level,
+        recommended_device=choice.device,
         entitled=stt_tier.entitled_tier(),
         effective=effective,
         reason=reason,
@@ -123,18 +125,20 @@ def get_config() -> STTTiersResponse:
 def put_tier(update: STTTierUpdate, request: Request) -> STTTierResult:
     """Persist the user's tier choice to ``~/.okuro/stt-config.yaml``.
 
-    Clamped to the subscription entitlement — the UI never offers a tier above
-    it, and this is the server-side backstop. Takes effect on the next dictation
-    (models reload lazily against the new resolved backend; no restart).
+    Refused above the entitlement stub; a level above what the edition gives is
+    saved but resolves down to the edition's level (resolve_tier clamps). The UI
+    offers neither. Takes effect on the next dictation (models reload lazily
+    against the new resolved backend; no restart). Legacy air/plus/pro names
+    are accepted.
     """
     _require_localhost(request)
-    choice = (update.tier or "").strip().lower()
-    if choice not in stt_tier.TIERS:
-        raise HTTPException(422, f"invalid tier {choice!r} — one of {list(stt_tier.TIERS)}")
+    choice = stt_tier.canonical(update.tier)
+    if choice is None:
+        raise HTTPException(422, f"invalid tier {update.tier!r} — one of {list(stt_tier.TIERS)}")
 
     ceiling = stt_tier.entitled_tier()
-    if stt_tier._rank(choice) > stt_tier._rank(ceiling):  # type: ignore[arg-type]
-        raise HTTPException(403, f"tier {choice!r} exceeds your entitlement ({ceiling})")
+    if stt_tier._rank(choice) > stt_tier._rank(ceiling):
+        raise HTTPException(403, f"level {choice!r} exceeds your entitlement ({ceiling})")
 
     cfg = stt_tier.load() or stt_tier.STTConfigFile()
     cfg.tier = choice  # type: ignore[assignment]

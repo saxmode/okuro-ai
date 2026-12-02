@@ -36,6 +36,25 @@ def get_tools() -> list[Tool]:
             },
         ),
         Tool(
+            name="sysinfo_fonts",
+            description=(
+                "Fonts installed on this machine — the same list the design rail shows. "
+                "Counts per group (yours = user-installed, system = can set German, "
+                "other = other scripts), every family name (never truncated), real "
+                "weights (variable fonts included), case-insensitive lookup by name, "
+                "and duplicate font files. Use this instead of fc-list."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "family": {"type": "string", "description": "Look up one family; case ignored."},
+                    "group": {"type": "string", "enum": ["yours", "system", "other"],
+                              "description": "List only this group."},
+                    "rescan": {"type": "boolean", "description": "Re-read now (normally automatic when a font folder changes)."},
+                },
+            },
+        ),
+        Tool(
             name="sysinfo_storage_status",
             description="Disk usage, RAID health, free space.",
             inputSchema={"type": "object", "properties": {}},
@@ -84,6 +103,26 @@ def get_tools() -> list[Tool]:
             inputSchema={"type": "object", "properties": {}},
         ),
         Tool(
+            name="gpu_reclaim",
+            description=(
+                "Make room on the GPUs now: release every holder that is doing "
+                "nothing — idle runtimes stopped (lease released), idle okuro "
+                "engines evicted, idle governed services freed — by the same "
+                "rule `okuro gpu reclaim` uses. Anything with a request in "
+                "flight, an open WebSocket or a working queue is kept and named. "
+                "dry_run (default true) only says what would be released."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "gpu": {"type": "string", "default": "all",
+                            "description": "all, a GPU index, or a list (0,1)."},
+                    "dry_run": {"type": "boolean", "default": True,
+                                "description": "true = decide and report only; false = release."},
+                },
+            },
+        ),
+        Tool(
             name="recheck_disk_health",
             description=(
                 "Verify-on-fix: after the user says 'I replaced the drive', "
@@ -108,6 +147,14 @@ async def handle_tool(name: str, arguments: dict) -> list[TextContent]:
     if name == "sysinfo_gpu_status":
         from okuro.system.gpu import get_gpu_status
         return _text(get_gpu_status(gpu_id=arguments.get("gpu_id")))
+
+    if name == "sysinfo_fonts":
+        from okuro.design_engine.font_inventory import summary
+        return _text(summary(
+            family=arguments.get("family"),
+            group=arguments.get("group"),
+            rescan=bool(arguments.get("rescan", False)),
+        ))
 
     if name == "sysinfo_storage_status":
         from okuro.system.storage import get_storage_status
@@ -136,6 +183,21 @@ async def handle_tool(name: str, arguments: dict) -> list[TextContent]:
     if name == "sysinfo_disk_health":
         from okuro.system.smart import get_disk_health
         return _text(get_disk_health())
+
+    if name == "gpu_reclaim":
+        import asyncio
+        from urllib.parse import quote
+
+        from okuro.inference.lease_client import LeaseError, owner_call
+
+        gpu = str(arguments.get("gpu") or "all")
+        dry = arguments.get("dry_run", True) is not False
+        path = f"/v1/gpu/reclaim?gpu={quote(gpu, safe=',')}" + ("&dry_run=1" if dry else "")
+        try:
+            status, body = await asyncio.to_thread(owner_call, "POST", path, timeout=600.0)
+        except LeaseError as exc:
+            return _text({"error": str(exc)})
+        return _text(body if status == 200 else {"error": body.get("error") or f"HTTP {status}"})
 
     if name == "recheck_disk_health":
         from okuro.system.smart import recheck_disk_health

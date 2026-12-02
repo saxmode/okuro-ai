@@ -199,8 +199,13 @@ export interface DocDetail extends DocSummary {
   as_variant?: boolean;
 }
 
-/** A doc summary enriched with variant linkage (returned by /variants). */
-export interface VariantSummary extends DocSummary {}
+/** What `/variants` returns. Identical to `DocSummary` TODAY — the name exists
+ *  so call sites read as what they are and so the extra variant fields, when
+ *  the endpoint grows them, land in one place. Written as an alias rather than
+ *  an empty `interface … extends`: an interface with no members is its
+ *  supertype with a second name, and it silently accepts declaration merging
+ *  from anywhere, which is not what a response type wants. */
+export type VariantSummary = DocSummary;
 
 /** Options for a generation request (recipient/brand/model-tier/layout-diversity). */
 export interface GenerateOpts {
@@ -353,8 +358,9 @@ export const prismApi = {
 // Distinct from the facet-tree prismApi above: deck2 is the compiler→adapter
 // DeckDoc served by /api/prism/deck2 (see orchestrator/api/prism.py). The 2D
 // viewer (/prism/deck?id=) fetches a DeckDoc here and POSTs A/B picks back.
-import type { BrandId, DeckDoc, DeckLevel } from "@/components/prism/deck2/deck-types";
-import { ApiError, getToken } from "./api";
+import type { DeckAppearance, DeckDoc, DeckLevel } from "@/components/prism/deck2/deck-types";
+import { ApiError, getToken, openExternal } from "./api";
+import type { Recipient } from "./profile-v2-api";
 
 export interface Deck2Summary {
   id: string;
@@ -386,12 +392,14 @@ export const prismDeck2Api = {
       method: "POST",
       body: JSON.stringify({ artifact_id: artifactId, recipients, brand }),
     }),
-  /** Live restyle: switch the deck's brand (VISUALS only) without regenerating.
-   *  The voice follows the audience — retailor to change wording. */
-  setBrand: (id: string, brand: BrandId) =>
-    api<DeckDoc>(`/api/prism/deck2/${encodeURIComponent(id)}/brand`, {
+  /** Re-bake the deck's PAINT in another design-engine kit (VISUALS only, no
+   *  regeneration). The server resolves the kit and returns the DeckDoc with
+   *  its new `kit` + `theme`; an unknown kit is a 400. The voice follows the
+   *  audience — retailor to change wording. */
+  setKit: (id: string, kit: string, appearance: DeckAppearance) =>
+    api<DeckDoc>(`/api/prism/deck2/${encodeURIComponent(id)}/kit`, {
       method: "POST",
-      body: JSON.stringify({ brand }),
+      body: JSON.stringify({ kit, appearance }),
     }),
   /** Re-tailor the deck to another audience — reuses the compile pipeline with a
    *  new recipient (entry point; full audience-rewrite is W5). Async → job_id. */
@@ -423,3 +431,80 @@ export const prismDeck2Api = {
     a.remove(); URL.revokeObjectURL(url);
   },
 };
+
+// ---------------------------------------------------------------------------
+// Motion decks (okuro.stage): presenter-paced HTML decks, one per reader, built by
+// one agent following the prism method. Each deck is ONE self-contained HTML file
+// behind the bearer-gated /api/prism-stage routes.
+
+export interface StageDeck {
+  reader: string;
+  reader_name: string;
+  title: string;
+  lang: string;
+  built: boolean;
+  scenes: number | null;
+  clicks: number | null;
+  /** All render gates at zero and the beat sheet unchanged; null = never checked. */
+  gates_passed: boolean | null;
+  factcheck_rounds: number;
+  open_flags: number;
+  has_sheet: boolean;
+  updated: string | null;
+  /** What the agent has written so far (runs.PHASES): research … check, factcheck, rulings, done. */
+  phase: StagePhase;
+}
+
+export type StagePhase =
+  | "research" | "facts" | "reader" | "beats" | "scenes" | "check" | "factcheck" | "rulings" | "done";
+
+/** The orchestrator task making a run; absent for runs built by hand or imported. */
+export interface StageTask {
+  task_id: string;
+  status: string;
+  url?: string;
+}
+
+export interface StageRun {
+  run_id: string;
+  source: string;
+  created: string;
+  label: string;
+  imported: boolean;
+  kit: string;
+  /** What the owner asked the decks to carry (a run opened from a brief). */
+  brief: string;
+  task: StageTask | null;
+  decks: StageDeck[];
+}
+
+/** A new deck: only WHAT and TO WHOM — research, language, purpose and design the process decides. */
+export interface NewStageDeck {
+  brief: string;
+  recipients: Recipient[];
+}
+
+const stagePath = (run: string, reader: string) =>
+  `/api/prism-stage/runs/${encodeURIComponent(run)}/${encodeURIComponent(reader)}`;
+
+export const prismStageApi = {
+  list: () => api<{ runs: StageRun[] }>("/api/prism-stage/runs"),
+  create: (body: NewStageDeck) =>
+    api<{ run_id: string; task_id: string; url: string }>("/api/prism-stage/decks", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  deckPath: (run: string, reader: string) => `${stagePath(run, reader)}/deck`,
+  sheetPath: (run: string, reader: string, kind: "rest" | "motion") => `${stagePath(run, reader)}/sheet/${kind}`,
+};
+
+/** Open a stage deck by its REAL URL, never a blob: a blob document inherits the SPA's CSP,
+ *  which forbids inline scripts, so the deck's engine would not run (a frozen first frame).
+ *  The deck route sends its own CSP instead (inline engine, no network). The bearer travels as
+ *  ?token= (the API accepts it on every route) and the fragment (#script) goes after it.
+ *  openExternal hands the URL to the OS browser inside the desktop app (pywebview drops
+ *  window.open) and opens a new tab in a browser. */
+export async function openStageDeck(path: string, hash = ""): Promise<void> {
+  const token = await getToken();
+  await openExternal(`${window.location.origin}${path}?token=${encodeURIComponent(token)}${hash}`);
+}

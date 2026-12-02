@@ -12,6 +12,11 @@ import { ApiError } from "@/lib/api";
  *  that the badge does not feel stuck. Pinned by the characterization suite. */
 export const DEBOUNCE_MS = 800;
 
+/** After adopting a document, how long before its baseline is taken, and how often (and
+ *  how many times) to look again if the canvas does not hold it yet. */
+const BASELINE_MS = 120;
+const BASELINE_RETRIES = 25;
+
 /**
  * One write coordinator, two editors.
  *
@@ -63,6 +68,16 @@ export interface GraphEditorOptions<D extends SavedDoc> {
    *  still empty, and serializing that would autosave a blank canvas over the
    *  real one — the original clobber. */
   serialize: () => { nodes?: unknown[] } & Record<string, unknown>;
+  /** What the document IS, as opposed to what the canvas or the sheet says about it —
+   *  the projection the no-op guard compares. Default: the whole serialized graph.
+   *
+   *  An editor whose payload carries fields that are DERIVED (a stroke that is a pure
+   *  function of the source node's colour and the live palette), MEASURED (`measured`)
+   *  or the VIEWER's (the viewport) must leave them out here: they settle at times the
+   *  load window cannot predict, and a write whose only difference is one of them is
+   *  a revision nobody made. They stay in the payload — the next real edit carries
+   *  whatever they are by then. */
+  shapeOf?: (graph: { nodes?: unknown[] } & Record<string, unknown>) => unknown;
   getName: () => string;
   getDescription: () => string;
   /** Live node count on the CANVAS. The clobber guard asks the canvas, not the
@@ -188,7 +203,7 @@ export function useGraphEditor<D extends SavedDoc>(opts: GraphEditorOptions<D>) 
     // markDirty() at mutation sites. So the guard goes where BOTH pass: a
     // payload equal to the one that was loaded is not a save, whatever made
     // the flag go up. It also subsumes the flag being set during hydration.
-    const shape = JSON.stringify([graph, name, o.getDescription()]);
+    const shape = JSON.stringify([o.shapeOf ? o.shapeOf(graph) : graph, name, o.getDescription()]);
     if (shape === savedShapeRef.current) {
       dirtyRef.current = false;
       setSaveState("saved");
@@ -304,16 +319,30 @@ export function useGraphEditor<D extends SavedDoc>(opts: GraphEditorOptions<D>) 
       // reconciled handle) and ReactFlow adds its own measurements, so
       // comparing against the raw server blob would report a difference on
       // every open — which is the no-op write this guard exists to stop.
-      // Deferred one turn so the applied graph is in the refs by then.
+      // Deferred so the applied graph is in the refs by then — and until the CANVAS
+      // actually holds the document. A fixed 120 ms is a guess about how long a render
+      // takes; on a busy main thread the timer wins, and a picture taken then is of the
+      // PREVIOUS document (or of a blank), which makes every later payload look changed.
+      // So the timer only starts the wait: the baseline is taken once the canvas shows
+      // the node count the document was loaded with (bounded — a document the editor
+      // trims would otherwise wait forever).
       savedShapeRef.current = null;
-      setTimeout(() => {
+      const expected = (doc.graph?.nodes || []).length;
+      const gen = loadGenRef.current;
+      const arm = (tries: number) => {
+        if (gen !== loadGenRef.current) return; // another document was adopted; it arms itself
         const o = optsRef.current;
+        if (o.getNodeCount() !== expected && tries < BASELINE_RETRIES) {
+          setTimeout(() => arm(tries + 1), BASELINE_MS);
+          return;
+        }
         savedShapeRef.current = JSON.stringify([
-          o.serialize(),
+          o.shapeOf ? o.shapeOf(o.serialize()) : o.serialize(),
           (o.getName() || o.defaultName).trim() || o.defaultName,
           o.getDescription(),
         ]);
-      }, 120);
+      };
+      setTimeout(() => arm(0), BASELINE_MS);
       setSaveState("saved");
     },
     [clearTimer],

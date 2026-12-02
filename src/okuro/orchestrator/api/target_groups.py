@@ -16,9 +16,12 @@ recipient picker needs JSON. One read endpoint:
 
 from __future__ import annotations
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
-router = APIRouter(prefix="/api/target-groups", tags=["target-groups"])
+from okuro.orchestrator.api.people_owner import level_gate
+
+router = APIRouter(prefix="/api/target-groups", tags=["target-groups"],
+                   dependencies=[Depends(level_gate)])
 
 
 @router.get("")

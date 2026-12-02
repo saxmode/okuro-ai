@@ -69,6 +69,10 @@ export function CliSetupStep({ onStateChange }: { onStateChange?: () => void }) 
                     installed: s.installed,
                     path: s.path ?? null,
                     authenticated: s.authenticated,
+                    broken: s.broken,
+                    broken_detail: s.broken_detail,
+                    off: s.off,
+                    off_detail: s.off_detail,
                   }
                 : c,
             ) ?? prev,
@@ -76,7 +80,7 @@ export function CliSetupStep({ onStateChange }: { onStateChange?: () => void }) 
           const p = pending[toolId];
           if (!p) continue;
           const achieved =
-            (p.kind === "install" && s.installed) ||
+            (p.kind === "install" && s.installed && !s.broken) ||
             (p.kind === "auth" && !!s.authenticated);
           if (achieved) {
             setPending((prev) => {
@@ -85,7 +89,11 @@ export function CliSetupStep({ onStateChange }: { onStateChange?: () => void }) 
             });
             onStateChange?.();
           }
-        } catch {}
+        } catch {
+          // A probe that fails is not news: this runs on a 3s interval and the
+          // next tick re-asks. Reporting it would turn a CLI that is simply not
+          // installed yet into a stream of errors during onboarding.
+        }
       }
     }, 3000);
     return () => clearInterval(handle);
@@ -184,11 +192,19 @@ export function CliSetupStep({ onStateChange }: { onStateChange?: () => void }) 
 
       <div className="flex flex-col gap-3">
         {list.map((cli) => {
-          const status: ActionCardStatus = cli.authenticated
+          // A broken install can't be signed in to — offer Reinstall instead.
+          // A switched-off one (agy, Google's terms) gets no Sign-in at all:
+          // the Bridge page is where it is turned on.
+          const status: ActionCardStatus = cli.off
+            ? "off"
+            : cli.authenticated
             ? "authenticated"
-            : cli.installed
-              ? "needs_auth"
-              : "not_installed";
+            : cli.broken
+              ? "broken"
+              : cli.installed
+                ? "needs_auth"
+                : "not_installed";
+          const action = !cli.installed || cli.broken ? "install" : "auth";
           const p = pending[cli.tool_id];
           const pendingMessage = p && !p.fallback
             ? `Opened in ${p.terminal ?? "your terminal"}. Finish there, then this row updates automatically.`
@@ -202,8 +218,9 @@ export function CliSetupStep({ onStateChange }: { onStateChange?: () => void }) 
               recommended={cli.recommended}
               status={status}
               busy={busy[cli.tool_id]}
-              primaryLabel={cli.installed ? "Sign in" : "Install"}
-              onPrimary={() => run(cli, cli.installed ? "auth" : "install")}
+              primaryLabel={cli.broken ? "Reinstall" : cli.installed ? "Sign in" : "Install"}
+              onPrimary={() => run(cli, action)}
+              brokenDetail={cli.broken_detail}
               pendingMessage={pendingMessage}
               pendingFallbackCommand={fallbackCmd}
             />

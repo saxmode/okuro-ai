@@ -147,8 +147,13 @@ def _rejection_reason(raw: str) -> str:
     return "too short or link-only"
 
 
-def _ingest_file(filepath: str, hashes: dict, notes_dir: str) -> bool:
-    """Ingest a markdown file as a thought. Returns True if ingested/updated."""
+def _ingest_file(filepath: str, hashes: dict, notes_dir: str,
+                 errors: list | None = None) -> bool:
+    """Ingest a markdown file as a thought. Returns True if ingested/updated.
+
+    A file that raised is appended to ``errors`` (when given) — its hash is
+    not saved, so it is retried, but the run is partial, not "unchanged".
+    """
     try:
         rel_path = os.path.relpath(filepath, notes_dir)
         if _should_skip(rel_path):
@@ -180,6 +185,8 @@ def _ingest_file(filepath: str, hashes: dict, notes_dir: str) -> bool:
 
     except Exception as e:
         log.warning("Error ingesting %s: %s", filepath, e)
+        if errors is not None:
+            errors.append(f"{os.path.basename(filepath)}: {e}")
         return False
 
 
@@ -190,15 +197,21 @@ def sync_once() -> int:
     silently — the daemon fires this every minute and we don't want a log
     line per minute complaining about an unconfigured feature.
     """
+    from okuro.system.job_status import JobSkipped, finish
+
     notes_dir = _notes_dir()
     if notes_dir is None:
         return 0
     if not notes_dir.is_dir():
+        # Configured but absent (an unmounted vault): could not look — a skip,
+        # not "nothing changed" (okuro.system.job_status).
         log.warning("Notes directory not found: %s", notes_dir)
-        return 0
+        raise JobSkipped(f"notes directory not found: {notes_dir}")
 
     hashes = _load_hashes()
     changed = 0
+    seen = 0
+    errors: list[str] = []
     notes_str = str(notes_dir)
 
     for root, dirs, files in os.walk(notes_str):
@@ -208,10 +221,13 @@ def sync_once() -> int:
             if not fname.endswith(".md"):
                 continue
             filepath = os.path.join(root, fname)
-            if _ingest_file(filepath, hashes, notes_str):
+            seen += 1
+            if _ingest_file(filepath, hashes, notes_str, errors):
                 changed += 1
 
     _save_hashes(hashes)
+    finish(seen - len(errors), len(errors), "note files",
+           why=errors[0][:200] if errors else "")
     return changed
 
 

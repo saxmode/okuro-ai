@@ -295,11 +295,13 @@
   padding-left: 15px;
 }
 
-/* ---- compile / plan panel ---- */
+/* ---- compile / plan panel ----
+   It stands above the bottom band (the Dock's bar 64 + its 20 px edge), so the
+   Dock at home is never under it. */
 .wf-plan {
   position: absolute;
   left: 12px;
-  bottom: 12px;
+  bottom: calc(12px + 84px);
   z-index: 12;
   width: min(420px, calc(100% - 24px));
   max-height: 56%;
@@ -468,4 +470,40 @@
   color: var(--fd-subtle);
   display: flex;
   gap: 9px;
+}
+
+/* F2 — node-kind badges. The shared .fd-badge is mono uppercase; an args
+   summary carries ids and paths, which must read as written. */
+.wf-root .fd-badge.wf-kind-agent {
+  border-color: var(--color-info);
+  color: var(--color-info);
+}
+.wf-root .fd-badge.wf-kind-job {
+  border-color: var(--fd-accent);
+  color: var(--fd-accent);
+}
+.wf-root .fd-badge.wf-kind-gate {
+  border-color: var(--color-warning);
+  color: var(--color-warning);
+}
+.wf-root .fd-badge.wf-args {
+  text-transform: none;
+  letter-spacing: 0;
+  font-weight: 500;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.wf-job-args {
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  max-height: 180px;
+  overflow: auto;
+  font-family: var(--fd-mono);
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  border: 1px solid var(--fd-line);
+  border-radius: var(--radius-sm);
+  color: var(--fd-fg);
 }

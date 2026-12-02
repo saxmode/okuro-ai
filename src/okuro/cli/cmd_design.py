@@ -76,8 +76,7 @@ def design_get(kit_id):
 def design_tokens(kit_id):
     """Emit a design system's stylesheet — the same CSS `/engine.css` serves."""
     from okuro.design_engine import emit as emitter
-    from okuro.design_engine import kits as shipped
-    from okuro.design_engine import store
+    from okuro.design_engine import font_serving, store
 
     try:
         brand = store.load(kit_id)
@@ -85,8 +84,6 @@ def design_tokens(kit_id):
         console.print(f"[red]Cannot open {kit_id}: {exc}[/red]")
         raise SystemExit(1)
 
-    # The shipped kit carries its own font sources; a user's does not.
-    sources = shipped.get(kit_id).font_sources if kit_id in shipped.KITS else None
     # THE CONFIGURED RUNGS, because the docstring promises "the same CSS
     # /engine.css serves" and the rung is now part of what that route resolves.
     # Emitting at the shipped default here would make this command quietly lie
@@ -94,5 +91,7 @@ def design_tokens(kit_id):
     from okuro.design_engine.api import _configured_rungs
 
     click.echo(
-        emitter.emit(brand, font_sources=sources, rungs=_configured_rungs()).css
+        emitter.emit(
+            brand, font_sources=font_serving.sources(brand), rungs=_configured_rungs()
+        ).css
     )

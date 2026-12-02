@@ -10,6 +10,7 @@
 #   def inventory_endpoint
 #   def consumers_endpoint
 #   def swaps_endpoint / propose / show / tick / apply / reject
+#   def parked_endpoint / parked_bring_back_endpoint (parked models)
 #   def get_model_endpoint
 # AGENT_HEADER_END -->
 """Models API — surface the okuro.ai_models registry to the web UI.
@@ -24,6 +25,7 @@ capability tags the bridge config advertises.
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
@@ -51,6 +53,11 @@ class ModelEntry(BaseModel):
     capabilities: list[str] = []
     prompt_ready: bool = False  # bundle carries an okuro.prompting/v1 block
     prompt_syntax: Optional[str] = None  # chat_template | booru_tags | natural_language
+    # Activation (bundles only): an activated LLM is what the bridge's `local`
+    # provider serves; `tiers` are the local tiers it currently holds.
+    activated: bool = False
+    activation_state: Optional[str] = None  # activated|pending|failed|probed|none
+    tiers: list[str] = []
 
 
 class ModelListResponse(BaseModel):
@@ -63,7 +70,21 @@ class ModelListResponse(BaseModel):
 # ── Helpers ──────────────────────────────────────────────────────────
 
 
-def _enrich(entry: dict) -> ModelEntry:
+def _local_tiers() -> dict[str, list[str]]:
+    """``{bundle_id: [tier, ...]}`` from the bridge's derived local tier map."""
+    try:
+        from okuro.bridge.config import get_provider
+
+        models = (get_provider("local") or {}).get("models") or {}
+    except Exception:  # noqa: BLE001 — a config read must never 500 the page
+        return {}
+    out: dict[str, list[str]] = {}
+    for tier, bundle_id in models.items():
+        out.setdefault(bundle_id, []).append(tier)
+    return out
+
+
+def _enrich(entry: dict, local_tiers: Optional[dict] = None) -> ModelEntry:
     """Add provider+tier to a raw registry dict.
 
     For subscriptions the alias is ``<provider>/<tier>``; we split that
@@ -81,6 +102,13 @@ def _enrich(entry: dict) -> ModelEntry:
         provider = "local"
         # tier stays None — local GGUFs don't advertise a tier until the
         # bridge config picks one (that mapping lives in bridge/config.py)
+    tiers: list[str] = []
+    if source == "bundle" and entry.get("activated"):
+        # An activated bundle IS a local-provider model; its tiers come from
+        # the same derived map the bridge routes by.
+        provider = "local"
+        tiers = list((local_tiers or {}).get(entry.get("id") or alias, []))
+        tier = tiers[0] if tiers else None
 
     return ModelEntry(
         id=alias or entry.get("name", ""),
@@ -96,6 +124,9 @@ def _enrich(entry: dict) -> ModelEntry:
         capabilities=list(entry.get("capabilities") or []),
         prompt_ready=bool(entry.get("prompt_ready")),
         prompt_syntax=entry.get("prompt_syntax"),
+        activated=bool(entry.get("activated")),
+        activation_state=entry.get("activation_state"),
+        tiers=tiers,
     )
 
 
@@ -115,7 +146,8 @@ def list_models_endpoint(
     from okuro.ai_models import list_models
 
     raw = list_models()
-    rows = [_enrich(m) for m in raw]
+    local_tiers = _local_tiers()
+    rows = [_enrich(m, local_tiers) for m in raw]
 
     if source:
         rows = [r for r in rows if r.source == source]
@@ -370,6 +402,93 @@ def swap_reject_endpoint(plan_group: str, payload: dict) -> dict:
     return swap.reject(plan_group, str(why))
 
 
+# ── Parked models ────────────────────────────────────────────────────
+
+
+@router.get("/parked")
+def parked_endpoint(all: bool = False) -> dict:
+    """Models parked on the cold store (a host tool moved them there; nothing
+    may run from it): each with its need mark, its size against the free space
+    on its hot store, and its unsettled bring-back job (``job: {id, status}``)
+    so a reloaded page keeps following it. Top level: ``hot_free_bytes``,
+    ``headroom_warn_gb`` / ``headroom_bytes`` (the safety margin), ``stores``.
+
+    No hot store declared is its own answer: ``{"configured": false, ...}``.
+    """
+    from okuro.ai_models import parked
+
+    try:
+        res = parked.overview(include_restored=all)
+    except Exception as exc:  # a ledger read must never 500 the models page
+        logger.exception("parked list failed")
+        raise HTTPException(500, f"parked list failed: {exc}") from exc
+    jobs = _bring_back_jobs()
+    for row in res["rows"]:
+        row["job"] = jobs.get(row["rel"])
+    return res
+
+
+def _bring_back_jobs() -> dict[str, dict]:
+    """``{rel: {id, status}}`` — the newest unsettled bring_back job per unit."""
+    try:
+        from okuro.jobs import runner
+        from okuro.jobs import store as S
+
+        r = runner.runner()
+        out: dict[str, dict] = {}
+        for job in r.store.list((*S.LIVE, *S.PENDING), limit=200):
+            rel = (job.get("args") or {}).get("rel")
+            if job.get("kind") != "bring_back" or not rel or rel in out:
+                continue
+            state = (r.state(job["id"]) or {}).get("state")
+            if state not in S.SETTLED:
+                out[rel] = {"id": job["id"], "status": state}
+        return out
+    except Exception:  # noqa: BLE001 — job state is display; the list still answers
+        logger.debug("bring_back job lookup failed", exc_info=True)
+        return {}
+
+
+class BringBackRequest(BaseModel):
+    rel: str
+
+
+_BRING_BACK_START = threading.Lock()
+
+
+@router.post("/parked/bring-back", status_code=202)
+def parked_bring_back_endpoint(payload: BringBackRequest) -> dict:
+    """Start bringing one parked model back as a ``bring_back`` job.
+
+    202 with the job handle (``job_id``, ``poll`` = GET /api/jobs/{id}); 404
+    when no parked model matches; 409 ``{message, job_id}`` when that unit is
+    already being brought back; 503 with the plain reason when it cannot
+    start (short of space). The copy, the O_DIRECT check and the ledger update
+    happen in the job's own unit.
+    """
+    from okuro.ai_models import parked
+    from okuro.jobs import JobRefused, runner
+    from okuro.jobs.knowledge import accepted
+    from okuro.notify.errors import plain_error
+
+    row, reason, _ = parked.resolve(payload.rel)
+    if row is None:
+        raise plain_error(404, reason)
+    name = parked.display_name(row)
+    with _BRING_BACK_START:
+        busy = _bring_back_jobs().get(row["rel"])
+        if busy:
+            raise HTTPException(409, detail={"message": f"{name} is already being brought back.",
+                                             "job_id": busy["id"]})
+        try:
+            job_id = runner.start("bring_back", {"rel": row["rel"],
+                                                 "label": f"bring back {name}"})
+        except JobRefused as exc:
+            why = str(exc).split(" refused: ", 1)[-1]
+            raise plain_error(503, f"{name} cannot come back now: {why}")
+    return accepted(runner.runner().store.get(job_id) or {"id": job_id, "kind": "bring_back"})
+
+
 # NOTE: every literal route above this line. The catch-all below matches any
 # single path segment, so a route registered after it is unreachable.
 @router.get("/{model_id:path}", response_model=ModelEntry)
@@ -381,5 +500,5 @@ def get_model_endpoint(model_id: str) -> ModelEntry:
         alias = m.get("alias") or ""
         name = m.get("name") or ""
         if alias == model_id or name == model_id:
-            return _enrich(m)
+            return _enrich(m, _local_tiers())
     raise HTTPException(404, f"Unknown model: {model_id}")

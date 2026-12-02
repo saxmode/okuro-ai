@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <sub><code>ALPHA · v3.1.1</code> &nbsp;·&nbsp; <code>LINUX · MACOS · WINDOWS</code> &nbsp;·&nbsp; <code>APACHE-2.0</code> &nbsp;·&nbsp; <code>CLAUDE CODE · CODEX · GEMINI · CURSOR</code></sub>
+  <sub><code>ALPHA · v3.3.0</code> &nbsp;·&nbsp; <code>LINUX · MACOS</code> &nbsp;·&nbsp; <code>WINDOWS NOT WORKING YET</code> &nbsp;·&nbsp; <code>APACHE-2.0</code> &nbsp;·&nbsp; <code>CLAUDE CODE · CODEX · GEMINI · CURSOR</code></sub>
 </p>
 
 <h3 align="center">One memory for all your AI assistants.</h3>
@@ -62,15 +62,25 @@ It runs on your own computer. Your data stays in one folder on your machine (`~/
 
 **What it isn't:** not a chat app, not built for teams or enterprises (single user, local-first), and not a plug-in memory for one assistant — it is the layer all your assistants plug into.
 
-## What's new in 3.1
+## What's new in 3.3
 
-Okuro 3.1 is the biggest update so far — the dashboard was rebuilt from the ground up.
+- **okuro works beside you.** A chat panel on every page, on your computer or your phone, knows what you are looking at. Ask "how do I…?" and okuro shows you where to click and walks you through it step by step, while you make each click yourself.
+- **Your files become knowledge.** Upload documents, slides, recordings or videos; okuro reads them, keeps every version and shows the exact page, slide or minute an answer comes from. It also finds open-licence books and papers for a project and shows where your sources agree or disagree.
+- **New models, tried for you.** okuro suggests models your computer can run, with a plain summary and the licence shown first. Press Try and it asks before it downloads, sets the model up and tests it, and you decide whether to keep it.
+- **Make pictures and video with your GPU.** Create many at once, from a list of prompts or with several models side by side, then sort the results into folders, compare them or play them full screen. The GPU page says in plain words what each card is doing and what comes next; when a card is busy, work waits its turn instead of failing.
+- **Long sessions keep their place.** Just before your AI assistant shortens a long conversation, okuro has it save where the work stands, and loads it back right after.
+- **What needs you comes first.** Every question waiting on your answer comes first on the Now and Inbox pages, and a board shows all work by progress. A bell lists what is not running as it should, each problem with its fix, and okuro can send you a notification for what truly needs you.
+- **Safe by default.** Background jobs have a hard limit on paid AI calls (100 per job and 300 in total each day; you can change both) and stop as soon as your provider says its limit is reached. Your assistants use passwords and keys by name only; the value never reaches the AI or a chat transcript.
+- **Calmer on computers without a graphics card.** Background code search stops as soon as nothing is waiting for its result, retries a file that failed an hour later instead of every few minutes, and skips package lock files.
+- **Know who you write to.** People keeps what you know about each person you work with — from a short survey, an interview that asks only what okuro does not know yet, or notes you import — and okuro uses it when it writes to them. An answer never silently replaces a value you accepted from an import; okuro asks first. Once a week it suggests new people it noticed in your memories, read on this computer only and only in projects you tick.
+- **The same guard rails on every assistant.** okuro's checks now work the same on Claude Code, Codex, Antigravity and Cursor. Codex asks you once, in `/hooks`, to approve okuro's checks after the update; okuro reminds you in the Inbox.
+- **Steadier AI answers.** An AI answer that came back overloaded, empty or cut off is tried again, never kept as the result.
 
-- **A new dashboard.** Five clear sections instead of 23 loose links; every page and tab has its own address you can bookmark; light and dark mode; works on a phone.
-- **New pages.** Notes, Inbox, Chat, Comments on pages and decks, Projects, Workflows, a Knowledge graph and Lessons.
-- **Smarter jobs.** Every question okuro asks you comes with a recommended answer; crashed jobs pick up where they stopped; jobs can run on Claude, Codex or OpenAI.
-- **Better output.** Decks built for a specific reader, a slide editor with PowerPoint export, and podcast-style audio summaries.
-- **Safer updates.** A backup before every update, a stop on any error, and one command to roll back.
+**Works on macOS and Linux.** Windows does not work yet: the installer runs, but okuro's background services do not start there (3.1.1 had the same problem). The Windows fix is planned for 3.3.1.
+
+**3.1** rebuilt the dashboard: five clear sections, new pages (Notes, Inbox, Chat, Projects, Workflows), decks built for a specific reader, and a backup before every update.
+
+Full notes for each release are on the [Releases](https://github.com/saxmode/okuro-ai/releases) page.
 
 ## Install
 
@@ -80,7 +90,7 @@ Okuro 3.1 is the biggest update so far — the dashboard was rebuilt from the gr
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/saxmode/okuro-ai/main/bootstrap.sh)"
 ```
 
-**Windows** — in PowerShell (no WSL needed):
+**Windows** — not working yet (see above). In PowerShell (no WSL needed); the installer asks you to confirm before it changes anything:
 
 ```powershell
 irm https://raw.githubusercontent.com/saxmode/okuro-ai/main/bootstrap.ps1 | iex
@@ -123,7 +133,7 @@ cd okuro-ai
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-`bootstrap.ps1` ensures Git, Python 3.12, Node.js, and the Edge **WebView2 runtime** (the dashboard's renderer) via `winget`, then hands off to `install.ps1`, which creates `.\.venv`, installs okuro, builds the UI, and launches the wizard. Background services install as per-user **Task Scheduler** tasks — no admin required. The orchestrator and daemon run in your interactive session (they spawn the AI CLIs, which need your logged-in credentials); the embedding service survives logout. `.\install.ps1 -Check` is available via `bootstrap.ps1 -Check` to inspect the toolchain without changing anything.
+`bootstrap.ps1` ensures Git, Python 3.12, Node.js, and the Edge **WebView2 runtime** (the dashboard's renderer) via `winget`, then hands off to `install.ps1`, which creates `.\.venv`, installs okuro, builds the UI, and launches the wizard. Background services are registered as **Task Scheduler** tasks. In 3.3.0 they do not start yet, and registering them needs admin rights; both are fixed in 3.3.1. `.\install.ps1 -Check` is available via `bootstrap.ps1 -Check` to inspect the toolchain without changing anything.
 
 </details>
 

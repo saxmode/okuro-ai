@@ -169,7 +169,16 @@ def normalize_claude_transcript(transcript_path: str) -> list[dict]:
     tool_result and thinking blocks are ignored (a tool_result echoing the word
     "code" must never be read as the assistant's own claim). Best-effort:
     malformed lines are skipped; never raises.
+
+    Tool names are the NEUTRAL names (``okuro.trace.toolnames.normalise``),
+    the same ones trace ingest stores: Claude Code spells an MCP tool
+    ``mcp__okuro__cortex_scope``, and a raw spelling never matched
+    ``_SCOPE_TOOL_NAME`` or the cortex entries of ``_SEARCH_TOOL_NAMES``.
     """
+    # Lazy: the Stop hook runs every turn and okuro.trace's package import
+    # pulls in every ingest adapter; toolnames itself imports nothing.
+    from okuro.trace.toolnames import normalise
+
     events: list[dict] = []
     try:
         with open(transcript_path, "r", encoding="utf-8", errors="replace") as f:
@@ -209,7 +218,7 @@ def normalize_claude_transcript(transcript_path: str) -> list[dict]:
                     elif btype == "tool_use":
                         events.append({
                             "kind": "tool",
-                            "name": block.get("name", ""),
+                            "name": normalise(block.get("name")) or "",
                             "input_text": json.dumps(
                                 block.get("input", {}), ensure_ascii=False
                             ),

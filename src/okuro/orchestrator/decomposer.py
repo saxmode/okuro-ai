@@ -6,11 +6,7 @@
 #   imports
 #   def try_micro_decompose
 #   def decompose_task
-#   def _plan_with_project_retry
-#   def _load_project_slugs
-#   def _classify_project_slug
-#   def _suggest_similar_slugs
-#   def _assert_project_resolvable
+#   def _plan_with_retry
 #   def call_llm_api
 #   def call_llm
 #   def parse_plan
@@ -38,10 +34,11 @@ from okuro.orchestrator.state import (
 )
 from okuro.llm_hygiene import strip_bootstrap_greeting
 from okuro.orchestrator.write_intent import (
-    has_write_intent as _has_write_intent,
+    BUILD_SHAPED_ROLE_HINTS as _BUILD_SHAPED_ROLE_HINTS,
     undeclared_write_intent as _undeclared_write_intent,
 )
 from okuro.orchestrator.yamlfast import yload
+from okuro.orchestrator import plan_contract as _plan_contract
 
 logger = logging.getLogger("okuro.orchestrator.decomposer")
 
@@ -144,6 +141,7 @@ def _load_registered_capability_ids(config: Config) -> set[str]:
 
 def try_micro_decompose(
     task_description: str, config: Config, task_id: str | None = None,
+    required_roles: list[str] | None = None,
 ) -> Optional[list]:
     """Attempt micro-decomposition for simple tasks.
     Returns list of Phase objects if simple enough, else None.
@@ -167,7 +165,7 @@ def try_micro_decompose(
 
     prompt = MICRO_PROMPT_TEMPLATE.format(
         task_description=task_description, roles=role_names,
-    )
+    ) + _contract_rider()
 
     try:
         # Pass task_id only when set — preserves the 2-positional call_llm
@@ -177,6 +175,9 @@ def try_micro_decompose(
         else:
             response = call_llm(prompt, config)
         plan_dict = parse_plan(response)
+        # R14 — an unrunnable micro plan falls back to the strategic planner
+        # (the except below), which re-asks with the violation named.
+        _assert_plan_structure(plan_dict)
 
         phases = plan_dict.get("phases", [])
         if len(phases) > 1:
@@ -200,18 +201,66 @@ def try_micro_decompose(
             )
             return None
 
-        warnings = validate_plan(
-            plan_dict, role_index,
-            registered_capabilities=_load_registered_capability_ids(config),
-        )
-        if warnings:
-            for w in warnings:
-                logger.warning(f"[MICRO] {w}")
-
-        return plan_to_phases(plan_dict)
+        return _finish_plan(plan_dict, role_index, config,
+                            required_roles=required_roles, log_tag="MICRO",
+                            task_id=task_id)
     except Exception as e:
         logger.warning(f"[MICRO] Micro-decomposition failed: {e}, falling back")
         return None
+
+
+def _gate_rider(intelligence: str) -> str:
+    """Planner prompt rider for intelligence=max — the same text on every
+    planning entry point (strategic and continuation), so a max task's
+    follow-up can raise decision gates too (R1/R15)."""
+    if intelligence != "max":
+        return ""
+    return (
+        "\n\n## Decision Gates (intelligence=max)\n\n"
+        "If — and only if — a phase contains a **load-bearing architectural "
+        "choice** (stack pick, transport / protocol, animation or UI lib, "
+        "storage backend, deployment target, language/runtime, framework), "
+        "attach a `decision_gate` to that phase. The engine will pause "
+        "before dispatching subtasks of that phase and ask the user to "
+        "pick. The locked choice is auto-injected as an ADR into every "
+        "downstream subagent brief.\n\n"
+        "**Skip gates for phases that contain only mechanical / "
+        "execution work** (porting a file, writing a doc, running a "
+        "command). Over-gating is a worse failure than under-gating — "
+        "it stalls every task on trivia.\n\n"
+        "Schema (add at the phase level alongside `id`, `name`, "
+        "`subtasks`):\n\n"
+        "```yaml\n"
+        "    decision_gate:\n"
+        "      id: gate-<short-slug>            # stable id, kebab-case\n"
+        "      prompt: <one-line user question>\n"
+        "      options:\n"
+        "        - id: <option-slug>\n"
+        "          label: <short human label>\n"
+        "          description: <one-line summary>\n"
+        "          pros: <comma-separated upsides>\n"
+        "          cons: <comma-separated downsides>\n"
+        "          risk: <one-word>\n"
+        "          recommended: true   # at most one option\n"
+        "          effect: continue    # optional: continue | stop | "
+        "skip_rounds_until:<phase id>\n"
+        "        - id: ...\n"
+        "          ...\n"
+        "      subject_from_phase: <phase id>   # optional: the phase whose "
+        "result this decision is about; the question waits for it\n"
+        "      invariant: <name>                # only for an owner invariant "
+        "(see the plan contract below)\n"
+        "```\n\n"
+        "Provide 2–4 options per gate. Mark exactly one as "
+        "`recommended: true` based on the principles + user profile. "
+        "A phase carrying a gate is auto-serialised — the dispatcher "
+        "will not run its subtasks in parallel.\n\n"
+        "## Re-plan signals\n\n"
+        "Set `replan_allowed: true` on every subtask whose FINDINGS may show "
+        "the rest of the plan is wrong — research, probes, measurements, use "
+        "tests, test batches. Such a step may end with a re-plan signal; the "
+        "orchestrator reviews the plan at the end of its phase.\n"
+    )
 
 
 def decompose_task(
@@ -245,7 +294,8 @@ def decompose_task(
     if intelligence == "max":
         logger.info("[DECOMPOSE] intelligence=max → skipping micro-decompose, using strategic planner")
     else:
-        micro_result = try_micro_decompose(task_description, config, task_id=task_id)
+        micro_result = try_micro_decompose(task_description, config, task_id=task_id,
+                                           required_roles=required_roles)
         if micro_result is not None:
             _emit_decomposer_milestone(
                 config, task_id,
@@ -305,43 +355,8 @@ def decompose_task(
     # storage backend). Gates pause the engine until the user picks an
     # option; the choice is then injected as an ADR into every downstream
     # subagent brief, so wrong picks waste minutes — not hours.
-    if intelligence == "max":
-        gate_rider = (
-            "\n\n## Decision Gates (intelligence=max)\n\n"
-            "If — and only if — a phase contains a **load-bearing architectural "
-            "choice** (stack pick, transport / protocol, animation or UI lib, "
-            "storage backend, deployment target, language/runtime, framework), "
-            "attach a `decision_gate` to that phase. The engine will pause "
-            "before dispatching subtasks of that phase and ask the user to "
-            "pick. The locked choice is auto-injected as an ADR into every "
-            "downstream subagent brief.\n\n"
-            "**Skip gates for phases that contain only mechanical / "
-            "execution work** (porting a file, writing a doc, running a "
-            "command). Over-gating is a worse failure than under-gating — "
-            "it stalls every task on trivia.\n\n"
-            "Schema (add at the phase level alongside `id`, `name`, "
-            "`subtasks`):\n\n"
-            "```yaml\n"
-            "    decision_gate:\n"
-            "      id: gate-<short-slug>            # stable id, kebab-case\n"
-            "      prompt: <one-line user question>\n"
-            "      options:\n"
-            "        - id: <option-slug>\n"
-            "          label: <short human label>\n"
-            "          description: <one-line summary>\n"
-            "          pros: <comma-separated upsides>\n"
-            "          cons: <comma-separated downsides>\n"
-            "          risk: <one-word>\n"
-            "          recommended: true   # at most one option\n"
-            "        - id: ...\n"
-            "          ...\n"
-            "```\n\n"
-            "Provide 2–4 options per gate. Mark exactly one as "
-            "`recommended: true` based on the principles + user profile. "
-            "A phase carrying a gate is auto-serialised — the dispatcher "
-            "will not run its subtasks in parallel.\n"
-        )
-        filled_prompt += gate_rider
+    filled_prompt += _gate_rider(intelligence)
+    filled_prompt += _contract_rider()
 
     if required_roles:
         roles_csv = ", ".join(required_roles)
@@ -394,42 +409,23 @@ def decompose_task(
     except Exception as exc:  # pragma: no cover - defensive
         logger.warning("decompose: forward-comment injection skipped: %r", exc)
 
-    available_slugs = _load_project_slugs()
     _emit_decomposer_milestone(
         config, task_id, label="Invoking strategic planner LLM.",
         stage="llm_call",
     )
-    plan_dict = _plan_with_project_retry(
-        filled_prompt, config, intelligence, available_slugs,
+    plan_dict = _plan_with_retry(
+        filled_prompt, config, intelligence,
         extra_validators=[_assert_write_intent_declared],
         task_id=task_id,
     )
-
-    if required_roles:
-        _ensure_required_roles_present(plan_dict, required_roles)
 
     _emit_decomposer_milestone(
         config, task_id, label="Validating plan (roles, dependencies, capabilities).",
         stage="validate",
     )
-    warnings = validate_plan(
-        plan_dict, role_index,
-        registered_capabilities=_load_registered_capability_ids(config),
-    )
-    if warnings:
-        print("Plan validation warnings:")
-        for warning in warnings:
-            print(f"  - {warning}")
-
-    # Hard pre-flight: every assigned role MUST be resolvable to prompt
-    # content NOW. validate_plan only checks that the role NAME is
-    # registered (in role_index) — a role can be registered metadata-only
-    # and still throw at dispatch time, leaving the task half-executed
-    # and blocked on a `subtask_failed_permanently`. Failing here keeps
-    # the failure cheap and the message actionable.
-    _assert_roles_resolvable(plan_dict)
-
-    phases = plan_to_phases(plan_dict)
+    phases = _finish_plan(plan_dict, role_index, config,
+                          required_roles=required_roles, log_tag="DECOMPOSE",
+                          task_id=task_id)
     _emit_decomposer_milestone(
         config, task_id,
         label=f"Plan built — {len(phases)} phase(s) emitted.",
@@ -439,11 +435,94 @@ def decompose_task(
     return phases
 
 
-def _plan_with_project_retry(
+def _finish_plan(plan_dict: dict, role_index: dict, config: Config, *,
+                 required_roles: list[str] | None = None,
+                 log_tag: str = "PLAN",
+                 task_id: str | None = None,
+                 task=None) -> list[Phase]:
+    """The ONE post-parse pass every planning entry point runs (R15).
+
+    Micro, strategic and continuation planning each used to finish the plan
+    their own way: the micro path returned before required roles were
+    ensured, and neither micro nor continuation remapped roles that have no
+    prompt body — those failed at dispatch instead. Order matters: required
+    roles are added first so the remap sees them; validate_plan runs before
+    the remap so its warnings name the role the planner chose.
+    """
+    if required_roles:
+        _ensure_required_roles_present(plan_dict, required_roles)
+    warnings = validate_plan(
+        plan_dict, role_index,
+        registered_capabilities=_load_registered_capability_ids(config),
+    )
+    for w in warnings or []:
+        logger.warning(f"[{log_tag}] {w}")
+    # B2 — backstop for every path into here (micro has no re-ask: a refusal
+    # falls back to the strategic planner), then okuro writes the words of
+    # the invariant questions (licence block, size, what each option does).
+    _assert_job_contract(plan_dict)
+    # A job step's args in its kind's canonical shape — for a pull the ONE
+    # model-reference grammar — BEFORE okuro writes the question's words and
+    # the owner answers about them: what is asked, consented and run is one
+    # shape (live task-20261013-000603).
+    repairs = [("job_args_normalized", r) for r in _plan_contract.normalize_job_args(plan_dict)]
+    # A make-live question's licence links come from the TASK's records
+    # (the licence the owner accepted, its request, the pulls that ran) —
+    # a re-plan after the download has no pull step to read them from.
+    if task is None and task_id:
+        try:
+            from okuro.orchestrator.state import load_task as _load_task
+
+            task = _load_task(task_id, config.tasks_dir)
+        except Exception:  # noqa: BLE001 — no task yet: the plan's pulls are all there is
+            task = None
+    _plan_contract.template_invariant_gates(plan_dict, task=task)
+    # An agent step never runs beside a GPU job of its phase — repaired here
+    # (an edge okuro can add costs no planner re-ask), logged as plan_repaired.
+    repairs += [("agent_after_gpu_job", r) for r in _plan_contract.order_after_gpu_jobs(plan_dict)]
+    for rule, rep in repairs:
+        logger.warning(f"[{log_tag}] plan_repaired: {rep['reason']}")
+        _emit_decomposer_milestone(
+            config, task_id, label=f"Plan repaired: {rep['reason']}.",
+            stage="plan_repaired", subtask=rep["subtask"],
+        )
+        if task_id:
+            try:
+                from okuro.orchestrator.state import append_log
+                append_log(task_id, {"type": "plan_repaired", "rule": rule,
+                                     **rep}, config.tasks_dir)
+            except Exception as exc:  # never fail planning over the log line
+                logger.warning(f"[{log_tag}] plan_repaired log failed: {exc}")
+    # A relative job args_file names a file in the TASK dir (prepare-then-run:
+    # an agent step writes it, the job step reads it) — anchored here, once.
+    if task_id and getattr(config, "tasks_dir", None):
+        _plan_contract.anchor_args_files(plan_dict, Path(config.tasks_dir) / task_id)
+    # Every assigned role must resolve to prompt content NOW — validate_plan
+    # checks only that the NAME is registered; an unresolvable role would
+    # otherwise throw at dispatch and leave the task half-executed.
+    for sid, planned, running in _assert_roles_resolvable(plan_dict) or []:
+        _emit_decomposer_milestone(
+            config, task_id,
+            label=f"Role replaced in {sid}: `{planned}` has no runnable "
+                  f"prompt, so it runs as `{running}`.",
+            stage="role_remapped", subtask=sid,
+            planned_role=planned, running_role=running,
+        )
+    phases = plan_to_phases(plan_dict)
+    # Re-plan primitive — backstop for the planner's replan_allowed: a
+    # research step is the step whose findings most often invalidate the
+    # rest of the plan, so it is always told it may signal.
+    for phase in phases:
+        for st in phase.subtasks:
+            if "research" in (st.role or "").lower():
+                st.replan_allowed = True
+    return phases
+
+
+def _plan_with_retry(
     prompt: str,
     config: Config,
     intelligence: str,
-    available_slugs: set[str],
     extra_validators: "list | None" = None,
     max_retries: int = 1,
     task_id: str | None = None,
@@ -455,8 +534,9 @@ def _plan_with_project_retry(
     retries waste tokens and rarely converge.
 
     ``extra_validators`` is a list of callables ``validator(plan_dict)``
-    that raise ``ValueError`` on rejection. Project-slug validation always
-    runs first. Continuation flow adds a supersedes-target validator.
+    that raise ``ValueError`` on rejection. Continuation flow adds a
+    supersedes-target validator. (The project_slug validator was removed
+    2026-09-29: it could fail a plan while nothing ever read the slug.)
     """
     feedback: str | None = None
     last_err: ValueError | None = None
@@ -467,8 +547,8 @@ def _plan_with_project_retry(
                 prompt
                 + "\n\n## Prior Attempt Rejected — Fix and Re-emit\n\n"
                 + feedback
-                + "\n\nRe-run Phase 0 Orient before emitting. Pick exactly one of: "
-                  "existing slug, `NEW:<slug>`, or `null` + `scope: system`.\n"
+                + "\n\nFix the problem named above and re-emit the COMPLETE plan "
+                  "as one YAML document with a top-level `phases:` list.\n"
             )
         # Pass intelligence + task_id kwargs only when set — preserves the
         # 2-positional call_llm signature used by some test monkeypatches.
@@ -488,11 +568,18 @@ def _plan_with_project_retry(
                 dump.write_text(response, encoding="utf-8")
             except Exception:
                 pass
-        plan_dict = parse_plan(response)
         try:
-            _assert_project_resolvable(plan_dict, available_slugs)
+            # R2 — parsing is part of the contract the re-ask repairs. It sat
+            # outside this try: a prose reply parsed to a str, crashed the next
+            # validator with AttributeError and failed the whole task with no
+            # re-ask, while a wrong slug got one.
+            plan_dict = parse_plan(response)
+            _assert_plan_structure(plan_dict)
             for validator in (extra_validators or []):
                 validator(plan_dict)
+            # B2 — the plan contract every LLM source shares, inside the one
+            # re-ask so the planner is told what to fix.
+            _assert_job_contract(plan_dict)
             return plan_dict
         except ValueError as exc:
             last_err = exc
@@ -589,7 +676,7 @@ def _fallback_runnable_role(orig_role: str, description: str,
     return best
 
 
-def _assert_roles_resolvable(plan_dict: dict) -> None:
+def _assert_roles_resolvable(plan_dict: dict) -> list[tuple[str, str, str]]:
     """REMAP any subtask whose role has no prompt content to a runnable role.
 
     The decomposer LLM can pick a role that is in the index but has no prompt
@@ -600,6 +687,11 @@ def _assert_roles_resolvable(plan_dict: dict) -> None:
     the task die. Now we remap each unrunnable role to the best runnable
     fallback (deterministic keyword match) and log it, so the task proceeds.
     Mutates plan_dict in place.
+
+    Q2 (decided 2026-09-29): the remap wins over a required role, and it is
+    never silent — the subtask description says which role was planned and
+    why it runs as another, and the caller surfaces the list. Returns
+    ``[(subtask_id, planned_role, running_role), ...]``.
     """
     from okuro.orchestrator.config import resolve_role
 
@@ -610,6 +702,12 @@ def _assert_roles_resolvable(plan_dict: dict) -> None:
             role = st.get("role")
             if not role:
                 continue
+            if str(role).strip().lower() == _plan_contract.JOB_ROLE:
+                # B2 — a job is not a role: okuro runs it itself. Remapping it
+                # to an AI agent is how a planner-written download ran as an
+                # agent (M03). The contract has already refused a job step
+                # without its spec, so nothing here needs a fallback.
+                continue
             try:
                 resolve_role(role)
             except ValueError:
@@ -617,15 +715,21 @@ def _assert_roles_resolvable(plan_dict: dict) -> None:
                     runnable = _runnable_role_catalog()
                 fb = _fallback_runnable_role(role, st.get("description", "") or "", runnable)
                 if fb and fb != role:
-                    remapped.append(f"{st.get('id', '?')}:{role}->{fb}")
+                    remapped.append((str(st.get("id", "?")), role, fb))
                     st["role"] = fb
+                    st["description"] = (
+                        (st.get("description") or "").rstrip()
+                        + f"\n\n(Planned for role `{role}`, which has no "
+                        f"runnable prompt; running as `{fb}`.)"
+                    )
 
     if remapped:
         logger.warning(
             "decompose: remapped %d unrunnable role(s) to runnable fallbacks "
             "(graceful degradation, not a hard fail): %s",
-            len(remapped), "; ".join(remapped),
+            len(remapped), "; ".join(f"{s}:{a}->{b}" for s, a, b in remapped),
         )
+    return remapped
 
 
 def _ensure_required_roles_present(plan_dict: dict, required_roles: list[str]) -> None:
@@ -679,145 +783,45 @@ def _ensure_required_roles_present(plan_dict: dict, required_roles: list[str]) -
         next_seq += 1
 
 
-PROJECT_SLUG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{1,39}[a-z0-9]$")
-
-
-def _load_project_slugs() -> set[str]:
-    """Return the set of active project slugs registered in the projects table.
-
-    Empty set on any failure — validator degrades to "any slug accepted" rather
-    than blocking the orchestrator on a DB hiccup. The planner is still forced
-    to commit to *some* value, which is the main goal.
-    """
-    try:
-        from okuro.db import get_db
-        db = get_db()
-        rows = db.fetchall("SELECT id FROM projects WHERE active = 1")
-        return {r["id"] for r in rows if r.get("id")}
-    except Exception as exc:  # pragma: no cover — defensive
-        logger.warning("[project_slug] could not load project list: %s", exc)
-        return set()
-
-
-def _classify_project_slug(value, scope) -> tuple[str, str | None]:
-    """Classify a plan's project_slug+scope pair.
-
-    Returns (kind, normalized_slug):
-        ("existing",  "<slug>")  — must be in active project list
-        ("new",       "<slug>")  — proposed slug, validate naming convention
-        ("system",    None)      — system-scoped task (cross-project)
-        ("invalid",   None)      — could not parse
-    """
-    if value is None:
-        if (scope or "").strip().lower() == "system":
-            return ("system", None)
-        return ("invalid", None)
-
-    raw = str(value).strip()
-    if raw.startswith("NEW:"):
-        candidate = raw[4:].strip()
-        if PROJECT_SLUG_PATTERN.match(candidate):
-            return ("new", candidate)
-        return ("invalid", None)
-
-    if PROJECT_SLUG_PATTERN.match(raw):
-        return ("existing", raw)
-
-    return ("invalid", None)
-
-
-def _suggest_similar_slugs(proposed: str, available: set[str], limit: int = 5) -> list[str]:
-    """Return up to ``limit`` existing slugs that look similar to ``proposed``.
-
-    Cheap substring + token-overlap heuristic — no fuzzy dep needed. Used in
-    rejection feedback so the planner has concrete candidates to consider on
-    retry.
-    """
-    if not available:
-        return []
-    proposed_lower = proposed.lower()
-    proposed_tokens = set(re.split(r"[-_\s]+", proposed_lower)) - {""}
-
-    scored: list[tuple[float, str]] = []
-    for slug in available:
-        score = 0.0
-        slug_lower = slug.lower()
-        if proposed_lower in slug_lower or slug_lower in proposed_lower:
-            score += 2.0
-        slug_tokens = set(re.split(r"[-_]+", slug_lower)) - {""}
-        overlap = proposed_tokens & slug_tokens
-        score += len(overlap)
-        if score > 0:
-            scored.append((score, slug))
-
-    scored.sort(key=lambda x: (-x[0], x[1]))
-    return [s for _, s in scored[:limit]]
-
-
-def _assert_project_resolvable(plan_dict: dict, available_slugs: set[str]) -> tuple[str, str | None]:
-    """Tri-state validator for the plan's project_slug field.
-
-    Accepted:
-      - existing slug (must be in active projects table)
-      - "NEW:<slug>" prefix for greenfield work (slug must match naming convention,
-         must NOT clash with an existing slug)
-      - null + scope=system for cross-project/infra tasks
-
-    Raises ``ValueError`` with planner-readable feedback on rejection. The
-    error message is structured so callers can feed it back into the LLM for
-    a deterministic retry.
-
-    Returns (kind, slug) on success — useful for downstream tagging.
-    """
-    raw_slug = plan_dict.get("project_slug")
-    scope = plan_dict.get("scope") or "project"
-
-    kind, slug = _classify_project_slug(raw_slug, scope)
-
-    if kind == "invalid":
-        raise ValueError(
-            "PROJECT_SLUG_INVALID: top-level `project_slug` is missing or malformed. "
-            "Allowed values: an existing slug, `NEW:<proposed-slug>` for greenfield, "
-            "or `null` with `scope: system` for cross-project work. "
-            "Phase 0 Orient is mandatory — call list_projects() and cortex_search() "
-            "before emitting the plan.\n"
-            f"Got: project_slug={raw_slug!r}, scope={scope!r}"
-        )
-
-    if kind == "existing":
-        if available_slugs and slug not in available_slugs:
-            similar = _suggest_similar_slugs(slug, available_slugs)
-            hint = f" Candidates that look similar: {', '.join(similar)}." if similar else ""
-            raise ValueError(
-                f"PROJECT_SLUG_UNKNOWN: `{slug}` is not a registered project. "
-                f"Either pick an existing slug or declare greenfield with "
-                f"`project_slug: NEW:{slug}`.{hint}"
-            )
-        return ("existing", slug)
-
-    if kind == "new":
-        if slug in available_slugs:
-            raise ValueError(
-                f"PROJECT_SLUG_CLASH: `NEW:{slug}` collides with an existing "
-                f"registered project. If you meant to continue work on it, drop "
-                f"the NEW: prefix. If you genuinely need a new project, choose a "
-                f"different slug."
-            )
-        similar = _suggest_similar_slugs(slug, available_slugs)
-        if similar:
-            logger.warning(
-                "[project_slug] greenfield NEW:%s — high-similarity existing slugs: %s",
-                slug, ", ".join(similar),
-            )
-        return ("new", slug)
-
-    # kind == "system"
-    return ("system", None)
-
-
 def call_llm_api(prompt: str, config: Config) -> str:
-    """Call the orchestrator LLM for plain-text generation."""
-    return call_llm(prompt, config)
+    """Plain-text generation (continuation suggestions, task titles).
+
+    R3 — a stateless function call through the bridge in tool mode: no MCP,
+    no CLAUDE.md, no built-in tools. It used to run the legacy subprocess
+    path with the full agent flags, so a three-line suggestion list was
+    produced by a complete agent session. The planner keeps ``call_llm``: it
+    reads the codebase through MCP.
+    """
+    from okuro.bridge.invoke import invoke
+
+    last_error = "LLM call failed"
+    for _attempt in range(2):
+        res = invoke(prompt=prompt, provider=config.orchestrator.decompose_cli,
+                     model=config.orchestrator.decompose_model, tool=True,
+                     timeout=300)
+        if res.get("success"):
+            return res.get("output") or ""
+        last_error = str(res.get("error") or last_error)
+    raise RuntimeError(f"LLM call failed: {last_error}")
+
+
+# The planner runs BEFORE the owner's plan gate, so it may only READ:
+# orient (decompose.md Phase 0) and emit a plan. Every write — files, shell,
+# memory, todos, other tasks — happens in dispatched subtasks, after approval.
+# An allow-list, not a deny-list: a new okuro writer is denied by default.
+PLANNER_READ_TOOLS: tuple[str, ...] = (
+    "bootstrap", "bootstrap_project",
+    "read_memory", "list_projects", "get_project", "get_progress",
+    "project_status", "get_project_charter", "todo_list", "todo_get",
+    "artifact_get", "artifact_list", "artifact_search",
+    "read_role_handover", "list_role_handovers",
+    "roles_match", "roles_list", "roles_get",
+    "cortex_scope", "cortex_search", "cortex_search_code", "cortex_route",
+    "cortex_read_header", "cortex_read_section", "cortex_read_file",
+    "cortex_navigate", "cortex_context",
+    "sysinfo_gpu_status", "sysinfo_storage_status", "sysinfo_docker_status",
+    "sysinfo_port_status", "sysinfo_service_health", "sysinfo_system_overview",
+)
 
 
 PROMPT_ARGV_LIMIT = 96 * 1024
@@ -904,6 +908,7 @@ def call_llm(
                             activity_sink=activity_sink,
                             subtask_id=f"decomposer:{task_id}",
                             role="decomposer",
+                            read_only_tools=list(PLANNER_READ_TOOLS),
                         )
                     except Exception as e:
                         last_error = RuntimeError(f"LLM call failed: {e}")
@@ -922,21 +927,23 @@ def call_llm(
                     else:
                         raise last_error
 
-    flags = [f for f in tool.autonomous_flags if f not in ("--output-format", "stream-json", "--verbose")]
-    # Skip the -m/--model arg when the tier_map value is empty — that means
-    # "let the CLI pick its account-appropriate default". Pinning specific
-    # model names (`o3`, `gemini-2.0-flash`, …) in the canon tier_map drifted:
-    # Codex with a ChatGPT account rejects API-only models with a 400, Gemini
-    # CLI returns 404 for deprecated names. Mac install report 2026-04-28.
-    cmd = [tool.binary] + flags
-    if tool.model_flag and model:
-        cmd.extend([tool.model_flag, model])
+    # Same command the bridge builds, read-only: this path used to take the
+    # canon tool's autonomous flags directly, i.e. a full bypassPermissions
+    # agent before the plan gate. An empty model means "let the CLI pick its
+    # account-appropriate default" (pinned names drifted, report 2026-04-28).
+    from okuro.bridge.executor import build_command
+    from okuro.bridge.machine_call import mark
 
-    use_stdin = len(prompt) > PROMPT_ARGV_LIMIT
-    if not use_stdin:
-        cmd.append(prompt)
+    prompt = mark(prompt)   # the bridge's own route marks its call; this direct spawn must too
+    cmd, stdin_payload = build_command(
+        cli_name, model or "", prompt, read_only_tools=list(PLANNER_READ_TOOLS),
+    )
+    cmd[0] = tool.binary
+    use_stdin = stdin_payload is not None
 
-    env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
+    from okuro.bridge.child_env import without_provider_credentials
+
+    env = {k: v for k, v in without_provider_credentials(os.environ).items() if k != "CLAUDECODE"}
 
     max_attempts = 3
     backoff_delays = [5, 15]
@@ -977,30 +984,170 @@ def call_llm(
             raise last_error
 
 
+def _is_plan(obj) -> bool:
+    return isinstance(obj, dict) and isinstance(obj.get("phases"), list)
+
+
+# ---------------------------------------------------------------------------
+# R14 — plan invariants are ENFORCED, not printed. validate_plan reported
+# cycles, dangling dependencies, duplicate ids and missing fields as stdout
+# warnings; the plan was persisted anyway and wedged at dispatch (or failed
+# the task outside the re-ask). Every LLM plan is now normalised on parse and
+# its structure asserted inside the re-ask loop, so the planner is told what
+# is wrong and gets its one more try.
+# ---------------------------------------------------------------------------
+
+_REQUIRED_SUBTASK_FIELDS = ("id", "role", "description", "risk", "complexity")
+_RISK_ALIASES = {"low": "LOW", "med": "MED", "medium": "MED", "high": "HIGH"}
+
+
+def _normalize_plan(plan: dict) -> dict:
+    """Canonical shapes before anything reads the plan.
+
+    * ids and dependencies are strings — unquoted YAML ids parse as floats,
+      and plan_to_phases str()ed the id but not its dependents' references,
+      so the dependent was never ready;
+    * risk is upper-case — "low" escaped the write-intent risk floor;
+    * a decision gate with fewer than two options is not a decision and is
+      dropped (it parked the whole task on a click with nothing to choose);
+    * ``_node_id`` is dropped (WP A4): it is the flow compiler's provenance
+      of a DRAWN node, and plan_to_phases carries the workflow-shape options
+      (review mode, no_replan, wall budget, park cap) only for a subtask that
+      has one. A planner reply that wrote it could switch its own check off.
+      This function is reached only from ``parse_plan`` (LLM replies); a
+      drawn plan never passes through it.
+    """
+    for phase in plan.get("phases") or []:
+        if not isinstance(phase, dict):
+            continue
+        if "id" in phase and isinstance(phase["id"], float):
+            phase["id"] = int(phase["id"]) if phase["id"].is_integer() else phase["id"]
+        for st in phase.get("subtasks") or []:
+            if not isinstance(st, dict):
+                continue
+            if "id" in st and st["id"] is not None:
+                st["id"] = str(st["id"])
+            if isinstance(st.get("dependencies"), list):
+                st["dependencies"] = [str(d) for d in st["dependencies"]]
+            if isinstance(st.get("risk"), str):
+                st["risk"] = _RISK_ALIASES.get(st["risk"].strip().lower(),
+                                               st["risk"].strip())
+            st.pop("_node_id", None)
+        gate = phase.get("decision_gate")
+        if isinstance(gate, dict):
+            options = [o for o in (gate.get("options") or []) if isinstance(o, dict)]
+            if len(options) < 2:
+                logger.warning("phase %s: decision gate %r has %d option(s) — "
+                               "not a decision; dropped", phase.get("id"),
+                               gate.get("id"), len(options))
+                phase.pop("decision_gate", None)
+    return plan
+
+
+def _structural_violations(plan: dict) -> list[str]:
+    """What makes a plan unrunnable: empty, missing fields, duplicate ids,
+    dependencies on nothing, cycles."""
+    problems: list[str] = []
+    phases = plan.get("phases") or []
+    subtasks = [st for ph in phases if isinstance(ph, dict)
+                for st in (ph.get("subtasks") or []) if isinstance(st, dict)]
+    if not subtasks:
+        return ["the plan has no subtasks"]
+    ids: list[str] = []
+    for st in subtasks:
+        missing = [f for f in _REQUIRED_SUBTASK_FIELDS if not st.get(f)]
+        if missing:
+            problems.append(f"subtask {st.get('id', '?')} is missing {', '.join(missing)}")
+        ids.append(str(st.get("id")))
+    dupes = sorted({i for i in ids if ids.count(i) > 1})
+    if dupes:
+        problems.append(f"duplicate subtask ids: {', '.join(dupes)}")
+    known = set(ids)
+    deps = {str(st.get("id")): [str(d) for d in (st.get("dependencies") or [])]
+            for st in subtasks}
+    for sid, ds in deps.items():
+        for d in ds:
+            if d not in known:
+                problems.append(f"subtask {sid} depends on unknown subtask {d}")
+    state: dict[str, int] = {}
+
+    def _cycle(node: str, path: list[str]):
+        state[node] = 1
+        for d in deps.get(node, []):
+            if d not in deps:
+                continue
+            if state.get(d) == 1:
+                return path[path.index(d):] + [d] if d in path else [node, d]
+            if not state.get(d):
+                found = _cycle(d, path + [d])
+                if found:
+                    return found
+        state[node] = 2
+        return None
+
+    for sid in deps:
+        if not state.get(sid):
+            cyc = _cycle(sid, [sid])
+            if cyc:
+                problems.append(f"dependency cycle: {' -> '.join(cyc)}")
+                break
+    return problems
+
+
+def _assert_plan_structure(plan: dict) -> None:
+    problems = _structural_violations(plan)
+    if problems:
+        raise ValueError("PLAN_STRUCTURE: " + "; ".join(problems))
+
+
+def _assert_job_contract(plan: dict) -> None:
+    """B2 — job steps carry a valid spec; invariant questions claim no
+    licence grant (``plan_contract.assert_contract``). ValueError."""
+    _plan_contract.assert_contract(plan)
+
+
+def _contract_rider(task=None) -> str:
+    """B2 — every planner tier is taught the job + invariant-gate schema,
+    with the task's own invariants when there is a task."""
+    invariants = None
+    if task is not None:
+        from okuro.orchestrator.replan import invariants_for
+
+        invariants = invariants_for(task)
+    return _plan_contract.planner_rider(invariants)
+
+
 def parse_plan(response: str) -> dict:
-    """Extract and parse YAML from LLM response."""
-    yaml_block_pattern = r"```ya?ml\s*\n(.*?)\n```"
-    match = re.search(yaml_block_pattern, response, re.DOTALL | re.IGNORECASE)
+    """Extract the plan from an LLM response.
+
+    Contract: returns a mapping with a ``phases`` list, or raises ValueError.
+    It used to return whatever YAML parsed — a prose reply is valid YAML (a
+    string), so a str reached the validators and crashed with AttributeError.
+    """
+    candidates: list[tuple[str, str]] = []
+    match = re.search(r"```ya?ml\s*\n(.*?)\n```", response or "",
+                      re.DOTALL | re.IGNORECASE)
     if match:
-        try:
-            return yload(match.group(1))
-        except yaml.YAMLError as e:
-            raise ValueError(f"Invalid YAML in code block: {e}")
-
-    try:
-        return yload(response)
-    except yaml.YAMLError:
-        pass
-
-    for i, line in enumerate(response.split("\n")):
+        candidates.append(("fenced block", match.group(1)))
+    candidates.append(("reply", response or ""))
+    lines = (response or "").split("\n")
+    for i, line in enumerate(lines):
         if line.strip().startswith("phases:"):
-            yaml_text = "\n".join(response.split("\n")[i:])
-            try:
-                return yload(yaml_text)
-            except yaml.YAMLError as e:
-                raise ValueError(f"Invalid YAML starting from 'phases:': {e}")
+            candidates.append(("text from 'phases:'", "\n".join(lines[i:])))
+            break
 
-    raise ValueError("No valid YAML found in LLM response")
+    errors = []
+    for label, text in candidates:
+        try:
+            obj = yload(text)
+        except yaml.YAMLError as e:
+            errors.append(f"{label}: invalid YAML ({str(e).splitlines()[0]})")
+            continue
+        if _is_plan(obj):
+            return _normalize_plan(obj)
+        errors.append(f"{label}: parsed to {type(obj).__name__}, not a mapping "
+                      "with a `phases:` list")
+    raise ValueError("No plan found in the reply — " + "; ".join(errors))
 
 
 # Gate 2 §C11 / G1 — runtime-check AC detection.
@@ -1086,13 +1233,18 @@ def _auto_derive_evidence_outputs(subtask_id: str, acs: list[str]) -> list[str]:
 # honest way: by running them). The prefix is the smallest thing that lets a
 # caller gate on structure while still logging advice, and it reads correctly
 # in a log line, which a severity enum would not.
+#
+# SELF-REPAIRS ARE ADVISORY TOO (O1, 2026-10-04). Four warnings report a fix
+# `validate_plan` has ALREADY APPLIED to the plan in place — risk floored to
+# MED, a QA role lifted from fast to standard, outputs[0] renamed to match
+# artifact_name, evidence outputs derived from runtime-check criteria. The
+# plan that leaves this function runs. Strict mode refusing them made a drawn
+# flow with any runtime-check acceptance criterion impossible to run: the
+# shipped roles-structure flow failed its first scheduled run on exactly
+# these (task-rec-20261001-020000-structure-watch). The marker says "fixed,
+# keep going"; what strict still refuses is what cannot run — unknown role,
+# missing field, invalid risk/complexity, duplicate id, dangling dependency.
 ADVISORY_PREFIX = "advisory: "
-
-_BUILD_SHAPED_ROLE_HINTS = (
-    "engineer", "developer", "frontend", "backend", "fullstack",
-    "designer", "writer", "author", "builder", "implementer",
-)
-
 
 def _is_build_shaped(subtask: dict) -> bool:
     """True when this subtask's role implies a file-producing deliverable."""
@@ -1126,7 +1278,7 @@ def _write_intent_violations(plan: dict) -> list[str]:
 def _assert_write_intent_declared(plan: dict) -> None:
     """Reject a plan whose write-intent subtasks declare no paths.
 
-    Raises ``ValueError`` so ``_plan_with_project_retry`` re-prompts ONCE with
+    Raises ``ValueError`` so ``_plan_with_retry`` re-prompts ONCE with
     the violation named, then refuses. A refusal here is cheap; the failure it
     replaces is a file-mutating subtask that ran with no human gate and no LLM
     review, discovered afterwards by diffing md5 sums.
@@ -1218,20 +1370,30 @@ def validate_plan(plan: dict, role_index: dict,
             # both, scored LOW by the same planner that wrote the file
             # mutation into the description.
             #
-            # Applied here rather than at either enforcement point because
-            # both read the score, and a floor at the source fixes them
-            # together. Only ever raises the score.
-            if _has_write_intent(subtask.get("description")) and (
+            # R1 (2026-09-28) — the plan-time floor covers UNDECLARED writes
+            # only. A subtask that declares its paths is judged by blast
+            # radius (write_intent.writes_outside_workspace) where the task
+            # folder is known: the engine raises it to MED at dispatch if it
+            # writes outside, fast-track refuses it. Flooring every declared
+            # write here voided fast_track for any file-producing plan, even
+            # one writing only into its own task folder. Only ever raises.
+            if _undeclared_write_intent(subtask) and (
                 subtask.get("risk") in (None, "LOW")
             ):
                 warnings.append(
+                    f"{ADVISORY_PREFIX}"
                     f"Subtask {subtask.get('id', '?')}: risk raised "
                     f"{subtask.get('risk') or 'unset'} → MED — its description "
-                    "says it will change files, which is not LOW-risk work"
+                    "says it will change files and declares none"
                 )
                 subtask["risk"] = "MED"
 
-            if "role" in subtask and subtask["role"] not in role_index:
+            # O5 — a job step runs no agent of the ENGINE's, so its role is not
+            # looked up here. F2 — for a job that runs its own agent (research)
+            # the role is that agent's args.role; the designer offers only
+            # catalogue roles for it, and a bundled def must keep installing
+            # where its researcher role is not seeded yet.
+            if "role" in subtask and not subtask.get("job") and subtask["role"] not in role_index:
                 warnings.append(f"Subtask {subtask.get('id', '?')}: role '{subtask['role']}' not in index")
 
             if subtask.get("risk") not in (None, "LOW", "MED", "HIGH"):
@@ -1242,7 +1404,7 @@ def validate_plan(plan: dict, role_index: dict,
 
             qa_roles = {"qa-engineer", "reviewer", "security-auditor"}
             if subtask.get("role") in qa_roles and subtask.get("complexity") == "fast":
-                warnings.append(f"Subtask {subtask.get('id', '?')}: '{subtask['role']}' upgraded from fast to standard")
+                warnings.append(f"{ADVISORY_PREFIX}Subtask {subtask.get('id', '?')}: '{subtask['role']}' upgraded from fast to standard")
                 subtask["complexity"] = "standard"
 
             # P0-4 — artifact_name / outputs naming drift normalization.
@@ -1257,12 +1419,21 @@ def validate_plan(plan: dict, role_index: dict,
             # outputs[0] stem to outputs[1+] as a hint for the reviewer
             # so the legacy expectation is preserved as a non-blocking
             # alias.
+            #
+            # R11 — only when outputs[0] IS a markdown report. artifact_name
+            # names the brain report; a declared non-markdown output
+            # (index.html, base.svg) is a real file, a different deliverable.
+            # Coercing it declared "<artifact_name>.md" as primary — a file
+            # nobody writes — which the critic then failed on disk while the
+            # deterministic check passed it via the brain row.
             _aname = (subtask.get("artifact_name") or "").strip()
             _outs = subtask.get("outputs") or []
-            if _aname and _outs and isinstance(_outs[0], str):
+            if (_aname and _outs and isinstance(_outs[0], str)
+                    and _outs[0].lower().endswith(".md")):
                 _expected = f"{_aname}.md" if not _aname.endswith(".md") else _aname
                 if _outs[0] != _expected:
                     warnings.append(
+                        f"{ADVISORY_PREFIX}"
                         f"Subtask {subtask.get('id', '?')}: artifact_name="
                         f"{_aname!r} disagrees with outputs[0]={_outs[0]!r}; "
                         f"normalizing outputs[0] to {_expected!r}."
@@ -1288,6 +1459,7 @@ def validate_plan(plan: dict, role_index: dict,
                     if added:
                         subtask["outputs"] = list(subtask.get("outputs") or []) + added
                         warnings.append(
+                            f"{ADVISORY_PREFIX}"
                             f"Subtask {subtask.get('id', '?')}: auto-derived "
                             f"{len(added)} evidence output(s) from runtime-check "
                             f"acceptance criteria: {added}"
@@ -1457,6 +1629,28 @@ def _enforce_role_prerequisites(plan: dict, warnings: list[str]) -> None:
                 )
 
 
+def _drawn_shape_options(st_data: dict) -> dict:
+    """WP A4 — the workflow-shape options of a subtask a DRAWN node produced
+    (``_node_id`` set by the flow compiler, which validated them); {} for a
+    planned subtask (an LLM reply never keeps ``_node_id``: _normalize_plan
+    drops it). Only keys that are set are returned, so the Subtask keeps its
+    defaults — today's behaviour — otherwise."""
+    if not st_data.get("_node_id"):
+        return {}
+    out: dict = {}
+    if st_data.get("review_mode"):
+        out["review_mode"] = str(st_data["review_mode"])
+    if st_data.get("no_replan"):
+        out["no_replan"] = True
+    if st_data.get("wall_budget_s"):
+        out["wall_budget_s"] = float(st_data["wall_budget_s"])
+    if st_data.get("park_cap"):
+        out["park_cap"] = int(st_data["park_cap"])
+    if st_data.get("deliverable"):
+        out["deliverable"] = str(st_data["deliverable"])
+    return out
+
+
 def plan_to_phases(plan_dict: dict) -> list[Phase]:
     """Convert parsed YAML dict to list of Phase objects."""
     if not plan_dict or "phases" not in plan_dict:
@@ -1481,6 +1675,13 @@ def plan_to_phases(plan_dict: dict) -> list[Phase]:
             missing = [f for f in required if f not in st_data]
             if missing:
                 raise ValueError(f"Subtask {st_data.get('id', j)} in phase {phase_id} missing: {missing}")
+            # B2 — the ONLY dict→Phase converter refuses a job step that has
+            # no spec, whatever produced the dict.
+            if (str(st_data.get("role") or "").strip().lower() == _plan_contract.JOB_ROLE
+                    and not st_data.get("job")):
+                raise ValueError(
+                    f"JOB_SPEC: subtask {st_data.get('id', j)} in phase {phase_id} is a "
+                    "job step (`role: job`) without a `job:` block")
 
             subtasks.append(Subtask(
                 id=str(st_data["id"]),
@@ -1504,6 +1705,28 @@ def plan_to_phases(plan_dict: dict) -> list[Phase]:
                 acceptance_criteria=[str(x) for x in (st_data.get("acceptance_criteria") or [])],
                 target_paths=[str(x) for x in (st_data.get("target_paths") or [])],
                 contract_id=str(st_data.get("contract_id") or ""),
+                # S4 — the brain tables this subtask may write. Dropped here
+                # until 2026-09-30, which made the S4 snapshot unreachable
+                # from EVERY planner output, not just a drawn flow: this
+                # function is the only dict→Phase converter there is, and
+                # state.py's loader has always round-tripped the field.
+                mutates_store=[str(x) for x in (st_data.get("mutates_store") or [])],
+                # O5 — an engine job step ({kind, args, wait_s?}); empty for
+                # an agent subtask. Validated by job_step at compile/dispatch.
+                job=dict(st_data.get("job") or {}),
+                # Re-plan primitive — the step may end with a replan_request
+                # signal and is told so in its brief (replan.rider_lines).
+                replan_allowed=bool(st_data.get("replan_allowed") or False),
+                # B2 — the tools an agent step declared it will call (an
+                # invariant guards some of them). Read by the re-plan's I1
+                # check and kept, so the plan says what the step may do.
+                uses_tools=[str(x) for x in (st_data.get("uses_tools") or [])],
+                # WP A4 — the workflow-shape options belong to the workflow's
+                # AUTHOR (a drawn node; flow_compiler validates them), never to
+                # a planner-written plan. They are carried only for a subtask
+                # with ``_node_id``, which parse_plan strips from every LLM
+                # reply (_normalize_plan).
+                **_drawn_shape_options(st_data),
             ))
 
         raw_supersedes = phase_data.get("supersedes") or []
@@ -1531,6 +1754,9 @@ def plan_to_phases(plan_dict: dict) -> list[Phase]:
                         cons=str(o.get("cons") or ""),
                         risk=str(o.get("risk") or ""),
                         recommended=bool(o.get("recommended") or False),
+                        # O7 — the option's plan effect and Recipe keep flag.
+                        effect=str(o.get("effect") or ""),
+                        sets_recipe_live=bool(o.get("sets_recipe_live") or False),
                     ))
                 except (TypeError, ValueError) as exc:
                     logger.warning(
@@ -1541,6 +1767,30 @@ def plan_to_phases(plan_dict: dict) -> list[Phase]:
                     id=str(gate_dict.get("id") or f"gate-phase-{phase_id}"),
                     prompt=str(gate_dict.get("prompt") or "Pick an option"),
                     options=opts,
+                    # S2 — the artifact this decision is made AGAINST, when
+                    # the plan already knows it. Dropped here until
+                    # 2026-09-30 even though state.py's loader read both
+                    # keys, so a subject could survive a reload but never a
+                    # plan→Phase conversion.
+                    subject_artifact_id=str(
+                        gate_dict.get("subject_artifact_id") or ""),
+                    subject_sha256=str(gate_dict.get("subject_sha256") or ""),
+                    # S5 gap 3 — LATE binding. A plan written before its own
+                    # phases have run cannot name an artifact id; it names
+                    # the PHASE whose deliverable the decision is about, and
+                    # the engine pins the pair at pose time.
+                    subject_from_phase=str(
+                        gate_dict.get("subject_from_phase") or ""),
+                    # O7 — a Recipe version as the gate's subject.
+                    subject_recipe_id=str(
+                        gate_dict.get("subject_recipe_id") or ""),
+                    subject_recipe_version=str(
+                        gate_dict.get("subject_recipe_version") or ""),
+                    # P2 — the runtime a register-runtime question lets in.
+                    subject_runtime=str(gate_dict.get("subject_runtime") or ""),
+                    # Re-plan primitive — the owner invariant this gate
+                    # enforces (consent-download, make-live, ...).
+                    invariant=str(gate_dict.get("invariant") or ""),
                 )
                 # A gate-bearing phase serialises by default — a parallel
                 # dispatch on a phase the user just made an ADR for would
@@ -1561,12 +1811,18 @@ def plan_to_phases(plan_dict: dict) -> list[Phase]:
             supersedes=supersedes,
             serialize=serialize,
             decision_gate=decision_gate,
+            # S5 gap 4 — a phase may arm the reviewer's citation gate for
+            # itself. Absent = False = fall through to config, which is
+            # what every plan written before this did.
+            quote_verification=bool(phase_data.get("quote_verification", False)),
         ))
 
     return phases
 
 
-def decompose_continuation(continuation_instructions: str, task, config: Config) -> list[Phase]:
+def decompose_continuation(continuation_instructions: str, task, config: Config, *,
+                           extra_validators: "list | None" = None,
+                           replan: bool = False) -> list[Phase]:
     """Decompose continuation instructions in context of an existing task.
 
     Wave-2 G2: render Stream A handover briefs (decisions, open_questions,
@@ -1777,7 +2033,7 @@ def decompose_continuation(continuation_instructions: str, task, config: Config)
         completed_lines.append(
             "Not inlined to keep this plan bounded. Fetch any you need via "
             f"`list_role_handovers(task_id=\"{task.id}\", limit=200)` or "
-            "`cortex_read_section(path, start, end)` for the referenced code."
+            "`cortex_read_section(path, start_line, end_line)` for the referenced code."
         )
         for st, phase in overflow:
             completed_lines.append(
@@ -1823,7 +2079,21 @@ def decompose_continuation(continuation_instructions: str, task, config: Config)
                 supersedeable_subtasks.append((st.id, st.role, st.description[:120]))
     supersedeable_ids = {sid for sid, _, _ in supersedeable_subtasks}
 
-    if supersedeable_subtasks:
+    if replan and supersedeable_subtasks:
+        # Re-plan primitive — the remaining work is REPLACED, not corrected:
+        # the engine supersedes every subtask below once the plan is accepted.
+        supersedeable_block = (
+            "\n### Remaining Subtasks — ALL of these will be superseded\n"
+            "Re-emit only what is still needed. To keep one exactly as it is "
+            "(its job step, contract and criteria included), emit a subtask "
+            "with the usual fields plus `carry_from: <old id>`.\n\n"
+            + "\n".join(
+                f"- `{sid}` ({role}): {desc}"
+                for sid, role, desc in supersedeable_subtasks
+            )
+            + "\n"
+        )
+    elif supersedeable_subtasks:
         supersedeable_block = (
             "\n### Pending Subtasks That CAN Be Superseded\n"
             "If the user's correction makes any of these obsolete, mark them "
@@ -1838,8 +2108,10 @@ def decompose_continuation(continuation_instructions: str, task, config: Config)
     else:
         supersedeable_block = ""
 
+    heading = ("## RE-PLAN OF THE REMAINING WORK OF AN EXISTING TASK" if replan
+               else "## CONTINUATION OF EXISTING TASK")
     continuation_task = (
-        f"## CONTINUATION OF EXISTING TASK\n\n"
+        f"{heading}\n\n"
         f"### Original Task\n{task.description}\n\n"
         f"### Completed Work\n{completed_summary}\n"
         f"{supersedeable_block}\n"
@@ -1860,8 +2132,11 @@ def decompose_continuation(continuation_instructions: str, task, config: Config)
     filled_prompt = filled_prompt.replace("{role_index_compact}", role_index_compact)
     filled_prompt = filled_prompt.replace("{capabilities_summary}", capabilities_summary)
     filled_prompt = filled_prompt.replace("{task_description}", continuation_task)
-
-    available_slugs = _load_project_slugs()
+    # A continuation runs at the task's own level (R1): a max task's
+    # follow-up keeps the max tier and may raise decision gates.
+    intelligence = getattr(task, "intelligence", "") or ""
+    filled_prompt += _gate_rider(intelligence)
+    filled_prompt += _contract_rider(task)
 
     def _validate_supersedes(plan_dict: dict) -> None:
         new_ids: set[str] = set()
@@ -1878,22 +2153,15 @@ def decompose_continuation(continuation_instructions: str, task, config: Config)
         prior_phase_count=len(task.phases),
     )
     _cm("Invoking planner for continuation phases.", stage="llm_call")
-    plan_dict = _plan_with_project_retry(
-        filled_prompt, config, intelligence="",
-        available_slugs=available_slugs,
-        extra_validators=[_validate_supersedes, _assert_write_intent_declared],
+    plan_dict = _plan_with_retry(
+        filled_prompt, config, intelligence=intelligence,
+        extra_validators=[_validate_supersedes, _assert_write_intent_declared,
+                          *(extra_validators or [])],
         task_id=getattr(task, "id", None) or None,
     )
 
-    warnings = validate_plan(
-        plan_dict, role_index,
-        registered_capabilities=_load_registered_capability_ids(config),
-    )
-    if warnings:
-        for w in warnings:
-            logger.warning(f"[CONTINUE] {w}")
-
-    phases_out = plan_to_phases(plan_dict)
+    phases_out = _finish_plan(plan_dict, role_index, config, log_tag="CONTINUE",
+                              task_id=task_id_for_emit, task=task)
     _cm(
         f"Continuation plan built — {len(phases_out)} new phase(s) appended.",
         stage="done",

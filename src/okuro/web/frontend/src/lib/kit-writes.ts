@@ -75,6 +75,10 @@ export interface KitWriteResult {
       reloaded and the app has re-themed. Pages use it for what they SAY, never
       to decide whether to repaint. */
   repainted: boolean;
+  /** The brand AS THE SERVER STORED IT. A write shades every pole nobody
+      authored, so this can carry a shade the sent brand did not — a page
+      adopts it to show what the engine wrote rather than what it sent. */
+  brand: BrandJson;
 }
 
 /**
@@ -103,8 +107,8 @@ export async function saveKit(
   brand: BrandJson,
   options: KitWriteOptions = {},
 ): Promise<KitWriteResult> {
-  await engineApi.save(brand);
-  return await settle(brand.id, options);
+  const stored = await engineApi.save(brand);
+  return { ...(await settle(brand.id, options)), brand: stored.brand ?? brand };
 }
 
 /**
@@ -122,8 +126,8 @@ export async function createKit(
   brand: BrandJson,
   options: KitWriteOptions = {},
 ): Promise<KitWriteResult> {
-  await engineApi.create(brand);
-  return await settle(brand.id, options);
+  const stored = await engineApi.create(brand);
+  return { ...(await settle(brand.id, options)), brand: stored.brand ?? brand };
 }
 
 /**
@@ -138,7 +142,7 @@ export async function createKit(
 export async function deleteKit(
   id: string,
   options: KitWriteOptions = {},
-): Promise<KitWriteResult> {
+): Promise<Omit<KitWriteResult, "brand">> {
   const list = options.listKits ?? listFromServer;
   const before = await list();
   await engineApi.remove(id);
@@ -152,7 +156,7 @@ export async function deleteKit(
 async function settle(
   id: string,
   options: KitWriteOptions,
-): Promise<KitWriteResult> {
+): Promise<Omit<KitWriteResult, "brand">> {
   const list = options.listKits ?? listFromServer;
   const listing = await list();
   const changed = listing?.active === id;

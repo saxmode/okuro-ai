@@ -1,0 +1,78 @@
+/* ---------------------------------------------------------------------------
+   THE GUIDED TOUR (owner spec 2026-11-17) — the splash (TourHost.tsx), the
+   card in the chat panel (TourCard.tsx) and the corner's "Show okuro" entry
+   (Corner.tsx). Tokens only: okuro's accent, the shell's ground and ink, the
+   shell's clock (`--sh-speed-medium`, `--sh-curve`). No colour literals.
+   --------------------------------------------------------------------------- */
+
+/* THE SPLASH — over everything (the guide card is z 61), the shell's own
+   ground, okuro in the middle. The blob GROWS in, then "Show okuro" rises. */
+.tour-splash{position:fixed;inset:0;z-index:70;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  gap:var(--sh-s-24);padding:var(--sh-s-24);background:var(--sh-ground);color:var(--sh-ink);font-family:var(--sh-font);
+  animation:tour-fade var(--sh-speed-medium) var(--sh-curve) both}
+.tour-splash[data-leaving]{animation:tour-fade-out var(--sh-speed-medium) var(--sh-curve) both;pointer-events:none}
+@keyframes tour-fade{from{opacity:0}to{opacity:1}}
+@keyframes tour-fade-out{from{opacity:1}to{opacity:0}}
+/* The box is the size OkuroBlob draws at (TourHost SPLASH_BLOB); it GROWS in.
+   The engine's glow ends at its canvas's square edge — a round mask fades it
+   out before the edge, so no square shows on the ground. */
+.tour-splash-blob{display:grid;place-items:center;
+  -webkit-mask-image:radial-gradient(closest-side,#000 70%,transparent);mask-image:radial-gradient(closest-side,#000 70%,transparent);
+  animation:tour-grow calc(3 * var(--sh-speed-medium)) var(--sh-curve) both}
+@keyframes tour-grow{from{transform:scale(.25);opacity:0}60%{opacity:1}to{transform:scale(1);opacity:1}}
+.tour-splash-title{margin:0;font-size:var(--font-size-2xl,1.75rem);font-weight:500;letter-spacing:-.01em;text-align:center;
+  animation:tour-rise var(--sh-speed-medium) var(--sh-curve) calc(1.5 * var(--sh-speed-medium)) both}
+.tour-splash-go{animation:tour-rise var(--sh-speed-medium) var(--sh-curve) calc(3 * var(--sh-speed-medium)) both}
+@keyframes tour-rise{from{opacity:0;transform:translateY(var(--sh-s-12))}to{opacity:1;transform:none}}
+.tour-splash-close{position:absolute;top:var(--sh-s-16);right:var(--sh-s-16);
+  font-size:var(--font-size-xs,12px);color:var(--color-fg-muted)}
+.tour-splash-close:hover{color:var(--sh-ink)}
+@media (prefers-reduced-motion: reduce){
+  .tour-splash,.tour-splash[data-leaving],.tour-splash-blob,.tour-splash-title,.tour-splash-go{animation:none}
+}
+
+/* THE CARD IN THE PANEL — the step's words as a caption (subtitles sit at the
+   bottom, above the composer), where it is in the tour, its controls. */
+.tour-card{display:flex;flex-direction:column;gap:var(--sh-s-8);margin:0 var(--sh-s-12) var(--sh-s-8);
+  padding:var(--sh-s-8) var(--sh-s-12) var(--sh-s-12);border:1px solid var(--sh-hairline);border-radius:var(--radius-md,2rem);
+  background:var(--color-surface);color:var(--color-fg)}
+.tour-card-top{display:flex;align-items:center;gap:var(--sh-s-8);font-size:var(--font-size-3xs,11px);color:var(--color-fg-muted)}
+.tour-card-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tour-card-count{font-variant-numeric:tabular-nums}
+.tour-card-controls{display:flex;align-items:center;gap:var(--sh-s-4)}
+.tour-card-caption{margin:0;font-size:var(--font-size-sm,14px);line-height:1.5;color:var(--color-fg)}
+.tour-card-caption[data-voice=caption]{color:var(--color-fg)}
+.tour-card-progress{height:2px;border-radius:1px;background:color-mix(in srgb,var(--color-fg) 10%,transparent);overflow:hidden}
+.tour-card-progress > span{display:block;height:100%;background:var(--color-accent);
+  transition:width var(--sh-speed-medium) var(--sh-curve)}
+.tour-card-choice{display:flex;flex-wrap:wrap;gap:var(--sh-s-8)}
+/* THE VISIBLE COUNTDOWN: the number on the default button and a bar that
+   empties over the three seconds; it stands still while the tour is paused. */
+.tour-countdown{font-variant-numeric:tabular-nums;opacity:.8}
+.tour-card-clock{height:2px;border-radius:1px;background:color-mix(in srgb,var(--color-accent) 18%,transparent);overflow:hidden}
+.tour-card-clock > span{display:block;height:100%;width:100%;background:var(--color-accent);transform-origin:0 50%;
+  animation:tour-clock var(--tour-clock, 3s) linear both}
+.tour-card[data-paused] .tour-card-clock > span{animation-play-state:paused}
+@keyframes tour-clock{from{transform:scaleX(1)}to{transform:scaleX(0)}}
+@media (prefers-reduced-motion: reduce){.tour-card-progress > span{transition:none}.tour-card-clock > span{animation:none}}
+
+/* THE CARD BESIDE OKURO'S HOME (TourCard place="side") — the tour's first
+   stage plays in the side panel: the card hangs off the sidebar at the
+   blob's height (TourCard.tsx sideSpot sets the transform), glass like the
+   guide's card; on the phone it docks above the bottom bar. */
+.tour-card[data-place=side]{position:fixed;left:0;top:0;z-index:61;margin:0;
+  width:320px;max-width:calc(100vw - var(--sh-s-16));
+  background:color-mix(in srgb,var(--color-surface) 88%,transparent);
+  -webkit-backdrop-filter:blur(10px) saturate(1.4);backdrop-filter:blur(10px) saturate(1.4);
+  box-shadow:0 var(--sh-s-12) var(--sh-s-32) color-mix(in srgb,var(--color-background-scrim) 55%,transparent);
+  animation:tour-fade var(--sh-speed-medium) var(--sh-curve) both}
+.tour-card[data-place=side][data-dock]{left:var(--sh-s-8);right:var(--sh-s-8);top:auto;width:auto;
+  bottom:calc(var(--ph-foot-h, 4rem) + var(--sh-s-8))}
+@media (prefers-reduced-motion: reduce){.tour-card[data-place=side]{animation:none}}
+@media (prefers-reduced-transparency: reduce){
+  .tour-card[data-place=side]{background:var(--color-surface);-webkit-backdrop-filter:none;backdrop-filter:none}
+}
+
+/* THE CORNER'S ENTRY — one glyph in a one-glyph fold of its own, beside the
+   chat button (Corner.tsx), folding with the plate like it. */
+.genact > .sh-tour-fold{--pl-n:1}

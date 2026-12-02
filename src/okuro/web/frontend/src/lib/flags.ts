@@ -164,6 +164,12 @@ export const GLYPH: Record<Verdict, string> = {
  */
 export const LABEL: Record<string, string> = {
   "foreground.contrast-short": "Contrast",
+  /* THE AUTHORED-INK FINDING HAD NO ENTRY, so it read "Note" — a label naming
+     the tone instead of the subject, which is precisely what the vocabulary
+     above forbids. Its topic is the same one: the reading a chosen ink achieves.
+     `colour.py::SEVERITY` already ranks it `decide`, so the tone is carried by
+     the rank and the glyph and this only has to name the subject. */
+  "signal.foreground-authored": "Contrast",
   "brand.figure-contrast-short": "Contrast",
   "branded.figure-contrast-short": "Contrast",
   "brand.adaptation-does-not-separate": "Adaptation",
@@ -287,6 +293,20 @@ function ratioIn(message: string): string | null {
   return hit ? `${hit[1]} : 1` : null;
 }
 
+/**
+ * The signal ROLE a `where` names, or null when it names something else.
+ *
+ * `foreground.contrast-short` fires on every ground the brand authors — the two
+ * neutrals and the canonical as well as the four signals — and only on a SIGNAL
+ * is there a second candidate ink to offer. So the remedy the advice names, and
+ * whether a surface draws the candidate pair at all, both hang off this one
+ * question. It reads the engine's own address and nothing else.
+ */
+export function signalRoleIn(where: string): string | null {
+  const head = where.split("/")[0] ?? where;
+  return head.startsWith("signals.") ? head.slice("signals.".length) : null;
+}
+
 /** `signals.warning` -> `warning`; `ground:brand` -> `brand`. */
 function tail(where: string): string {
   const head = where.split("/")[0] ?? where;
@@ -360,13 +380,29 @@ function writtenAdvice(
     }
 
     /* 2 — the engine computes no replacement signal colour, so none is offered.
-       The live ratio readout under the field is the feedback loop instead. */
+       The live ratio readout under the field is the feedback loop instead.
+
+       ON A SIGNAL, THE REMEDY IS NOT "DARKEN IT". Register rule 7 gives the role
+       an INK the author picks, and rule 13 says there are exactly two of them;
+       this finding is the reading the CURRENT pick achieves. The old sentence
+       named a remedy the ruling does not offer and read as breakage — twice in
+       one session a reader concluded a kit was defective from it, once the agent
+       writing this. Every other ground keeps the old sentence: there is no second
+       candidate for the brand's own white, so darkening really is the lever. */
     case "foreground.contrast-short": {
       const ratio = ratioIn(flag.message);
       const named = tail(flag.where);
+      const reads = `Text on ${named} reads ${ratio ?? "under 4.5 : 1"}, under 4.5 : 1.`;
+      const role = signalRoleIn(flag.where);
       return {
         label,
-        body: `Text on ${named} reads ${ratio ?? "under 4.5 : 1"}, under 4.5 : 1. Darken ${named}.`,
+        /* SENTENCE 2 OPENS ON THE VERB, like every other one in this file — the
+           register's rule is "the fix, as an imperative, naming the control",
+           and a gate reads the imperative to tell a remedy from a restatement
+           (`test_codex_verdict.py`). */
+        body: role
+          ? `${reads} Pick the ink that reads — two are allowed here.`
+          : `${reads} Darken ${named}.`,
         actions: [
           {
             kind: "show",
@@ -461,12 +497,20 @@ export interface VerdictCopy {
  *
  * Used by the band and by the ranked list to POINT at a control instead of
  * repeating its advice.
+ *
+ * THE CALLER SUPPLIES THE PREPOSITION. Every one of them writes `on
+ * {whereReads(flag)}`, so nothing returned here may begin with "on" — and the
+ * pole branch did, twice: `on ${"on_light" -> "on light"} grounds` read "on on
+ * light grounds", which a caller's own "on" made "on on on light grounds".
+ * Measured in the browser 2026-09-23 on a kit whose brand cannot stand on its
+ * own light ground. It was invisible until then because the band only ever
+ * names the WORST finding and a `decide` about a pole loses to any `must-fix`.
  */
 export function whereReads(flag: { where: string }): string {
   const head = flag.where.split("/")[0] ?? flag.where;
   if (head.startsWith("ground:")) return `the ${tail(head)} ground`;
   if (head.startsWith("signals.")) return `your ${tail(head)} colour`;
-  if (head.startsWith("brand.on_")) return `on ${tail(head).replace("_", " ")} grounds`;
+  if (head.startsWith("brand.on_")) return `${tail(head).replace("on_", "")} grounds`;
   if (head.startsWith("neutrals.")) return `the brand's ${tail(head)}`;
   if (head.startsWith("font")) return "the typeface";
   if (head === "brand.canonical") return "the brand colour";
@@ -655,29 +699,58 @@ export function acknowledgementKey(brandId: string, code: string): string {
 }
 
 /**
+ * The store, asked about SEVERAL kits at once — one reader, one localStorage
+ * key, one write path.
+ *
+ * WHY THIS EXISTS AND WHY IT IS NOT A SECOND MECHANISM. The store was already
+ * keyed by kit (`<kit>:<code>`, see `STORE` above) precisely so an
+ * acknowledgement could travel between surfaces; `useAcknowledged` simply bound
+ * it to the ONE kit an authoring page has open. A surface that CHOOSES a kit
+ * holds every kit at once, and a per-kit hook cannot be called in a loop over a
+ * list whose length changes. So the many-kit form is the base and the one-kit
+ * form delegates to it — rather than a second store, a second key shape and a
+ * second write, which is the class this whole file was written to end.
+ */
+export function useAcknowledgedKits() {
+  const [store, setStore] = useState<Record<string, true>>({});
+
+  useEffect(() => setStore(readStore()), []);
+
+  const acknowledge = useCallback((brandId: string, code: string) => {
+    const next = { ...readStore(), [acknowledgementKey(brandId, code)]: true as const };
+    window.localStorage.setItem(STORE, JSON.stringify(next));
+    setStore(next);
+  }, []);
+
+  const isAcknowledged = useCallback(
+    (brandId: string, code: string) => Boolean(store[acknowledgementKey(brandId, code)]),
+    [store],
+  );
+
+  return { acknowledge, isAcknowledged };
+}
+
+/**
  * Which findings this reader has said "keep as is" to, for this kit.
  *
  * Returns a live set plus a toggle. The brand payload is BYTE-IDENTICAL across
  * an acknowledgement — that is the property that makes this legal.
  */
 export function useAcknowledged(brandId: string | undefined) {
-  const [store, setStore] = useState<Record<string, true>>({});
-
-  useEffect(() => setStore(readStore()), []);
+  const many = useAcknowledgedKits();
+  const { acknowledge: ackKit, isAcknowledged: isAckKit } = many;
 
   const acknowledge = useCallback(
     (code: string) => {
       if (!brandId) return;
-      const next = { ...readStore(), [acknowledgementKey(brandId, code)]: true as const };
-      window.localStorage.setItem(STORE, JSON.stringify(next));
-      setStore(next);
+      ackKit(brandId, code);
     },
-    [brandId],
+    [brandId, ackKit],
   );
 
   const isAcknowledged = useCallback(
-    (code: string) => Boolean(brandId && store[acknowledgementKey(brandId, code)]),
-    [brandId, store],
+    (code: string) => Boolean(brandId && isAckKit(brandId, code)),
+    [brandId, isAckKit],
   );
 
   return { acknowledge, isAcknowledged };

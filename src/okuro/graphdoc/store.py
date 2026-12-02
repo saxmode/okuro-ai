@@ -301,6 +301,21 @@ class GraphDocStore:
             (doc_id, int(limit)),
         )
 
+    def history_graph(self, doc_id: str, seq: int) -> dict | None:
+        """The graph a history row snapshotted (the PRIOR version, rev = the
+        row's rev), or None when the row is gone."""
+        db = get_db()
+        snap = db.fetchone(
+            f"SELECT graph FROM {self.history} WHERE seq = ? AND flow_id = ?",
+            (int(seq), doc_id),
+        )
+        if snap is None:
+            return None
+        try:
+            return json.loads(snap["graph"]) if snap.get("graph") else {"nodes": [], "edges": []}
+        except (ValueError, TypeError):
+            return None
+
     def restore_history(self, doc_id: str, seq: int, *, origin: str = ""):
         db = get_db()
         snap = db.fetchone(

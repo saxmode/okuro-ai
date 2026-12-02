@@ -16,6 +16,8 @@ import json
 
 from mcp.types import TextContent, Tool
 
+from okuro.peer.profile_v2.reader_ops import naming_opted_in
+
 _ORIGIN = "agent"
 
 OPS_DOC = (
@@ -50,6 +52,19 @@ _DISAMBIG = (
 )
 
 
+# deck2's wording (prism/workflow/mcp_tools.py), so the toggle means one thing.
+_MENTION = {
+    "type": "boolean",
+    "description": (
+        "Default FALSE. Tailoring steers the deck SILENTLY — the reader reaches the "
+        "model only as wording/structure guidance — and content never names a "
+        "reader, because naming one and getting their view wrong is a reputational "
+        "hazard. Set true ONLY when the deck's owner has judged that naming this "
+        "audience is safe; the build then sends the reader's name, role and brand."
+    ),
+}
+
+
 def get_tools() -> list[Tool]:
     return [
         Tool(
@@ -73,6 +88,7 @@ def get_tools() -> list[Tool]:
                 "properties": {
                     "topic": {"type": "string"},
                     "person_id": {"type": "string", "description": "okuro person to tailor flight-level + wording to."},
+                    "mention_audience_members": _MENTION,
                     "brand_id": {"type": "string", "description": "brand whose design system styles it."},
                 },
                 "required": ["topic"],
@@ -126,6 +142,7 @@ def get_tools() -> list[Tool]:
                     "jargon": {"type": "string", "enum": ["plain", "balanced", "technical"]},
                     "language": {"type": "string", "description": "BCP-47 target language, e.g. 'en', 'de', 'de-CH', 'fr'."},
                     "as_variant": {"type": "boolean", "description": "true (default) → new linked variant; false → edit in place."},
+                    "mention_audience_members": _MENTION,
                 },
                 "required": ["deck_id"],
             },
@@ -150,6 +167,7 @@ async def handle_tool(name: str, arguments: dict) -> list[TextContent]:
             result = generate_deck(
                 arguments["topic"],
                 person_id=(arguments.get("person_id") or None),
+                mention_audience_members=naming_opted_in(arguments.get("mention_audience_members")),
                 brand_id=(arguments.get("brand_id") or "okuro"),
             )
             result = {"success": True, "deck": result, "url": f"/slides"}
@@ -177,6 +195,7 @@ async def handle_tool(name: str, arguments: dict) -> list[TextContent]:
                 jargon=(arguments.get("jargon") or None),
                 language=(arguments.get("language") or None),
                 as_variant=arguments.get("as_variant", True),
+                mention_audience_members=naming_opted_in(arguments.get("mention_audience_members")),
             )
             result = {"success": True, "deck": detail, "url": f"/slides"}
 

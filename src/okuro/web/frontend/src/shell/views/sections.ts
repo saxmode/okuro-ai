@@ -69,7 +69,11 @@ export const LEAF_SECTIONS: Record<string, readonly string[]> = {
   // facets OVER one set and stay their own query params. The old single
   // `["INBOX"]` made `?view=` a no-op and left the partition unaddressable, so
   // a staged item could not be linked to at all.
-  "start/inbox": ["SURFACED", "STAGING"],
+  // BOARD APPENDED 2026-10-29 (okuro-kanban b6, owner ruling: the board is
+  // a SECTION of START · INBOX, not a new leaf). Appended, so `?view=surfaced`
+  // and `?view=staging` keep their indices. It is not a partition of rows like
+  // the other two but a regrouping of the same open work by project and lane.
+  "start/inbox": ["SURFACED", "STAGING", "BOARD"],
   "start/now": ["NOW"],
   "know/repos": ["REPOS"],
   // THE THREE MODES PLUS THE ROOTS PANEL, RULED (KNOW summary Q7 / Q-C1).
@@ -96,7 +100,18 @@ export const LEAF_SECTIONS: Record<string, readonly string[]> = {
   "know/knowledge": ["GALLERY", "TABLE", "GRAPH", "TIMELINE"],
   "know/brain": ["SESSIONS", "THOUGHTS", "MEMORY", "PROGRESS"],
   "know/lessons": ["CANDIDATE", "ACTIVE", "RETIRED"],
-  "know/corpora": ["CORPORA"],
+  // FILES IS A SECTION, NOT A LEAF (feat/file-ingest, 2026-10-12): KNOW is at
+  // the 8/8 nav-child ceiling, and an uploaded file is the same idea as a
+  // corpus — documents made searchable. The mount dispatches on it
+  // (`../mounts/know-corpora.tsx`); `/files` redirects here (`routes.ts`).
+  // GAPS (feat/library-gaps) reads the same library from the other side: what
+  // a project asks about that no ingested file covers. COMPARE
+  // (feat/library-consensus): what the uploaded files say about one topic —
+  // agreements, contradictions, open questions, with locators. DISCOVER
+  // (feat/library-discover-ui): open-licence books, papers and standards that
+  // match the project, to ingest, plus scheduled watches.
+  "know/corpora": ["CORPORA", "FILES", "GAPS", "COMPARE", "DISCOVER"],
+  "know/sources": ["SOURCES"],
   "work/bridge": ["PROVIDERS"],
   // TWO SECTIONS, ruled jointly with FLOW (spec Q1 option A). The single
   // `["WORKFLOWS"]` addressed nothing — it was the leaf's own name, so
@@ -147,6 +162,13 @@ export const LEAF_SECTIONS: Record<string, readonly string[]> = {
   // is the address worth pasting. It lived in `useState`, so no view of the
   // board could be linked and a reload always returned to 14 days.
   "work/projects": ["TOUCHED", "QUARTER", "ALL"],
+  // ONE SECTION, AND IT IS HONEST RATHER THAN ASPIRATIONAL. The chat page's
+  // sub-state is WHICH CONVERSATION, and that is a detail segment —
+  // `/work/chat/{sessionId}` — not a partition over one set. Declaring a second
+  // label here would put a `?view=` slug in the grammar that the page has no
+  // dispatch for, which is the dead vocabulary the p2 pass spent itself
+  // removing. A real section arrives if the page grows one.
+  "work/chat": ["CHAT"],
   // THE TWO MODES ARE THE TWO SECTIONS — Q-L5, ruled. `["SESSIONS"]` named a
   // surface the SHELL could not address: the two modes the page has — a guided
   // interview and the four-step manual flow — sat in `useState`, so the manual
@@ -169,33 +191,24 @@ export const LEAF_SECTIONS: Record<string, readonly string[]> = {
   // done, which is worth knowing before anyone schedules it again.
   "deliver/resonance": ["GUIDED", "MANUAL"],
   "deliver/assets": ["ICONS"],
-  // FOUR SECTIONS AND NOW THEY RESOLVE — MEDIA's D1, and p3's Q1 option B.
-  // The four were already declared and addressed NOTHING: `kind` lived in
-  // `useState("")` and the mount passed no view, so `/deliver/media?view=image`
-  // rendered the All grid (measured). Two things changed: the mechanism, and
-  // the ORDER. VIDEO and AUDIO were declared in the opposite order from the
-  // chips the user already sees (`KINDS` = image, video, audio, icon,
-  // illustration), and order IS the direction law (deb246b8) — a section to
-  // the right must arrive from the right.
-  //
-  // ICON AND ILLUSTRATION STAY IN-PAGE CHIPS, which is the recommendation
-  // rather than a ruling, so it is a question in the pass report. The reason
-  // to stop at four: ICON duplicates the whole purpose of the ASSETS leaf two
-  // labels along the same rail, and the bucket holds 0 icons and 2
-  // illustrations against 29 images and 116 audio (measured) — a rail slot
-  // that is always empty teaches the wrong thing about the rail.
-  "deliver/media": ["ALL", "IMAGE", "VIDEO", "AUDIO"],
   "deliver/podcast": ["EPISODES"],
-  // TWO TOOLS, TWO ADDRESSES — STUDIO's D1 and p3's Q1 option A. The page is
-  // Image generation and a local-model chat over two disjoint endpoint
-  // families, switched by a `useState` — so "open Studio's text chat" could
-  // not be said as a URL. The old `["LIBRARY"]` named NEITHER tool and the
-  // panel the page renders LAST: measured, `?view=library` rendered Image
-  // mode. IMAGE is first because it is the page's own default, so no address
-  // moves. LIBRARY is not a third section (p3's Q1 option B) because the
-  // library is a RESULT view of Image mode and loses the generate-then-see-it
-  // adjacency as a peer.
-  "deliver/studio": ["IMAGE", "TEXT"],
+  // PRODUCE'S TABS ARE ITS SECTIONS (okuro-ai-abilities D4 + p0 Q2, approved):
+  // Make · Made · Lists · Models · Abilities. MAKE first — it is the front
+  // door. LISTS is the Prompt Sets list library (owner decision 119d44b4 Q1,
+  // P6). MODELS is every installed model across the Modules with its facts
+  // (model shelf M4, owner decision a53b0c2e (1)). A sibling page section goes
+  // next to them: its label here, its page as one row of SECTION_PAGES in
+  // mounts/produce-sections.tsx — nothing else.
+  // STUDIO is okuro-studio's node flow (owner, 2026-10-31): words -> picture
+  // -> clip …, one node per live Module, beside Make and Made.
+  // ARENA, the blind arena (owner 2026-11-04, paraphrased: judge the models, in
+  // normal okuro and inside an isolation: same words, two models, names hidden), is a
+  // VIEW INSIDE MODELS since 2026-11-28 (owner, batch 1 item 3 B: seven sections were
+  // over the shell's SectionSwitch range): `?view=models&arena=1`, opened from Models'
+  // band (`ArenaSwitch`, components/produce/models-tab.tsx). Every old `?view=arena`
+  // address redirects there (`routes.ts::legacyRedirect`).
+  // An ability opened is `/deliver/produce/{ability}?view=abilities` (p4).
+  "deliver/produce": ["MAKE", "MADE", "STUDIO", "LISTS", "MODELS", "ABILITIES"],
   // THREE ADDRESSES, ruled onto the grammar FLOW and WORKFLOWS already took
   // (p3 SLIDES spec section 4). The leaf used to declare ONE section and open
   // `decks[0]` on arrival, so a deck could not be linked -- on the leaf whose
@@ -203,21 +216,10 @@ export const LEAF_SECTIONS: Record<string, readonly string[]> = {
   // bare address, EDIT and PLAY are the two things you do to a deck that the
   // path names.
   "deliver/slides": ["DECKS", "EDIT", "PLAY"],
-  // THE TWO TABS ARE TWO ADDRESSES — p3's Q3, ruled A. The page is a Radix
-  // `Tabs` over a relationship GRAPH and a list/settings DIRECTORY, and the
-  // choice lived in `defaultValue="graph"`, so "open the owner's sliders" could
-  // not be said as a URL and browser Back did not leave the settings tab.
-  //
-  // THE DECLARED SECTION BEFORE WAS `["DIRECTORY"]`, WHICH NAMED THE TAB THAT
-  // IS NOT THE DEFAULT — dead vocabulary that also pointed the wrong way:
-  // `?view=directory` resolved to index 0, which is the GRAPH. GRAPH is first
-  // now because it is the page's own default, so no existing address moves.
-  //
-  // NOT A THIRD `PROFILE` SECTION (p3's Q3 option B): a section that is
-  // meaningless without an id is a new shell concept, and the charter puts
-  // shell changes behind their own ruling. The person id belongs in the PATH,
-  // which is the grammar `redline` already proves.
-  "deliver/people": ["GRAPH", "DIRECTORY"],
+  // DELIVER/PEOPLE (GRAPH · DIRECTORY) RETIRED 2026-11-04 (owner decision N7)
+  // and PEOPLE-NG took its name back on 2026-11-19 (W5): `?view=directory`
+  // keeps its slug; `?view=graph` means MAP — the same picture, owner at the
+  // centre (`SECTION_ALIASES`).
   // TWO SECTIONS ADDED IN p2, BOTH RULED, AND ONE DELIBERATELY NOT ADDED.
   // DECK is `LEGACY_VIEWS`'s `/prism/deck` (`routes.ts:275`); REDLINE is
   // the owner's ruling of 2026-09-14 (memory 0e3cfeaa, "redline lives at
@@ -226,11 +228,32 @@ export const LEAF_SECTIONS: Record<string, readonly string[]> = {
   // Prism is work in progress"), so it stays at its legacy path and is named in
   // `routes.ts::UNHOMED` instead of being given a section nobody chose.
   "deliver/prism": ["DOCUMENTS", "DECK", "REDLINE"],
-  "system/about": ["ABOUT"],
+  // PEOPLE — PEOPLE-NG until W5 (okuro-people-ng PLAN v2 §5). MAP first: the
+  // ecomap is the page's front door. A person's 360 opens as a panel from MAP
+  // and DIRECTORY, a channel's resolution from CHANNELS; HATS are the owner's
+  // own roles. COMPOSE (profile v2, contract cc075887): one text to many
+  // recipients. The slugs are load-bearing: the 3.3.0 tour cues
+  // `page:deliver.people.hats` and `.compose` (tours.json fu-40).
+  "deliver/people": ["MAP", "DIRECTORY", "CHANNELS", "HATS", "COMPOSE"],
+  // TIERS: which tier this host is on and what each does (`/system/about/tiers`, `/about/tiers`).
+  // TERMS: the terms of use in full and the user's recorded acceptance
+  // (owner decision 2026-10-12: accepted at install, shown in About).
+  "system/about": ["ABOUT", "TIERS", "TERMS"],
   // The slugs `embed`, `stt` and `tts` are load-bearing: LEGACY_VIEWS maps
   // /settings/embed|stt|tts onto ?view= with exactly these spellings, so a
   // rename here silently sends three live bookmarks back to section 0.
-  "system/settings": ["GENERAL", "EMBED", "STT", "TTS"],
+  // STT and TTS MOVED OUT (okuro-ai-abilities B12, p4): voice set-up lives in
+  // PRODUCE · Abilities · Speak (voices) and Listen (its Details). The old
+  // `?view=stt|tts` and `/settings/stt|tts` addresses redirect there
+  // (`routes.ts` legacyRedirect / LEGACY_VIEWS).
+  // BACKUPS: owner's ruling 2026-10-10 — the backup directory (config.yaml
+  // `backup.dir`) is changeable after onboarding, beside EMBED.
+  // MODELS: Onboarding v2 M3 — where NEW models land (the model store,
+  // `conventions.ai_models.pull_store`), the backup-location pattern.
+  // NOTIFICATIONS: okuro's own notifications on this device (owner ruling
+  // 2026-11-03, replacing ntfy) — the switch and the test button. LAST, so no
+  // earlier section's index moves; the test notification's tap lands here.
+  "system/settings": ["GENERAL", "EMBED", "BACKUPS", "MODELS", "NOTIFICATIONS"],
   // FOUR SECTIONS, RULED (Q-L1 option A, "the page's own tab order"). The old
   // `["PROFILES","BRANDS"]` was wrong three ways at once, all measured:
   // `?view=profiles` and `?view=entries` BOTH left the page on Brands; the two
@@ -239,37 +262,6 @@ export const LEAF_SECTIONS: Record<string, readonly string[]> = {
   // section at all, so two of four sub-views were unaddressable.
   // BRANDS is first because it is the page's own default, so no address moves.
   "system/stacks": ["BRANDS", "PROFILES", "ENTRIES", "REVIEW"],
-  // MODELS' SUB-VIEWS GET ADDRESSES — p3's Q-L1, the cheapest conversion in the
-  // topic. The page toggles them with `ui/segmented`, already controlled, and
-  // it never had a `?tab=` to migrate: the choice lived in `useState`, so
-  // refresh, back/forward and bookmarking all dropped it and no panel but the
-  // default could be linked to at all. The single `["MODELS"]` section it
-  // declared before addressed nothing — measured: `?view=models` left the page
-  // byte-identical at 4,039 characters.
-  //
-  // FIVE, NOT TWO, SINCE MAIN'S model-manager WORK LANDED. The leaf pass found
-  // an Installed/Discover pair; main turned it into five tabs, one per question
-  // the page exists for (Inventory Q1, Consumers Q2, Interesting Q3/Q5, Swap
-  // plans Q4, plus the pre-existing registry). All five are sub-views by the
-  // same test the other leaves used, so all five are addressable — the ruling
-  // was about the MECHANISM, not about the two panels that happened to exist
-  // when it was written.
-  //
-  // ORDER IS THE DIRECTION LAW: this is the page's own rendered strip order,
-  // and INSTALLED stays first because it is still the page's default, so no
-  // existing address moves.
-  //
-  // `pages/models.tsx` READS THIS LIST IN BOTH DIRECTIONS and never a pinned
-  // index, so inserting a section here cannot silently start rendering a
-  // different panel. `shell/tests/sections.test.ts` holds the other half of
-  // that contract.
-  "system/models": [
-    "INSTALLED",
-    "INVENTORY",
-    "CONSUMERS",
-    "INTERESTING",
-    "SWAPS",
-  ],
   // ONE SECTION, BECAUSE THE PAGE HAS ONE VIEW. The three slugs that stood
   // here — DAEMON, TIMERS, RECURRING — were Phase-4 sketch vocabulary and
   // addressed nothing: measured, `/system/scheduled?view=timers` left the URL
@@ -308,7 +300,13 @@ export const LEAF_SECTIONS: Record<string, readonly string[]> = {
   // `?tab=system` bookmark lands on MACHINE rather than silently on CHECKS.
   "system/health": ["CHECKS", "MACHINE", "STORAGE", "SCHEDULES", "CORTEX"],
   "system/services": ["SERVICES"],
-  "system/design": ["KITS"],
+  // RULES APPENDED 2026-11-20 (owner decision A): the design rulebook — the
+  // one editable, versioned source for usage rules (type roles, binding,
+  // templates, collapse widths, thresholds, component guidance). A section,
+  // not a leaf: SYSTEM is 8/8, and the rules are edited where the kits are.
+  "system/design": ["KITS", "RULES"],
+  // ONE PAGE, NO SECTIONS: usage, holders and history read top to bottom.
+  "system/gpu": ["GPU"],
 };
 
 /**
@@ -333,19 +331,88 @@ export const LEAF_SECTIONS: Record<string, readonly string[]> = {
  */
 export const SECTION_ALIASES: Record<string, Readonly<Record<string, string>>> = {
   "system/health": { services: "checks", system: "machine" },
-  // MAIN RENAMED THE PANEL `Discover` -> `Interesting` (it now carries lineage
-  // relation and placement fit, not just a catalog search), and the leaf pass
-  // had already shipped `?view=discover` as an address. Nothing live points at
-  // it — this branch has never been deployed — but a `?tab=discover` typed or
-  // written down against the old spelling would resolve to 0 and land on
-  // INSTALLED, which is the failure this table exists for: a wrong answer that
-  // is indistinguishable from a right one.
-  "system/models": { discover: "interesting" },
+  // The old PEOPLE leaf's GRAPH (N7) is MAP. Before W5 a special case in
+  // `routes.ts::legacyRedirect` consumed `?view=graph`; `/deliver/people` is
+  // canonical again, so the old section spelling is read here like any other.
+  "deliver/people": { graph: "map" },
 };
 
-/** A leaf's sections, or the placeholder set while it has none. */
-export function sectionsFor(topic: TopicId | string, leaf: string): readonly string[] {
-  return LEAF_SECTIONS[`${topic}/${leaf}`] ?? PLACEHOLDER_SECTIONS;
+/**
+ * WHAT IS STILL IN DEVELOPMENT — the one declaration of the release switch for
+ * shell surfaces. Absent means `live`; only `dev` is ever written here.
+ *
+ *   "<topic>/<leaf>"            the whole leaf (slug spelling, as `LEAF_SECTIONS`)
+ *   "<topic>/<leaf>/<section>"  one section (its `?view=` slug)
+ *
+ * A `dev` surface is visible on an install that switched the
+ * {@link PREVIEW_FEATURE} feature on, and absent everywhere else — the rail,
+ * the phone shell, the section switches and the router all read it through
+ * `sectionsFor` and `ia.ts::iaFor`, the same way `GATED_LEAVES` drops GPU on
+ * air. Addressed directly on release, a dev section resolves like an unknown
+ * slug (section 0) and a dev leaf like an unknown leaf.
+ *
+ * WHY THE FEATURE REGISTER AND NOT A NEW FLAG. okuro already knows "release vs
+ * the developer's box": `okuro.features` declares a feature `default=False`,
+ * the release ships it off, and an install opts in via `features:` in
+ * `~/.okuro/config.yaml`. The server stamps every enabled feature into
+ * index.html as `<meta name="okuro-features">` (`web/app.py::_index_html`), so
+ * this is read SYNCHRONOUSLY at module load and a dev surface is never painted
+ * for one frame — the async `/api/features` route gate could not promise that.
+ *
+ * TWO RULES, both held by `shell/tests/sections.test.ts`: a section 0 is never
+ * dev (it is the bare address), and a dev leaf is its topic's LAST (`pathFor`
+ * addresses by index and the glyph table is parallel to the full list).
+ *
+ * Marked 2026-10-05: nothing. Every declared section and leaf renders a real
+ * page today; the table is the switch, ready for the next unfinished one.
+ */
+export type Maturity = "live" | "dev";
+
+export const SURFACE_MATURITY: Readonly<Record<string, Maturity>> = {};
+
+/** The `okuro.features` entry that shows dev surfaces. Declared in `features.py`. */
+export const PREVIEW_FEATURE = "preview-surfaces";
+
+/** Features the server stamped into index.html as on; empty outside it (vite, tests). */
+export function pageFeatures(): ReadonlySet<string> {
+  if (typeof document === "undefined") return new Set();
+  const raw =
+    document.querySelector<HTMLMetaElement>('meta[name="okuro-features"]')?.content ?? "";
+  return new Set(raw.split(/\s+/).filter(Boolean));
+}
+
+/** Whether dev surfaces show on this page — read once, like the edition. */
+export const PREVIEW: boolean = pageFeatures().has(PREVIEW_FEATURE);
+
+/**
+ * Is `key` (a leaf or a leaf/section key, see above) visible? `maturity` is a
+ * parameter only so the tests can declare a dev surface the product has none of.
+ */
+export function surfaceVisible(
+  key: string,
+  preview: boolean = PREVIEW,
+  maturity: Readonly<Record<string, Maturity>> = SURFACE_MATURITY,
+): boolean {
+  return preview || maturity[key] !== "dev";
+}
+
+/**
+ * A leaf's sections, or the placeholder set while it has none — WITHOUT the
+ * dev sections unless `preview`. Every consumer (router, switches, mounts)
+ * resolves slugs through here, so a hidden section shifts no meaning.
+ */
+export function sectionsFor(
+  topic: TopicId | string,
+  leaf: string,
+  preview: boolean = PREVIEW,
+  maturity: Readonly<Record<string, Maturity>> = SURFACE_MATURITY,
+): readonly string[] {
+  const all = LEAF_SECTIONS[`${topic}/${leaf}`] ?? PLACEHOLDER_SECTIONS;
+  if (preview) return all;
+  const kept = all.filter((s) =>
+    surfaceVisible(`${topic}/${leaf}/${s.toLowerCase()}`, false, maturity),
+  );
+  return kept.length === all.length ? all : kept;
 }
 
 /** The canonical slug an incoming one means, for this leaf. Identity by default. */
@@ -358,6 +425,38 @@ export function canonicalSectionSlug(
 }
 
 /** A section's URL spelling. `RUNS` -> `runs`, same rule as a leaf slug. */
-export function sectionSlugs(topic: TopicId | string, leaf: string): string[] {
-  return sectionsFor(topic, leaf).map((s) => s.toLowerCase());
+/** A section's display label, title case — the plate's kit decides the rendered
+ *  case. One spelling for every control that names a section: the segmented
+ *  `SectionSwitch` and the vertical rail in `mounts/know-corpora.tsx`. */
+export function sectionLabel(section: string): string {
+  return section.charAt(0) + section.slice(1).toLowerCase();
+}
+
+export function sectionSlugs(
+  topic: TopicId | string,
+  leaf: string,
+  preview: boolean = PREVIEW,
+): string[] {
+  return sectionsFor(topic, leaf, preview).map((s) => s.toLowerCase());
+}
+
+/**
+ * A DETAIL ADDRESS BELONGS TO ONE SECTION. `/{topic}/{leaf}/{id}` opens the
+ * leaf's item page, and some leaves file that page under a section other than
+ * their first: a PEOPLE person page is DIRECTORY's (ruling B), so the bare
+ * `/deliver/people/{id}` that todo links and co-presence (`CO_ROUTES`) carry
+ * selects DIRECTORY — for the switch, the chat's view context and every other
+ * reader of `resolveEntry`, from this one entry. A todo stored before W5
+ * carries `/deliver/people-ng/{id}`; `routes.ts::LEAF_RENAMES` respells it.
+ */
+export const DETAIL_SECTIONS: Readonly<Record<string, string>> = {
+  "deliver/people": "directory",
+};
+
+/** The section index a leaf's detail address selects, or null when it has none of its own. */
+export function detailSectionIndex(topic: TopicId | string, leaf: string): number | null {
+  const slug = DETAIL_SECTIONS[`${topic}/${leaf}`];
+  if (!slug) return null;
+  const i = sectionSlugs(topic, leaf).indexOf(slug);
+  return i < 0 ? null : i;
 }

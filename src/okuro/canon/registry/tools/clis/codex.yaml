@@ -17,13 +17,22 @@ binary: codex
 provider_id: codex
 
 install:
+  # linux primary = OpenAI's standalone installer, the first method the
+  # README lists for "Mac or Linux" (https://github.com/openai/codex, fetched
+  # 2026-12-01). The script (#!/bin/sh) needs curl or wget, tar and a sha256
+  # tool, installs as the user to ${CODEX_INSTALL_DIR:-$HOME/.local/bin}/codex,
+  # downloads from releases.openai.com with GitHub Releases as fallback, and
+  # adds that dir to ~/.bashrc (bash) / ~/.zshrc (zsh) / ~/.profile when it is
+  # not on PATH. npm stays as the fallback — it needs a writable global
+  # prefix, which Ubuntu's npm package does not give a normal user
+  # (prefix=/usr/local, root-owned; see claude-code.yaml).
   linux:
     prerequisites:
-      - name: node
-        min_version: "18"
-        detect: "node --version"
-        install_hint: "Ubuntu: `sudo apt install nodejs npm`  |  Fedora: `sudo dnf install nodejs`"
-    command: "npm install -g @openai/codex"
+      - name: curl
+        detect: "curl --version"
+        install_hint: "Ubuntu: `sudo apt install curl`  |  Fedora: `sudo dnf install curl`"
+    command: "curl -fsSL https://chatgpt.com/codex/install.sh | sh"
+    alt_command: "npm install -g @openai/codex"
     post_install_check: "codex --version"
   darwin:
     prerequisites: []

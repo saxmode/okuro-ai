@@ -7,6 +7,7 @@
 #   def _build_subagent_env
 #   def dispatch_position
 #   def build_position_prompt
+#   def position_brief_fields / position_brief_refusal
 #   def build_role_prompt
 #   def build_cli_command
 #   def normalize_event
@@ -298,29 +299,16 @@ def _build_subagent_env(
         # tm-token-cost end-to-end test.
         if role:
             extra_env["OKURO_SUBTASK_ROLE"] = role
-    # Unattended-auth: headless `claude` spawned by recurring crons (e.g.
-    # role-refresh at 07:00, before any interactive session) cannot reach the
-    # OAuth credentials file once its ~8h access token has expired overnight —
-    # it 401s ("Invalid authentication credentials") and parks the task at
-    # waiting_user. A long-lived CLAUDE_CODE_OAUTH_TOKEN (claude setup-token,
-    # ~1yr, subscription-billed, no rotation) removes the expiry/rotation race
-    # for ALL unattended subagent spawns. Injected via extra_env so it survives
-    # the CLAUDE_*/ANTHROPIC_* env strip applied before the subprocess launch.
-    if "CLAUDE_CODE_OAUTH_TOKEN" not in extra_env:
-        try:
-            from okuro.keyring import KeyringStorage
-
-            tok = KeyringStorage().get_key("CLAUDE_CODE_OAUTH_TOKEN")
-            if tok:
-                extra_env["CLAUDE_CODE_OAUTH_TOKEN"] = tok
-            else:
-                logger.warning(
-                    "CLAUDE_CODE_OAUTH_TOKEN not in keyring — unattended subagents "
-                    "fall back to the OAuth credentials file (may 401 after token expiry)"
-                )
-        except Exception as e:  # keyring locked/unavailable — non-fatal
-            logger.warning("keyring read for CLAUDE_CODE_OAUTH_TOKEN failed: %s", e)
+    # Unattended runs use the CLI's own normal login (owner rule 2026-10-04):
+    # no separate credential is injected, so a /login account switch moves
+    # every headless run with it.
     return extra_env
+
+
+def _legacy_role_injection(task: Task) -> bool:
+    """Legacy role injection (env or task.legacy_roles): the role body is inlined and the role gate is unarmed."""
+    return (os.environ.get("OKURO_LEGACY_ROLE_INJECTION", "").lower() in ("1", "true", "yes")
+            or bool(getattr(task, "legacy_roles", False)))
 
 
 def dispatch_position(node: DAGNode, task: Task, config: Config,
@@ -330,6 +318,16 @@ def dispatch_position(node: DAGNode, task: Task, config: Config,
         "success": False, "output": "", "duration": 0.0,
         "cli": "", "model": "", "error": "",
     }
+
+    # The brief the prompt hands the position, checked before anything is resolved or spawned — the same rule and
+    # order a role subtask's brief meets in dispatch_subtask_streaming. A refusal is a failed dispatch the deliberate
+    # loop records on the node.
+    refusal = position_brief_refusal(node, task)
+    if refusal:
+        result["error"] = refusal
+        result["failure_kind"] = "config"  # as dispatch_subtask_streaming types it: a re-run cannot fix the plan
+        logger.error(f"[{task.id}/{node.id}] {refusal}")
+        return result
 
     try:
         role_content = resolve_role(node.role, config)
@@ -399,64 +397,18 @@ def _build_user_format_block() -> str:
     Returns an empty string when profile is unavailable so callers can
     no-op gracefully on fresh installs.
     """
-    try:
-        from okuro.yu.profile import get_profile_raw
-
-        profile = get_profile_raw() or {}
-    except Exception:
-        return ""
-
-    if not isinstance(profile, dict) or not profile:
-        return ""
-
-    comm = profile.get("communication") if isinstance(profile.get("communication"), dict) else {}
-    fmt = comm.get("format_preferences") if isinstance(comm.get("format_preferences"), dict) else {}
-
-    def _texts(items, limit: int = 4) -> list[str]:
-        if not isinstance(items, list):
-            return []
-        out: list[str] = []
-        for item in items:
-            if isinstance(item, str):
-                t = item.strip()
-            elif isinstance(item, dict):
-                t = str(item.get("rule", "")).strip()
-            else:
-                t = ""
-            if t and t not in out:
-                out.append(t)
-            if len(out) >= limit:
-                break
-        return out
-
-    do_lines: list[str] = []
-    do_lines.extend(_texts(comm.get("patterns")))
-    do_lines.extend(t for t in _texts(fmt.get("preferred")) if t not in do_lines)
-
-    avoid_lines: list[str] = []
-    avoid_lines.extend(_texts(fmt.get("avoid")))
-    avoid_lines.extend(t for t in _texts(comm.get("pet_peeves")) if t not in avoid_lines)
-
-    if not do_lines and not avoid_lines:
-        return ""
-
     # Form-compressed (M5 recovery): the RULES are re-asserted verbatim — that
     # is this helper's whole reason to exist — but as two inline runs instead
     # of a bullet per rule. Bootstrap's Behavioral Contract (Tier-1, never
     # truncated) already carries the same list in full; what is NOT anywhere
     # else, and is the load-bearing part, is the override sentence below.
-    # Bulleting ~12 short phrases cost ~2.7x the bytes of joining them and
-    # added no information.
-    block = ["## User format preferences (the artifact lands in the user's UI)\n"]
-    if do_lines:
-        block.append(f"**Do:** {'; '.join(do_lines)}")
-    if avoid_lines:
-        block.append(f"**Avoid:** {'; '.join(avoid_lines)}")
-    block.append(
-        "\nThese override any prescriptive section template elsewhere in this "
-        "prompt — headings are a scaffold, not a script.\n"
-    )
-    return "\n".join(block)
+    from okuro.notify.owner_voice import owner_voice_block
+
+    return owner_voice_block(
+        heading="## User format preferences (the artifact lands in the user's UI)\n",
+        style="inline", limit=4,
+        footer=("\nThese override any prescriptive section template elsewhere in this "
+                "prompt — headings are a scaffold, not a script.\n"))
 
 
 def _build_stack_block(task: Task) -> str:
@@ -555,16 +507,29 @@ def build_position_prompt(role_content: str, node: DAGNode, task: Task,
     parts.append(forms_block)
     parts.append("")
     parts.append(
-        f"Call it with `task_hint='deliberation position: {node.role}'` and "
-        f"`provider='{provider_tag}'`."
+        f"Call it with `task_hint='deliberation position: {node.role}'`, "
+        f"`provider='{provider_tag}'` and `brief` = the `FIELD:` lines of "
+        "Your Assignment below, verbatim."
     )
+    # THE CALL ORDER IS RENDERED FROM THE GATES, as in build_role_prompt. This
+    # block used to say bootstrap, then artifact_write, then session_report —
+    # while a position runs with OKURO_SUBTASK_ROLE set, so the role gate
+    # refuses every call before roles_get, and artifact_write sits behind the
+    # consult gate. The hand-written order was the one build_role_prompt
+    # stopped using after 16 of 31 refusals (artifact 238d50b1).
+    from okuro.sense.mcp_middleware import session_start_prompt_rules
+
+    parts.extend(session_start_prompt_rules(None if _legacy_role_injection(task) else node.role))
     parts.append(
-        "This registers your session, loads profile/memory/tool protocol, "
-        "and enables telemetry. Before ending, call `session_report()` "
-        "with tool feedback — non-negotiable.\n"
+        "\nThe close-out is in the CLOSE-OUT field below: your final message "
+        "ends with the closeout block, and `session_closeout` with that block "
+        "is your last okuro call.\n"
     )
 
+    from okuro.sense.brief_contract import render_fields
+
     parts.append("## Your Assignment: Present a Position\n")
+    parts.append(render_fields(position_brief_fields(node, task)) + "\n")
     # A continuation council carries the follow-up instructions on the node's
     # `description` (set by create_position_nodes(directive=...)). When present
     # the panel must deliberate THAT new work, with the original task as
@@ -1082,6 +1047,51 @@ def compose_brief(
     return "\n".join(parts)
 
 
+def _render_plan_change_block(task: Any, subtask: Any) -> list[str]:
+    """The request(s) of the plan change that created ``subtask``'s step
+    (``Phase.replan_ids`` -> the ``kind="replan"`` interventions), for its
+    brief. [] for a step of the original plan or when no request is found."""
+    phase = next((p for p in getattr(task, "phases", None) or []
+                  if any(st.id == subtask.id for st in p.subtasks)), None)
+    ids = list(getattr(phase, "replan_ids", None) or []) if phase is not None else []
+    if not ids:
+        return []
+    by_id = {i.id: i for i in getattr(task, "interventions", None) or [] if i.kind == "replan"}
+    rows: list[str] = []
+    for rid in ids:
+        sig = by_id.get(rid)
+        if sig is None:
+            continue
+        rp = getattr(sig, "replan", None) or {}
+        req = rp.get("request") or {}
+        if rp.get("owner_choice"):
+            who = (f"the owner (his answer \"{rp['owner_choice']}\" to question "
+                   f"{rp.get('gate_id') or '?'})")
+        elif rp.get("from_subtask"):
+            who = f"step {rp['from_subtask']}"
+        else:
+            who = str(getattr(sig, "source", "") or "okuro's phase review")
+        rows.append(f"- **Asked by:** {who}")
+        rows.append(f"- **Why:** {str(req.get('reason') or sig.text or '').strip()}")
+        findings = [str(f) for f in req.get("findings") or [] if str(f).strip()]
+        if findings:
+            rows.append("- **Findings:**")
+            rows.extend(f"  - {f}" for f in findings)
+        instruction = str(req.get("instruction") or "").strip()
+        if instruction:
+            rows.append("- **What the new plan must do** (as it was asked):")
+            rows.append("")
+            rows.append(instruction)
+        rows.append("")
+    if not rows:
+        return []
+    return ["## Why this step exists — the plan change that made it\n",
+            "okuro re-planned the rest of this task from the request below. Your step is "
+            "one part of that plan: do your Subtask; take the request's facts as given and "
+            "keep to what it asks of the plan.\n",
+            *rows]
+
+
 def _adr_subject_title(artifact_id: str) -> str:
     """The title of the artifact an ADR was decided against, or ``""``.
 
@@ -1095,6 +1105,159 @@ def _adr_subject_title(artifact_id: str) -> str:
         return subject_title(artifact_id)
     except Exception:  # noqa: BLE001 — cosmetic, never load-bearing
         return ""
+
+
+def _brief_repo(task: Task, effective_project_path: "Optional[Path]") -> str:
+    """The repo a dispatched subtask works in: its worktree, else the task's project path when it EXISTS, else ""."""
+    if effective_project_path is not None:
+        return str(effective_project_path)
+    project = str(getattr(task, "project_path", None) or "").strip()
+    if project and os.path.isdir(os.path.expanduser(project)):
+        return project
+    return ""
+
+
+def dispatch_brief_fields(subtask: Subtask, task: Task,
+                          effective_project_path: "Optional[Path]" = None) -> list[tuple[str, str]]:
+    """The brief a dispatched subtask is handed, as (FIELD, value) pairs in the brief contract's names.
+
+    ONE rendering, read twice: ``build_role_prompt`` prints it under ``## Your Assignment`` (and the subagent passes
+    it to ``bootstrap(brief=...)``), and ``brief_refusal`` checks it before anything is spawned. Values come from the
+    subtask and task, so a gap in the plan is a blank field here, never a made-up one.
+
+    KIND is ``build`` only when there is a real repo: the worktree, or a task project path that EXISTS. Without
+    one it is ``research``: the deliverable is an artifact plus files in the task directory, and no REPO is
+    invented for it. Target paths never decide the kind. Measured 2026-11-24 over the 280 stored task.yaml files
+    touched since 2026-09 (898 subtasks): the first version, which made every subtask with target paths a build,
+    refused 63 subtasks in 16 tasks with "missing: REPO, BRANCH". 56 named only task-dir outputs
+    (``discovery/*.json``, ``summary.txt``, ``work/nodes.json``); the other 7 named machine paths that no repo owns
+    (a pipewire config, systemd user units, a home-dir script, ComfyUI model folders, another session's
+    scratchpad), so asking them for a REPO is wrong too. Reviews run in the
+    reviewer pipeline, not as subtasks, so the other kinds never arise here.
+    """
+    repo = _brief_repo(task, effective_project_path)
+    kind = "build" if repo else "research"
+    description = (getattr(subtask, "description", "") or "").strip()
+    task_description = (getattr(task, "description", "") or "").strip()
+    done_when = "every acceptance criterion below holds"
+    from okuro.system.real_load import named_in
+
+    gpu_paths = named_in(description) if kind == "build" else []
+    if gpu_paths:
+        # Disaster guard P1: a scheduler/runtime/GPU-lease change is done under real load, never in simulation.
+        done_when += (f"; for {', '.join(gpu_paths[:3])}: a real-load run under a lease passes after the deploy "
+                      "(python -m okuro.system.real_load accept)")
+    pairs = [
+        ("KIND", kind),
+        ("SCOPE", f"subtask {subtask.id}: {description}" if description else ""),
+        ("CONTEXT-ONLY", f"task {task.id}: {task_description}" if task_description else ""),
+        ("DELIVERABLE", "both streams under Closeout below"),
+        ("DONE-WHEN", done_when),
+        ("OUT-OF-SCOPE", "the task's other subtasks; task.yaml status"),
+        # The typed inputs are contract names (a schema, an env var), not paths, so they are pointed at rather than
+        # copied: a route like "POST /auth/login" would otherwise read as a missing file.
+        ("INPUTS", "the typed inputs listed under Inputs (consume) below"
+                   if getattr(subtask, "inputs", None) else "none"),
+        ("PREREQUISITES", "none"),
+    ]
+    if kind == "build":
+        if effective_project_path is not None:
+            branch = "this worktree's own branch; never switch branches; the orchestrator merges it"
+        elif repo:
+            branch = "the branch checked out in REPO; never switch branches; the orchestrator owns merges"
+        else:
+            branch = ""
+        pairs += [
+            ("REPO", repo),
+            ("BRANCH", branch),
+            ("COMMITS", "commit often; stage your deliverables by name, never git add -A"),
+            ("CLOSE-OUT", "Stream A + Stream B under Closeout below, then session_closeout with memories, progress, "
+                          "feedback and closeout=<your closeout block> (it runs write_memory, log_progress, "
+                          "session_report in that order); end your final message with the same block"),
+        ]
+    return pairs
+
+
+def brief_refusal(subtask: Subtask, task: Task,
+                  effective_project_path: "Optional[Path]" = None) -> Optional[str]:
+    """Why this subtask's brief cannot be dispatched, or None. Checked with ``brief_contract.check_brief``.
+
+    Refuses on missing fields and field problems. Truncation signs are logged, never refused: this brief is
+    rendered by code, so it cannot be cut off in transit, and its prose fields carry the planner's and the owner's
+    own words, where an unmatched "(" is a typo, not a cut.
+    """
+    return _rendered_brief_refusal(dispatch_brief_fields(subtask, task, effective_project_path), task.id,
+                                   f"subtask {subtask.id}", subtask.id)
+
+
+def _rendered_brief_refusal(pairs: list[tuple[str, str]], task_id: str, label: str, unit_id: str) -> Optional[str]:
+    """The ONE refusal rule for a brief okuro renders itself (role subtasks and deliberation positions alike)."""
+    from okuro.sense.brief_contract import check_brief, render_fields
+
+    # owner_ok=False: okuro rendered this brief from a plan the owner approved at the orchestrator's plan gate.
+    check = check_brief(render_fields(pairs), owner_ok=False)
+    if check.truncation:
+        logger.info("[%s/%s] brief prose looks cut off (%s) — dispatched anyway",
+                    task_id, unit_id, "; ".join(check.truncation))
+    if not (check.missing or check.problems):
+        return None
+    parts = [f"brief incomplete for {label} (KIND {check.kind or 'unknown'})"]
+    if check.missing:
+        parts.append("missing: " + ", ".join(check.missing))
+    if check.problems:
+        parts.append("problems: " + "; ".join(check.problems))
+    parts.append("fix the plan (description, project path, target paths) and dispatch again")
+    return " — ".join(parts)
+
+
+def _text(value) -> str:
+    """``value`` when it is a string, else "" — plan fields may be absent or not yet typed."""
+    return value.strip() if isinstance(value, str) else ""
+
+
+def position_brief_fields(node: DAGNode, task: Task) -> list[tuple[str, str]]:
+    """The brief a deliberation position is handed, in the brief contract's field names (todo fd65e211).
+
+    WHY POSITIONS CARRY ONE. A position is dispatched with the same work identity as a role subtask
+    (``_build_subagent_env``: session_type subagent, task and subtask ids), so okuro's seams already hold it to the
+    subagent contract — ``contract_seams.closeout_missing`` refuses its ``session_closeout`` without a closeout block
+    and ``session_report`` records every position session ``incomplete`` — while this prompt never told it so.
+    Exempting positions at the seam would be a carve-out for one dispatcher; the prompt carrying the contract the
+    seams enforce is the fix. A position is a vote: its deliverable is the stated position, and it reads, never
+    builds (the HARD CONSTRAINT block), so its KIND is ``research`` and it names no REPO.
+
+    ONE rendering, read twice, as ``dispatch_brief_fields``: ``build_position_prompt`` prints it under Your
+    Assignment (the position passes it to ``bootstrap(brief=...)``) and ``position_brief_refusal`` checks it before
+    the spawn. A gap in the plan is a blank field here, never a made-up one.
+    """
+    role = _text(getattr(node, "role", ""))
+    directive = _text(getattr(node, "description", ""))
+    task_description = _text(getattr(task, "description", ""))
+    project = _text(getattr(task, "project_path", ""))
+    if project and not os.path.isdir(os.path.expanduser(project)):
+        project = ""  # read-only context the position cannot reach is not an input; the prompt still names it
+    subject = "the new instructions under deliberation" if directive else "the task under deliberation"
+    return [
+        ("KIND", "research"),
+        ("SCOPE", f"position {node.id}, round {getattr(node, 'round', 1)}: the {role} position on {subject}"
+                  if role else ""),
+        ("CONTEXT-ONLY", f"task {task.id}: {task_description}" if task_description else ""),
+        ("DELIVERABLE", "your position, written once with artifact_write (Stream B below)"),
+        ("DONE-WHEN", f"the position artifact for {node.id} exists and your final message ends with the closeout "
+                      "block"),
+        ("OUT-OF-SCOPE", "building the task's deliverable, writing files in the target project, commits, branches, "
+                         "spawning agents"),
+        ("INPUTS", f"{project} read-only" if project else "none"),
+        ("PREREQUISITES", "none"),
+        ("CLOSE-OUT", "session_closeout with memories, progress, feedback and closeout=<your closeout block> (it runs "
+                      "write_memory, log_progress, session_report in that order); end your final message with the "
+                      "same block"),
+    ]
+
+
+def position_brief_refusal(node: DAGNode, task: Task) -> Optional[str]:
+    """Why this position's brief cannot be dispatched, or None — the same rule as ``brief_refusal``."""
+    return _rendered_brief_refusal(position_brief_fields(node, task), task.id, f"position {node.id}", node.id)
 
 
 def build_role_prompt(role_content: str, subtask: Subtask, task: Task,
@@ -1118,7 +1281,15 @@ def build_role_prompt(role_content: str, subtask: Subtask, task: Task,
     # prior-attempt error the engine stamped onto the subtask; a content
     # FAIL (artifact existed but failed review) does NOT match the markers
     # and so falls through to the normal brief below.
-    if is_no_artifact_error(getattr(subtask, "error", "")):
+    # A session that ended on a background wait had no result to report:
+    # "artifact_write NOW" is the wrong corrective there, so the wait one
+    # leads instead (orchestrator/job_park.py).
+    from okuro.orchestrator import job_park as _job_park
+    _wait_fix = _job_park.wait_corrective(getattr(subtask, "error", ""), task.id, subtask.id)
+    if _wait_fix:
+        prompt_parts.extend(_wait_fix)
+        prompt_parts.append("")
+    elif is_no_artifact_error(getattr(subtask, "error", "")):
         prompt_parts.append(_render_no_artifact_corrective(subtask, task))
         prompt_parts.append("")
 
@@ -1133,18 +1304,15 @@ def build_role_prompt(role_content: str, subtask: Subtask, task: Task,
     # escalated a constraint only the user can call.
     _decisions = list(getattr(subtask, "decision_guidance", None) or [])
     if _decisions:
-        dparts: list[str] = ["## AUTHORITATIVE USER DECISIONS — apply exactly, do NOT re-litigate\n"]
+        from okuro.orchestrator.owner_questions import OWNER_WORDS_RULE
+
+        dparts: list[str] = ["## The owner's words on this part\n", OWNER_WORDS_RULE + "\n"]
         for i, d in enumerate(_decisions, 1):
             dec = (d or {}).get("decision", "") if isinstance(d, dict) else str(d)
             rat = (d or {}).get("rationale", "") if isinstance(d, dict) else ""
-            dparts.append(f"{i}. **Decision:** {dec}")
+            dparts.append(f"{i}. **The owner:** {dec}")
             if rat:
-                dparts.append(f"   **Rationale:** {rat}")
-        dparts.append(
-            "\nThese are user rulings on previously-blocked findings. Reflect "
-            "them consistently across the deliverable; treat any prior text that "
-            "contradicts them as the defect to fix."
-        )
+                dparts.append(f"   **Why:** {rat}")
         prompt_parts.append("\n".join(dparts))
         prompt_parts.append("")
 
@@ -1162,6 +1330,57 @@ def build_role_prompt(role_content: str, subtask: Subtask, task: Task,
             prompt_parts.append(_retry_block)
             prompt_parts.append("")
 
+    _legacy_roles = _legacy_role_injection(task)
+
+    # 0. Session start — call order, FIRST thing the subagent reads.
+    #
+    # Subagents MUST bootstrap themselves — the hard-gate middleware rejects
+    # every other tool until they do, so this is load-bearing. Pre-injecting
+    # context was a previous (broken) approach: it marked a FAKE bootstrap in
+    # telemetry while the subagent never registered a real session. Every
+    # "Tools: none" subagent row in session_history came from that path.
+    #
+    # Provider-agnostic discovery (audit Sprint 2C, finding #14): the okuro
+    # bootstrap tool is surfaced under different names by different CLIs —
+    # `mcp__okuro__bootstrap` (Claude Code), `mcp_okuro_bootstrap` (Gemini),
+    # `bootstrap` (Codex). Hardcoding the Claude form leaked Claude-only
+    # assumptions to subagents dispatched on codex/gemini. We render the
+    # full discovery list from the same source providers/template.py uses.
+    #
+    # THE ORDER IS RENDERED FROM THE GATES (mcp_middleware.
+    # session_start_prompt_rules), never written here. It was written here, as
+    # "call roles_get BEFORE acting on this assignment" in Role Identity, with
+    # bootstrap_project and the consult gate unmentioned — and 16 of 31 gate
+    # rejections across seven spawns were agents following that text
+    # (artifact 238d50b1). It leads the brief because the bootstrap packet's
+    # own memory pointers ("call read_memory(memory_id=…)") arrive later and
+    # agents follow the most recent instruction unless the order is already
+    # fixed. The role step is dropped under legacy role injection, where the
+    # gate is unarmed too.
+    from okuro.sense.mcp_middleware import session_start_prompt_rules
+
+    provider_tag = f"orch-{subtask.role}"
+    forms_block = _build_bootstrap_forms_block()
+    prompt_parts.append("## FIRST: Session start — these calls, in this order")
+    prompt_parts.append(
+        "okuro REFUSES calls made out of this order. `bootstrap`'s name "
+        "varies by client (try in order):\n"
+    )
+    prompt_parts.append(forms_block)
+    prompt_parts.append("")
+    prompt_parts.append(
+        f"Call it with `task_hint='{subtask.description[:140]}'`, "
+        f"`provider='{provider_tag}'` and `brief` = the `FIELD:` lines of "
+        "Your Assignment below, verbatim.\n"
+    )
+    prompt_parts.extend(session_start_prompt_rules(
+        None if _legacy_roles else subtask.role
+    ))
+    # "Before ending, call session_report()" used to close this block. The
+    # core packet's close_out section carries it, and the session-loop block
+    # below names it at every exit — a third copy bought nothing.
+    prompt_parts.append("")
+
     # 1. Role identity
     #
     # M4 (Agent Skills): default path injects only the metadata cards for
@@ -1170,14 +1389,10 @@ def build_role_prompt(role_content: str, subtask: Subtask, task: Task,
     # the full body when it adopts. Legacy path (env var OR task.legacy_roles)
     # re-inlines the full lean_prompt as before M4. Telemetry counts the
     # bytes injected at each path so we can measure the per-spawn delta.
-    _legacy_role_injection = (
-        os.environ.get("OKURO_LEGACY_ROLE_INJECTION", "").lower() in ("1", "true", "yes")
-        or bool(getattr(task, "legacy_roles", False))
-    )
     metadata_bytes_injected = 0
     body_bytes_injected = 0
     skill_card_ids: list[str] = []
-    if _legacy_role_injection:
+    if _legacy_roles:
         prompt_parts.append("## Role Identity\n")
         prompt_parts.append(role_content)
         prompt_parts.append("")
@@ -1202,11 +1417,9 @@ def build_role_prompt(role_content: str, subtask: Subtask, task: Task,
             skill_card_ids = [c["id"] for c in cards]
             prompt_parts.append("## Role Identity\n")
             prompt_parts.append(
-                f"**Your assigned role:** `{subtask.role}` — call "
-                f"`roles_get('{subtask.role}')` BEFORE acting on this "
-                f"assignment to load its full operating directive. The "
-                f"metadata cards below are progressive-disclosure pointers; "
-                f"only the assigned role's body is binding."
+                f"**Your assigned role:** `{subtask.role}` — its body (from "
+                f"`roles_get`, Session start) is binding; the cards below are "
+                f"pointers only."
             )
             prompt_parts.append("")
             prompt_parts.append("### Relevant skills (metadata-only, lazy bodies)")
@@ -1242,15 +1455,18 @@ def build_role_prompt(role_content: str, subtask: Subtask, task: Task,
     # same four rules a third time, in more detail. Three copies of one rule
     # set is not emphasis; it is ~700 bytes on every spawn. Merged here into
     # one at-a-glance line; bootstrap remains the authority.
+    #
+    # 2026-10-08: the at-a-glance line was itself a fourth copy, and a drifted
+    # one — it said "never Grep/Glob" where the core says Grep is the fallback
+    # after cortex. Every routing rule in it except the full-file-Read ban is in
+    # the core's tool_protocol/close_out sections (sense/data/agent_rules.yaml);
+    # tests/orchestrator/test_prompt_gate_rules.py proves that against the
+    # renderer, so only the rule the core lacks stays here.
     prompt_parts.append("## Tool Protocol\n")
     prompt_parts.append(
-        "Bootstrap (below) loads the canonical protocol, in full. "
-        "At a glance — find code: `cortex_search`/`cortex_route` (never "
-        "Grep/Glob); read: `cortex_read_header` then `cortex_read_section` "
-        "(never full-file `Read`); system state: `sysinfo_*` (never "
-        "`nvidia-smi`/`docker ps`); secrets: `keyring_get` (never .env). "
-        "Before finishing: `write_memory(topic, content)` if you discovered "
-        "anything non-obvious."
+        "Bootstrap's `Tool Protocol — MANDATORY ROUTING` section is the "
+        "routing authority. One rule it does not carry: never a full-file "
+        "`Read` — `cortex_read_header`, then `cortex_read_section`."
     )
     prompt_parts.append("")
 
@@ -1278,49 +1494,31 @@ def build_role_prompt(role_content: str, subtask: Subtask, task: Task,
         prompt_parts.append(tools_section)
         prompt_parts.append("")
 
-    # 3.6 Session start directive
-    # Subagents MUST bootstrap themselves — the hard-gate middleware rejects
-    # every other tool until they do, so this is load-bearing. Pre-injecting
-    # context was a previous (broken) approach: it marked a FAKE bootstrap in
-    # telemetry while the subagent never registered a real session. Every
-    # "Tools: none" subagent row in session_history came from that path.
-    #
-    # Provider-agnostic discovery (audit Sprint 2C, finding #14): the okuro
-    # bootstrap tool is surfaced under different names by different CLIs —
-    # `mcp__okuro__bootstrap` (Claude Code), `mcp_okuro_bootstrap` (Gemini),
-    # `bootstrap` (Codex). Hardcoding the Claude form leaked Claude-only
-    # assumptions to subagents dispatched on codex/gemini. We render the
-    # full discovery list from the same source providers/template.py uses.
-    provider_tag = f"orch-{subtask.role}"
-    forms_block = _build_bootstrap_forms_block()
-    prompt_parts.append("## FIRST: Call the okuro bootstrap tool")
-    prompt_parts.append(
-        "Your very first tool call MUST be the okuro MCP server's "
-        "`bootstrap` tool. Find it in your available tool list — its "
-        "exact name varies by client. Common forms (try in order):\n"
-    )
-    prompt_parts.append(forms_block)
-    prompt_parts.append("")
-    prompt_parts.append(
-        f"Call it with `task_hint='{subtask.description[:140]}'` and "
-        f"`provider='{provider_tag}'`."
-    )
-    prompt_parts.append(
-        "This registers your session, loads profile/memory/tool protocol, "
-        "and enables telemetry. The middleware rejects every other tool "
-        "until bootstrap runs. Before ending, call `session_report()` with "
-        "tool feedback — non-negotiable.\n"
-    )
+    # 3.6 Session start directive — MOVED to the head of the brief (section 0,
+    # above Role Identity) so the gate order is the first thing read.
 
     # 3.8 Tool reminder — REMOVED (M5 recovery). This table was the second of
     # three copies of the same routing rules; it is now folded into the
     # "## Tool Protocol" block above. No rule was dropped.
 
-    # 4. Assignment
+    # 4. Assignment — the complete brief in the subagent brief contract's
+    # field names (okuro.sense.brief_contract, owner decision 2026-11-24): the
+    # same fields every provider's subagent is held to, checked before the
+    # spawn (brief_refusal) and again at the subagent's own bootstrap, which
+    # is handed this block as `brief`. The detailed repo, branch and close-out
+    # instructions stay where they were (Working Instructions, Closeout).
+    from okuro.sense.brief_contract import render_fields
+
     prompt_parts.append("## Your Assignment\n")
-    prompt_parts.append(f"**Task:** {task.description}")
-    prompt_parts.append(f"**Subtask:** {subtask.id} - {subtask.description}")
-    prompt_parts.append(f"**Task ID:** {task.id}\n")
+    prompt_parts.append(render_fields(
+        dispatch_brief_fields(subtask, task, effective_project_path)) + "\n")
+
+    # 4.0- — the plan change that made this step (owner decision 2026-10-16,
+    # O1 = B): its request as it was filed — reason, findings, instruction
+    # and the facts in it. The planner may compress a request into a one-line
+    # step; the agent reads the request itself. Silent for a step of the
+    # original plan, so those briefs stay byte-identical.
+    prompt_parts.extend(_render_plan_change_block(task, subtask))
 
     # 4.0 — M1 Locked Decisions (ADRs). When the user resolved a decision
     # gate earlier in this task, every downstream subagent inherits the
@@ -1328,11 +1526,12 @@ def build_role_prompt(role_content: str, subtask: Subtask, task: Task,
     # legacy auto-execute prompts stay byte-identical.
     adrs = list(getattr(task, "adrs", []) or [])
     if adrs:
+        from okuro.orchestrator.owner_questions import OWNER_WORDS_RULE
+
         prompt_parts.append("## Locked Decisions (ADRs)\n")
         prompt_parts.append(
-            "The user resolved the following decision gate(s) for this "
-            "task. Treat each as load-bearing — do NOT re-litigate; "
-            "implement against the selected option.\n"
+            "The owner answered the following question(s) for this task. "
+            + OWNER_WORDS_RULE + "\n"
         )
         for adr in adrs:
             gate_id = adr.get("gate_id", "?")
@@ -1362,6 +1561,36 @@ def build_role_prompt(role_content: str, subtask: Subtask, task: Task,
                 )
             if rationale:
                 prompt_parts.append(f"    rationale: {rationale}")
+            # Levers W2 — "fix: <words>" translated to lever deltas (only
+            # an ADR that carries them; legacy briefs stay byte-identical).
+            for v in (adr.get("lever_deltas") or {}).get("variants") or []:
+                moves = "; ".join(
+                    f"{c.get('lever')} {c.get('direction')}"
+                    + (f" {c.get('from')} -> {c.get('to')}" if c.get("to") is not None else "")
+                    for c in v.get("changes") or [])
+                if moves:
+                    prompt_parts.append(
+                        f"    lever changes the words map to ({v.get('recipe_id')} "
+                        f"v{v.get('version')}): {moves} — okuro's reading of the "
+                        f"words, a starting point: check it against the result "
+                        f"before you set it in the new version, keep its levers")
+        prompt_parts.append("")
+
+    # 4.0a — Owner decision A (2026-10-12): what the owner answered to a
+    # question an AI put to them (this run, or carried from an earlier run of
+    # the same recurring definition). Silent when there is none, so every
+    # other prompt stays byte-identical.
+    try:
+        from okuro.orchestrator.owner_questions import owner_decided_lines
+        decided = owner_decided_lines(task)
+    except Exception:  # noqa: BLE001 — never fail a brief over this block
+        decided = []
+    if decided:
+        from okuro.orchestrator.owner_questions import OWNER_WORDS_RULE
+
+        prompt_parts.append("## Owner Decided\n")
+        prompt_parts.append("The owner answered these questions. " + OWNER_WORDS_RULE + "\n")
+        prompt_parts.extend(f"- {line}" for line in decided)
         prompt_parts.append("")
 
     # 4.0b — M2 Decision Trace (compressor) + Active Decisions (event log).
@@ -1469,9 +1698,15 @@ def build_role_prompt(role_content: str, subtask: Subtask, task: Task,
     if _contract_id:
         prompt_parts.append(
             f"**Realizes contract:** `{_contract_id}` — "
-            "fetch via `artifact_get(contract_id)` before writing code."
+            f'fetch via `artifact_get(artifact_id="{_contract_id}")` '
+            "before writing code."
         )
         prompt_parts.append("")
+
+    # 4.4 Parked on job — on the re-dispatch after a park, say the job the
+    # previous session waited for has settled, and where its result is.
+    from okuro.orchestrator import job_park as _job_park
+    prompt_parts.extend(_job_park.resume_block(subtask))
 
     # 4.5 Session-loop retry protocol.
     #
@@ -1510,63 +1745,15 @@ def build_role_prompt(role_content: str, subtask: Subtask, task: Task,
         "those could not run pre-write, so `ok: true` means \"nothing "
         "mechanical found\", NOT \"the reviewer will pass this\".\n"
     )
-    prompt_parts.append(
-        "You are running inside a long-lived session. After EVERY "
-        "`artifact_write` you MUST immediately call:\n"
-    )
-    prompt_parts.append("```python")
-    prompt_parts.append(
-        f"mcp__okuro__await_review(subtask_id=\"{subtask.id}\", "
-        "artifact_id=\"<id-just-written>\")"
-    )
-    prompt_parts.append("```")
-    prompt_parts.append("")
-    prompt_parts.append(
-        "Do NOT exit. Do NOT call `session_report` yet. Wait for the verdict.\n"
-    )
-    prompt_parts.append("The tool will return one of:\n")
-    prompt_parts.append(
-        "- `{verdict: \"PASS\", ...}` — your work was accepted. Now call "
-        "`write_role_handover` (Stream A) + `session_report` and exit."
-    )
-    prompt_parts.append(
-        "- `{verdict: \"FAIL\", findings: [...], implicated_acs: [...]}` — "
-        "apply each finding to the artifact body you just wrote. Patch in "
-        "place, preserve structure the reviewer accepted, then call:\n"
-        "  ```python\n"
-        "  artifact_write(supersedes=\"<prior_id>\", body=<patched body>, ...)\n"
-        "  ```\n"
-        "  Immediately call `await_review` again with the NEW artifact_id. Loop."
-    )
-    prompt_parts.append(
-        "- `{verdict: \"CAP\", ...}` — retries cap hit. Capture state via "
-        "`write_role_handover` + `session_report` and exit; engine will "
-        "surface `blocked_review` to the user."
-    )
-    prompt_parts.append(
-        "- `{verdict: \"NEEDS_USER\", ...}` — surface a clear summary, call "
-        "`session_report`, exit. Engine will route to user."
-    )
-    prompt_parts.append(
-        "- `{status: \"still_reviewing\", elapsed_s: N}` — NORMAL, not a "
-        "failure; the reviewer runs on the same slow CLI you do and can take "
-        "SEVERAL MINUTES. Immediately re-call `await_review` with the SAME "
-        "args + `keep_alive_interval_s: 60`, writing nothing in between. Keep "
-        "polling — never treat a repeat as blocked, never close the session "
-        "before a real PASS/FAIL/CAP/NEEDS_USER verdict."
-    )
-    prompt_parts.append(
-        "- `{status: \"timeout\"}` — only after the FULL 30-minute window. "
-        "Re-call `await_review` once more; if it times out AGAIN, then "
-        "escalate via `write_role_handover` (outcome=\"blocked\") + "
-        "`session_report`. A single `still_reviewing` is NOT a timeout."
-    )
-    prompt_parts.append("")
-    prompt_parts.append(
-        "**Critical:** NEVER finish (`session_report`) immediately after "
-        "`artifact_write` without first awaiting a verdict. The engine "
-        "deadlocks if you skip `await_review`.\n"
-    )
+    # The await_review protocol is rendered from review_queue, the module that
+    # gives the answers it describes, so the rule and the mechanism cannot
+    # drift (tests/sense/test_review_queue_prompt_rule.py).
+    from okuro.sense import review_queue as _review_queue
+    prompt_parts.extend(_review_queue.prompt_rule(subtask.id))
+    # 4.6 Waiting on a background job — rendered from job_park, the module
+    # that also defines the tool and the engine's parked state, so the rule
+    # and the mechanism cannot drift (tests/orchestrator/test_job_park.py).
+    prompt_parts.extend(_job_park.prompt_rule(task.id, subtask.id))
 
     # 5. Working instructions
     task_dir = config.tasks_dir / task.id
@@ -1685,11 +1872,16 @@ def build_role_prompt(role_content: str, subtask: Subtask, task: Task,
         "Before you call `session_report`, produce BOTH of the following. "
         "They serve different consumers and must NEVER share content.\n"
     )
+    from okuro.sense.handover_validators import (
+        _HANDOVER_DECISION_MAX, _HANDOVER_PURPOSE_MAX, _HANDOVER_QUESTION_MAX,
+        _HANDOVER_RATIONALE_MAX, _HANDOVER_SUMMARY_MAX, handover_prompt_rules,
+    )
     prompt_parts.append("### Stream A — agent-to-agent role-handover (mandatory)\n")
     prompt_parts.append(
         "Call `write_role_handover(...)` exactly once. Refs only — never "
         "inline source. The next subagent reads brief.summary + decisions, "
-        "then resolves cortex_refs via `cortex_read_section(path, start, end)`."
+        "then resolves cortex_refs via "
+        "`cortex_read_section(path, start_line, end_line)`."
     )
     prompt_parts.append("")
     prompt_parts.append("```")
@@ -1698,10 +1890,14 @@ def build_role_prompt(role_content: str, subtask: Subtask, task: Task,
     prompt_parts.append(f'  from_role="{subtask.role}",')
     prompt_parts.append(f'  task_id="{task.id}",')
     prompt_parts.append("  brief={")
-    prompt_parts.append('    "summary": "<=600 chars, 1-3 sentences. What I did.",')
-    prompt_parts.append('    "decisions": [{"decision": "...", "rationale": "..."}],')
+    prompt_parts.append(f'    "summary": "<={_HANDOVER_SUMMARY_MAX} chars, 1-3 sentences. What I did.",')
+    prompt_parts.append(f'    "decisions": [{{"decision": "<={_HANDOVER_DECISION_MAX}", "rationale": "<={_HANDOVER_RATIONALE_MAX}"}}],')
     prompt_parts.append('    "outcome": "success" | "partial" | "failed",')
-    prompt_parts.append('    "open_questions": ["..."],')
+    prompt_parts.append(f'    "open_questions": ["<={_HANDOVER_QUESTION_MAX} each"],')
+    prompt_parts.append('    "owner_questions": [  # OPTIONAL — only what ONLY the owner can decide')
+    prompt_parts.append(f'      {{"question": "<={_HANDOVER_QUESTION_MAX}", "options": [{{"id": "A", "label": "..."}}, {{"id": "B", "label": "..."}}],')
+    prompt_parts.append(f'       "recommendation": "A", "why": "<={_HANDOVER_QUESTION_MAX} why you need it"}}],')
+    prompt_parts.append('    "platform_requests": [{"summary": "<what okuro itself lacks>", "needed_for": "...", "workaround": "..."}],  # OPTIONAL')
     prompt_parts.append('    "next_role_hint": "<role-id or null>",')
     # The long inline comments that used to hang off project_path /
     # produced_files were re-stated almost verbatim in the Hard rules block
@@ -1709,7 +1905,7 @@ def build_role_prompt(role_content: str, subtask: Subtask, task: Task,
     # Kept once, in Hard rules, where the validator consequences live.
     prompt_parts.append('    "project_path": "/abs/path/to/realized/project",  # see Hard rules')
     prompt_parts.append('    "produced_files": ["/abs/path.ext"],  # code in the repo, not just artifacts/')
-    prompt_parts.append('    "contracts": [  # OPTIONAL — typed contracts you defined/extended')
+    prompt_parts.append('    "contracts": [  # OPTIONAL — typed contracts; ids a LATER step needs = kind config')
     prompt_parts.append('      {"name": "POST /auth/register",')
     prompt_parts.append('       "kind": "api",  # api|schema|type|envelope|event|config')
     prompt_parts.append('       "schema": "```ts\\nrequest: {...}\\nresponse: {...}\\n```",')
@@ -1717,9 +1913,9 @@ def build_role_prompt(role_content: str, subtask: Subtask, task: Task,
     prompt_parts.append('    ],')
     prompt_parts.append("  },")
     prompt_parts.append("  cortex_refs=[")
-    prompt_parts.append('    {"path": "<abs or registered-root-relative>",')
+    prompt_parts.append('    {"path": "<registered-root path, see Hard rules>",')
     prompt_parts.append('     "start_line": <int>, "end_line": <int>,')
-    prompt_parts.append('     "purpose": "<=160 chars",')
+    prompt_parts.append(f'     "purpose": "<={_HANDOVER_PURPOSE_MAX} chars",')
     prompt_parts.append('     "anchor": "<AGENT_HEADER section id or null>"},')
     prompt_parts.append("  ],")
     prompt_parts.append("  kg_edges=[")
@@ -1730,17 +1926,48 @@ def build_role_prompt(role_content: str, subtask: Subtask, task: Task,
     prompt_parts.append("```")
     prompt_parts.append("")
     prompt_parts.append("Hard rules — the validator rejects writes that violate these:\n")
-    prompt_parts.append("- NEVER inline source code in any brief field. Always emit a `cortex_ref` (path + start_line + end_line + purpose).")
-    prompt_parts.append("- Every file you wrote or non-trivially modified MUST have at least one `cortex_ref` pointing at it.")
-    prompt_parts.append("- `summary` ≤ 600 chars. If you need more, you're handing off prose, not facts — add another decision row or a cortex_ref.")
+    # Limits and the V4 path rule are rendered FROM the validator
+    # (handover_validators.handover_prompt_rules). The hand-written copy said
+    # "abs or registered-root-relative" and "every file you wrote MUST have a
+    # cortex_ref" while V4 refuses any path outside a registered root — so
+    # agents ref'd their own task-dir evidence logs and were refused (6 of 31
+    # rejections, artifact 238d50b1).
+    prompt_parts.append("- NEVER inline source code in any brief field. Point at it with a `cortex_ref` (path + start_line + end_line + purpose).")
+    prompt_parts.extend(handover_prompt_rules(config.tasks_dir / task.id))
+    prompt_parts.append("- Each file you changed under a registered root needs a `cortex_ref`.")
     prompt_parts.append("- `outcome=\"failed\"` → at least one `open_question` describing the recovery path.")
+    # Owner rule 2026-10-12 — okuro's own code is not the run's to change
+    # (orchestrator/product_guard.py; V13 refuses an option that offers it).
+    from okuro.orchestrator.product_guard import BRIEF_RULE
+    prompt_parts.append(BRIEF_RULE)
+    # Gaps other runs met (orchestrator/platform_gaps.py): reuse the
+    # workaround, file it in the same words — never research it again.
+    try:
+        from okuro.orchestrator.platform_gaps import brief_lines as _gap_lines
+
+        prompt_parts.extend(_gap_lines(config.tasks_dir))
+    except Exception:  # noqa: BLE001 — a brief never fails on the register
+        pass
     prompt_parts.append("- If you wrote any code into a project directory (created or edited files outside the orchestrator's task dir), set `brief['project_path']` to that project root. Without it, the preview \"See result\" button cannot launch your work and falls back to artifacts.\n")
+    # Re-plan primitive — how a step that may signal says the rest of the
+    # plan is wrong (empty for a step that may not, e.g. an unflagged drawn node).
+    from okuro.orchestrator.replan import rider_lines as _replan_rider
+    prompt_parts.extend(_replan_rider(task, subtask))
     prompt_parts.append("### Stream B — user-facing report (mandatory)\n")
     prompt_parts.append(
         "Call `artifact_write(...)` once with `audience=\"user\"` (the "
         "default) — the ONLY artifact the okuro web UI shows by default. "
         "Shape it per the User format preferences above and the "
         "`audience=\"user\"` row of the evidentiary contract table.\n"
+    )
+    # Three streams (owner, 2026-10-04): agent->user, agent->agent and
+    # agent->recipient are separate channels. A step that hands machine data
+    # forward (ids, refs, file lists) used to be told — by drawn-workflow
+    # prompts — to put it in THIS report, so the User tab showed lines like
+    # "MODULE: depth". The rule lives here, in every brief, not per workflow.
+    prompt_parts.append(
+        "Ids, refs and `KEY: value` lines for later steps go in Stream A "
+        "`contracts`, NEVER in this report — it is plain words for a person.\n"
     )
     prompt_parts.append("```")
     prompt_parts.append("artifact_write(")
@@ -1818,40 +2045,35 @@ def build_role_prompt(role_content: str, subtask: Subtask, task: Task,
         "via `emit_task_event(...)` that captures a load-bearing fact "
         "from this subtask. Pick the kind that fits:\n"
     )
+    # The body shapes below are rendered FROM the pydantic models
+    # append_event validates against (task_events.body_prompt_rule). The
+    # hand-written copy listed field names without types or limits, so
+    # agents sent `alternatives` as one string and `gap.summary` past 400
+    # chars: 7 of 31 rejections across seven spawns (artifact 238d50b1).
+    from okuro.sense.task_events import (
+        PRODUCER_EVENT_TYPES, body_prompt_example, body_prompt_rule,
+    )
+    for _et in PRODUCER_EVENT_TYPES:
+        prompt_parts.append(f"- {body_prompt_rule(_et)}")
     prompt_parts.append(
-        "- `decision` — you chose X over Y for a load-bearing reason "
-        "(topic, choice, rationale, alternatives).\n"
-        "- `contract` — you defined or extended a typed contract another "
-        "subtask will consume (name, kind, schema_body, notes).\n"
-        "- `gap` — you found something missing that blocks downstream "
-        "work (summary, affects).\n"
-        "- `open_question` — you flagged something the user must answer "
-        "(question, blocking).\n"
-        "- `supersedes` — you replaced a prior decision (target_event_id, "
-        "reason, new_choice).\n"
+        "\n≤N = max chars; LIST = JSON list of strings. Over a limit, or a "
+        "string for a LIST → REJECTED.\n"
     )
     prompt_parts.append("```")
     prompt_parts.append("emit_task_event(")
     prompt_parts.append(f'  task_id="{task.id}",')
     prompt_parts.append(f'  subtask_id="{subtask.id}",')
     prompt_parts.append(f'  from_role="{subtask.role}",')
-    prompt_parts.append('  event_type="decision",  # or contract | gap | open_question | supersedes')
-    prompt_parts.append('  body={')
-    prompt_parts.append('    "topic": "<=120 chars",')
-    prompt_parts.append('    "choice": "<=400 chars",')
-    prompt_parts.append('    "rationale": "<=800 chars",')
-    prompt_parts.append('  },')
+    prompt_parts.append('  event_type="decision",  # or ' + " | ".join(PRODUCER_EVENT_TYPES[1:]))
+    prompt_parts.extend(body_prompt_example("decision"))
     prompt_parts.append(")")
     prompt_parts.append("```")
     prompt_parts.append("")
     prompt_parts.append(
-        "Why: M2 is the append-only cross-subtask decision log that the "
-        "compressor reads and the next serial subagent inherits as "
-        "context. Silent finalization breaks that chain — the next "
-        "subagent has no way to know what reasoning produced the work "
-        "it depends on. Emit early in the subtask, not as an "
-        "afterthought; bodies are validated, conflicts with active ADRs "
-        "are rejected at append time.\n"
+        "Why: the next subagent inherits this log as context; without it, "
+        "it cannot see why the work it depends on looks the way it does. "
+        "Emit early. A decision on a topic an ADR or earlier decision "
+        "already locked is REJECTED — emit `supersedes` first.\n"
     )
 
     # 6. Previous subtask context — handover-injected (HR1, HR9: NO fallback).
@@ -2113,6 +2335,30 @@ def build_role_prompt(role_content: str, subtask: Subtask, task: Task,
             prompt_parts.append(f"| `{sid}` | {q_safe} |")
         prompt_parts.append("")
 
+    # 6.6 — Stream A beyond the direct dependencies. Contracts are rendered
+    # above for DIRECT deps only, but a step often needs data from an
+    # earlier ancestor: in a drawn workflow the hop in between is usually a
+    # job step (test, pull) whose handover carries no contracts, so round 2's
+    # Recipe step never saw the Module step's ids except by reading its USER
+    # report — which is exactly why workflows told agents to put machine
+    # lines there. Every transitive ancestor's contracts are listed here.
+    ancestor_contracts = _ancestor_contracts(task, subtask, all_hos)
+    if ancestor_contracts:
+        prompt_parts.append("## Upstream Contracts (earlier steps)\n")
+        prompt_parts.append(
+            "Typed data earlier steps handed forward on Stream A. Use these "
+            "values; do not re-derive them from user reports.\n"
+        )
+        for sid, c in ancestor_contracts:
+            prompt_parts.append(
+                f"#### `{c.get('name', '?')}` ({c.get('kind', '?')}) — from subtask `{sid}`")
+            prompt_parts.append("")
+            prompt_parts.append(str(c.get("schema") or "").rstrip())
+            if c.get("notes"):
+                prompt_parts.append("")
+                prompt_parts.append(f"_Notes:_ {c['notes']}")
+            prompt_parts.append("")
+
     # 7. Reusable capabilities
     try:
         from okuro.orchestrator.capabilities.registry import CapabilityRegistry
@@ -2140,7 +2386,7 @@ def build_role_prompt(role_content: str, subtask: Subtask, task: Task,
                 "card_ids": skill_card_ids,
                 "metadata_bytes": metadata_bytes_injected,
                 "body_bytes": body_bytes_injected,
-                "legacy_mode": _legacy_role_injection,
+                "legacy_mode": _legacy_roles,
             },
             created_by="dispatcher.build_role_prompt",
         )
@@ -2150,8 +2396,65 @@ def build_role_prompt(role_content: str, subtask: Subtask, task: Task,
     return "\n".join(prompt_parts)
 
 
+#: Cap on the handovers whose contracts the ancestor block renders (newest
+#: ancestors first) — the same budget reasoning as _DEPS_HARD_CAP.
+_ANCESTOR_CONTRACTS_CAP = 6
+
+
+def _ancestor_contracts(task: Task, subtask: Subtask, handovers: list) -> list[tuple[str, dict]]:
+    """``[(subtask_id, contract)]`` from the TRANSITIVE ancestors of
+    ``subtask`` that are not direct dependencies (those render above).
+
+    One handover per ancestor (the newest; ``handovers`` is newest-first),
+    contracts deduplicated by name with the newest winning. Fail-soft: any
+    malformed row is skipped, never raised — the brief must still build.
+    """
+    deps: dict[str, list[str]] = {}
+    for ph in getattr(task, "phases", None) or []:
+        for st in getattr(ph, "subtasks", None) or []:
+            deps[str(st.id)] = [str(d) for d in (getattr(st, "dependencies", None) or [])]
+    direct = set(deps.get(str(subtask.id), []))
+    ancestors: set[str] = set()
+    stack = list(direct)
+    while stack:
+        cur = stack.pop()
+        for d in deps.get(cur, []):
+            if d not in ancestors and d != str(subtask.id):
+                ancestors.add(d)
+                stack.append(d)
+    ancestors -= direct
+    if not ancestors:
+        return []
+    out: list[tuple[str, dict]] = []
+    seen_subtasks: set[str] = set()
+    seen_names: set[str] = set()
+    for ho in handovers or []:
+        sid = str((ho or {}).get("subtask_id") or "")
+        if sid not in ancestors or sid in seen_subtasks:
+            continue
+        seen_subtasks.add(sid)
+        for c in ((ho.get("brief") or {}).get("contracts") or []):
+            if not isinstance(c, dict) or not c.get("schema"):
+                continue
+            name = str(c.get("name") or "")
+            if name in seen_names:
+                continue
+            seen_names.add(name)
+            out.append((sid, c))
+        if len(seen_subtasks) >= _ANCESTOR_CONTRACTS_CAP:
+            break
+    return out
+
+
 def build_cli_command(binary: str, flags: list[str], model_flag: str,
                       model: str, prompt: str) -> list[str]:
+    # A claude subagent never gets the timer / watch / schedule tools: its
+    # headless session ends with its turn, so none of them can fire
+    # (job_park.HEADLESS_BLOCKED_TOOLS; the streaming path: spawn_isolation).
+    if Path(str(binary)).name.startswith("claude"):
+        from okuro.orchestrator.job_park import with_blocked_tools
+
+        flags = with_blocked_tools(flags)
     cmd = [binary]
     cmd.extend(flags)
     if model_flag and model:
@@ -2343,8 +2646,15 @@ def execute_command(cmd: list[str], cwd: Path, timeout: int,
                     extra_env: Dict = None,
                     subtask_id: str | None = None,
                     role: str | None = None,
-                    provider: str | None = None) -> Dict:
+                    provider: str | None = None,
+                    activity_path: Path | None = None) -> Dict:
     """Execute command via subprocess with line-by-line streaming.
+
+    ``activity_path`` — where the activity stream goes; default
+    ``cwd / ".activity.jsonl"`` (cwd IS the task dir for orchestrator
+    dispatches). A durable JOB runs in its own workdir, so a job started for
+    a task names the TASK's file here — the same writer, file and events a
+    dispatched subagent of that subtask produces (okuro.jobs.activity).
 
     subtask_id + role are stamped onto every .activity.jsonl line so
     parallel subagents in the same task can be demultiplexed downstream.
@@ -2361,7 +2671,10 @@ def execute_command(cmd: list[str], cwd: Path, timeout: int,
             entry.setdefault("subtask_id", subtask_id)
         if role is not None:
             entry.setdefault("role", role)
-        return entry
+        # Every .activity.jsonl row passes here: no secret value in it.
+        from okuro.keyring.redact import redact
+
+        return redact(entry)
 
     # Defensive: ensure all cmd elements are strings (debug: tuple error traced to here)
     cmd = [str(c) if not isinstance(c, str) else c for c in cmd]
@@ -2372,17 +2685,23 @@ def execute_command(cmd: list[str], cwd: Path, timeout: int,
     logger.info(f"Executing: {' '.join(cmd_display)}")
 
     start_time = time.time()
+    from okuro.bridge.child_env import without_provider_credentials
+
     env = {
         k: v
-        for k, v in os.environ.items()
+        for k, v in without_provider_credentials(os.environ).items()
         if k != "CLAUDECODE"
         and not k.startswith("CLAUDE_")
-        and not k.startswith("ANTHROPIC_")
     }
     if extra_env:
         env.update(extra_env)
+    # A task process (OKURO_TASK_ID in its env — every dispatched subagent and
+    # a research job's agent) runs with okuro's own code read-only.
+    from okuro.orchestrator.product_guard import guard_argv
 
-    activity_file = cwd / ".activity.jsonl"
+    spawn_cmd = guard_argv(cmd, env)
+
+    activity_file = Path(activity_path) if activity_path else cwd / ".activity.jsonl"
 
     try:
         af = open(activity_file, "a")
@@ -2396,7 +2715,7 @@ def execute_command(cmd: list[str], cwd: Path, timeout: int,
             af.flush()
 
         proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            spawn_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, cwd=cwd, env=env, start_new_session=True,
         )
 
@@ -2600,6 +2919,17 @@ def execute_command(cmd: list[str], cwd: Path, timeout: int,
                         pass
             else:
                 result["error"] = f"Exited with code {proc.returncode}"
+                # A rejected login looks like any other exit 1; name it.
+                from okuro.orchestrator.unattended_auth import (
+                    auth_failure_reason, report_login_failure,
+                )
+                # Only the CLI's own verdict counts: the final ``result`` event
+                # and stderr — never the transcript, which may merely quote it.
+                reason = auth_failure_reason(f"{final_output}\n{stderr}")
+                if reason:
+                    result["error"] = f"{reason} (exit {proc.returncode})"
+                    result["auth_failure"] = True
+                    report_login_failure()
 
     except FileNotFoundError:
         result["duration"] = time.time() - start_time

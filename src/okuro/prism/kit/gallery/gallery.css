@@ -6,6 +6,17 @@
   --brand-ic: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 22"><path d="M0 0h24v15l-7 7H0z"/></svg>');
 }
 
+/* The nav brand mark reads --brand-ic, which only this page declares. It lived
+   in board/components.css — the sheet every deck loads — where the name
+   resolved to nothing and the mask painted nothing. It sits here, beside its
+   only declaration, because no deck renders .site-nav. */
+.site-nav .nav-brand .mark {
+  display: inline-block; width: 24px; height: 22px;
+  background: var(--accent);
+  -webkit-mask: var(--brand-ic) center / contain no-repeat;
+  mask: var(--brand-ic) center / contain no-repeat;
+}
+
 .gallery-wrap { max-width: 1680px; margin: 0 auto; padding: 0 40px 120px; }
 
 .gallery-head {

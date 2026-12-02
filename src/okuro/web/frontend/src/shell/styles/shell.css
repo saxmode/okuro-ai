@@ -163,6 +163,10 @@
      the frame's own left margin, and they were one token only because okuro-ds
      happens to make both 16. */
   padding-left:var(--sh-inset);
+  /* THE CHAT SIDE PANEL'S SQUEEZE — `--sh-right-edge` (chat-panel.css), 0
+     while closed. Padding, not `right`: `.app` clips, and its `right:0`
+     children (the window controls) must stay on the window's edge (D1). */
+  padding-right:var(--sh-right-edge, 0px);
   --sh-bar-w:var(--sh-bar-collapsed);
   --sh-bar-w-safe:max(0px, var(--sh-bar-w));
   /* ============ THE RIGHT GUTTER IS A FUNCTION OF WHICH BAR IS OPEN ============
@@ -217,6 +221,14 @@
      collapses with it — delays included, which a `transition-duration`
      override would NOT have reached. */
   --sh-beat:calc(var(--sh-speed-medium) / 3);
+  /* THE LABEL'S TURN, AS ONE VALUE THAT TWO RULES READ. `.swing` turns a
+     quarter and the glyphs inside it (`.k-icons .hit > svg`) turn the same
+     quarter back, so their net angle on screen is zero only while both run on
+     the identical duration, curve and delay. They were written as two copies,
+     and when the turn moved to the middle beat (2026-09-19) only `.swing`'s
+     copy moved: the glyphs kept a full medium from zero and arrived ~5 degrees
+     off while their stack faded in. One token makes that drift unwritable. */
+  --sh-turn:var(--sh-beat) var(--sh-curve) var(--sh-beat);
   /* ============ THESE TWO TOKENS FLIP. THEY DO NOT INTERPOLATE. ============
      2026-09-17. They used to carry `transition:--sh-bar-w …, --sh-gutter-w …`
      and that single declaration was the shell's worst transition defect on the
@@ -304,7 +316,7 @@
    FALSE in WebKitGTK 2.52.6 and true in Chromium 145, so a clip margin would
    move the edge in one engine and be silently dropped in the other — and this
    file already uses one at `.plane`, where the same measurement says it does
-   nothing on the product's Linux engine.
+   nothing on what was then the product's Linux engine.
 
    WHAT THIS EXPOSES, NAMED RATHER THAN DISCOVERED LATER: `.sb-info` translates
    -238px on collapse, so its text now passes through the 16px the frame used to
@@ -561,7 +573,37 @@
    valued, interpolatable, one duration, one curve. `flex-basis` was the wrong
    property here for the same reason `left`/`top` were: it is not what resolves
    this box any more. */
-.sb-blob{position:absolute;left:50%;top:50%;
+/* ============ THE BLOB TAKES THE SPACE THE STACK LEAVES — 2026-10-13 ============
+   the owner, ruling on the open accordion painting over the blob (reported
+   2026-09-19: *"if accordion element grows it's overlapping the blob"*): the
+   blob SHRINKS TO THE SPACE LEFT, down to a 40px floor, and the accordion never
+   paints over it.
+
+   THE SLOT IS THAT SPACE, AS LAYOUT. `.sb-blob-slot` is the flex item between
+   the head and the stack, `flex:1 1 0`, so the browser hands it exactly what the
+   stack does not take — per frame while a drawer eases, with no measurement and
+   nothing to keep in sync (the trap `--sh-sb-info-content` was). Its
+   `min-height` is the floor, so the floor is a height the column guarantees
+   rather than a number the blob hopes for.
+
+   THE BLOB STAYS WHERE IT WAS WHILE IT FITS. `--sh-sb-centre` is the window's
+   centre in the slot's coordinates (the slot starts under the head, which is
+   `--sh-strip-h` tall, and the panel spans the window), so at rest the blob is
+   still Figma-centred at 50%. The diameter is the slot's height clamped to
+   [floor, open]; the centre is `min(window centre, slot bottom - radius)`, so a
+   growing stack first LIFTS the blob, then shrinks it, and its bottom never
+   passes the stack's top.
+
+   PERCENTAGES, NOT MEASUREMENTS, AND THAT KEEPS THE TRANSITION HONEST. `100%`
+   stays a percentage in the computed value, so a drawer easing the slot's
+   height changes no computed value and restarts no transition; only the
+   collapse (a new `--sh-sb-blob-d`) and the zoom change what `height`
+   transitions between. */
+.sb-blob-slot{flex:1 1 0;min-height:var(--sh-sb-blob-floor);position:relative}
+.sb-blob{position:absolute;left:50%;
+  --sh-sb-centre:calc(50vh - var(--sh-strip-h));
+  --sh-sb-blob-d:clamp(var(--sh-sb-blob-floor), 100%, var(--sh-blob-open));
+  top:min(var(--sh-sb-centre), calc(100% - var(--sh-sb-blob-d) / 2));
   transform:translate(-50%,-50%);
   /* `--sh-blob-zoom` MULTIPLIES THE BOX, and that is what keeps a zoomed blob
      SHARP. Scaling the canvas element magnified a 230px bitmap — bigger, and
@@ -571,9 +613,8 @@
      stretching pixels. `min()` is dropped from the zoomed case on purpose: the
      point of the zoom is to leave the panel's width behind, and the container
      allows overflow for exactly that. */
-  width:calc(min(var(--sh-blob-open), calc(100% - 2 * var(--sh-s-16)))
-             * var(--sh-blob-zoom, 1));
-  height:auto;aspect-ratio:1;
+  height:calc(var(--sh-sb-blob-d) * var(--sh-blob-zoom, 1));
+  width:auto;aspect-ratio:1;
   border-radius:46% 54% 58% 42%/52% 44% 56% 48%;
   /* FOUR STOPS, AND ALL FOUR WERE A HARDCODED WHITE. Measured before the
      bridge: the disc painted pure rgb(255,255,255) and would have been a white
@@ -615,7 +656,12 @@
      interaction clock inline, because a zoom that lags the scroll reads as a
      dropped gesture. Same property, same curve — only the duration is chosen
      by whoever moved it. */
-  transition:width var(--sh-blob-dur, var(--sh-speed-medium)) var(--sh-curve)}
+  /* `top` RIDES WITH IT. A lifted blob (a tall stack at rest) sits higher than
+     the collapsed one, which is centred again; without `top` in the list the
+     collapse would start with that difference as a jump. A drawer changes no
+     computed value here (percentages), so this never restarts mid-drawer. */
+  transition:height var(--sh-blob-dur, var(--sh-speed-medium)) var(--sh-curve),
+             top var(--sh-blob-dur, var(--sh-speed-medium)) var(--sh-curve)}
 
 /* ============ C3 — THE REAL BLOB PAINTS ITSELF ============
    the owner, 2026-09-15: *"sidebar gets the REAL blob (the original pulse canvas)
@@ -718,9 +764,11 @@
 /* THE FULLSCREEN MIRROR. A sibling of the panel rather than a child, because
    the panel is 300px wide and clips its own box. The engine paints it from its
    existing frame loop (`enterFullscreen`), so this is a surface, not a second
-   animation. */
+   animation. Its ground is the shell's own `--sh-ground` (tokens.css); the
+   `--sh-bg` it read before was declared nowhere, so it only ever painted the
+   fallback literal. */
 .sb-orb-full{position:fixed;inset:0;z-index:40;cursor:zoom-out;
-  background:var(--sh-bg, var(--color-background-base, #000));
+  background:var(--sh-ground);
   display:grid;place-items:center}
 /* THE CANVAS IS THE BACKDROP, THE FURNITURE STACKS ON IT. The engine paints the
    whole viewport (`enterFullscreen` sizes to innerWidth/innerHeight), so the
@@ -760,7 +808,7 @@
    a static item, which is why the panel stopped collapsing visually. The
    basis is the main axis, `aspect-ratio` keeps it square, and the existing
    `flex-basis` transition on `.sidebar` carries the move. */
-.app[data-panel=collapsed] .sb-blob{width:var(--sh-blob-collapsed)}
+.app[data-panel=collapsed] .sb-blob{--sh-sb-blob-d:var(--sh-blob-collapsed)}
 
 /* Same rotation problem in miniature, so the same rule: pivot on the thing
    that should hold still — here the FIRST icon's centre, 8px 8px into the row.
@@ -1306,7 +1354,63 @@
 .sb-note{font-size:var(--font-size-2xs,10px);letter-spacing:.1em;
   color:var(--sh-ink-dim);margin:0;padding:var(--sh-s-4) 0}
 
-.sb-quote{margin-top:var(--sh-s-24);text-align:left;font-size:var(--font-size-xs,12px);line-height:var(--type-small-line,1.5);
+/* ============ SYSTEM — the machine at a glance (owner, 2026-11-01) ============
+   FOUR COLUMNS FOR EVERY ROW (owner, 2026-11-07): dim label, icon, strip, ink
+   value. One grid with `subgrid` rows, so the label column is as wide as its
+   longest word ("CLAUDE"), every icon sits in one column and every strip
+   starts at the same x. The cells are placed by column, not by order, so a
+   provider row — no icon — still puts its line in the strip column.
+
+   THE ICON says what the row is about (CPU, RAM); a GPU's says what it does,
+   ink while it works, dim (the moon) while it rests.
+
+   THE STRIP runs like the agent meter at the panel's foot (owner: "a bar stack
+   … that runs like the agent activity but bars. if 100 % it can change
+   color"): one solid column per time bucket, taller = busier, newest on the
+   right, 1px apart, the strip's width shared. Ink is load, dim is memory (the
+   RAM row); no warning colour anywhere (owner, 2026-11-08: "go foreground all
+   the way"). Under it a hairline, which under a GPU fills dim to its VRAM
+   share — so VRAM needs no label.
+
+   THE HEIGHT BUDGET is the drawer's `min(22vh, 220px)`: four 18px rows and the
+   provider lines fit at 900 tall. */
+.sb-sys{display:grid;
+  grid-template-columns:max-content var(--sh-s-12) minmax(0,1fr) max-content;
+  column-gap:var(--sh-s-8);row-gap:var(--sh-s-8);
+  font-size:var(--font-size-2xs,10px);letter-spacing:.1em;line-height:var(--sh-s-12);
+  font-variant-numeric:tabular-nums;color:var(--sh-ink-dim)}
+.sb-sys-row{display:grid;grid-column:1/-1;grid-template-columns:subgrid;align-items:center}
+.sb-sys-k{grid-column:1;white-space:nowrap}
+.sb-sys-i{grid-column:2;display:block;width:var(--sh-s-12);height:var(--sh-s-12);
+  fill:none;stroke-width:1.5;color:var(--sh-ink-dim)}
+.sb-sys-i[data-on]{color:var(--sh-ink)}
+.sb-sys-chart{grid-column:3;display:flex;flex-direction:column;gap:1px;min-width:0}
+.sb-sys-cols{display:flex;align-items:end;gap:1px;height:var(--sh-s-16)}
+.sb-sys-cols b{flex:1 1 0;min-width:1px;height:100%;position:relative}
+/* a column with no reading (no data, or 0 %) carries no --v and draws nothing;
+   any reading at all is at least one pixel tall */
+.sb-sys-cols b[style]::after{content:"";position:absolute;left:0;right:0;bottom:0;
+  height:max(1px, calc(var(--v, 0) * 100%));background:var(--sh-ink)}
+.sb-sys-chart[data-dim] .sb-sys-cols b::after{background:var(--sh-ink-dim)}
+.sb-sys-base{height:1px;background:var(--sh-hairline);position:relative;overflow:hidden}
+.sb-sys-base[data-mem]::before{content:"";position:absolute;inset:0;background:var(--sh-ink-dim);
+  transform-origin:left;transform:scaleX(var(--p,0))}
+.sb-sys-v{grid-column:4;display:flex;justify-content:flex-end;white-space:nowrap;color:var(--sh-ink)}
+.sb-sys-v i{font-style:normal;color:var(--sh-ink-dim);margin-left:var(--sh-s-4)}
+.sb-sys-bar{grid-column:3;height:2px;background:var(--sh-hairline);position:relative;overflow:hidden}
+.sb-sys-bar::before{content:"";position:absolute;inset:0;background:var(--sh-ink);
+  transform-origin:left;transform:scaleX(var(--p,0))}
+
+/* THE PROVIDER LINES — one per signed-in CLI, the session window's used share,
+   in foreground like everything in this drawer: the number beside it says
+   how full it is (the budget panel keeps its warning tones; this drawer does
+   not, owner 2026-11-08). */
+.sb-sys-quota{display:grid;grid-column:1/-1;grid-template-columns:subgrid;
+  row-gap:var(--sh-s-4);padding-top:var(--sh-s-8);
+  border-top:var(--border-width-hair,1px) solid var(--sh-hairline)}
+.sb-sys-quota .sb-note{grid-column:1/-1}
+
+.sb-quote{margin-top:var(--sh-s-24);text-align:left;font-size:var(--font-size-xs,12px);line-height:var(--type-small-line,1.4);
   /* ============ A-3 #5 — THE QUOTE NEEDS A SURFACE TO FADE ON ============
      the owner: *"quotes fade out/in; currently they jump"*. Measured on main,
      both engines: this element and `.sb-quote b` both reported
@@ -1514,10 +1618,9 @@
    sliced. Rounding the height up to the next whole pitch and then subtracting
    the trailing gap lands on exactly `ceil(v * 5)` whole squares:
 
-     v = 0     -> the floor: ONE square, at the 0.25 opacity a quiet bucket
-                  always had. A zero bucket keeps its seat so the strip stays a
-                  strip rather than developing gaps — the old 1px seat, now
-                  square.
+     v = 0     -> no ink. The seat is the 20% ghost matrix below (2026-09-23),
+                  which keeps the strip a strip; the old one-square floor at
+                  0.25 opacity is gone.
      v = 0.12  -> 1        (the hook's own floor for a bucket with any traffic)
      v = 0.3   -> 2
      v = 0.5   -> 3
@@ -1534,16 +1637,39 @@
    a column visible if the panel is ever narrower than the count. The square
    TOKEN still sets the stack's vertical rhythm through the gradient below —
    only the horizontal size became a share. */
-.sb-meter-bars b{flex:1 1 0;min-width:1px;
+/* THE WHOLE MATRIX IS ALWAYS PAINTED, THE READING IS INK ON TOP OF IT. The
+   owner, 2026-09-23: *"have the matrix fully visible (opacity 0.2)"*. The
+   column itself is now full height and carries the 5-square ghost at 20% ink;
+   `::after` carries the reading at full ink, anchored to the same bottom so its
+   squares land on the ghost's. That replaces the old one-square floor seat and
+   the `0.25 + v*0.75` ramp — against a 0.2 ghost, a one-agent column at 0.4
+   would not have read as ink.
+
+   NO TRANSITION ON THE INK. The old 650ms height transition was longer than
+   the 500ms tick, so a column never reached its value before the next step and
+   the strip smeared instead of stepping. The motion is the step. */
+.sb-meter-bars b{flex:1 1 0;min-width:1px;position:relative;
+  height:var(--sh-sb-meter-bar-h);
+  background:repeating-linear-gradient(to top,
+    color-mix(in srgb, var(--sh-ink) 20%, transparent) 0 var(--sh-sb-meter-sq),
+    transparent var(--sh-sb-meter-sq) calc(2 * var(--sh-sb-meter-sq)))}
+/* `::before` is the live-agent LEVEL (one square per agent, half ink), `::after`
+   the call RATE over it at full ink — `ActivityMeter` has why both exist. Same
+   bottom anchor and pitch as the ghost, so all three layers share squares. */
+.sb-meter-bars b::before{content:"";position:absolute;left:0;right:0;bottom:0;
+  background:repeating-linear-gradient(to top,
+    color-mix(in srgb, var(--sh-ink) 50%, transparent) 0 var(--sh-sb-meter-sq),
+    transparent var(--sh-sb-meter-sq) calc(2 * var(--sh-sb-meter-sq)));
+  height:max(0px,
+    calc(round(up, calc(var(--l, 0) * var(--sh-sb-meter-bar-h)),
+               calc(2 * var(--sh-sb-meter-sq))) - var(--sh-sb-meter-sq)))}
+.sb-meter-bars b::after{content:"";position:absolute;left:0;right:0;bottom:0;
   background:repeating-linear-gradient(to top,
     var(--sh-ink) 0 var(--sh-sb-meter-sq),
     transparent var(--sh-sb-meter-sq) calc(2 * var(--sh-sb-meter-sq)));
-  height:max(var(--sh-sb-meter-sq),
+  height:max(0px,
     calc(round(up, calc(var(--v, 0) * var(--sh-sb-meter-bar-h)),
-               calc(2 * var(--sh-sb-meter-sq))) - var(--sh-sb-meter-sq)));
-  opacity:calc(0.25 + var(--v, 0) * 0.75);
-  transition:height var(--sh-speed-medium) var(--sh-curve),
-             opacity var(--sh-speed-medium) var(--sh-curve)}
+               calc(2 * var(--sh-sb-meter-sq))) - var(--sh-sb-meter-sq)))}
 /* COLLAPSED, THE METER GOES WITH THE BLOCK IT LIVES IN — `.sb-info` already
    fades and translates out, so there is nothing to add here. Stated so the next
    session does not add a second rule that fights the first. */
@@ -1740,6 +1866,36 @@
      section switch and one property cannot hold two. Fast in, gentle out. */
   transition-duration:var(--interaction-duration)}
 
+/* THE BARS TO THE RIGHT OF THE OPEN ONE SHOW NO ICON AT ALL.
+   The owner, 2026-10-01: *"hide the icons on the closed bar on the right side
+   of the open one. so the icons under the window icons do not confuse the
+   users. opacity. not removing the container."*
+
+   IT IS THE ANSWER TO THE Z-ORDER QUESTION, NOT A SEPARATE REQUEST. He had
+   asked for the top plate to sit above the section bars; measured interleaved
+   on one page, that makes the ACTIVE bar's icon vanish — luminance spread over
+   its 16x16 box falls from 252 to 3, which is flat, because `blur(16px)`
+   spreads a 16px glyph over ~90px until the box carries one value. So the
+   order stays as it is and the confusion is removed at the source instead:
+   the glyphs that sit next to the window controls stop being drawn.
+
+   `~` IS THE WHOLE SELECTOR, AND IT NEEDS NO INDEX. The bars are siblings in
+   IA order, so "after the active one in the DOM" and "to the right of it on
+   screen" are the same set. `--sh-active-i` is not consulted and nothing has
+   to stay in step with it.
+
+   OPACITY, AND THE BOX STAYS — his words. `display:none` would collapse the
+   16px the rail reserves and move the label with it; a transparent glyph keeps
+   the rail's geometry identical in both states, which is also what lets this
+   ride the same phase as everything else in the bar.
+
+   HOVER DOES NOT BRING IT BACK, which is why the hover rule above is repeated
+   here at a higher rank. A glyph that appears under the window controls when
+   the pointer passes is exactly the confusion this removes. The bar is still
+   legible and still responds: the vertical label and the wash are untouched. */
+.bar[data-active] ~ .bar > .bar-ico,
+.app:not([data-switching]) .bar[data-active] ~ .bar:hover > .bar-ico{opacity:0}
+
 /* content-max: the others go to ZERO WIDTH and park on their own side.
    Never display:none — everything stays side by side. Width comes from
    --sh-bar-w, so no flex-basis override is needed here. */
@@ -1875,13 +2031,17 @@
    WRITTEN LIKE `.swing` ITSELF — the base rule carries the rotation, the active
    state removes it, and the two phase rules that hold `.swing` back hold this
    back by exactly the same phases — so the two transforms keep the same shape
-   and cannot drift into opposite conventions. */
+   and cannot drift into opposite conventions.
+
+   THE PHASES ARE GONE AND THE CLOCK IS ONE TOKEN NOW. Since 2026-09-19 `.swing`
+   turns on the middle beat (`--sh-turn`, defined beside `--sh-beat`), and this
+   glyph reads the same token instead of a copy of its value. */
 .sb-icons i > svg{transform:rotate(0deg);
   transition:transform var(--sh-speed-medium) var(--sh-curve)}
 /* the counter-rotation moved up beside the column rule that replaced the
    row rotation it existed to cancel. */
 .k-icons .hit > svg{transform:rotate(-90deg);
-  transition:transform var(--sh-speed-medium) var(--sh-curve)}
+  transition:transform var(--sh-turn)}
 .bar[data-active] .k-icons .hit > svg{transform:rotate(0deg)}
 
 /* The panel rows' chevrons are the one glyph that is NOT in a 16px slot — they
@@ -2000,7 +2160,7 @@
      THE BAR'S WIDTH STILL RUNS THE FULL PHASE. The head therefore turns while
      the bar is halfway open, which is the reading of the ruling — it names the
      order of three things inside the switch, not a new length for the switch. */
-  transition:transform var(--sh-beat) var(--sh-curve) var(--sh-beat),
+  transition:transform var(--sh-turn),
              opacity var(--sh-speed-medium) var(--sh-curve)}
 .bar[data-active] .swing{transform:rotate(0deg)}
 
@@ -2159,8 +2319,55 @@
   left:anchor(left);right:anchor(right);top:anchor(bottom);
   height:var(--border-width-hair,1px);background:var(--sh-ink);
   pointer-events:none;
+  /* `top` joins `left`/`right` for the WRAPPED row below: picking a leaf on
+     the other line slides the line there too. On one line `top` never moves. */
   transition:left var(--sh-speed-medium) var(--sh-curve),
-             right var(--sh-speed-medium) var(--sh-curve)}
+             right var(--sh-speed-medium) var(--sh-curve),
+             top var(--sh-speed-medium) var(--sh-curve)}
+
+/* ============ A NARROW COLUMN WRAPS THE LEAVES ONTO TWO LINES ============
+   Owner ruling 2026-11-17 (option A, after the chat-occlusion sweep): with the
+   chat panel docked, the active topic's leaf names ran past its column and
+   sat under the next bars, or under the panel for SYSTEM. Measured on main
+   147b5ab7f, panel open: 1440x900 hid 2/1/2/2 names on KNOW/WORK/DELIVER/
+   SYSTEM, 1280x800 hid 3/2/3/4. A 1037px window with the panel closed has the
+   same column and hid 2/1/3/5. There the window controls also cover the
+   strip's top right, which this rule does not know about: after it, 1037
+   closed still hides DELIVER's SLIDES and SYSTEM's SCHEDULED and HEALTH under
+   them. With the panel open the controls sit above the panel and never meet
+   the column.
+
+   HANGING INDENT, NOT A FLOW UNDER THE TOPIC: the topic name stays on its
+   icon's line and the leaves become a block beside it. A flow (line 2 under
+   the topic name) would move the topic name off the icon line, a visible
+   12px jump on every section switch, because whether the row wraps is only
+   known once it is laid out.
+
+   ONE RULE FOR EVERY BAR AND BOTH STATES, NO PANEL CONDITION. The bound is
+   the ACTIVE column's final width (`.content`'s own formula, so it holds still
+   through a section switch), minus the swing's 6rem lead and an 8px margin
+   before the next bar. Where the row fits — every signed-off frame with the
+   panel closed — `max-content` is under the bound and nothing moves: the
+   swing, the label and every leaf land where they did. An inactive bar wraps
+   its invisible leaves the same way, so a bar opening or closing never
+   re-flows text that is fading.
+
+   24px PITCH: each leaf keeps its 19.2px box and gets half the rest above and
+   below, so two lines centre on the icon line (boxes 18.4..37.6 and
+   42.4..61.6) inside the 64px strip, and the 24px circles of WCAG 2.5.8 never
+   meet. TWO LINES AT MOST: a third would cross into the title band, so it is
+   clipped, as the bar clipped the overflow before (the clip margin keeps the
+   focus ring). `--sh-divider-h` is unaffected: it is measured with `.k-text`
+   hidden (useSlide.ts), and label + icons sit under the bound. */
+.swing{width:max-content;
+  max-width:calc(100cqw - var(--sh-gutter-safe)
+                        - (var(--sh-topics) - 1) * var(--sh-bar-w-safe)
+                        - var(--sh-s-48) - var(--sh-s-8))}
+.kids{min-width:0;grid-template-columns:minmax(0, 1fr)}
+.k-text{flex-wrap:wrap;row-gap:0;
+  max-height:calc(2 * var(--sh-s-24));
+  overflow:clip;overflow-clip-margin:var(--sh-s-4)}
+.k-text .k-lbl{margin-block:calc((var(--sh-s-24) - 1lh) / 2)}
 
 /* ---------------------------------------------------------------------------
    CONTENT CONTAINER — under the 56px strip, clipped by the bar, NEVER squeezed.
@@ -2226,7 +2433,7 @@
      engines (memory `ad40af31`). The window COULD have revived it, since
      `data-active` flips in a later commit than the reflow — and should not: the
      travel carries the arrival, and a fade released with it would leave the
-     page unreadable for most of the 433ms on the engine the desktop app runs.
+     page unreadable for most of the 433ms on the engine the desktop app then ran.
      The two resting values stay; only the claim to animate between them goes.
      Full argument at `[data-phase="move"]`, near the foot of this file. */
   /* ============ THE PAGE SLIDES WITH ITS BAR ============
@@ -2348,6 +2555,20 @@
      breaks this ruling — which is the same edit the `clip` note above already
      warns about, arriving from the other direction. */
   overflow-y:auto;overflow-x:clip;scrollbar-gutter:stable;
+  /* THE THUMB IS ONLY DRAWN WHILE THIS BOX IS SCROLLING. The owner, 2026-10-01:
+     *"scrollbar: hide on not scrolling -> problem solved."* It answers the
+     plate overlap by removing the thing that was being overlapped, which is
+     why the top plate's notch went back to its old expression the same day.
+
+     THE GUTTER STAYS RESERVED. `scrollbar-gutter:stable` is what stops a list
+     growing past the fold from reflowing the page sideways, and that reason is
+     independent of whether the thumb is painted — hiding the thumb is a change
+     of INK, not of layout, so nothing moves when it appears.
+
+     `data-scrolling` IS SET BY `App.tsx` ON THE ELEMENT THAT ACTUALLY SCROLLED
+     and cleared once it has been still. A `:hover` rule would be the cheaper
+     trick and the wrong one: the ruling names scrolling, and a pointer resting
+     over a page it is not scrolling is the common case. */
   /* ============ THE CONTENT-CONTAINER CONTRACT ============
      the owner, 2026-09-13: the red IS the padding and the purple IS the content,
      and EVERYTHING a section renders lives inside. So the title is INSIDE the
@@ -2423,8 +2644,25 @@
      It is INSIDE the scrollable area, so content still travels up and under. */
   /* THE WHOLE PLATE, not just the strip: the band left the flow when it moved
      into the plate, so the 72 it used to occupy has to be reserved here too. */
-  padding:var(--sh-plate-h) var(--sh-s-32) 0 var(--sh-s-48)}
+  /* THE BOTTOM RESERVE — `--sh-page-foot`, ruled by the owner 2026-09-28
+     (option A of the p3 report): the corner actions float over every page's
+     bottom-right, and a page's own bottom padding is neutralised further down
+     (`.c-panes > .pane .page-shell`), so no page could clear them — measured
+     on MADE, the last row sat under the actions at 1440. The reserve lives on
+     the SCROLLER, so it only exists at the END of the scroll: content still
+     travels under the actions while scrolling, and the last row stops above
+     them. This is the one change to the R2 ring below ("`padding-bottom` is 0
+     and stays 0"): a full-height page now ends at the reserve instead of the
+     frame edge, which is the point of the ruling. */
+  padding:var(--sh-plate-h) var(--sh-s-32) var(--sh-page-foot, 0px) var(--sh-s-48)}
 .bar[data-active] .content{opacity:1;pointer-events:auto}
+/* THE AUTO-HIDING THUMB — see the ruling at `.content`'s `overflow-y` above.
+   `globals.css` paints every thumb in the app at `--color-borders-default`;
+   these two rules override that for the shell's scrollers only, so nothing
+   outside the shell changes behaviour. The track was already transparent. */
+.content::-webkit-scrollbar-thumb{background:transparent}
+.content[data-scrolling]::-webkit-scrollbar-thumb{
+  background:var(--color-borders-default,#2a2a2a)}
 
 /* likewise unpainted — the content box is the region the sections render into,
    not a card. See .content above for the ruling. */
@@ -2500,6 +2738,12 @@
    whole declaration is dropped silently, and it measures as "the fix did
    nothing". */
 .c-title{flex:1 1 auto;min-width:0;
+  /* THE BAND H1 IS BOUND TO THE `title` ROLE (rulebook binding.band-h1), so it
+     wears the title role's FACE. With one typeface nobody could see this was
+     missing: the title inherited the single family from the shell. A kit with
+     a display face on titles showed "Inbox" in the copy face — measured
+     2026-11-25. Size, weight and line stay as tuned below. */
+  font-family:var(--type-title-family);
   font-size:var(--font-size-display,28px);
   font-weight:inherit;
   line-height:var(--type-body-line,1.6);
@@ -2690,9 +2934,25 @@
    the plate for 350ms. The owner ruled the shift itself acceptable ("content
    below shifts between pages, accepted"); an interpolated shift would be a
    second clock nobody asked for. */
+/* THE CHAT PANEL'S SQUEEZE REACHES THE BAND HERE, AND IT DID NOT BEFORE.
+   The panel narrows the frame through `.app`'s padding-right
+   (`--sh-right-edge`), which moves every IN-FLOW box. This track is not in
+   flow: `#top-plate` is absolute in `.app`, so `right` here is measured from
+   `.app`'s PADDING box — the window's edge. The plate's notch already read the
+   token (`--sh-overlay-right`); this edge re-derived the right-hand bars alone.
+   MEASURED 2026-11-17 at 1440x900, panel open, /work/tasks: the track ended at
+   1326 against a panel starting at 1035 — Search under DELIVER/SYSTEM, Create
+   under the panel, and the notch clipped what was left. 53 targets on 25 of 32
+   routes (57 / 28 at 1280x800); 0 with the panel closed
+   (tests/web/test_chat_occlusion_live.py).
+   ON `margin-right`, BESIDE THE GUTTER, NOT IN `right`: the token is a
+   registered length that eases on the root's own clock (chat-panel.css), and
+   `right` carries a transition of its own — reading a moving value AND
+   animating it is the drift recorded at `.content`'s width. Closed, the term
+   is 0px and the track is what it was. */
 .c-track{position:absolute;left:0;
   right:calc((4 - var(--sh-active-i, 0)) * var(--sh-bar-w-safe));
-  margin-right:var(--sh-gutter-safe);
+  margin-right:calc(var(--sh-gutter-safe) + var(--sh-right-edge, 0px));
   top:var(--sh-strip-h);height:var(--sh-band-h);
   overflow:clip;
   transition:right var(--sh-speed-medium) var(--sh-curve)}
@@ -2899,25 +3159,17 @@
    band (2), the corner plates (5) and the swung label rail (6). */
 .top-plate{position:absolute;top:0;right:0;z-index:1;
   height:var(--sh-plate-h);
-  left:calc(var(--sh-inset) + var(--sh-sidebar-w) + var(--sh-active-i, 0) * var(--sh-bar-w-safe));
-  /* THE NOTCH CLEARS THE SCROLLBAR NOW, NOT JUST THE CLOSED BARS. The owner,
-     2026-09-19: *"header bar needs to leave a gap to the right, so that the
-     scroll bar doesn't hide behind a blur."*
+  left:var(--sh-overlay-left);
+  /* THE NOTCH IS THE CLOSED BARS AND THE GUTTER, NOTHING ELSE — AND THE 8px
+     SCROLLBAR GAP ADDED ON 2026-09-19 IS GONE AGAIN.
 
-     MEASURED, SECTION WORK AT 2094 WIDE: `.content` runs to x=1980 and its
-     `scrollbar-gutter:stable` reserves the last 2px, so the bar occupies
-     1978..1980. The notch was (4 - 2) x 48 + 16 = 112, which put the plate's
-     visible edge at 2092 - 112 = exactly 1980 — flush with the bar, so the
-     blur ran up against it with nothing between them. One kit step of 8 is
-     the smallest gap that both clears the reserved 2 and reads as deliberate.
-
-     ABOVE `--sh-strip-h` THE PLATE STILL PASSES OVER THAT x, and that is the
-     design rather than an oversight: the closed bars' icons sit at y 32..48
-     and take the blur as their backdrop. If the bar should be clear for the
-     plate's whole height, the polygon's first three points have to move too —
-     and those icons lose their ground. Not done on my own judgement. */
-  --sh-notch:calc((4 - var(--sh-active-i, 0)) * var(--sh-bar-w-safe)
-                  + var(--sh-gutter-safe) + var(--sh-s-8));
+     It was there so the plate's edge would not land flush on the content's
+     scrollbar, which `scrollbar-gutter:stable` kept drawn at all times. The
+     owner answered that one level up on 2026-10-01 — *"scrollbar: hide on not
+     scrolling -> problem solved"* — and a bar that is invisible at rest needs
+     no clearance. Flush is what this expression was written for: the plate
+     ends exactly where the content does. */
+  --sh-notch:var(--sh-overlay-right);
   clip-path:polygon(
     0 0,
     100% 0,
@@ -3058,6 +3310,17 @@
    re-laying the band is A-3's. */
 .c-band-actions{margin-left:auto;display:flex;align-items:center;
   gap:var(--sh-s-12);flex:0 1 auto}
+/* WHILE THE CHAT PANEL IS DOCKED, THE CONTROLS ALSO WRAP AMONG THEMSELVES —
+   the phone's narrow-band answer (phone.css, `.ph .ph-title .c-band-actions`)
+   brought to the desktop band the panel narrows. Shrinking is not enough
+   there: measured 2026-11-17 with the track fixed, /work/tasks's actions
+   (Runs·Gantt·Schedules, Search, Filter, Create) shrink no further than 494px,
+   in a 316px row at 1280x800 (431px at 1440x900), so `overflow:clip` cut 2
+   controls (1). With the wrap: 0 cut, and the band grows a line with them
+   (`--sh-band-row`, useBandHeight: track 102 -> 150px). Scoped to `data-chat-panel` (written by
+   panel-state.ts on the desktop only) so the closed frame — what the band-fit
+   gate signs off at 1366 and 2076 — is byte-identical. */
+:root[data-chat-panel="open"] .c-band-actions{flex-wrap:wrap}
 
 /* ============ THE PLATE SIZES WHAT IT IS HANDED ============
    A leaf hands over the controls it already has, and those are built at the
@@ -3162,6 +3425,17 @@
    attribute — the leaf already knows it and the plate cannot show it. */
 .c-title-detail{font-size:var(--font-size-sm,14px);text-transform:none;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* A DETAIL ROW SHARES ONE CENTRE LINE — the owner, 2026-10-15: *"Task-Detail
+   header isn't vertically centered. it looks like a strange up and down on one
+   line."* The bottom alignment above is the SECTION row's (Figma `812:8585`, a
+   display title whose trimmed box ends where its 24px controls end). A detail
+   row mixes a 14px trimmed title, 10px facts and 24px controls, and bottom-
+   aligned they do not meet: MEASURED at 1920x1080 on /work/tasks/{id}, centres
+   back 107.2 · title 114.2 · status 107.2 · meta 110.4 · actions 108. Centred,
+   every item of a line shares one centre — the title's trimmed box is its cap
+   height, so its digits sit on that line. A wrapped second line (the actions)
+   centres on its own. The phone frame already centres (`phone.css`). */
+.c-band-row-detail{align-items:center}
 
 /* the sliding region. One pane per sub-item, side by side, clipped. Same
    direction law as everything else: a sub-item to the right arrives from the
@@ -3398,14 +3672,21 @@
    okuro-general-actions at bottom:0/right:0 pad 32 all round. */
 .winctl,.genact{position:absolute;right:0;display:flex;gap:var(--sh-s-24);
   align-items:center;z-index:5}
-/* BOTH PLATES WEAR `.sh-plate` SINCE 2026-09-19. This comment used to say the
-   opposite, and the reason it gave was sound: the window controls sit inside
-   the top strip, which is already a plate, so a second veil darkens that corner
-   twice. The owner asked for the blur on both corners anyway — recorded here
-   rather than quietly deleted, because if that corner ever reads too dark, this
-   is the sentence that explains why. The corner actions stand alone at the bottom and
-   keep their own. Figma states 5px of CSS blur for that one against the strip's
-   16, so the wearer overrides the token rather than the class forking. */
+/* ONLY `.genact` WEARS `.sh-plate`, AND THE SENTENCE THAT PREDICTED THIS HAS
+   NOW BEEN CASHED IN. From 2026-09-19 both corners wore it, over a note saying:
+   *"the window controls sit inside the top strip, which is already a plate, so
+   a second veil darkens that corner twice … if that corner ever reads too dark,
+   this is the sentence that explains why."* It read too dark on 2026-10-01, the
+   first time a white content surface sat behind it. Measured: `.winctl`
+   1561..1721 x 0..64 lies wholly inside `.top-plate`'s full-width 0..64 band,
+   so both the blur and the `::before` veil applied twice — two passes at
+   opacity .4 compose to .64, which is the rectangle the owner saw.
+
+   `.winctl` KEEPS THE BLUR, IT JUST STOPS DRAWING ITS OWN. The strip beneath
+   supplies it. The corner actions stand alone at the bottom with nothing under
+   them, so they keep theirs. Figma states 5px of CSS blur for that one against
+   the strip's 16, so the wearer overrides the token rather than the class
+   forking. */
 .genact{--sh-blur-plate:5px}
 
 /* ---------------------------------------------------------------------------
@@ -3478,7 +3759,9 @@
    `backdrop-filter: blur(16px)` spreads a 16px glyph over ~90px until the box
    carries ONE value, so the signature is not "dimmer", it is "no contrast at
    all". That is why the acceptance criterion is `max == mean` without the fix
-   and `max > 200` with it, and NOT a comparison of means: the same measurement
+   and, with it, a peak at the icon's own ink (>= 90 % of its luminance; it was
+   `max > 200` until the kit's white became a shade — the glyph cannot outshine
+   its colour), and NOT a comparison of means: the same measurement
    moved every absolute mean by ~15 units between two sessions, control included,
    so a 4-unit margin on a mean is inside the run-to-run offset. The WebKitGTK
    half is `elementFromPoint` at the icon's centre returning `.bar-ico` instead
@@ -3617,7 +3900,9 @@
    the two corners cannot drift apart. */
 .winctl{top:0;padding:var(--sh-s-32) var(--sh-s-32) var(--sh-s-16);
   --sh-blur-plate:5px}
-.genact{bottom:0;padding:var(--sh-s-16) var(--sh-s-32) var(--sh-s-32)}
+.genact{bottom:0;padding:var(--sh-s-16) var(--sh-s-32) var(--sh-s-32);
+  /* The chat side panel's squeeze token (chat-panel.css): 0 while closed. */
+  right:var(--sh-right-edge, 0px)}
 /* the strut is gone: with every glyph at --sh-winctl-glyph (16px) the row is 16
    tall on its own and centres on the top line at 40 without help. */
 .winctl .hit,.genact .hit,.winctl i,.genact i{width:var(--sh-winctl-glyph);height:var(--sh-winctl-glyph);
@@ -3796,20 +4081,162 @@
 /* ---------------------------------------------------------------------------
    C2 — THE FEEDBACK PANEL'S HOME, now that its trigger is a glyph in the plate.
    ---------------------------------------------------------------------------
-   The panel is PORTALLED to `document.body` because the fold it would otherwise
-   render inside is `overflow:clip` — that clip is what lets the fold collapse to
-   zero width without trimming its glyphs' 40px touch targets, and it would trim
-   a 320px panel to nothing.
+   The panel renders in the frame's overlay layer (`FrameOverlay`, `#sh-overlay`)
+   because the fold it would otherwise render inside is `overflow:clip` — that
+   clip is what lets the fold collapse to zero width without trimming its
+   glyphs' 40px touch targets, and it would trim a 320px panel to nothing.
 
-   SO ITS POSITION IS STATED HERE, IN THE SHELL'S OWN TOKENS, RATHER THAN IN
-   TAILWIND UTILITIES ON THE COMPONENT. It has to clear the plate it belongs to,
-   and the plate's height is not a number anyone should retype: it is
-   `--sh-s-16 + glyph + --sh-s-32` (16+16+32 = 64 under okuro-ds, 71.19 under
-   `standard`). One more `--sh-s-16` puts the panel one gap above it, and the
-   right edge lines up with the plate's own padding.
+   IN THE LAYER IT INHERITS THE FRAME'S OVERLAY EDGES, so it reads them instead
+   of retyping the plate. `--sh-overlay-bottom` IS the corner plate's height
+   (the rule below the config opener's heading); one `--sh-s-16` puts the panel
+   one gap above it, and the right edge lines up with the plate's own padding.
+   Until 2026-10-06 the panel sat on <body>, where those tokens do not reach,
+   and this rule spelled the plate's three terms out by hand — a copy that
+   silently goes stale the day the plate changes. tests/web/test_shell_leaf_box.py
+   now refuses that copy anywhere but the token's own definition.
 
    `z-index: 8` is one more than the OPEN plate's 7, which this file already
    spells as a literal for the same reason: it is a stacking order, not a token. */
-.fb-panel-host{position:fixed;z-index:8;
-  right:var(--sh-s-32);
-  bottom:calc(var(--sh-s-16) + var(--sh-winctl-glyph) + var(--sh-s-32) + var(--sh-s-16))}
+.fb-panel-host,.sh-health-host[data-frame=desktop]{position:fixed;z-index:8;
+  right:calc(var(--sh-s-32) + var(--sh-right-edge, 0px));
+  bottom:calc(var(--sh-overlay-bottom) + var(--sh-s-16))}
+
+/* ---------------------------------------------------------------------------
+   HEALTH — the plate's notification glyph, its count and its panel.
+   ---------------------------------------------------------------------------
+   The owner, 2026-10-05 (memory 285dabf2): okuro's health lives in this corner,
+   not in the title row. The panel renders in the overlay layer for the feedback
+   panel's reason above and shares its anchor, so the two panels open from the
+   same place. Its height is bounded by the frame's overlay edges — the plate on
+   top (`--sh-overlay-top`), the corner actions and one gap below — so a long
+   list scrolls inside the panel instead of running under the plate. */
+/* 576 = 12 x 48: the shell's rem is 8px, so a Tailwind-style `36rem` is 288. */
+.sh-health-host{width:min(calc(12 * var(--sh-s-48)), calc(100vw - 2 * var(--sh-s-32)));
+  max-height:calc(100dvh - var(--sh-overlay-top, 0px) - var(--sh-overlay-bottom) - var(--sh-s-16));
+  overflow-y:auto;overscroll-behavior:contain}
+/* The bell sits OUTSIDE the fold, between it and the arrow (Corner.tsx), so it
+   carries the pitch to the arrow itself; the open fold's own trailing margin is
+   the pitch on its other side. Closed: bell, one pitch, arrow. */
+.genact > .sh-health-bell{margin-right:var(--sh-s-24)}
+/* JUMP TO TOP (owner 2026-11-04) — a one-glyph `.pl-fold` opened by its OWN
+   wrapper's `data-open` (set while the page is scrolled), never by the plate's,
+   so the arrow cannot fold it away. `display:contents` makes the fold a direct
+   flex item of the row, exactly like the plate's own fold. */
+.genact > .sh-jump{display:contents}
+.sh-jump > .pl-fold{--pl-n:1}
+.sh-health-bell[data-on]{color:var(--sh-ink)}
+/* THE COUNT — on the glyph's top-right corner, coloured by the worst severity
+   through the status tokens the kit refills per ground. Absent while healthy:
+   the component renders nothing, so there is no empty state to style. */
+.sh-alert-count{position:absolute;z-index:1;pointer-events:none;
+  top:calc(-1 * var(--sh-s-8));right:calc(-1 * var(--sh-s-8));
+  min-width:var(--sh-s-12);height:var(--sh-s-12);padding:0 calc(var(--sh-s-4) / 2);
+  border-radius:var(--radius-full,9999px);
+  display:inline-flex;align-items:center;justify-content:center;
+  font:700 var(--text-3xs)/1 var(--sh-font);font-variant-numeric:tabular-nums;
+  color:var(--color-fg-inverse)}
+.sh-alert-count[data-tone=error]{background:var(--color-error)}
+.sh-alert-count[data-tone=warning]{background:var(--color-warning)}
+
+/* ---------------------------------------------------------------------------
+   THE CONFIG OPENER — a leaf's configuration, opened from one place.
+   ---------------------------------------------------------------------------
+   The owner, 2026-09-26: "a config icon circle that floats on the bottom
+   right. respecting the menu display. if scrolled, it goes down and stays
+   bottom right. minimalistic." Drawn by `ConfigFab` (PageTitle.tsx) for the
+   visible leaf only, into the frame's `.sh-fab-mount`.
+
+   `--sh-overlay-bottom` IS THE ONE FACT A BOTTOM OVERLAY NEEDS: how much of the
+   window's bottom edge the frame's own chrome is using right now. Desktop: the
+   corner actions' height (the feedback and health panels above read it). The phone frame restates it from its footer
+   and drops it when the footer hides — see phone.css. A page overlay (a drawer,
+   a toast) reads it too, so nothing has to know which frame it is in. */
+/* `--sh-fab-clear` is the opener's own lane: its size plus the gap under it. A
+   page drawer the opener toggles ends above it, so the button that closes the
+   drawer never sits on the drawer's own content. */
+.app,.ph{--sh-fab-clear:calc(var(--sh-s-32) + var(--sh-s-12) + var(--sh-s-12) + var(--sh-s-12))}
+.app{--sh-overlay-bottom:calc(var(--sh-s-16) + var(--sh-winctl-glyph) + var(--sh-s-32))}
+/* The page's bottom reserve: the frame's bottom chrome plus one gap, and the
+   config opener's lane while one is up — the same rule the phone leaf states
+   (phone.css, `.ph:has(.sh-fab) .ph-leaf`), now on the desktop scroller. */
+.app{--sh-page-foot:calc(var(--sh-overlay-bottom) + var(--sh-s-16))}
+.app:has(.sh-fab){--sh-page-foot:calc(var(--sh-overlay-bottom) + var(--sh-s-16) + var(--sh-fab-clear))}
+/* THE LEAF BOX — the one formula a page sizes a sticky or bounded box from
+   (owner ruling 2026-10-06, option A: fix the class shell-wide). Pages that
+   restated the chrome themselves drifted every time the shell moved: the
+   design page's rail used strip + 48 (=112) when the plate became 136 and the
+   foot 80, and its component menu still read `top:80px; 100vh - 104px` from
+   when the page owned the whole window — 176px under the corner actions at
+   1366x900. A page reads THESE two names and nothing of the chrome's parts:
+     --sh-leaf-top     the `top:` a sticky element in the leaf uses. 0 here:
+                       `.content` is padded by the plate and a sticky pins to
+                       its scroller's CONTENT box, so 0 already sits under the
+                       plate (measured: `top:0` -> y=136).
+     --sh-leaf-height  how tall the leaf's visible area is: the window less the
+                       plate on top — down to the window's bottom edge. Owner
+                       rule 2026-11-13: "the 80px band at the end of the page
+                       is always wrong; everything goes until the end of the
+                       page". It used to subtract the page foot too, so every
+                       box sized from it (bounded leaves, sticky panels, a
+                       studio canvas) stopped 80px short.
+     --sh-leaf-foot    the corner-actions reserve a box that reaches the bottom
+                       keeps INSIDE itself: the end padding of what scrolls in
+                       it. Never subtracted from a box.
+   Frame-scoped on purpose: `--sh-plate-h` is a ROOT token, so a root-level
+   formula would hand the phone frame (no plate) 136px of chrome it does not
+   have. The phone frame states its own pair in phone.css. Gated by
+   tests/web/test_shell_leaf_box.py (CSS) and shell-leaf-box.test.ts (TSX). */
+.app{--sh-leaf-top:0px;
+  --sh-leaf-height:calc(100dvh - var(--sh-plate-h));
+  --sh-leaf-foot:var(--sh-page-foot)}
+/* A FIXED OVERLAY'S TOP EDGE — the counterpart of `--sh-overlay-bottom`: how
+   much of the window's top the frame's chrome uses. A page drawer that must not
+   slide under the plate reads it. The phone frame has no top chrome and does
+   not publish it, so a reader's own fallback gap applies there. */
+.app{--sh-overlay-top:var(--sh-plate-h)}
+/* A FIXED OVERLAY'S SIDE EDGES — where the open leaf's column starts and how
+   far its right edge sits from the window's. These are the plate's own two
+   expressions, moved here so the plate (`left`, `--sh-notch`) and a leaf's
+   portalled drawer read ONE definition: measured equal to the active
+   `.content` box at 1366, 1600 and 2076 (508 -> window - 2). The phone frame
+   does not publish them; a reader keeps its own fallback gap there. */
+.app{--sh-overlay-left:calc(var(--sh-inset) + var(--sh-sidebar-w) + var(--sh-active-i, 0) * var(--sh-bar-w-safe));
+  --sh-overlay-right:calc((4 - var(--sh-active-i, 0)) * var(--sh-bar-w-safe) + var(--sh-gutter-safe) + var(--sh-right-edge, 0px))}
+/* A CANVAS LEAF TAKES THE FULL FRAME — trial, owner go 2026-10-04.
+   The reserve above exists so the END of a scroll stops above the corner
+   actions. A node canvas never scrolls: it pans, so the reserve was an 80px dead
+   strip under it (measured at 1440x900 on /work/flow/{id}: `.c-inner` 684 =
+   900 - 136 plate - 80 reserve). A leaf root marked `data-fills-frame` drops the
+   scroller's bottom padding and clears the corner actions ITSELF — the canvas
+   travels under them like scrolled content does, and the only overlays anchored
+   in that corner (graph.css, `[data-fills-frame]`) lift by the same
+   `--sh-page-foot`, so the variable stays the one fact. */
+.content:has([data-fills-frame]),.content:has(.sh-bounded){padding-bottom:0}
+/* ...and publishes the clearance ONCE for everything anchored at its bottom:
+   React Flow's bottom panels (globals.css), the flow toolbar, the inspector,
+   a bounded leaf's own bottom bar. Outside a fills-frame leaf it is 0, so a
+   reader's `var(--sh-canvas-foot, 0px)` is right everywhere. The old way was
+   a hand-kept list of overlays per bug (graph.css), which missed the toolbar
+   (under the first corner glyph at 1440) and the knowledge graph's height. */
+[data-fills-frame],.sh-bounded{--sh-canvas-foot:var(--sh-leaf-foot, 0px)}
+/* THE FRAME'S OVERLAY LAYER (`FRAME_OVERLAY_MOUNT`, PageTitle.tsx). No box of
+   its own: a portalled drawer keeps the frame's tokens by inheritance and its
+   own `position: fixed` against the viewport. */
+.sh-overlay-mount{display:contents}
+.sh-fab-mount{position:fixed;z-index:7;right:calc(var(--sh-s-32) + var(--sh-right-edge, 0px));
+  bottom:calc(var(--sh-overlay-bottom) + var(--sh-s-16));
+  pointer-events:none;
+  transition:bottom var(--motion-fast,350ms) var(--sh-curve-clamped, ease)}
+.sh-fab{pointer-events:auto;display:grid;place-items:center;
+  width:calc(var(--sh-s-32) + var(--sh-s-12));height:calc(var(--sh-s-32) + var(--sh-s-12));
+  padding:0;border-radius:var(--radius-full,9999px);
+  border:1px solid var(--sh-hairline);color:var(--sh-ink);
+  background:color-mix(in srgb, var(--sh-ground) 82%, transparent);
+  -webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
+  box-shadow:0 8px 24px color-mix(in srgb, #000 28%, transparent);
+  cursor:pointer}
+.sh-fab > svg{width:var(--sh-s-16);height:var(--sh-s-16);stroke-width:1.5}
+.sh-fab:hover{border-color:color-mix(in srgb, var(--sh-ink) 40%, transparent)}
+.sh-fab[data-open]{color:var(--sh-ground);background:var(--sh-ink);border-color:var(--sh-ink)}
+.sh-fab:focus-visible{outline:2px solid var(--sh-ink);outline-offset:2px}
+@media (prefers-reduced-motion: reduce){.sh-fab-mount{transition:none}}

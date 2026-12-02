@@ -302,7 +302,11 @@ def sample_for_judging(db, per_cluster: int = 5, include_unusable: bool = False
     ordered by session_id so the pick is deterministic and a re-run judges the
     same sessions rather than slowly judging everything.
     """
-    where_triage = "" if include_unusable else "AND triage = 'judge'"
+    # Non-work sessions (okuro.sense.interaction.nonwork) are never judged:
+    # there is no task in them to have gone well or badly.
+    where_triage = "AND non_work IS NULL" + (
+        "" if include_unusable else " AND triage = 'judge'"
+    )
 
     flagged = [
         r["session_id"]

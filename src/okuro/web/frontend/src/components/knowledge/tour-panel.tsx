@@ -35,7 +35,7 @@ export function TourPanel({ project, onFocus, onClose }: TourPanelProps) {
   }, [tours, activeId]);
 
   return (
-    <div className="flex h-[calc((100dvh-var(--sh-strip-h,56px))*0.68)] w-[40rem] flex-col rounded-sm border border-border-subtle bg-surface">
+    <div className="flex h-full w-[40rem] flex-col rounded-sm border border-border-subtle bg-surface">
       <div className="flex items-center justify-between border-b border-border-subtle px-3 py-2">
         <div className="flex items-center gap-1.5 text-xs case-label tracking-wider text-tertiary">
           <MapPin className="h-3.5 w-3.5" />

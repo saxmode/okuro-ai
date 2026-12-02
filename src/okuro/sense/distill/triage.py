@@ -108,6 +108,10 @@ class Tier0Result:
     flagged: bool = False
     flag_reasons: list[str] = field(default_factory=list)
     ledger_written: bool = False
+    # okuro.sense.interaction.nonwork kind. A non-work session keeps its row
+    # (so selection does not pick it again) and goes no further: no facet, no
+    # cluster, no judge sample, no flag.
+    non_work: str | None = None
 
 
 @dataclass
@@ -117,6 +121,7 @@ class Tier0Run:
     to_judge: int = 0
     flagged: int = 0
     ledger_rows: int = 0
+    non_work: int = 0
     skipped_by_reason: dict[str, int] = field(default_factory=dict)
 
     def skip(self, reason: str) -> None:
@@ -236,13 +241,17 @@ def triage_session(db, session_id: str, signals: dict | None = None,
 
     triage = "unusable" if is_unusable(read) else "judge"
 
-    flag_reasons = _flags(read, signals)
+    # A non-work session is not a session that went wrong, so nothing about it
+    # may flag it for the judge. `triage` keeps its own meaning — 'unusable'
+    # still decides the ledger row, by the unchanged predicate.
+    flag_reasons = [] if read.non_work else _flags(read, signals)
     result = Tier0Result(
         session_id=session_id,
         triage=triage,
         session_class=session_class,
         flagged=bool(flag_reasons),
         flag_reasons=flag_reasons,
+        non_work=read.non_work,
     )
 
     provider_row = db.fetchone(
@@ -261,11 +270,22 @@ def triage_session(db, session_id: str, signals: dict | None = None,
                 tokens_in_total, token_shape,
                 distinct_tools, provider, compliance_normalized, markers,
                 marker_count, flagged, flag_reasons, bodies_available,
-                last_event_ts, updated_at
+                last_event_ts, non_work, capture_defect, updated_at
             ) VALUES (?, ?, ?, 'tier0', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                      ?, ?, ?, ?, ?, datetime('now'))
+                      ?, ?, ?, ?, ?, ?, ?, datetime('now'))
             ON CONFLICT(session_id) DO UPDATE SET
-                extraction_version    = excluded.extraction_version,
+                -- The version names the extraction that wrote the FACET, and only tier-1 writes one (todo
+                -- f4d54ca4). Tier-0 stamping it over an older facet marked a stale facet current, so after a
+                -- version bump every row tier-1 skipped for budget was never selected again. A work session
+                -- with bodies left keeps its old version until tier-1 refreshes it; a non-work, unusable or
+                -- bodiless one needs no new facet and is stamped, so it is not selected again either.
+                extraction_version    = CASE
+                    WHEN distill_facets.facet IS NOT NULL
+                         AND excluded.non_work IS NULL
+                         AND excluded.triage <> 'unusable'
+                         AND excluded.bodies_available = 1
+                    THEN MIN(distill_facets.extraction_version, excluded.extraction_version)
+                    ELSE excluded.extraction_version END,
                 scanned_through_ord   = excluded.scanned_through_ord,
                 session_class         = excluded.session_class,
                 triage                = excluded.triage,
@@ -285,6 +305,12 @@ def triage_session(db, session_id: str, signals: dict | None = None,
                 flag_reasons          = excluded.flag_reasons,
                 bodies_available      = excluded.bodies_available,
                 last_event_ts         = excluded.last_event_ts,
+                non_work              = excluded.non_work,
+                capture_defect        = excluded.capture_defect,
+                -- A session found to be non-work leaves the corpus map. Its
+                -- vector is skipped by cluster_corpus; mining reads clusters.
+                cluster_id            = CASE WHEN excluded.non_work IS NULL
+                                             THEN distill_facets.cluster_id END,
                 updated_at            = datetime('now')
             """,
             (
@@ -302,6 +328,8 @@ def triage_session(db, session_id: str, signals: dict | None = None,
                 # to know the bodies are gone.
                 0 if (signals.get("compacted") or not read.bodies_available) else 1,
                 read.last_event_ts,
+                read.non_work,
+                ",".join(sorted(set(read.capture_defects))) or None,
             ),
         )
 
@@ -345,6 +373,8 @@ def run_tier0(session_ids, db=None) -> Tier0Run:
         run.considered += 1
         if result.triage == "unusable":
             run.unusable += 1
+        elif result.non_work:
+            run.non_work += 1
         else:
             run.to_judge += 1
         if result.flagged:

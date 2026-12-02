@@ -14,6 +14,8 @@ Exposes the raw-trace store (Meta-Harness P1) to agents:
 * ``trace_stats`` — aggregate the store: counts, adoption rates,
   per-session tool profiles, post-signature routing
 * ``trace_index`` — trigger a provider ingest on demand
+* ``turn_search`` — semantic recall over input-side turns (the owner's own
+  messages by default), :func:`okuro.sense.interaction.turns.turn_search`
 
 ``trace_search`` finds events; ``trace_stats`` counts them. Without the
 latter, any behavioural rate had to be re-derived by shelling into
@@ -147,13 +149,24 @@ def get_tools() -> list[Tool]:
                         "enum": ["tool_counts", "tool_adoption", "session_tools", "after_signature", "composition", "instruction_cohort"],
                         "description": "Which aggregation to run",
                     },
-                    "tool": {"type": "string", "description": "Exact tool name, e.g. 'Bash' or 'mcp__okuro__cortex_search'"},
+                    "tool": {"type": "string", "description": "A TOOL, not a spelling — normalised, so 'bootstrap', 'mcp__okuro__bootstrap' and codex's bare 'bootstrap' all answer the same question and return the same total. Pass `tool_raw` for one exact recorded spelling"},
                     "tool_prefix": {"type": "string", "description": "Match any tool starting with this, e.g. 'mcp__okuro__cortex'"},
                     "provider": {"type": "string", "description": "claude-code / codex / gemini / antigravity"},
                     "project": {"type": "string", "description": "Filter by project_path prefix"},
                     "since_days": {"type": "integer", "default": 7, "description": "Time window in days (default 7)"},
                     "all_history": {"type": "boolean", "default": False, "description": "Opt in to an unbounded scan of the whole store"},
-                    "group_by": {"type": "string", "enum": ["tool", "provider", "day", "project"], "default": "tool", "description": "tool_counts only"},
+                    "group_by": {
+                        "type": "string",
+                        "enum": ["tool", "tool_raw", "provider", "day", "project"],
+                        "default": "tool",
+                        "description": (
+                            "tool_counts only. 'tool' groups on the NORMALISED name, so "
+                            "mcp__okuro__bootstrap, codex's bare 'bootstrap' and five other "
+                            "spellings are ONE row — measured 2026-09-30, 646 distinct stored "
+                            "names describe 480 tools. 'tool_raw' shows each provider's own "
+                            "spelling; use it only when the spellings themselves are the question"
+                        ),
+                    },
                     "session_id": {"type": "string", "description": "session_tools: restrict to one session"},
                     "without_tool_prefix": {"type": "string", "description": "session_tools: keep only sessions with ZERO calls to tools matching this prefix"},
                     "top_n": {"type": "integer", "default": 8, "maximum": 30, "description": "session_tools: tools listed per session"},
@@ -163,7 +176,26 @@ def get_tools() -> list[Tool]:
                     "exclude_source_echo": {"type": "boolean", "default": True, "description": "after_signature: drop matches whose parent tool opened the gate's own source"},
                     "extra_echo_hints": {"type": "array", "items": {"type": "string"}, "description": "after_signature: additional parent-text substrings that mark an echo"},
                     "max_anchors": {"type": "integer", "default": 200, "maximum": 1000, "description": "after_signature: cap on matched events examined"},
-                    "match_bare": {"type": "boolean", "default": False, "description": "tool_adoption: match the tool by its BARE name, so mcp__okuro__bootstrap and codex's bare 'bootstrap' count as one tool. Required for any cross-provider comparison — an exact name answers for one provider and returns a confident zero for the rest"},
+                    "tool_raw": {
+                        "type": "string",
+                        "description": (
+                            "Filter by the EXACT RECORDED spelling instead of the tool. Use this "
+                            "only when the spelling is the question — auditing which front-end "
+                            "wrote what, or separating the generic verbs the normalised name "
+                            "merges across unrelated servers (authenticate: Figma + Gmail; "
+                            "view_image: a codex builtin + comfyui). Pairs with group_by='tool_raw'"
+                        ),
+                    },
+                    "match_bare": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": (
+                            "DEPRECATED NO-OP, accepted so older callers keep working. Matching by "
+                            "the tool rather than by one front-end's spelling is what `tool` now "
+                            "does unconditionally (migration 171). Pass `tool_raw` for the exact "
+                            "recorded spelling"
+                        ),
+                    },
                     "session_kind": {"type": "string", "description": "instruction_cohort: restrict to interactive | agent | imported, or the literal 'null' for sessions whose transcript carried no marker"},
                     "limit": {"type": "integer", "default": 20, "description": "Rows returned (capped per mode)"},
                 },
@@ -182,6 +214,29 @@ def get_tools() -> list[Tool]:
                 "properties": {
                     "force": {"type": "boolean", "default": False, "description": "Re-index even if source mtime is unchanged"},
                 },
+            },
+        ),
+        Tool(
+            name="turn_search",
+            description=(
+                "SEMANTIC recall over what was TYPED INTO sessions — by meaning, not "
+                "exact words. Default kind='human-facing' = the owner's own messages "
+                "in top-level sessions (what the owner asked, decided, complained "
+                "about); kind='subagent' = prompts agents wrote to subagents; "
+                "kind='all' = both. Covers every provider and the full history; turns "
+                "are embedded every 6 h, so the newest few hours may be missing — use "
+                "trace_search (keyword, all event types, last 30 days of bodies) for "
+                "exact strings and for agent replies, and session_trace to read the "
+                "whole session a hit came from."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "What you are trying to recall, in plain words"},
+                    "kind": {"type": "string", "enum": ["human-facing", "subagent", "all"], "default": "human-facing"},
+                    "limit": {"type": "integer", "default": 10, "minimum": 1, "maximum": 50},
+                },
+                "required": ["query"],
             },
         ),
     ]
@@ -260,6 +315,23 @@ async def handle_tool(name: str, arguments: dict) -> list[TextContent]:
             """,
             (*params, limit),
         )
+        # Bodies older than the hot window live in the cold archive
+        # (lifecycle, option A); a row the DB keeps only as a skeleton is
+        # filled from there and marked from_archive.
+        key = "content" if include_content else "text"
+        if any(r.get(key) is None for r in rows):
+            from okuro.sense.distill.archive import archived_bodies
+
+            bodies = archived_bodies(session_id)
+            for r in rows:
+                body = bodies.get(r.get("uuid")) if r.get(key) is None else None
+                if body is None:
+                    continue
+                text, content_json = body
+                value = content_json if include_content else ((text or "")[:500] or None)
+                if value is not None:
+                    r[key] = value
+                    r["from_archive"] = True
         if include_content:
             for r in rows:
                 try:
@@ -333,6 +405,7 @@ async def handle_tool(name: str, arguments: dict) -> list[TextContent]:
         if mode == "tool_counts":
             return _text(stats.tool_counts(
                 tool=arguments.get("tool"),
+                tool_raw=arguments.get("tool_raw"),
                 tool_prefix=arguments.get("tool_prefix"),
                 group_by=arguments.get("group_by", "tool"),
                 limit=arguments.get("limit"),
@@ -341,8 +414,8 @@ async def handle_tool(name: str, arguments: dict) -> list[TextContent]:
         if mode == "tool_adoption":
             return _text(stats.tool_adoption(
                 tool=arguments.get("tool"),
+                tool_raw=arguments.get("tool_raw"),
                 tool_prefix=arguments.get("tool_prefix"),
-                match_bare=bool(arguments.get("match_bare", False)),
                 **common,
             ))
         if mode == "session_tools":
@@ -395,5 +468,16 @@ async def handle_tool(name: str, arguments: dict) -> list[TextContent]:
         # force=True) skipped the only provider that needed forcing.
         from okuro.trace import ingest_all
         return _text(ingest_all(force=force))
+
+    if name == "turn_search":
+        query = str(arguments.get("query") or "").strip()
+        if not query:
+            return _text({"error": "query is required"})
+        kind = arguments.get("kind") or "human-facing"
+        limit = max(1, min(int(arguments.get("limit", 10)), 50))
+        from okuro.sense.interaction.turns import turn_search
+
+        hits = turn_search(query, kind=None if kind == "all" else kind, limit=limit)
+        return _text({"query": query, "kind": kind, "count": len(hits), "hits": hits})
 
     raise ValueError(f"trace: unknown tool '{name}'")

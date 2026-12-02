@@ -15,6 +15,13 @@ export type ProviderStatus = {
   models: Record<string, string>;
   capabilities: string[];
   default_timeout: number;
+  /** A provider the install switches on and off (antigravity — Google's
+   *  terms): the okuro.features name to flip, and whether it is on. */
+  switch?: string | null;
+  switched_on?: boolean | null;
+  /** "off" while installed and switched off; `detail` says it in words. */
+  state?: string | null;
+  detail?: string | null;
 };
 
 export type BridgeStatus = {

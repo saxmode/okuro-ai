@@ -21,6 +21,10 @@ const TERMINAL_LIFECYCLE_STATES = new Set([
   "blocked",
   "halted",
   "waiting_user",
+  // F3 — cancelled by a human; closed for good.
+  "cancelled",
+  // B4 — stopped by the owner's answer.
+  "stopped",
 ]);
 
 /**

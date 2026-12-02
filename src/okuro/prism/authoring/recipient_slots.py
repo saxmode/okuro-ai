@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # <!-- AGENT_HEADER
 # role: code
-# purpose: prism — recipient-derived DECK SLOTS (hero persona chips, hero meta
-#   pills) with D-P1's attribution split enforced at the source. Shared by the
-#   compiler and the workflow so neither engine imports the other.
-# index: personas_from_audience | hero_meta | recipient_names | find_attribution
+# purpose: prism — recipient-derived DECK SLOTS (hero persona chips) with D-P1's
+#   attribution split enforced at the source. Shared by the compiler and the
+#   workflow so neither engine imports the other. The hero META pills (grid
+#   family / audience shape / brand) were removed by P3.4: every value described
+#   the build, not the subject, and the reader has no use for any of them.
+# index: personas_from_audience | recipient_names | find_attribution
 # AGENT_HEADER_END -->
 """Turn a resolved audience into the deck's recipient-shaped slots.
 
@@ -73,27 +75,15 @@ def personas_from_audience(
     return out
 
 
-def hero_meta(family: str, audience: Any, brand: str) -> list[dict[str, str]]:
-    """Hero meta pills: grid family, audience shape, brand.
-
-    Name-free by construction — every value is a property of the DECK, not of a
-    person — so this wires unconditionally, toggle or no toggle.
-    """
-    meta: list[dict[str, str]] = []
-    if family:
-        meta.append({"label": "family", "value": family})
-    meta.append({"label": "audience",
-                 "value": "composite" if getattr(audience, "composite", False) else "single"})
-    if brand:
-        meta.append({"label": "brand", "value": brand})
-    return meta
-
-
 def recipient_names(audience: Any) -> list[str]:
     """Every name the deck must not say when the toggle is off — including the
     first-name and last-name parts, because "Robin" alone is an attribution."""
     names: set[str] = set()
     for r in getattr(audience, "recipients", []) or []:
+        # A target group's label names an audience, not a person — linting
+        # "Board" out of every deck built for the board would refuse the save.
+        if getattr(r, "source", "") == "target-group":
+            continue
         full = (getattr(r, "name", "") or "").strip()
         if not full:
             continue
@@ -160,7 +150,6 @@ def audience_from_brief(brief: Optional[Any]) -> Optional[Any]:
 __all__ = [
     "audience_from_brief",
     "find_attribution",
-    "hero_meta",
     "personas_from_audience",
     "recipient_names",
 ]

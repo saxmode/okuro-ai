@@ -16,6 +16,7 @@
 #   def active_profile_for
 #   def list_slot_kinds
 #   def list_brands
+#   def find_brand_id | def normalise_brand_ref  (THE brand id lookup — no case)
 #   def get_brand
 #   def resolve_brand
 #   def active_brand_for
@@ -677,17 +678,73 @@ def list_brands(status: str | None = None) -> list[dict]:
     return rows
 
 
+def find_brand_id(brand_id: str | None) -> str | None:
+    """THE brand id lookup: the stored id of the brand ``brand_id`` names,
+    compared WITHOUT CASE — or None when no brand has it.
+
+    One id, whatever case it is asked in (plan class A19). Measured
+    2026-11-28: a deck stored its brand_id in lower case while the brand is
+    stored in mixed case; ``WHERE id = ?`` compared exactly, the lookup 404'd
+    and the deck rendered unthemed. Every brand reader goes through here, so
+    none can compare by case again.
+
+    An exact match wins. Two stored ids that differ only by case (writers
+    refuse to create one since this seam, but an older store may hold one)
+    make a case-folded ask AMBIGUOUS: None, never a guess. Never seeds and
+    never raises — a store without the table answers None.
+    """
+    key = (brand_id or "").strip()
+    if not key:
+        return None
+    from okuro.db import get_db
+    try:
+        rows = get_db().fetchall(
+            "SELECT id FROM brands WHERE id = ? COLLATE NOCASE "
+            "ORDER BY (id = ?) DESC LIMIT 2",
+            (key, key),
+        )
+    except Exception:  # noqa: BLE001 — a store without brands has none to find
+        return None
+    if not rows:
+        return None
+    if rows[0]["id"] == key or len(rows) == 1:
+        return rows[0]["id"]
+    return None
+
+
+def normalise_brand_ref(brand_id: str | None) -> str | None:
+    """The brand reference to STORE: the brand's own id when one matches
+    (any case), else the value as given (stripped; None when empty).
+
+    Writers that keep a brand id on another row (decks, companies, sessions,
+    deliveries, project bindings) store through this, so a stored reference
+    is the brand's id and an exact compare — the UI's ``b.id === doc.brand_id``
+    — holds. An id that names no brand is kept, never dropped or invented:
+    the reader reports it missing exactly as before.
+    """
+    key = (brand_id or "").strip()
+    if not key:
+        return None
+    return find_brand_id(key) or key
+
+
 def get_brand(brand_id: str) -> dict | None:
-    """Get a brand with its slot assignments (raw ref_ids, not resolved)."""
+    """Get a brand with its slot assignments (raw ref_ids, not resolved).
+    ``brand_id`` is compared without case (find_brand_id); the returned
+    ``id`` is the stored one."""
     from okuro.db import get_db
     _ensure_seeded()
     db = get_db()
 
-    brand = db.fetchone("SELECT * FROM brands WHERE id = ?", (brand_id,))
+    stored_id = find_brand_id(brand_id)
+    if stored_id is None:
+        return None
+    brand = db.fetchone("SELECT * FROM brands WHERE id = ?", (stored_id,))
     if not brand:
         return None
 
     brand = dict(brand)
+    brand_id = brand["id"]
     slots = db.fetchall(
         "SELECT slot_kind, ref_id, position FROM brand_slots "
         "WHERE brand_id = ? ORDER BY slot_kind, position",

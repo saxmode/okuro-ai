@@ -1,4 +1,5 @@
 import type { ChartSeries, ChartType, SlideElement } from "./scene";
+import { chartTheme, type ChartTheme } from "./deck-theme";
 
 /**
  * chart-svg — hand-rolled inline-SVG charts (Phase D). NO chart library: the
@@ -7,62 +8,21 @@ import type { ChartSeries, ChartType, SlideElement } from "./scene";
  * renderer (via dangerouslySetInnerHTML), the export HTML path (PDF + PNG
  * foreignObject) and the PPTX rasterizer all emit byte-identical marks.
  *
- * Method: the `dataviz` skill. Colours are its VALIDATED categorical palette
- * (fixed slot order, never cycled), stepped for a light OR dark surface; marks
+ * Method: the `dataviz` skill. Colours are the active kit's chart colours
+ * (fixed slot order), read for a light OR dark surface; marks
  * are thin with 4px rounded data-ends on a single baseline; grid/axes are
  * recessive hairlines; a legend appears for ≥2 series; every label wears an ink
  * token, never a series colour. A single series may take the element's own
  * `color` (brand accent) as its one hue.
  */
 
-// dataviz categorical palette — fixed order, validated for adjacent CVD in both
-// modes (references/palette.md). Dark steps for a dark surface, light for light.
-const PALETTE_DARK = ["#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#008300", "#9085e9", "#e66767"];
-const PALETTE_LIGHT = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#4a3aa7", "#e34948"];
-
-interface Ink {
-  primary: string; // tick + category labels, legend text
-  muted: string; // de-emphasised axis text
-  grid: string; // hairline gridlines
-  axis: string; // baseline / left axis
-  palette: string[]; // categorical series colours for this surface
-}
-
-/** Relative luminance (0..1) of a #rgb/#rrggbb colour, or null if unparseable. */
-function luminance(color?: string): number | null {
-  if (!color) return null;
-  let h = color.trim().toLowerCase();
-  if (!h.startsWith("#")) return null;
-  h = h.slice(1);
-  if (h.length === 3) h = h.split("").map((c) => c + c).join("");
-  if (h.length !== 6 || /[^0-9a-f]/.test(h)) return null;
-  const chan = (i: number) => {
-    const cs = parseInt(h.slice(i, i + 2), 16) / 255;
-    return cs <= 0.04045 ? cs / 12.92 : ((cs + 0.055) / 1.055) ** 2.4;
-  };
-  return 0.2126 * chan(0) + 0.7152 * chan(2) + 0.0722 * chan(4);
-}
-
-/** Pick ink + palette for the surface the chart sits on. Resolves the effective
- *  surface as the element's OWN `bg` if set, else the `surface` the caller
- *  passes (the deck background / an underlying box).
- *  A light surface flips to dark ink + the light palette; dark keeps light ink +
- *  the dark palette. Text is always an ink token — never a series colour.
- *
- *  THE TWO BRANCHES ARE SYMMETRIC NOW, AND THEY WERE NOT. The light branch was
- *  achromatic (`#1a1a19` / `#52514e`); the dark branch was okuro's green-white
- *  (`#e8ffe8`, `rgba(232,255,232,0.62)`). A chart label is deck CONTENT and R4
- *  exempts content from the kit — but okuro's brand tint on a RECIPIENT's chart
- *  is not the recipient's content either, and the asymmetry was an oversight
- *  rather than a decision: nothing anywhere else in the deck is green-white.
- *  The grid and axis washes were already achromatic in both branches, which is
- *  what makes this two values rather than a redesign. */
-function inkFor(el: SlideElement, surface?: string): Ink {
-  const lum = luminance(el.bg ?? surface);
-  const light = lum !== null && lum >= 0.5;
-  return light
-    ? { primary: "#1a1a19", muted: "#52514e", grid: "rgba(0,0,0,0.10)", axis: "rgba(0,0,0,0.22)", palette: PALETTE_LIGHT }
-    : { primary: "#f5f5f5", muted: "rgba(245,245,245,0.62)", grid: "rgba(255,255,255,0.12)", axis: "rgba(255,255,255,0.24)", palette: PALETTE_DARK };
+/** Colours come from the active design-engine kit (deck-theme chartTheme):
+ *  its `--chart-N` series colours and its ink/border ladder, read on a ground of
+ *  the chart's own surface polarity — owner ruling 2026-10-05, every colour
+ *  comes from the design engine. The theme is resolved to literals, because the
+ *  SVG string also feeds PDF/PNG export and the PPTX rasterizer. */
+function inkFor(el: SlideElement, surface?: string): ChartTheme {
+  return chartTheme(el.bg ?? surface);
 }
 
 function esc(s: string): string {

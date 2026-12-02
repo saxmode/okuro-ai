@@ -7,12 +7,11 @@
 #   subprocess against its own isolated venv (OKURO_MOSS_PYTHON) driving
 #   moss_worker.py. One subprocess per media artifact: the whole [S1]/[S2]
 #   dialogue is generated in a single model load (MOSS is dialogue-native —
-#   native turn-taking, no per-line concatenation). VRAM is reserved through
-#   the inference broker (BURST tier) for the run so a podcast can never OOM;
-#   broker rejection or any fault raises so the caller degrades to Kokoro (HR-C3).
+#   native turn-taking, no per-line concatenation). VRAM is booked by okuro's
+#   one process host (gpu_run.run_worker) for the run so a podcast can never OOM;
+#   no lease or any fault raises so the caller degrades to Kokoro (HR-C3).
 # index:
 #   paths / config
-#   def _gpu_lease   (broker reservation)
 #   def available
 #   def synth_dialogue
 # AGENT_HEADER_END -->
@@ -38,13 +37,10 @@ worker also pins it defensively.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
 import os
-import subprocess
 import tempfile
-import threading
 from pathlib import Path
 
 log = logging.getLogger("okuro.peer.delivery.tts_moss")
@@ -69,49 +65,10 @@ _TIMEOUT_S = int(os.environ.get("OKURO_MOSS_TIMEOUT_S", "1800"))
 # second heavy tenant on top of us. GPU0 (the Ada) is the only supported device.
 _VRAM_GB = float(os.environ.get("OKURO_MOSS_VRAM_GB", "25"))
 _GPU_INDEX = int(os.environ.get("OKURO_MOSS_GPU", "0"))
-
-
-@contextlib.contextmanager
-def _gpu_lease():
-    """Reserve MOSS's VRAM through okuro's inference broker for the job's life.
-
-    MOSS is a BURST tenant (media): the broker admits it only if it genuinely
-    fits (``min(ledger_free, nvidia-smi free) − headroom`` — which also accounts
-    for non-okuro GPU users like ComfyUI), evicting other BURST/WARM leases if
-    needed. If it still can't fit, the broker rejects and we raise — the channel
-    then degrades to Kokoro rather than OOMing the box. A daemon heartbeat keeps
-    the lease alive across the (possibly minutes-long) worker run.
-
-    If the broker module is unavailable (a non-okuro deployment) we run
-    unreserved with a warning — best effort; a full install always has it.
-    """
-    try:
-        from okuro.inference.broker import BURST, Broker, BrokerRejection
-    except Exception as exc:  # broker not present in this deployment
-        log.warning("inference broker unavailable (%s) — running MOSS unreserved", exc)
-        yield
-        return
-
-    broker = Broker()
-    try:
-        lease = broker.request("moss-ttsd-v1.0", _VRAM_GB, _GPU_INDEX,
-                               tier=BURST, caller="tts_moss")
-    except BrokerRejection as exc:
-        raise RuntimeError(f"GPU busy — pro audio engine not admitted: {exc}") from exc
-
-    stop = threading.Event()
-
-    def _beat():
-        while not stop.wait(60.0):
-            broker.heartbeat(lease.lease_id)
-
-    hb = threading.Thread(target=_beat, name="moss-lease-hb", daemon=True)
-    hb.start()
-    try:
-        yield
-    finally:
-        stop.set()
-        broker.release(lease.lease_id)
+#: how long a render waits for its GPU room (okuro gpu run's own default)
+_WAIT_S = float(os.environ.get("OKURO_MOSS_WAIT_S", "7200"))
+#: the name the GPU owner books, measures and learns this worker under
+_MODEL_ID = "moss-ttsd-v1.0"
 
 
 def _moss_python() -> str:
@@ -134,13 +91,22 @@ def _worker_env() -> dict[str, str]:
     env = dict(os.environ)
     # The Ada (GPU0, sm_89) is the only CUDA device okuro's stack supports; the
     # Blackwell GPU1 is unsupported by the pinned torch and MUST NOT be touched.
-    env["CUDA_VISIBLE_DEVICES"] = "0"
+    # (the card: the process host sets CUDA_VISIBLE_DEVICES to the granted one —
+    # gpu=_GPU_INDEX, PCI bus order — never set here)
     # FORCE the MOSS model cache (hard override — the okuro process inherits its
     # own HF_HOME, which is NOT where the isolated venv downloaded the weights),
     # and go fully offline: the model is already cached, so a hub revision check
     # on the trust_remote_code files must never reach the network — otherwise a
     # slow/flaky connection wedges the whole render before the GPU ever loads.
     env["HF_HOME"] = os.environ.get("OKURO_MOSS_HF_HOME", _DEFAULT_HF_HOME)
+    # Owner rule: nothing runs from the RAID. The model folder is a SETTING, so
+    # no link in a model store shows where it is — judge the bytes in it. A
+    # refusal raises like any worker fault: the caller falls back to Kokoro.
+    from okuro.ai_models.cold_reads import home_refusal
+
+    why = home_refusal(env["HF_HOME"], by="voice:moss")
+    if why:
+        raise RuntimeError(f"{why} (its model folder HF_HOME={env['HF_HOME']})")
     env["HF_HUB_OFFLINE"] = "1"
     env["TRANSFORMERS_OFFLINE"] = "1"
     return env
@@ -199,12 +165,18 @@ def synth_dialogue(script: str, *, seed: int | None = None,
         job_path = Path(td) / "job.json"
         job_path.write_text(json.dumps(job))
 
-        # Reserve VRAM through the broker for the whole worker run — no OOM.
-        with _gpu_lease():
-            proc = subprocess.run(
+        # okuro's one process host books the worker, runs it on the granted
+        # card and gives the lease back when it exits — this module books nothing
+        from okuro.inference import gpu_run
+
+        try:
+            proc = gpu_run.run_worker(
                 [_moss_python(), str(_WORKER), "--in", str(job_path)],
-                env=_worker_env(), capture_output=True, text=True, timeout=_TIMEOUT_S,
+                name=_MODEL_ID, vram_gb=_VRAM_GB, gpu=str(_GPU_INDEX), wait_s=_WAIT_S,
+                priority="interactive", env=_worker_env(), timeout_s=_TIMEOUT_S,
             )
+        except gpu_run.NotAdmitted as exc:
+            raise RuntimeError(f"GPU busy — pro audio engine not admitted: {exc}") from exc
         if proc.returncode != 0:
             raise RuntimeError(
                 f"moss_worker exited {proc.returncode}: "

@@ -42,8 +42,9 @@ def _okuro_root() -> Optional[Path]:
     Falls back to the process CWD only when that CWD is a registered project —
     see :func:`registered_roots`. An unset OKURO_ROOT used to mean "index
     whatever directory this process happens to have started in", which for an
-    MCP server is not a codebase at all: the server is a child of the client,
-    so the CWD is the client's. Measured 2026-07-25 — the okuro MCP server
+    MCP server is not a codebase at all: an in-process server is a child of
+    the client, so the CWD is the client's (and under the relay it is
+    okuro-daemon's). Measured 2026-07-25 — the okuro MCP server
     serving Claude Desktop runs with CWD /usr/lib/claude-desktop, so 414 MB and
     1081 files of application bundle were registered as root #1 on every
     search, under the slug None.
@@ -402,7 +403,7 @@ def looks_like_project(directory: Path, *, min_code_files: int = 10) -> tuple[in
     count = 0
     import os
     for dirpath, dirnames, filenames in os.walk(directory, onerror=lambda _e: None):
-        dirnames[:] = [d for d in dirnames if not matcher.is_pruned_dir(d)]
+        dirnames[:] = matcher.prune_dirs(dirpath, dirnames)
         for fn in filenames:
             if Path(fn).suffix.lower() in code_exts:
                 count += 1

@@ -68,6 +68,9 @@ export function InlineChatPage() {
         sessionId={sessionId}
         bearer={token}
         manageDocumentTitle
+        // The calm chat (option A) on every surface: the chat page, Solve,
+        // the side panel — and this pop-out.
+        calm
       />
     </div>
   );

@@ -82,7 +82,9 @@ export async function captureSnapshot(): Promise<ContentIR | null> {
     // nothing here needs the WebGL caveat.
     screenshot = await domToPng(el, { scale: 1 });
   } catch {
-    screenshot = "";
+    // Same shape as `create-dialog`: the default belongs at the declaration,
+    // not here as well. A failed rasterisation leaves the empty string, and a
+    // snapshot without an image is a valid snapshot.
   }
 
   const context = buildContext(el);

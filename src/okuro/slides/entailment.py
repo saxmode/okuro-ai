@@ -34,7 +34,6 @@ from __future__ import annotations
 import copy
 import json
 import logging
-import os
 import re
 from typing import Any, Optional
 
@@ -148,18 +147,15 @@ def extract_claims(deck: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _invoke_judge(system: str, user: str, provider: Optional[str], timeout: int = 120) -> dict[str, Any]:
-    """One thinking-off judge call, tolerant JSON parse. Raises on invoke error."""
-    from okuro.bridge.invoke import invoke
+    """One thinking-off judge call, tolerant JSON parse. Raises on invoke error.
 
-    prev = os.environ.get("MAX_THINKING_TOKENS")
-    os.environ["MAX_THINKING_TOKENS"] = "0"
-    try:
-        res = invoke(prompt=user, system_prompt=system, provider=provider, capability="standard", timeout=timeout)
-    finally:
-        if prev is None:
-            os.environ.pop("MAX_THINKING_TOKENS", None)
-        else:
-            os.environ["MAX_THINKING_TOKENS"] = prev
+    Isolated: a verdict is a measurement, so none of the owner's harness
+    (CLAUDE.md, output style, hooks, MCP) reaches the judge. Thinking is off
+    because no budget is passed — not via the process environment."""
+    from okuro.bridge.isolated import invoke_isolated
+
+    res = invoke_isolated(user, system_prompt=system, provider=provider, capability="standard",
+                          timeout=timeout)
     if not (isinstance(res, dict) and res.get("success")):
         raise RuntimeError((res or {}).get("error") if isinstance(res, dict) else "invoke failed")
     text = (res.get("output") or "").strip()

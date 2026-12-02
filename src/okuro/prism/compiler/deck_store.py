@@ -7,7 +7,7 @@
 #   DeckDoc vs L1-L4 PrismTree), so it gets its own flat JSON store rather than
 #   overloading migration-versioned tables. The /api/prism/deck2 router reads +
 #   writes through here; apply_pick mirrors the frontend's applyPick (A/B swap).
-# index: deck_path | DeckDestinationError | assert_landed | save_deck | get_deck | list_decks | apply_pick | set_brand | delete_deck | STORE_DIR
+# index: deck_path | DeckDestinationError | assert_landed | save_deck | get_deck | for_share | list_decks | apply_pick | set_brand | delete_deck | STORE_DIR
 # AGENT_HEADER_END -->
 """Flat JSON store for compiled deck2 DeckDocs.
 
@@ -96,6 +96,22 @@ def get_deck(deck_id: str) -> Optional[dict[str, Any]]:
     if not p.exists():
         return None
     return json.loads(p.read_text())
+
+
+#: Keys of the stored ``source`` record that stay on this server. The build
+#: records who the deck was built for so re-tailoring can re-run it; a file
+#: that leaves okuro must not carry that name or person id (D-P1).
+STORE_ONLY_SOURCE_KEYS: tuple[str, ...] = ("recipients",)
+
+
+def for_share(doc: dict[str, Any]) -> dict[str, Any]:
+    """The deck as it may leave okuro: a copy without the store-only recipient
+    record. The stored deck is not modified."""
+    src = doc.get("source")
+    if not isinstance(src, dict):
+        return doc
+    kept = {k: v for k, v in src.items() if k not in STORE_ONLY_SOURCE_KEYS}
+    return {**doc, "source": kept}
 
 
 def list_decks() -> list[dict[str, Any]]:

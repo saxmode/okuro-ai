@@ -28,7 +28,9 @@ container — collide silently:
   install A is posted to install B's API, and B's answers are rendered
   as A's state;
 * a stdio MCP session keeps working (it is a child of the client, not of
-  the daemon), so the outage is invisible from inside a session.
+  the daemon), so the outage is invisible from inside a session. (Under the
+  relay the shim's entry switch asks this module first: a daemon that is not
+  this install's never receives the bearer, and the session starts in-process.)
 
 Measured 2026-09-16: after a reboot a second account's install won the
 race for 3090/13333/13334, the first account's three user units hit the
@@ -173,9 +175,11 @@ def install_identity(unit: Optional[str] = None) -> dict:
 
     edition = None
     try:
-        from okuro.ai_models.edition import detect_edition
+        # host_edition probes the GPUs (once per process); detect_edition()
+        # without a detection would read 0 GB and say "air" on every box
+        from okuro.ai_models.edition import host_edition
 
-        edition = detect_edition()
+        edition = host_edition()
     except Exception as exc:  # noqa: BLE001
         log.debug("install_identity: edition unavailable (%s)", exc)
 

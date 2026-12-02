@@ -1,0 +1,18 @@
+#!/bin/sh
+# okuro ComfyUI start (image CMD). The root file system is read-only in every
+# okuro container: ComfyUI's user / temp dirs live in /tmp, its output and
+# input dirs are OKURO_OUTPUT_DIR / OKURO_INPUT_DIR (a mount) or /tmp.
+# Extra args after the image: appended; COMFY_ARGS (the arch's flags) last.
+set -eu
+out="${OKURO_OUTPUT_DIR:-/tmp/comfy/output}"
+inp="${OKURO_INPUT_DIR:-/tmp/comfy/input}"
+mkdir -p /tmp/home /tmp/comfy/user /tmp/comfy/temp "$out" "$inp"
+set -- --listen "${COMFY_LISTEN:-0.0.0.0}" --port "${COMFY_PORT:-8188}" \
+    --user-directory /tmp/comfy/user --temp-directory /tmp/comfy/temp \
+    --output-directory "$out" --input-directory "$inp" "$@"
+for f in /etc/okuro/extra_model_paths.yaml /opt/okuro/layer/extra_model_paths.yaml; do
+    if [ -f "$f" ]; then set -- "$@" --extra-model-paths-config "$f"; fi
+done
+cd /opt/comfyui
+# shellcheck disable=SC2086  # COMFY_ARGS is a flag list by design
+exec python -s main.py "$@" ${COMFY_ARGS:-}

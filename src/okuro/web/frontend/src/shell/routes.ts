@@ -37,6 +37,7 @@ import { IA, topicIndex } from "./ia";
 import {
   PLACEHOLDER_SECTIONS,
   canonicalSectionSlug,
+  detailSectionIndex,
   sectionSlugs,
 } from "./views/sections";
 
@@ -92,6 +93,9 @@ export function resolveRoot(lastLocation?: string | null): string {
     // change can strand one, and sending someone to a redirect on every visit
     // is worse than sending them somewhere fixed.
     if (!r.redirect) return lastLocation;
+    // A RENAMED leaf is not stranded, it is respelled (`LEAF_RENAMES`): the
+    // same place, at the address the redirect already computed.
+    if (renamedLeaf(path)) return r.redirect;
   }
   return pathFor(FALLBACK_ROOT.topic, FALLBACK_ROOT.leaf);
 }
@@ -129,6 +133,16 @@ export function resolveEntry(
   search = "",
   lastLocation?: string | null,
 ): Resolved {
+  // A RENAMED LEAF is answered first: only its slug moved, so the tail and the
+  // WHOLE query carry, `view` included (`LEAF_RENAMES`). Its target is never a
+  // key of any table, so the recursion resolves in one step.
+  const renamed = renamedLeaf(pathname);
+  if (renamed) {
+    const q = new URLSearchParams(search).toString();
+    const to = q ? `${renamed}?${q}` : renamed;
+    return { ...resolveEntry(renamed, remembered, q ? `?${q}` : ""), redirect: to };
+  }
+
   // A live URL is answered before anything else, so a bookmark never falls
   // through to the forgiving unknown-path rule and lands somewhere generic.
   // `/work` and `/system` are NOT in that table: each is both a live path and a
@@ -180,8 +194,10 @@ export function resolveEntry(
     id: rawId,
     // Resolved against THIS leaf's sections — `?view=gantt` means something
     // under `work/tasks` and nothing under `know/notes`, and the router is the
-    // only place that knows which leaf is being addressed.
-    viewIndex: viewIndexFrom(search, topic, slugs[leafIndex]),
+    // only place that knows which leaf is being addressed. A detail address of
+    // a leaf that files its item page under one section selects that one
+    // (`DETAIL_SECTIONS`).
+    viewIndex: (rawId ? detailSectionIndex(topic, slugs[leafIndex]!) : null) ?? viewIndexFrom(search, topic, slugs[leafIndex]),
   };
 }
 
@@ -230,18 +246,21 @@ export const LEGACY: Record<string, string> = {
   // DELIVER — note /media is PODCAST, not MEDIA
   "/prism": "/deliver/prism",
   "/slides": "/deliver/slides",
-  "/studio": "/deliver/studio",
+  // STUDIO became PRODUCE (okuro-ai-abilities D4); the old leaf address too.
+  "/studio": "/deliver/produce",
+  "/deliver/studio": "/deliver/produce",
   "/media": "/deliver/podcast",
   "/assets": "/deliver/assets",
   "/resonance": "/deliver/resonance",
-  "/people": "/deliver/people",
+  // PEOPLE's live paths (`/people`, `/people-ng`) are NOT here: PEOPLE-NG was
+  // renamed PEOPLE (W5), and a renamed leaf's spellings carry their whole
+  // query, `view` included — `LEAF_RENAMES` below, not this table's rule.
   // SYSTEM — same exception as /work: legacy `/system` redirected to HEALTH,
   // so a `/system` bookmark means health, not the topic's first leaf.
   "/system": "/system/health",
   "/services": "/system/services",
   "/health": "/system/health",
   "/scheduled": "/system/scheduled",
-  "/models": "/system/models",
   "/stack": "/system/stacks",
   "/settings": "/system/settings",
   "/about": "/system/about",
@@ -252,7 +271,16 @@ export const LEGACY: Record<string, string> = {
   "/projects": "/work/projects",
   "/lessons": "/know/lessons",
   "/corpora": "/know/corpora",
+  "/sources": "/know/sources",
   "/ds-engine-codex": "/system/design",
+
+  // HOMED 2026-09-24. `/chat` was the fifth orphan: a full-page route declared
+  // in `app.tsx` above the splat, with no leaf, because homing it is an IA
+  // ruling. It is not in `UNHOMED` below because it was added after p2 named
+  // that set — which is precisely the drift an unhomed route accumulates. The
+  // owner placed it under WORK, so the address moves and the bookmark follows;
+  // the conversation tail is carried by `LEGACY_PREFIXES`.
+  "/chat": "/work/chat",
 
   // ADDED IN p2, AND IT IS `main`'S OWN DECISION EXPRESSED IN THIS GRAMMAR.
   // `/design-engine` is the OLD brand-authoring page. `main` deleted it in wave
@@ -294,16 +322,30 @@ export const LEGACY: Record<string, string> = {
  */
 export const LEGACY_VIEWS: Record<string, string> = {
   "/work/gantt": "/work/tasks?view=gantt",
+  // FILES is a section of CORPORA, not a leaf — KNOW is at 8/8.
+  "/files": "/know/corpora?view=files",
   "/prism/deck": "/deliver/prism?view=deck",
   "/settings/embed": "/system/settings?view=embed",
-  "/settings/stt": "/system/settings?view=stt",
-  "/settings/tts": "/system/settings?view=tts",
+  // Voice set-up moved into PRODUCE · Abilities (okuro-ai-abilities B12).
+  "/settings/stt": "/deliver/produce/listen?view=abilities",
+  "/settings/tts": "/deliver/produce/speak?view=abilities",
   // RULED BY THE OWNER 2026-09-14 (memory 0e3cfeaa): "redline lives at
   // /deliver/prism?view=redline&id=… — deep link preserved; DELIVER stays at
   // 8/8." The bare route is a section of PRISM; the document form is
   // `LEGACY_ID_VIEWS` below, because an id in the query would be the one thing
   // this grammar does not do.
   "/redline": "/deliver/prism?view=redline",
+  // MEDIA folded into PRODUCE's Made (okuro-ai-abilities D4).
+  "/deliver/media": "/deliver/produce?view=made",
+  // SYSTEM/MODELS retired into PRODUCE · Abilities (okuro-ai-abilities B12).
+  "/models": "/deliver/produce?view=abilities",
+  "/system/models": "/deliver/produce?view=abilities",
+  // About · Tiers. `/system/about/tiers` is the address the GPU page links to
+  // (team ruling 2026-10-03); under the grammar its tail would read as an id,
+  // so it is claimed here and lands on the TIERS section. `/about/tiers` is the
+  // legacy-shaped twin.
+  "/system/about/tiers": "/system/about?view=tiers",
+  "/about/tiers": "/system/about?view=tiers",
 };
 
 /**
@@ -338,7 +380,50 @@ export const LEGACY_PREFIXES: Record<string, string> = {
   "/repos": "/know/repos",
   "/slides": "/deliver/slides",
   "/tasks": "/work/tasks",
+  // `/chat/{sessionId}` — the tail is a session id, never a named sub-view.
+  "/chat": "/work/chat",
 };
+
+/**
+ * A LEAF WHOSE SLUG WAS RENAMED — the old spelling and the new one address the
+ * SAME things. PEOPLE-NG became PEOPLE on 2026-11-19 (owner, PEOPLE-PORT W5):
+ * the sections, the person ids and every query parameter (`?view=`, `&to=`,
+ * `&channel=`, `?edit=`, `?capture=`) mean what they meant; only the slug
+ * moved. So the redirect carries the WHOLE tail and the WHOLE query.
+ *
+ * A SEPARATE TABLE FROM `LEGACY`, because its rule on `view` is the opposite
+ * one. LEGACY maps an old address space onto a new one, so an incoming `view`
+ * names a section of the OLD page and `mergeSearch` drops it. Here the address
+ * space did not change, and dropping `view` would lose the section:
+ * `/deliver/people-ng?view=compose&to=p1` must open COMPOSE with the person
+ * picked, not MAP with a stray `to`. Todos filed before W5 carry the person
+ * path (`/deliver/people-ng/<id>?capture=survey`, `peer/people_triggers.py`),
+ * and the subtree moves with its prefix.
+ *
+ * `/people` is here too: the retired PEOPLE leaf's (N7) shell address is
+ * `/deliver/people` again, so its live path is just a short spelling of it.
+ * Its GRAPH section is a `SECTION_ALIASES` entry (`views/sections.ts`).
+ *
+ * NO TARGET IS EVER A KEY — that would loop — and `routes.test.ts` holds it.
+ */
+export const LEAF_RENAMES: Record<string, string> = {
+  "/deliver/people-ng": "/deliver/people",
+  "/people-ng": "/deliver/people",
+  "/people": "/deliver/people",
+};
+
+/**
+ * `pathname` under its leaf's new slug — prefix swapped, tail kept — or null
+ * when no renamed leaf owns it. Pure on the path: `resolveEntry` carries the
+ * query, so the table's invariant is testable without one.
+ */
+export function renamedLeaf(pathname: string): string | null {
+  const path = pathname.replace(/\/+$/, "") || "/";
+  for (const [from, to] of Object.entries(LEAF_RENAMES)) {
+    if (path === from || path.startsWith(`${from}/`)) return to + path.slice(from.length);
+  }
+  return null;
+}
 
 /**
  * THE QUERY SURVIVES A REDIRECT, AND IT IS ONE RULE IN ONE FUNCTION.
@@ -384,8 +469,8 @@ export const LEGACY_PREFIXES: Record<string, string> = {
  * resolves to section 0 anyway. Dropping it loses no information and cannot
  * select the wrong section; carrying it could.
  *
- * THE HASH IS NOT TOUCHED and is unchanged from before: `resolveEntry` never
- * receives one, so `<Navigate to>` drops the current fragment exactly as it did.
+ * THE HASH IS NOT THIS FUNCTION'S. `resolveEntry` never receives one; the
+ * fragment is carried at the one place a redirect is issued, by `mergeHash`.
  */
 export function mergeSearch(target: string, incoming = ""): string {
   if (!incoming || incoming === "?") return target;
@@ -414,6 +499,42 @@ export function mergeSearch(target: string, incoming = ""): string {
 }
 
 /**
+ * THE FRAGMENT SURVIVES A REDIRECT TOO — the other half of `mergeSearch`'s
+ * defect, and the same class.
+ *
+ * ---------------------------------------------------------------------------
+ * WHAT IT COST NOT TO HAVE THIS, measured 2026-09-21 in Chromium against a
+ * built dist, recording every `history` write from inside the page:
+ * ---------------------------------------------------------------------------
+ *   /prism/deck#d=L0&t=0              replaceState /deliver/prism?view=deck
+ *                                     (deck host NOT mounted yet), then the
+ *                                     deck parsed no cell and wrote #d=hero.
+ *                                     Every deep link opened the COVER, and
+ *                                     16 of the 23 viewer e2e tests went red.
+ *   /deliver/prism?view=deck#d=L0&t=0 no redirect, lands on the cell.
+ *
+ * The deck keeps its whole position in the fragment (`deck-app.tsx` parseHash:
+ * `#d=<row>&t=<topic>&m=grid`), and `pages/prism-deck.tsx` falls back to an
+ * `#id=` fragment for the deck itself — so a dropped fragment can also swap a
+ * real deck for the DEMO FIXTURE, the failure `mergeSearch` was written against.
+ *
+ * THE RULE IS HTTP's, not a new one. RFC 9110 §10.2.2: a redirect whose target
+ * has no fragment inherits the fragment of the request. A target that carries
+ * its own fragment keeps it. No table value carries one today, so in practice
+ * the request's fragment always rides along — on EVERY redirect branch of
+ * `resolveEntry`, not just the legacy tables, because the fragment is page state
+ * the shell never reads.
+ *
+ * A PURE FUNCTION rather than inline in `App.tsx`, for the same reason
+ * `mergeSearch` is one: the rule is testable without a router.
+ */
+export function mergeHash(target: string, incoming = ""): string {
+  if (target.includes("#")) return target;
+  if (!incoming || incoming === "#") return target;
+  return target + (incoming.startsWith("#") ? incoming : `#${incoming}`);
+}
+
+/**
  * Live `/assets?view=media` is the MEDIA leaf while bare `/assets` is ASSETS —
  * one path, two nav entries, distinguished only by the query. The resolver
  * therefore has to see the search string; resolving on pathname alone would
@@ -426,10 +547,29 @@ export function mergeSearch(target: string, incoming = ""): string {
  * make the return value depend on the caller's search string, and the table's
  * own invariant would no longer be testable in isolation.
  */
+/** Where PRODUCE's old ARENA section lives now: a view inside Models. */
+export const ARENA_IN_MODELS = "/deliver/produce?view=models&arena=1";
+
 export function legacyRedirect(pathname: string, search = ""): string | null {
   const path = pathname.replace(/\/+$/, "") || "/";
   if (path === "/assets" && new URLSearchParams(search).get("view") === "media") {
-    return "/deliver/media";
+    // MEDIA folded into PRODUCE's Made (okuro-ai-abilities D4).
+    return "/deliver/produce?view=made";
+  }
+  if (path === "/system/settings") {
+    // Voice set-up moved into PRODUCE · Abilities (okuro-ai-abilities B12):
+    // the old section addresses and the old settings tabs land on Speak/Listen.
+    const p = new URLSearchParams(search);
+    const v = p.get("view") ?? p.get("tab");
+    if (v === "tts" || v === "voices") return "/deliver/produce/speak?view=abilities";
+    if (v === "stt" || v === "dictation") return "/deliver/produce/listen?view=abilities";
+  }
+  if (path === "/deliver/produce" || path.startsWith("/deliver/produce/")) {
+    // ARENA IS A VIEW OF MODELS (owner 2026-11-28, batch 1 item 3 B): the old
+    // section address, from the leaf or from any of its detail paths (the arena
+    // has no item page), lands on it. `?tab=` is read as `?view=` (F6).
+    const p = new URLSearchParams(search);
+    if ((p.get("view") ?? p.get("tab")) === "arena") return ARENA_IN_MODELS;
   }
   if (LEGACY[path]) return LEGACY[path];
   if (LEGACY_VIEWS[path]) return LEGACY_VIEWS[path];
@@ -516,13 +656,13 @@ export const UNHOMED: readonly string[] = [
  * redone at every future IA change. Inverting the table the redirects already
  * live in costs nothing and keeps one source of truth.
  *
- * Built from `LEGACY` only. `LEGACY_VIEWS` values carry a query and a feature
- * prefix is a path; `LEGACY_PREFIXES` is covered because its two `from` values
- * are already `LEGACY` keys.
+ * Built from `LEGACY` and `LEAF_RENAMES`. `LEGACY_VIEWS` values carry a query
+ * and a feature prefix is a path; `LEGACY_PREFIXES` is covered because its two
+ * `from` values are already `LEGACY` keys.
  */
 const LEGACY_BY_TARGET: Map<string, string[]> = (() => {
   const m = new Map<string, string[]>();
-  for (const [from, to] of Object.entries(LEGACY)) {
+  for (const [from, to] of [...Object.entries(LEGACY), ...Object.entries(LEAF_RENAMES)]) {
     const list = m.get(to);
     if (list) list.push(from);
     else m.set(to, [from]);

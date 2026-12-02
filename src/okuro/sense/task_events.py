@@ -5,7 +5,7 @@
 #   decision log the compressor reads to produce decision-trace context
 #   for the next serial step. Orthogonal to role_handovers (Stream A) —
 #   that stays as per-subtask handover; this is per-decision.
-# index: imports | Body models | TaskEvent | append_event | list_events |
+# index: imports | Body models | body_prompt_rule/example | TaskEvent | append_event | list_events |
 #   active_decisions | _ConflictError | conflict_detect | _jsonl_mirror |
 #   AGENT_HEADER_END -->
 """Append-only typed event log per task (M2).
@@ -234,6 +234,18 @@ class BootstrapSizesBody(BaseModel):
     tunnels_bytes: int = Field(default=0, ge=0)
     legacy_mode: bool = False
     provider: str = Field(default="unknown", max_length=64)
+    # The assembler has emitted `half` and `total_chars` since the core/project
+    # split (2026-08-27) and pydantic dropped both at the door, the same silent
+    # loss as stage_timings above: live rows from 2026-10 carry neither, so a
+    # core row and a project row were indistinguishable except by size.
+    half: str = Field(default="", max_length=16)
+    total_chars: int = Field(default=0, ge=0)
+    # Subagent slice (2026-10-08). "full" = every section the half declares;
+    # "subagent" = contract.SUBAGENT_OMITTED_SECTIONS skipped. Rows written
+    # before the slice existed carry no key and read as "full", which is what
+    # they were.
+    slice: str = Field(default="full", max_length=16)
+    omitted_sections: list[str] = Field(default_factory=list)
 
 
 _BODY_MODELS: dict[str, type[BaseModel]] = {
@@ -250,6 +262,78 @@ _BODY_MODELS: dict[str, type[BaseModel]] = {
     "spawn_usage": SpawnUsageBody,
     "convergence_telemetry": ConvergenceTelemetryBody,
 }
+
+
+# ---------------------------------------------------------------------------
+# Prompt rendering — the body contract as the subagent reads it
+# ---------------------------------------------------------------------------
+#
+# THE PROMPT USED TO RE-DESCRIBE THESE MODELS BY HAND, and the copy drifted:
+# it said "(topic, choice, rationale, alternatives)" with no type, so agents
+# passed `alternatives` as one string; it gave `gap` as "(summary, affects)"
+# with no limit, so summaries ran past 400. 7 of 31 gate rejections across
+# seven spawns (artifact 238d50b1). The dispatcher now renders these lines
+# FROM the models above, so a changed Field is a changed prompt.
+
+#: The event types a producer subagent emits. The rest of _BODY_MODELS is
+#: written by the engine itself (compressor, reviewer, telemetry).
+PRODUCER_EVENT_TYPES = ("decision", "contract", "gap", "open_question", "supersedes")
+
+
+def _field_spec(name: str, field) -> str:
+    """One field as `name` + type + limit, from the pydantic FieldInfo.
+
+    Strings carry their max length in chars; LIST is a JSON list of strings.
+    The dispatcher states both conventions once above the rendered lines.
+    """
+    from typing import get_args, get_origin
+
+    max_len = next(
+        (m.max_length for m in field.metadata if hasattr(m, "max_length")), None
+    )
+    ann = field.annotation
+    if get_origin(ann) is list:
+        spec = f"`{name}` LIST"
+        if max_len is not None:
+            spec += f" ≤{max_len}"
+    elif get_origin(ann) is Literal:
+        spec = f"`{name}` one of " + "|".join(str(a) for a in get_args(ann))
+    elif ann is bool:
+        spec = f"`{name}` true/false"
+    else:
+        spec = f"`{name}` ≤{max_len}" if max_len is not None else f"`{name}`"
+    if not field.is_required():
+        spec += " (opt)"
+    return spec
+
+
+def body_prompt_rule(event_type: str) -> str:
+    """The body shape ``append_event`` enforces for ``event_type``, as one line."""
+    model = _BODY_MODELS[event_type]
+    return f"`{event_type}` — " + " · ".join(
+        _field_spec(n, f) for n, f in model.model_fields.items()
+    )
+
+
+def body_prompt_example(event_type: str) -> list[str]:
+    """``body={...}`` example line(s) for ``event_type``, from its model."""
+    from typing import get_origin
+
+    model = _BODY_MODELS[event_type]
+    fields = list(model.model_fields.items())
+    scalars = ", ".join(
+        f'"{n}": "..."' for n, f in fields if get_origin(f.annotation) is not list
+    )
+    lists = ", ".join(
+        f'"{n}": ["<one>", "<another>"]'
+        for n, f in fields if get_origin(f.annotation) is list
+    )
+    lines = [f"  body={{{scalars},"]
+    if lists:
+        lines.append(f"        {lists}}},  # LIST, never one string")
+    else:
+        lines[0] = lines[0][:-1] + "},"
+    return lines
 
 
 # ---------------------------------------------------------------------------
@@ -307,9 +391,10 @@ def _jsonl_path(task_id: str, tasks_dir: Path | None = None) -> Path | None:
     """Resolve the per-task events.jsonl path. None = no on-disk task dir."""
     if tasks_dir is None:
         try:
-            from okuro.orchestrator.config import Config
-            cfg = Config.load() if hasattr(Config, "load") else Config()
-            tasks_dir = getattr(cfg, "tasks_dir", None)
+            # load_config(), not Config.load() (never existed): the mirror
+            # was silently skipped whenever no tasks_dir was passed.
+            from okuro.orchestrator.config import load_config
+            tasks_dir = getattr(load_config(), "tasks_dir", None)
         except Exception:
             return None
     if tasks_dir is None:
@@ -318,6 +403,13 @@ def _jsonl_path(task_id: str, tasks_dir: Path | None = None) -> Path | None:
     if not base.exists():
         return None
     return base / "events.jsonl"
+
+
+def _redact(obj):
+    """No secret value in a task event, DB row or JSONL mirror."""
+    from okuro.keyring.redact import redact
+
+    return redact(obj)
 
 
 def _append_jsonl(path: Path, row: dict) -> None:
@@ -499,7 +591,7 @@ def append_event(
                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 ev.id, ev.task_id, ev.subtask_id, ev.from_role, ev.event_type,
-                json.dumps(ev.body), ev.supersedes, ev.confidence, ev.seq,
+                json.dumps(_redact(ev.body)), ev.supersedes, ev.confidence, ev.seq,
                 ev.created_at, ev.created_by,
             ),
         )
@@ -509,7 +601,7 @@ def append_event(
         # but does not unwind the DB insert.
         jsonl = _jsonl_path(task_id, tasks_dir=tasks_dir)
         if jsonl is not None:
-            _append_jsonl(jsonl, ev.model_dump())
+            _append_jsonl(jsonl, _redact(ev.model_dump()))
 
     return ev.id
 

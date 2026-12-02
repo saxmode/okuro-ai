@@ -2,17 +2,23 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: Managed-corpora API — add/sync/remove/list non-git document sources
-#   backing the /corpora web route. Fetch+index run in the background; the UI
-#   polls status. Includes a /detect probe so the form can resolve a pasted url
-#   before committing to it.
+#   backing the /corpora web route. A sync (one corpus or sync-all) is a
+#   durable corpus_sync job (okuro.jobs — restart-safe, progress, one per
+#   corpus: a second start is a 409 naming the running job); add still runs
+#   as a background task. The UI polls status or GET /api/jobs/{job_id}.
+#   Includes a /detect probe so the form can resolve a pasted url before
+#   committing to it.
 # index:
 #   models
 #   def _list_corpora
 #   def _detect
 #   def _add_corpus
+#   def _start_sync
 #   def _sync_corpus
 #   def _remove_corpus
 #   def _corpus_search
+#   def _corpus_attachments
+#   def _item_attachments
 # AGENT_HEADER_END -->
 """REST surface for managed corpora.
 
@@ -54,6 +60,12 @@ class CorpusAddRequest(BaseModel):
     workspace: str = "default"
     token_key: Optional[str] = None
     username: Optional[str] = None
+    #: None = local vision engine only · True = also cloud (explicit) · False = none
+    caption_images: Optional[bool] = None
+    #: None/True = attachments go through the files pipeline · False = none
+    ingest_attachments: Optional[bool] = None
+    #: also transcribe audio/video attachments (slow); default deferred
+    ingest_media: bool = False
 
 
 class CorpusOut(BaseModel):
@@ -75,12 +87,23 @@ class CorpusOut(BaseModel):
     last_synced_at: Optional[str] = None
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
+    #: the last sync's attachment summary (= last_change.attachments)
+    attachments: Optional[dict] = None
+
+
+def _out(rec: dict) -> CorpusOut:
+    return CorpusOut(**{**rec, "attachments": (rec.get("last_change") or {}).get("attachments")})
 
 
 class CorpusAccepted(BaseModel):
     id: str
     status: str
     message: str
+    #: the corpus_sync job (POST /{id}/sync) — poll GET /api/jobs/{job_id}
+    job_id: Optional[str] = None
+    kind: Optional[str] = None
+    label: Optional[str] = None
+    reason: Optional[str] = None
 
 
 class DetectRequest(BaseModel):
@@ -101,7 +124,7 @@ class DetectResult(BaseModel):
 def _list_corpora(workspace: Optional[str] = Query(None)) -> list[CorpusOut]:
     from okuro.corpus import list_corpora
 
-    return [CorpusOut(**c) for c in list_corpora(workspace)]
+    return [_out(c) for c in list_corpora(workspace)]
 
 
 @router.get("/source-types")
@@ -155,31 +178,30 @@ def _bg_add(payload: CorpusAddRequest) -> None:
             workspace=payload.workspace,
             token_key=payload.token_key,
             username=payload.username,
+            caption_images=payload.caption_images,
+            ingest_attachments=payload.ingest_attachments,
+            ingest_media=payload.ingest_media,
         )
     except Exception as exc:  # noqa: BLE001 — status persisted to the row by add_corpus
         logger.warning("corpus_add background job failed: %s", exc)
 
 
-def _bg_sync(corpus_id: str, full: bool = False) -> None:
-    from okuro.corpus import sync_corpus
+def _start_sync(corpus_ids: list[str], label: str, **opts) -> dict:
+    """A corpus_sync job — 409 (detail {message, job_id}) when one of the
+    corpora already has one queued or running, 503 when the runner refuses.
+    sync-all is ONE job that syncs its corpora one at a time (parallel fetch +
+    embed would hammer the shared embed service)."""
+    from okuro.jobs import JobRefused, knowledge
 
     try:
-        sync_corpus(corpus_id, full=full)
-    except Exception as exc:  # noqa: BLE001 — status persisted to the row by sync_corpus
-        logger.warning("corpus_sync background job failed: %s", exc)
+        return knowledge.start_corpus_sync(corpus_ids, label=label, **opts)
+    except knowledge.CorpusBusy as exc:
+        raise HTTPException(status_code=409, detail={"message": str(exc), "job_id": exc.job_id,
+                                                     "corpus_id": exc.corpus_id})
+    except JobRefused as exc:
+        from okuro.notify.errors import plain_error
 
-
-def _bg_sync_all(corpus_ids: list[str], full: bool = False) -> None:
-    """Sync corpora one at a time — same reasoning as repos: parallel fetch +
-    embed would hammer the shared embed service, and per-corpus status is
-    persisted so the UI's poll shows progress marching through the list."""
-    from okuro.corpus import sync_corpus
-
-    for cid in corpus_ids:
-        try:
-            sync_corpus(cid, full=full)
-        except Exception as exc:  # noqa: BLE001 — status persisted per row
-            logger.warning("corpus sync-all: %s failed: %s", cid, exc)
+        raise plain_error(503, "The sync could not start", exc, with_reason=True)
 
 
 @router.post("", response_model=CorpusAccepted, status_code=202)
@@ -222,17 +244,33 @@ def _add_corpus(payload: CorpusAddRequest, background: BackgroundTasks) -> Corpu
 
 
 @router.post("/sync-all", status_code=202)
-def _sync_all(background: BackgroundTasks,
-              workspace: Optional[str] = Query(None),
-              full: bool = Query(False, description="re-fetch every item and force re-index")) -> dict:
-    """Sync every managed corpus (optionally scoped to a workspace)."""
+def _sync_all(workspace: Optional[str] = Query(None),
+              full: bool = Query(False, description="re-fetch every item and force re-index"),
+              caption_images: Optional[bool] = Query(
+                  None, description="omit = local vision engine only; true = also cloud; "
+                                    "false = none"),
+              ingest_attachments: Optional[bool] = Query(
+                  None, description="omit/true = attachments through the files pipeline; "
+                                    "false = none"),
+              ingest_media: bool = Query(False, description="also transcribe audio/video "
+                                         "attachments (slow)")) -> dict:
+    """Sync every managed corpus (optionally scoped to a workspace) — one
+    corpus_sync job over every corpus that is not busy (status in flight or a
+    sync job already queued / running)."""
     from okuro.corpus import list_corpora
+    from okuro.jobs import knowledge
 
-    ids = [c["id"] for c in list_corpora(workspace) if c["status"] not in _BUSY]
+    ids = [c["id"] for c in list_corpora(workspace)
+           if c["status"] not in _BUSY and not knowledge.running_corpus_sync(c["id"])]
+    body: dict = {"accepted": len(ids), "ids": ids,
+                  "message": ("full re-fetch started" if full else "sync-all started")}
     if ids:
-        background.add_task(_bg_sync_all, ids, full)
-    return {"accepted": len(ids), "ids": ids,
-            "message": ("full re-fetch started" if full else "sync-all started")}
+        job = _start_sync(ids, f"sync {len(ids)} corpora" if len(ids) > 1 else "",
+                          full=full, caption_images=caption_images,
+                          ingest_attachments=ingest_attachments, ingest_media=ingest_media)
+        body.update({"job_id": job["job_id"], "kind": job["kind"], "label": job["label"],
+                     "status": job["status"], "reason": job["reason"]})
+    return body
 
 
 @router.get("/{corpus_id}", response_model=CorpusOut)
@@ -242,19 +280,59 @@ def _get_corpus(corpus_id: str) -> CorpusOut:
     rec = get_corpus(corpus_id)
     if not rec:
         raise HTTPException(status_code=404, detail="managed corpus not found")
-    return CorpusOut(**rec)
+    return _out(rec)
 
 
 @router.post("/{corpus_id}/sync", response_model=CorpusAccepted, status_code=202)
-def _sync_corpus(corpus_id: str, background: BackgroundTasks,
-                 full: bool = Query(False, description="re-fetch every item and force re-index")) -> CorpusAccepted:
-    from okuro.corpus import get_corpus
+def _sync_corpus(corpus_id: str,
+                 full: bool = Query(False, description="re-fetch every item and force re-index"),
+                 caption_images: Optional[bool] = Query(
+                     None, description="omit = local vision engine only; true = also cloud "
+                                       "(explicit opt-in); false = none"),
+                 estimate_captions: bool = Query(False, description="dry run: return the caption "
+                                                 "estimate (200), sync nothing"),
+                 ingest_attachments: Optional[bool] = Query(
+                     None, description="omit/true = attachments through the files pipeline; "
+                                       "false = none"),
+                 ingest_media: bool = Query(False, description="also transcribe audio/video "
+                                            "attachments (slow)"),
+                 estimate_attachments: bool = Query(False, description="dry run: return the "
+                                                    "attachment estimate (200), sync nothing")):
+    """Start a sync as a corpus_sync job (202 with ``job_id``; 409 with the
+    running job's id when this corpus already has one; the summaries land in
+    ``last_change.captions`` and ``last_change.attachments``, the job's result
+    and progress in GET /api/jobs/{job_id}), or — with ``estimate_captions`` and/or
+    ``estimate_attachments`` — answer the dry run synchronously (200,
+    ``{id, caption_estimate?, attachment_estimate?, dry_run}``): counts, nothing
+    downloaded, nothing synced."""
+    from fastapi.responses import JSONResponse
 
-    if not get_corpus(corpus_id):
+    from okuro.corpus import estimate_attachments_for, estimate_captions_for, get_corpus
+
+    rec = get_corpus(corpus_id)
+    if not rec:
         raise HTTPException(status_code=404, detail="managed corpus not found")
-    background.add_task(_bg_sync, corpus_id, full)
-    return CorpusAccepted(id=corpus_id, status="fetching",
-                          message=("full re-fetch started" if full else "sync started"))
+    if estimate_captions or estimate_attachments:
+        body: dict = {"id": corpus_id, "dry_run": True}
+        try:
+            if estimate_captions:
+                body["caption_estimate"] = estimate_captions_for(
+                    corpus_id, full=full, caption_images=caption_images)
+            if estimate_attachments:
+                body["attachment_estimate"] = estimate_attachments_for(
+                    corpus_id, full=full, ingest_media=ingest_media)
+        except Exception as exc:  # noqa: BLE001 — a source error is the caller's to see
+            raise HTTPException(status_code=502, detail=f"estimate failed: {exc}")
+        return JSONResponse(body)
+    job = _start_sync([rec["id"]], f"sync {rec.get('name') or rec['id']}", full=full,
+                      caption_images=caption_images, ingest_attachments=ingest_attachments,
+                      ingest_media=ingest_media)
+    running = job["status"] in ("running", "waiting_gpu")
+    message = ("full re-fetch started" if full else "sync started") if running else \
+        f"sync queued — {job['reason'] or job['status']}"
+    return CorpusAccepted(id=rec["id"], status="fetching" if running else "queued",
+                          message=message, job_id=job["job_id"], kind=job["kind"],
+                          label=job["label"], reason=job["reason"])
 
 
 @router.get("/{corpus_id}/search")
@@ -291,12 +369,33 @@ def _corpus_search(corpus_id: str, q: str = Query(..., min_length=1),
             {
                 "path": rel(r.file_path),
                 "score": float(r.relevance),
+                "score_scale": r.score_scale,
                 "snippet": r.snippet,
                 "purpose": r.purpose or None,
             }
             for r in results
         ],
     }
+
+
+@router.get("/{corpus_id}/attachments")
+def _corpus_attachments(corpus_id: str, item_key: Optional[str] = Query(None)) -> dict:
+    """Every attachment link of a corpus (or of one item with ``item_key``):
+    the link row (item_key, attachment_id, file_id, version, filename, status,
+    error, url, item_title, item_url) plus the file's title/kind/unit_count."""
+    from okuro.corpus import get_corpus, list_attachments
+
+    if not get_corpus(corpus_id):
+        raise HTTPException(status_code=404, detail="managed corpus not found")
+    return {"id": corpus_id, "item_key": item_key,
+            "attachments": list_attachments(corpus_id, item_key)}
+
+
+@router.get("/{corpus_id}/items/{item_key:path}/attachments")
+def _item_attachments(corpus_id: str, item_key: str) -> dict:
+    """One item's files (a page id, or a folder path relative to the corpus
+    root — '' is the root, reachable via ``/attachments?item_key=``)."""
+    return _corpus_attachments(corpus_id, item_key=item_key)
 
 
 @router.delete("/{corpus_id}")

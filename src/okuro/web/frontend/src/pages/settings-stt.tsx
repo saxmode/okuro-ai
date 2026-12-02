@@ -12,23 +12,25 @@ import {
 } from "@/lib/api";
 
 /**
- * /settings/stt — pick the dictation (speech-to-text) tier.
+ * /settings/stt — pick the dictation (speech-to-text) level.
  *
- * Tiers (air / plus / pro) and their descriptions come from the backend
- * (voice.tier.TIERS) — single source of truth. Selecting a tier PUTs
+ * Levels (light / standard / best) and their descriptions come from the
+ * backend (voice.tier.TIERS). The edition decides the highest level this
+ * machine runs (ai_models.model_for → `recommended`); levels above it, or
+ * above the OKURO_ENTITLEMENT stub, are locked. Selecting a level PUTs
  * /api/voice/stt/tier, which persists ~/.okuro/stt-config.yaml and takes
- * effect on the next dictation (no restart). Tiers above the subscription
- * entitlement are locked; OKURO_STT_TIER forces a tier for testing and, when
- * set, overrides this page (surfaced as a banner).
+ * effect on the next dictation (no restart). OKURO_STT_TIER forces a level for
+ * testing and, when set, overrides this page (surfaced as a banner).
  */
-export function SettingsSttPage() {
+/** `embedded`: inside PRODUCE · Abilities · Listen's folded Details (B12). */
+export function SettingsSttPage({ embedded = false }: { embedded?: boolean } = {}) {
   const qc = useQueryClient();
   const info = useQuery({ queryKey: ["stt", "tiers"], queryFn: sttApi.tiers });
 
   const setTier = useMutation({
     mutationFn: sttApi.setTier,
     onSuccess: (res) => {
-      toast.success(`Dictation tier: ${res.effective.toUpperCase()}`, {
+      toast.success(`Dictation level: ${res.effective.toUpperCase()}`, {
         description: res.stream_backend,
       });
       void qc.invalidateQueries({ queryKey: ["stt"] });
@@ -55,16 +57,16 @@ export function SettingsSttPage() {
   const data = info.data;
 
   return (
-    <div className="flex flex-col gap-6 p-6">
+    <div className={embedded ? "flex flex-col gap-6" : "flex flex-col gap-6 p-6"}>
       {/* R1 (86b8f1f0) — the shell renders `<h1 class="c-title">Settings</h1>`
           above this pane, so this sub-view drops its own h1. The sentence and
           the Back link stay, on one row, which is where the header had them.
           `text-fg-muted` rather than `text-tertiary` (kit todo c581c9b2). */}
       <div className="flex items-start justify-between gap-3">
         <p className="type-small min-w-0 flex-1 text-fg-muted">
-          Choose the speech-to-text model okuro uses when you record notes. Higher tiers are more accurate; the top tier needs a GPU.
+          Choose the speech-to-text model okuro uses when you record notes. Higher levels are more accurate; your edition decides the highest one.
         </p>
-        <div className="shrink-0">{
+        {!embedded && <div className="shrink-0">{
           <Link
             /* STT IS REACHED FROM THE DICTATION TAB (`settings.tsx:2922`), so that is
                  where Back goes. Before: `to="/settings"` — a bare legacy path that
@@ -76,7 +78,7 @@ export function SettingsSttPage() {
             <ArrowLeft size={12} />
             Back to Settings
           </Link>
-        }</div>
+        }</div>}
       </div>
 
       {data.reason === "env-override" && (
@@ -84,7 +86,7 @@ export function SettingsSttPage() {
           <AlertTriangle size={14} className="text-warning mt-0.5 shrink-0" />
           <div>
             <span className="text-fg-primary font-medium">
-              Tier is forced by <code>OKURO_STT_TIER</code>.
+              Level is forced by <code>OKURO_STT_TIER</code>.
             </span>{" "}
             <span className="text-fg-secondary">
               Dictation uses <b>{data.effective.toUpperCase()}</b> regardless of
@@ -98,7 +100,7 @@ export function SettingsSttPage() {
 
       <div className="flex flex-col gap-3">
         <div className="text-xs case-label tracking-wider text-fg-tertiary">
-          Tiers
+          Levels
         </div>
         {data.tiers.map((t) => (
           <TierCard
@@ -117,13 +119,13 @@ export function SettingsSttPage() {
 function EffectiveChip({ data }: { data: SttTiersResponse }) {
   const reasonLabel =
     data.reason === "auto"
-      ? "automatic (best your hardware allows)"
+      ? "automatic (what your edition gives)"
       : data.reason === "settings"
         ? "your choice"
         : "forced by env";
   return (
     <div className="rounded border border-border bg-surface-elevated p-4 flex flex-wrap items-center gap-x-6 gap-y-3 text-sm">
-      <Field label="Active tier">
+      <Field label="Active level">
         <span className="font-mono text-fg-primary case-label">{data.effective}</span>
         <span className="text-fg-tertiary"> · {reasonLabel}</span>
       </Field>
@@ -150,7 +152,7 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-const RANK: Record<SttTier, number> = { air: 0, plus: 1, pro: 2 };
+const RANK: Record<SttTier, number> = { light: 0, standard: 1, best: 2 };
 
 function TierCard({
   spec,
@@ -166,8 +168,9 @@ function TierCard({
   const isEffective = data.effective === spec.tier;
   const isSelected = data.selected === spec.tier;
   const isRecommended = data.recommended === spec.tier;
-  const locked = RANK[spec.tier] > RANK[data.entitled];
-  const overHardware = RANK[spec.tier] > RANK[data.recommended];
+  const notEntitled = RANK[spec.tier] > RANK[data.entitled];
+  const aboveEdition = RANK[spec.tier] > RANK[data.recommended];
+  const locked = notEntitled || aboveEdition;
 
   return (
     <div
@@ -194,7 +197,7 @@ function TierCard({
             )}
             {locked && (
               <Badge className="bg-warning-subtle text-warning">
-                <Lock size={11} /> okuro-{spec.tier}
+                <Lock size={11} /> {notEntitled ? "not entitled" : "above your edition"}
               </Badge>
             )}
           </div>
@@ -205,9 +208,9 @@ function TierCard({
           <div className="text-[11px] font-mono text-fg-tertiary mt-2">
             stream {spec.stream_model} · batch {spec.batch_model}
           </div>
-          {overHardware && !locked && (
-            <p className="text-[11px] text-warning mt-1.5">
-              Above this machine’s capability — may be slow or fail.
+          {aboveEdition && !notEntitled && (
+            <p className="text-[11px] text-fg-tertiary mt-1.5">
+              Above what your edition gives this machine (see System · About · Tiers).
             </p>
           )}
         </div>

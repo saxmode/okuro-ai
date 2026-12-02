@@ -109,7 +109,12 @@ def detect_python() -> dict:
 
 
 def detect_gpus() -> list[dict]:
-    """Detect NVIDIA GPUs via nvidia-smi."""
+    """Detect NVIDIA GPUs — this process's NVML session, else nvidia-smi."""
+    from okuro.system import nvml
+
+    devs = nvml.devices()
+    if devs is not None:
+        return [{"id": d.index, "hardware": d.name, "vram_mb": d.total_mib} for d in devs]
     if not shutil.which("nvidia-smi"):
         return []
     try:

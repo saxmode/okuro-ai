@@ -42,6 +42,7 @@ import time
 import uuid
 from pathlib import Path
 from okuro.db.engine import okuro_home
+from okuro.sense.providers._instruction_ledger import KNOWN_AGENT_LABELS
 
 TELEMETRY_DIR = okuro_home() / "telemetry"
 USAGE_FILE = TELEMETRY_DIR / "usage.jsonl"
@@ -63,7 +64,8 @@ _SESSION_CACHE_TTL = 60
 _PROCESS_START_TIME = time.time()
 _tool_call_count = 0
 
-_KNOWN_PROVIDERS = {"claude-code", "gemini", "codex", "cursor", "antigravity-cli", "unknown"}
+# Read from the one provider vocabulary (sense/providers/_instruction_ledger).
+_KNOWN_PROVIDERS = KNOWN_AGENT_LABELS | {"unknown"}
 
 
 def _lock_file(f):
@@ -149,9 +151,13 @@ def _my_provider() -> str:
     try:
         from okuro.sense.session_state import get_session_state
 
-        provider = get_session_state().get("provider")
+        st = get_session_state()
+        provider = st.get("provider")
         if provider and provider != "unknown":
             return provider
+        client = st.get("client_name")
+        if client and client != "unknown":
+            return client
     except Exception:
         pass
     return "unknown"
@@ -227,6 +233,14 @@ def get_session_info() -> dict:
     except Exception:
         pass
 
+    # ...and ONLY for stdio. A key the daemon serves (inline:, relay:, an /mcp
+    # transport id) with no session id in its state must answer "unknown": the
+    # daemon's markers name whichever session last bootstrapped in this
+    # process, so the fallback stamped an orchestrator subagent's progress with
+    # another session's id after every restart (its dict had lost session_id).
+    if not (cache_key == "stdio" or str(cache_key).startswith("agent:")):
+        return info
+
     if provider != "unknown":
         marker = _marker_path(provider)
         try:
@@ -287,7 +301,12 @@ def write_bootstrap_marker(provider: str = "unknown", task_hint: str = "") -> st
         _reported_path(provider).unlink(missing_ok=True)
     except OSError:
         pass
-    _session_cache = data
+    # A new session id must be what get_session_info answers AT ONCE, or the
+    # first calls of a re-bootstrapped or follow-on session (closeout.
+    # start_follow_on) are filed under the session that just ended for up to
+    # _SESSION_CACHE_TTL. This line used to rebind the per-key cache to `data`,
+    # which emptied it only by accident of the type mismatch; clear() says so.
+    _session_cache.clear()
     _session_cache_ts = time.time()
     _tool_call_count = 0
     return data["session_id"]
@@ -391,6 +410,17 @@ def log_call(
         "latency_ms": latency_ms,
         "ok": ok,
     }
+    # A relay call names its CHAT: `pid` is the shared daemon's, so the
+    # orchestrator's telemetry tail stamps presence on the chat's agent row
+    # from this field instead of on one row per daemon pid (option B).
+    try:
+        from okuro.sense.session_state import RELAY_KEY_PREFIX, relay_base_session
+
+        _relay = relay_base_session.get()
+        if _relay:
+            entry["relay_session"] = _relay[len(RELAY_KEY_PREFIX):]
+    except Exception:  # noqa: BLE001 — telemetry never fails a call
+        pass
     from okuro.sense.work_identity import resolve_session_type as _rst
 
     session_type = _rst()
@@ -424,7 +454,9 @@ def log_call(
     if subtask_role:
         entry["subtask_role"] = subtask_role
     if preview:
-        entry["preview"] = preview[:40]
+        from okuro.keyring.redact import redact_text  # before the cut
+
+        entry["preview"] = redact_text(preview)[:40]
     if arguments:
         entry["arg_keys"] = sorted(arguments.keys())
     try:
@@ -459,9 +491,16 @@ def rotate_if_needed(
     "a")`` and creates a new empty file. No risk of half-written entries in
     the archive — the archive is exactly whatever had been fsync'd before
     the rename.
+
+    A rotation that hit an OSError RAISES ``JobSkipped`` after the archive
+    sweep: returning None there read exactly like "below threshold, nothing to
+    do" (okuro.system.job_status; the next run retries).
     """
+    from okuro.system.job_status import JobSkipped
+
     target = path or USAGE_FILE
     rotated: Path | None = None
+    rotate_error: OSError | None = None
 
     try:
         _ensure_dir()
@@ -479,10 +518,10 @@ def rotate_if_needed(
             # there rely on NTFS ACLs, which we don't try to manage here.
             target.touch(mode=0o600, exist_ok=True)
             rotated = archive_path
-    except OSError:
-        # Rotation is best-effort — a transient FS error shouldn't kill
-        # the daemon task. The next invocation will retry.
-        return None
+    except OSError as exc:
+        # Rotation is best-effort — the archive sweep still runs below, and
+        # the next invocation retries. Reported after it, not swallowed.
+        rotate_error = exc
 
     # Always prune old archives, even if we didn't rotate this pass.
     try:
@@ -497,4 +536,6 @@ def rotate_if_needed(
     except OSError:
         pass
 
+    if rotate_error is not None:
+        raise JobSkipped(f"usage.jsonl rotation failed: {rotate_error}")
     return rotated

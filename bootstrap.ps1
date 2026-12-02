@@ -11,15 +11,18 @@ Idempotent + resumable: every step is skipped if already satisfied, so a
 re-run after a network drop continues where it left off.
 
 Usage:
-  .\bootstrap.ps1            # install or update
-  .\bootstrap.ps1 -Check     # report toolchain state, change NOTHING
+  .\bootstrap.ps1                   # install or update (asks first: Windows is untested)
+  .\bootstrap.ps1 -AcceptUntested   # same, without the question
+  .\bootstrap.ps1 -Check            # report toolchain state, change NOTHING
 
 Env overrides:
   OKURO_REPO_URL      git URL (default: public okuro-ai)
   OKURO_INSTALL_DIR   clone target (default: %USERPROFILE%\okuro-ai)
+  OKURO_ACCEPT_UNTESTED_WINDOWS=1   accept the untested-Windows warning
+                      (the only way through `irm | iex`, which takes no parameters)
 #>
 [CmdletBinding()]
-param([switch]$Check)
+param([switch]$Check, [switch]$AcceptUntested)
 
 $ErrorActionPreference = 'Stop'
 
@@ -71,6 +74,25 @@ if ($Check) {
     Write-Host ("  {0,-16} {1}" -f 'okuro checkout', $state)
     return
 }
+
+# --- Windows is not tested for this release ---------------------------------
+# README says so; this says it where it matters -- before the first change to
+# the machine. install.ps1 asks the same question and reads the same variable,
+# so a yes here is not asked again. Remove both blocks once a Windows run of
+# the release has passed.
+$UntestedFor = '3.3'
+if (-not ($AcceptUntested -or $env:OKURO_ACCEPT_UNTESTED_WINDOWS -eq '1')) {
+    Write-Host ''
+    Write-Warning "Windows is not tested for okuro $UntestedFor. Linux and macOS are."
+    $answer = ''
+    try { $answer = Read-Host "Windows is not tested for $UntestedFor -- continue? [y/N]" } catch { $answer = '' }
+    if ($answer -notmatch '^\s*(y|yes)\s*$') {
+        Write-Host 'Stopped -- nothing was changed.'
+        Write-Host 'To continue anyway: .\bootstrap.ps1 -AcceptUntested, or set OKURO_ACCEPT_UNTESTED_WINDOWS=1 first.'
+        return
+    }
+}
+$env:OKURO_ACCEPT_UNTESTED_WINDOWS = '1'
 
 Set-Content -Path $Log -Value '' -ErrorAction SilentlyContinue
 Step "okuro bootstrap starting (Windows) -- log: $Log"

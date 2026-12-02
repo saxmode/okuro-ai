@@ -2,7 +2,7 @@
 # <!-- AGENT_HEADER
 # role: code
 # purpose: Cluster-level defect mining — aggregate corroborated signals per cluster, synthesise lessons, write candidates.
-# index: imports | config | DefectSignal | ClusterProfile | profile_cluster | findings | _PROMPT | synthesise | validate_lesson | store_lessons | mine_cluster | mine_all
+# index: imports | config | DefectSignal | ClusterProfile | profile_cluster | findings | _PROMPT | synthesise | validate_lesson | store_lessons | mine_cluster | mining_order | mine_all
 # AGENT_HEADER_END -->
 """Tier-3: what a whole CLUSTER of sessions has in common that went wrong.
 
@@ -82,11 +82,33 @@ MAX_LESSONS_PER_CLUSTER = 2
 _MAX_EVIDENCE_SAMPLES = 12
 _MAX_FAILURE_SAMPLES = 10
 
-# Cosine similarity above which a synthesised lesson is treated as one okuro
-# already knows. Sits well below the near-duplicate band on purpose: two
-# lessons phrased differently about the same defect are the same lesson, and a
-# playbook that accumulates paraphrases is one nobody reads.
-DEDUP_SIMILARITY = 0.88
+# Cosine similarity at or above which a synthesised lesson is treated as one
+# okuro already knows — its evidence is MERGED into that row (M3) rather than
+# written as a new one. Two lessons phrased differently about the same defect
+# are the same lesson, and a playbook that accumulates paraphrases is one
+# nobody reads.
+#
+# 0.86 is MEASURED, not chosen: the 907 lessons embedded with okuro.embed
+# (Qwen3-Embedding-0.6B, document side as below) against the owner's 30-theme
+# grouping (artifact 4c3498da), replaying mining in id order — each lesson
+# against its nearest stored predecessor, same theme = correct merge:
+#
+#     threshold  precision  recall   (2026-11-24)
+#     0.88       1.000      0.006    the old value: merged 5 of 877
+#     0.87       0.950      0.108
+#     0.86       0.918      0.178    lowest with precision >= 0.90 in both
+#                                    halves of the sequence (0.932 / 0.907)
+#     0.85       0.885      0.255
+#     0.80       0.745      0.482
+#
+# Precision is what binds: most rows are retired, and a duplicate of a retired
+# row is DROPPED, so a wrong merge loses a distinct defect silently. The
+# measurement is censored — every row was written under 0.88, so the closest
+# paraphrases never became rows — and recall on new mining is therefore at
+# least what the table shows. Cosine alone cannot go much further: a lesson's
+# nearest same-theme neighbour sits at median 0.853, its nearest other-theme
+# one at 0.830.
+DEDUP_SIMILARITY = 0.86
 
 LESSON_CLASSES = ("instruction-defect", "role-pitfall", "protocol-gap",
                   "harness-bug")
@@ -158,15 +180,22 @@ class ClusterProfile:
     all_markers: set = field(default_factory=set)
     flagged: int = 0
     bodies_missing: int = 0
+    #: session id -> its independent run (lessons.RUN_KEY_SQL); a session absent here is its own run.
+    run_of: dict[str, str] = field(default_factory=dict)
+
+    def runs(self, sessions) -> int:
+        """Independent runs among ``sessions``: one fan-out of 40 subagents is ONE observation, not 40."""
+        return len({self.run_of.get(s, s) for s in sessions})
 
     def findings(self, threshold: int) -> list[DefectSignal]:
-        """Signals corroborated by at least ``threshold`` distinct sessions."""
+        """Signals corroborated by at least ``threshold`` independent runs (todo d8e54824 item 1: counted on
+        distinct sessions, one fan-out run could make a finding by itself — the M2 rule lessons already follow)."""
         out = [
             DefectSignal(key=key, sessions=frozenset(sids))
             for key, sids in self.signals.items()
-            if len(sids) >= threshold
+            if self.runs(sids) >= threshold
         ]
-        out.sort(key=lambda s: (-len(s.sessions), s.key))
+        out.sort(key=lambda s: (-self.runs(s.sessions), -len(s.sessions), s.key))
         return out
 
 
@@ -237,7 +266,23 @@ def profile_cluster(db, cluster_id: int) -> ClusterProfile:
         if summary:
             profile.summaries.append((sid, summary[:300]))
 
+    profile.run_of = run_keys(db, profile.session_ids)
     return profile
+
+
+def run_keys(db, session_ids) -> dict[str, str]:
+    """session id -> independent run key, by the ONE definition lessons count runs with (lessons.RUN_KEY_SQL)."""
+    from .lessons import RUN_KEY_SQL
+
+    sessions = sorted({str(s) for s in session_ids or ()})
+    if not sessions:
+        return {}
+    rows = db.fetchall(
+        f"SELECT e.value AS session_id, {RUN_KEY_SQL} AS run FROM json_each(?) e "
+        "LEFT JOIN agent_sessions s ON s.session_id = e.value",
+        (json.dumps(sessions, ensure_ascii=False),),
+    )
+    return {r["session_id"]: r["run"] for r in rows if r["run"]}
 
 
 _SYSTEM_PROMPT = (
@@ -459,10 +504,12 @@ def validate_lesson(candidate: dict, profile: ClusterProfile) -> tuple[dict | No
 
 
 def _existing_similar(db, text: str) -> int | None:
-    """Return the id of an existing lesson that already says this, or None.
+    """Return the id of the NEAREST existing lesson if it already says this.
 
     Embedding dedup rather than string matching: the model paraphrases, and two
-    phrasings of one defect must not both land in the playbook.
+    phrasings of one defect must not both land in the playbook. Any status
+    matches — a paraphrase of a retired lesson is still a paraphrase; what
+    happens next is :func:`~.lessons.merge_evidence`'s call.
 
     A failure to embed is NOT treated as "no duplicate" — it returns None and
     the caller writes the lesson, which is the safe direction: a duplicate is
@@ -486,6 +533,7 @@ def _existing_similar(db, text: str) -> int | None:
             f"""
             SELECT id, distance FROM {VEC_TABLE}
             WHERE embedding MATCH ? AND k = 3
+            ORDER BY distance
             """,
             (blob,),
         )
@@ -512,7 +560,12 @@ class MiningRun:
     clusters_with_findings: int = 0
     model_calls: int = 0
     lessons_written: int = 0
+    # duplicates = merged + dropped_retired: every synthesised lesson that
+    # paraphrased an existing row and so was not written as a new one.
     duplicates: int = 0
+    merged: int = 0
+    merged_sessions: int = 0
+    dropped_retired: int = 0
     prompt_chars: int = 0
     output_chars: int = 0
     rejected: list = field(default_factory=list)
@@ -529,7 +582,7 @@ def mine_cluster(db, cluster_id: int, run: MiningRun, *, threshold: int,
     Returns the ids written. A cluster with no corroborated finding returns
     early and costs NOTHING — no prompt is built and no model is called.
     """
-    from .lessons import store_candidate
+    from .lessons import merge_evidence, store_candidate
 
     profile = profile_cluster(db, cluster_id)
     run.clusters_profiled += 1
@@ -578,17 +631,11 @@ def mine_cluster(db, cluster_id: int, run: MiningRun, *, threshold: int,
                      cluster_id, reason)
             continue
 
-        duplicate = _existing_similar(db, lesson["lesson_text"])
-        if duplicate is not None:
-            run.duplicates += 1
-            log.info("mining: cluster %s lesson duplicates existing #%s",
-                     cluster_id, duplicate)
-            continue
-
         # Evidence is the sessions that asserted the findings this lesson is
         # measured by — not every session in the cluster. A lesson claiming
         # 400 evidence sessions when 6 showed the defect would make its own
-        # corroboration count meaningless.
+        # corroboration count meaningless. Computed BEFORE the dedup check
+        # because a duplicate now hands this evidence to the row it repeats.
         evidence: set = set()
         for finding in findings:
             if finding.key.startswith("marker:") and \
@@ -597,6 +644,27 @@ def mine_cluster(db, cluster_id: int, run: MiningRun, *, threshold: int,
         if not evidence:
             for finding in findings:
                 evidence |= set(finding.sessions)
+
+        duplicate = _existing_similar(db, lesson["lesson_text"])
+        outcome = (merge_evidence(db, duplicate, sorted(evidence))
+                   if duplicate is not None else None)
+        # A vec row whose lesson row is gone is no duplicate: store the lesson.
+        if outcome is not None and outcome.get("reason") != "missing":
+            # M3: the paraphrase CORROBORATES the row it repeats. Dropping it
+            # with its evidence (the old behaviour) froze every row at the
+            # sessions of the week it was written. A retired row is refused by
+            # merge_evidence and the duplicate is only counted.
+            run.duplicates += 1
+            if outcome["merged"]:
+                run.merged += 1
+                run.merged_sessions += outcome["added"]
+            else:
+                run.dropped_retired += 1
+            log.info("mining: cluster %s lesson duplicates #%s — %s",
+                     cluster_id, duplicate,
+                     f"merged {outcome['added']} sessions" if outcome["merged"]
+                     else f"not merged ({outcome['reason']})")
+            continue
 
         lesson_id = store_candidate(
             db,
@@ -609,6 +677,44 @@ def mine_cluster(db, cluster_id: int, run: MiningRun, *, threshold: int,
         run.lessons_written += 1
 
     return written
+
+
+def mining_order(db) -> list[int]:
+    """Every cluster, the ones with the most UNUSED evidence first (M5).
+
+    A background run makes at most ``bridge.spend_guard.MAX_CALLS_PER_RUN``
+    (20) paid calls (since 2026-10-09), and mining spends one per cluster with
+    a finding — 78 of 80 clusters on 2026-11-24. The ledger shows distill-
+    lessons at exactly 20 calls on 2026-11-15 and 2026-11-22. In plain
+    ``cluster_id`` order those 20 were whichever labels k-means numbered first,
+    which says nothing about where new sessions landed; measured on that day,
+    they held 94 of the 545 marker-carrying sessions started since 2026-10-08.
+    Ordered by sessions no lesson has used as evidence yet, the first 20 hold
+    511 of them.
+
+    "Unused" = a facet with markers whose session is in no
+    ``distill_lesson_evidence`` row. Ties and clusters with nothing new keep
+    ``cluster_id`` order and still run: a profile can yield a new lesson from
+    old evidence, and the spend guard, not this function, decides where a run
+    stops. Ordering only — nothing is skipped.
+    """
+    return [
+        int(r["cluster_id"])
+        for r in db.fetchall(
+            """
+            SELECT f.cluster_id,
+                   SUM(CASE WHEN f.markers IS NOT NULL
+                             AND f.markers NOT IN ('', '[]')
+                             AND f.session_id NOT IN (
+                                 SELECT session_id FROM distill_lesson_evidence)
+                            THEN 1 ELSE 0 END) AS unused
+            FROM distill_facets f
+            WHERE f.cluster_id IS NOT NULL
+            GROUP BY f.cluster_id
+            ORDER BY unused DESC, f.cluster_id
+            """
+        )
+    ]
 
 
 def mine_all(db=None, *, cluster_ids=None, threshold: int | None = None,
@@ -637,16 +743,7 @@ def mine_all(db=None, *, cluster_ids=None, threshold: int | None = None,
     limit = threshold if threshold is not None else min_corroboration()
 
     if cluster_ids is None:
-        cluster_ids = [
-            r["cluster_id"]
-            for r in db.fetchall(
-                """
-                SELECT DISTINCT cluster_id FROM distill_facets
-                WHERE cluster_id IS NOT NULL
-                ORDER BY cluster_id
-                """
-            )
-        ]
+        cluster_ids = mining_order(db)
     cluster_ids = list(cluster_ids)
     run.clusters_considered = len(cluster_ids)
 
@@ -676,6 +773,9 @@ def _as_dict(run: MiningRun) -> dict:
         "model_calls": run.model_calls,
         "lessons_written": run.lessons_written,
         "duplicates": run.duplicates,
+        "merged": run.merged,
+        "merged_sessions": run.merged_sessions,
+        "dropped_retired": run.dropped_retired,
         "prompt_chars": run.prompt_chars,
         "output_chars": run.output_chars,
         "rejected": run.rejected,

@@ -111,7 +111,8 @@ def save_asset(
     bg_target: str = "both",
 ) -> BrandAsset:
     """Persist uploaded bytes to disk + a metadata row. Returns the asset."""
-    brand_id = (brand_id or "default").strip() or "default"
+    from okuro.stack.registry import normalise_brand_ref
+    brand_id = normalise_brand_ref(brand_id) or "default"  # the brand's own id (A19)
     kind = kind if kind in _VALID_KINDS else "image"
     bg_target = bg_target if bg_target in _VALID_BG_TARGETS else "both"
     name = (name or "asset").strip() or "asset"
@@ -138,8 +139,9 @@ def list_assets(brand_id: Optional[str] = None, kind: Optional[str] = None) -> l
     clauses = []
     params: list = []
     if brand_id:
+        from okuro.stack.registry import normalise_brand_ref
         clauses.append("brand_id = ?")
-        params.append(brand_id)
+        params.append(normalise_brand_ref(brand_id))
     if kind:
         clauses.append("kind = ?")
         params.append(kind)

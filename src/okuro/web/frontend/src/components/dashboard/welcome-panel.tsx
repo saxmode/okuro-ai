@@ -3,7 +3,7 @@ import { Check, ChevronRight, Terminal, Sparkles, X, Wrench } from "lucide-react
 import { clsx } from "clsx";
 import { Link } from "react-router";
 import { onboardingApi } from "@/lib/api";
-import { usePulseData } from "@/hooks/use-activity-stream";
+import { useShellPulse } from "@/shell/components/PulseData";
 import { useRouteWithheld } from "@/lib/features-context";
 import type { InferenceCli } from "@/types/api";
 import { parseApiDate } from "@/lib/format";
@@ -32,7 +32,7 @@ export function WelcomePanel() {
   const [profile, setProfile] = useState<Record<string, unknown> | null>(null);
   const [dismissing, setDismissing] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  const { activity, connected } = usePulseData();
+  const { activity, connected } = useShellPulse();
 
   useEffect(() => {
     Promise.all([

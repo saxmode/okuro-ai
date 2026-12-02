@@ -17,25 +17,23 @@
  * `lazy()` returns a NEW type on every call and a new type remounts the subtree
  * mid-slide.
  *
- * The sessionStorage key is unchanged, deliberately: one reload budget shared by
- * every chunk in the app, not one per import site.
+ * ONE RELOAD BUDGET, AND IT IS TIME-BOUND (2026-10-04). This used to be a flag
+ * that any successful import cleared — so a page where one chunk loaded and
+ * another failed reloaded forever. The budget is now `autoReload`'s: at most
+ * one automatic reload per tab per 30 s, shared with the service-worker
+ * reload in sw-register.js. A failure inside the window surfaces normally.
  */
 
 import { lazy, type ComponentType } from "react";
+import { autoReload } from "./auto-reload";
 
-const KEY = "okuro:chunk-reloaded";
-
-/** Wrap a dynamic-import factory so the first module-script failure reloads once. */
+/** Wrap a dynamic-import factory so a module-script failure reloads — at most once per window. */
 export function retryOnce<T>(factory: () => Promise<T>): () => Promise<T> {
   return async () => {
     try {
-      const mod = await factory();
-      sessionStorage.removeItem(KEY);
-      return mod;
+      return await factory();
     } catch (err) {
-      if (!sessionStorage.getItem(KEY)) {
-        sessionStorage.setItem(KEY, "1");
-        window.location.reload();
+      if (autoReload()) {
         return await new Promise<T>(() => {}); // hold render until reload
       }
       throw err;

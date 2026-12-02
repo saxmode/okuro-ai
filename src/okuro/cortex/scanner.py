@@ -12,6 +12,7 @@
 #   class ScanConfig
 #   class Scanner
 #   def scan_directory
+#   def scan_generation
 #   class ScanError
 #   class ValidationError
 # AGENT_HEADER_END -->
@@ -221,20 +222,34 @@ class Scanner:
         self.config = config or ScanConfig()
         self.git = GitIntegration(root)
         self.detector = UpdateDetector()
-        self.matcher: ExclusionMatcher = build_matcher(
-            root,
-            extra_deny=self.config.exclude_patterns,
-            extra_keep=self.config.keep_overrides,
-            use_gitignore=self.config.use_gitignore,
+        self._matcher: Optional[ExclusionMatcher] = None
+        # Directories whose sidecar update_sidecars rewrote / could not write.
+        self.saved_dirs: set[Path] = set()
+        self.failed_dirs: set[Path] = set()
+
+    @property
+    def matcher(self) -> ExclusionMatcher:
+        """Built on first use: the stat-index path never asks for it (its
+        candidates are already classified), and building one walks the tree
+        for every .gitignore."""
+        if self._matcher is None:
+            self._matcher = build_matcher(
+                self.root,
+                extra_deny=self.config.exclude_patterns,
+                extra_keep=self.config.keep_overrides,
+                use_gitignore=self.config.use_gitignore,
+            )
+        return self._matcher
+
+    def scannable_name(self, file_path: Path) -> bool:
+        """The scanner's file-type rule alone (no exclusion check)."""
+        return (
+            file_path.suffix.lower() in self.SUPPORTED_EXTENSIONS
+            or file_path.name.lower() in self.SUPPORTED_FILENAMES
         )
 
     def should_scan(self, file_path: Path) -> bool:
-        ext = file_path.suffix.lower()
-        filename = file_path.name.lower()
-        if (
-            ext not in self.SUPPORTED_EXTENSIONS
-            and filename not in self.SUPPORTED_FILENAMES
-        ):
+        if not self.scannable_name(file_path):
             return False
 
         try:
@@ -278,7 +293,7 @@ class Scanner:
         for dirpath, dirnames, filenames in os.walk(
             self.root, topdown=True, followlinks=False, onerror=lambda _e: None
         ):
-            dirnames[:] = [d for d in dirnames if not self.matcher.is_pruned_dir(d)]
+            dirnames[:] = self.matcher.prune_dirs(dirpath, dirnames)
             for fname in filenames:
                 file_path = Path(dirpath) / fname
                 try:
@@ -310,10 +325,19 @@ class Scanner:
 
         new_header = None
         if update_reason.needs_update:
-            if parsed.purpose:
+            # The shared rule (purpose.derive_purpose) — the same one the
+            # enricher and the vector index use, so no subsystem writes a weak
+            # "<stem> module" over a title the file states itself. The weak
+            # forms below stay as the last resort: they are what tells the
+            # enricher a file says nothing about itself.
+            declared = current_header.purpose if current_header else None
+            stated = _derive(file_path, content, parsed.purpose, declared)
+            if stated:
+                purpose = stated
+            elif parsed.purpose:
                 purpose = parsed.purpose
-            elif current_header and current_header.purpose:
-                purpose = current_header.purpose
+            elif declared:
+                purpose = declared
             else:
                 purpose = f"{file_path.stem} module"
 
@@ -381,14 +405,23 @@ class Scanner:
                 # failures, could never stop it. That single loop was ~94% of
                 # cortex's model spend and cortex is ~89% of all daemon compute.
                 #
-                # The content hash is what makes this safe: once the file
-                # changes, the enriched purpose is genuinely stale and the
-                # parser's version correctly wins.
+                # A changed file is NOT a changed purpose. Until 2026-10-05 a
+                # new content hash dropped the enriched purpose, so every edit
+                # paid a model call for a paraphrase of the same meaning: 4,163
+                # of 4,202 repeat calls since the July fix were exactly that
+                # (orchestrator/engine.py — 33 calls, 33 wordings). The purpose
+                # is now kept until the file's STRUCTURE changes
+                # (purpose.structure_changed). It never outranks a purpose the
+                # file states itself: a docstring or title added later wins.
                 if (
                     prior is not None
                     and prior.generated_by.startswith("bridge/")
-                    and prior.content_hash == file_hash
                     and not _is_weak(prior.purpose)
+                    and _is_weak(entry.purpose)
+                    and (
+                        prior.content_hash == file_hash
+                        or not _structure_changed(prior.index, entry.index)
+                    )
                 ):
                     entry.purpose = prior.purpose
                     entry.generated_by = prior.generated_by
@@ -404,7 +437,9 @@ class Scanner:
             # killing the whole scan with a PermissionError.
             try:
                 sidecar.save(directory, existing)
+                self.saved_dirs.add(directory)
             except (PermissionError, OSError) as exc:
+                self.failed_dirs.add(directory)
                 # Foreign-owned subtrees (root-owned docker volumes, read-only
                 # mounts) can't be written to. Surface the failure so the
                 # Health page can show it instead of silently leaving the
@@ -419,13 +454,145 @@ class Scanner:
         return updated
 
 
+def scan_generation(config: ScanConfig) -> str:
+    """What a recorded "scanned at this stat" depends on besides the file."""
+    blob = repr((SCAN_RULES_VERSION, config.max_index_entries, config.generate_loc,
+                 config.generate_up, config.infer_parent, config.multiline_threshold,
+                 sorted(Scanner.SUPPORTED_EXTENSIONS), sorted(Scanner.SUPPORTED_FILENAMES)))
+    return hashlib.sha1(blob.encode()).hexdigest()[:16]
+
+
+#: Bump when scan_file starts producing different sidecar entries from the same
+#: bytes, so every file is scanned once more.
+SCAN_RULES_VERSION = 1
+
+
 def scan_directory(
     root: Path,
     incremental: bool = True,
     dry_run: bool = False,
     config: Optional[ScanConfig] = None,
+    changes=None,
+    deadline: Optional[float] = None,
 ) -> tuple[list[ScanResult], int]:
-    """Scan directory and update headers."""
+    """Scan directory and update headers.
+
+    ``incremental`` scans only what changed since the last scan, through the
+    stat index (okuro.cortex.changes): a file whose stat is unchanged is not
+    opened. ``changes`` is what the caller's pass already detected for this
+    root. ``incremental=False``, ``dry_run``, custom exclusion patterns or
+    ``OKURO_CORTEX_CHANGE_DETECTION=legacy`` take the old path (git markers,
+    or every file).
+    """
+    from . import changes as chm
+
+    custom = config is not None and (
+        config.exclude_patterns or config.keep_overrides or not config.use_gitignore)
+    if incremental and not dry_run and not custom and not chm.legacy_mode():
+        return _scan_changes(Path(root), config, changes, deadline)
+    return _scan_directory_legacy(root, incremental, dry_run, config)
+
+
+def _scan_changes(root: Path, config: Optional[ScanConfig], changes,
+                  deadline: Optional[float]) -> tuple[list[ScanResult], int]:
+    import logging
+    import os
+    import time
+
+    from . import changes as chm
+
+    log = logging.getLogger(__name__)
+    scanner = Scanner(root, config)
+    ch = changes if changes is not None else chm.detect(root)
+    if ch is None:
+        return [], 0
+    idx = chm.StatIndex(chm.CONSUMER_SCAN)
+    rules_changed = idx.check_generation(scan_generation(scanner.config))
+    root_s = str(root)
+    now = time.time()
+    if ch.complete:
+        rows = idx.rows_for_root(root_s)
+        # Seed from the old git marker only on the very first stat-index pass:
+        # after a rules change every file must be scanned again.
+        if not rows and not rules_changed and chm.seed_scan_rows(root, ch, idx):
+            rows = idx.rows_for_root(root_s)
+    else:
+        rows = idx.rows_for_paths(list(ch.candidates) + list(ch.gone))
+        rows.update(idx.pending_for_root(root_s, now))
+
+    exts, names = Scanner.SUPPORTED_EXTENSIONS, Scanner.SUPPORTED_FILENAMES
+
+    def scannable(p: str) -> bool:
+        base = os.path.basename(p).lower()
+        return os.path.splitext(base)[1] in exts or base in names
+
+    todo: dict[str, chm.FileStat] = {
+        p: st for p, st in ch.candidates.items()
+        if scannable(p) and chm.stale(rows.get(p), st, now=now)
+    }
+    if not ch.complete:
+        for p, r in rows.items():
+            if p not in todo and p not in ch.gone and r.recheck_after and r.recheck_after <= now:
+                st = chm.FileStat.at(p)
+                if st is not None:
+                    todo[p] = st
+    gone = chm.gone_paths(ch, rows, idx)
+    if gone:
+        idx.forget(gone)  # the sidecar entry stays, as it always has
+
+    results: list[ScanResult] = []
+    updates: list[ScanResult] = []
+    processed: list[tuple[str, chm.FileStat, Optional[str]]] = []
+    for p in sorted(todo):
+        if deadline is not None and time.monotonic() >= deadline:
+            break  # not recorded: the next pass picks them up
+        st = todo[p]
+        h = chm.hash_file(p)
+        row = rows.get(p)
+        if row is not None and h is not None and row.content_hash == h and row.state == chm.STATE_DONE:
+            idx.record(p, root_s, st, content_hash=h)  # touched, bytes unchanged
+            continue
+        try:
+            result = scanner.scan_file(Path(p))
+        except Exception as e:  # noqa: BLE001 — one file must not stop the root
+            log.warning("cortex scan: %s failed: %s", p, e)
+            continue
+        if result.new_header is not None:
+            validation = validate_header(result.new_header, result.file_path)
+            if not validation.valid:
+                log.warning("cortex scan: invalid header for %s: %s",
+                            p, "; ".join(validation.errors))
+                result.new_header = None
+        results.append(result)
+        processed.append((p, st, h))
+        if result.update_reason.needs_update and result.new_header is not None:
+            updates.append(result)
+
+    updated = scanner.update_sidecars(updates) if updates else 0
+    for d in scanner.saved_dirs:
+        ch.touch_sidecar(str(d))
+    retry_at = time.time() + 86400
+    failed = {str(d) for d in scanner.failed_dirs}
+    for p, st, h in processed:
+        idx.record(p, root_s, st, content_hash=h,
+                   recheck_after=retry_at if os.path.dirname(p) in failed else None)
+    idx.flush()
+    if updated:
+        try:
+            from . import coverage as _coverage
+            _coverage.invalidate()
+        except Exception:
+            pass
+    return results, updated
+
+
+def _scan_directory_legacy(
+    root: Path,
+    incremental: bool = True,
+    dry_run: bool = False,
+    config: Optional[ScanConfig] = None,
+) -> tuple[list[ScanResult], int]:
+    """The pre-stat-index scan: git markers when incremental, else every file."""
     scanner = Scanner(root, config)
     files = scanner.discover_files(incremental)
 
@@ -481,6 +648,30 @@ def _is_weak(purpose: str) -> bool:
         from .purpose import is_weak_purpose
 
         return is_weak_purpose(purpose)
+    except Exception:
+        return True
+
+
+def _derive(
+    file_path: Path, content: str, parsed_purpose: Optional[str], declared: Optional[str],
+) -> Optional[str]:
+    """purpose.derive_purpose, imported lazily like :func:`_is_weak`. A scanner
+    that cannot import it falls back to the parser's purpose alone."""
+    try:
+        from .purpose import derive_purpose
+
+        return derive_purpose(file_path, content, parsed_purpose, declared)
+    except Exception:
+        return None
+
+
+def _structure_changed(old_index: list[str], new_index: list[str]) -> bool:
+    """purpose.structure_changed; fails toward "changed" (regenerate) if the
+    import fails, which is the pre-2026-10-05 behaviour."""
+    try:
+        from .purpose import structure_changed
+
+        return structure_changed(old_index, new_index)
     except Exception:
         return True
 

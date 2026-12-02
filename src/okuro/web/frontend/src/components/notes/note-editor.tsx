@@ -1,6 +1,6 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
 import { EditorView, keymap, placeholder as cmPlaceholder } from "@codemirror/view";
-import { EditorState } from "@codemirror/state";
+import { Annotation, EditorState } from "@codemirror/state";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { markdown } from "@codemirror/lang-markdown";
 import {
@@ -27,6 +27,12 @@ interface NoteEditorProps {
   placeholder?: string;
   className?: string;
 }
+
+/** A change the PAGE pushed in (a note opened, a drawing embedded): it is the page's, never
+ *  the person's — onChange stays silent, so opening a note never writes it (class A11,
+ *  __tests__/correctness/editor-no-write-on-open.test.ts). The same rule prompt-field's
+ *  FromPrompt keeps. */
+const FromValue = Annotation.define<boolean>();
 
 /** [[ ]] autocomplete: fires while typing inside an unclosed [[…, completing
  *  to an existing note title and closing the brackets. */
@@ -165,7 +171,9 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(
             cmPlaceholder(placeholder ?? "Write markdown… use [[Title]] to link notes."),
             theme,
             EditorView.updateListener.of((u) => {
-              if (u.docChanged) onChangeRef.current(u.state.doc.toString());
+              if (u.docChanged && !u.transactions.some((t) => t.annotation(FromValue))) {
+                onChangeRef.current(u.state.doc.toString());
+              }
             }),
             EditorView.domEventHandlers({
               paste: (event, view) => {
@@ -202,7 +210,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(
       if (!view) return;
       const current = view.state.doc.toString();
       if (value !== current) {
-        view.dispatch({ changes: { from: 0, to: current.length, insert: value } });
+        view.dispatch({ changes: { from: 0, to: current.length, insert: value }, annotations: FromValue.of(true) });
       }
     }, [value]);
 

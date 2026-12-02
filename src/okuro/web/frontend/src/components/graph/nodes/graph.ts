@@ -1,4 +1,4 @@
-// @ts-nocheck
+// @ts-nocheck  — born untyped (see its creating commit); typing it is tracked debt, not a silence anyone chose here. Measured 2026-10-01: the five files carrying this line produce 951 tsc errors between them, almost all implicit-any. Remove this line only together with that work.
 // <!-- AGENT_HEADER
 // role: code
 // purpose: okuro-flow — pure graph constants + helpers (ported verbatim from
@@ -24,34 +24,26 @@ export const TC = {
   asset: "var(--fd-t-asset)",
 };
 export const TYPES = Object.keys(TC);
-// node categories -> header colour. Values reference the canonical
-// --fd-cat-* CSS vars (graph/graph.css) so the canvas, mermaid export, and
-// stylesheet share one source of truth; hex kept as fallback for any context
-// that renders before the stylesheet loads.
+// node categories -> header colour, straight from the design engine (owner
+// ruling 2026-10-05): the five hued categories ARE the engine's standard
+// category set, the greys are its foreground ladder. No fallback hex — the
+// engine sheet always declares these on :root, and a fallback is how a retired
+// colour outlives its kit.
 export const CAT = {
-  process: "var(--fd-cat-process, #4aa3ff)",
-  input: "var(--fd-cat-input, #46d17a)",
-  output: "var(--fd-cat-output, #ffc24d)",
-  decision: "var(--fd-cat-decision, #ff6fae)",
-  note: "var(--fd-cat-note, #9aa0aa)",
-  title: "var(--fd-cat-title, #e8eaf0)",
-  mdnote: "var(--fd-cat-mdnote, #9aa0aa)",
-  group: "var(--fd-cat-group, #b07cff)",
+  process: "var(--category-1)",
+  input: "var(--category-2)",
+  output: "var(--category-3)",
+  decision: "var(--category-4)",
+  note: "var(--color-foreground-tertiary)",
+  title: "var(--color-foreground-primary)",
+  mdnote: "var(--color-foreground-tertiary)",
+  group: "var(--category-5)",
 };
 
-// 16 calculated swatches: evenly-spaced hues tuned for the dark canvas
-function hsl2hex(h, s, l) {
-  s /= 100;
-  l /= 100;
-  const a = s * Math.min(l, 1 - l);
-  const f = (n) => {
-    const k = (n + h / 30) % 12;
-    const c = l - a * Math.max(-1, Math.min(k - 3, Math.min(9 - k, 1)));
-    return Math.round(255 * c).toString(16).padStart(2, "0");
-  };
-  return "#" + f(0) + f(8) + f(4);
-}
-export const PALETTE = Array.from({ length: 16 }, (_, i) => hsl2hex(i * 22.5, 70, 63));
+// The colours an author may pick for a node are the engine palette's SLOTS —
+// the five categories plus the kit's additional colours — and are offered by
+// lib/palette `availableSlots()`. The 16 generated hues that lived here
+// (hsl2hex, PALETTE) are retired with the ruling.
 
 export const POS = {
   left: Position.Left,
@@ -449,6 +441,31 @@ export function fitContainers(srcNodes) {
       }
     });
   return nn;
+}
+
+// Figma WASD align — where each selected node goes when its `dir` edge snaps
+// to the selection's extreme. Pure geometry, shared by both editors; null when
+// fewer than two are selected (nothing to align against). Default sizes are
+// /flow's (230 × 150) for a node the canvas has not measured yet.
+export function alignPositions(sel, dir) {
+  if (!sel || sel.length < 2) return null;
+  let pos;
+  if (dir === "left") {
+    const m = Math.min(...sel.map((n) => n.position.x));
+    pos = (n) => ({ x: m, y: n.position.y });
+  } else if (dir === "right") {
+    const m = Math.max(...sel.map((n) => n.position.x + mw(n, 230)));
+    pos = (n) => ({ x: m - mw(n, 230), y: n.position.y });
+  } else if (dir === "top") {
+    const m = Math.min(...sel.map((n) => n.position.y));
+    pos = (n) => ({ x: n.position.x, y: m });
+  } else {
+    const m = Math.max(...sel.map((n) => n.position.y + mh(n, 150)));
+    pos = (n) => ({ x: n.position.x, y: m - mh(n, 150) });
+  }
+  const out = {};
+  for (const n of sel) out[n.id] = pos(n);
+  return out;
 }
 
 export { mw, mh };

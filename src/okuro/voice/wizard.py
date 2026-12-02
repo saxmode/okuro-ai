@@ -54,21 +54,25 @@ import yaml
 
 from .config import default_config_path
 
-# The two provider keys okuro voice needs. Adding a third provider later =
-# extend this table. Signup URLs are printed verbatim so the user can
-# click through a terminal that supports link detection.
-REQUIRED_KEYS: list[tuple[str, str, str]] = [
-    (
-        "deepgram_api_key",
-        "Deepgram (speech-to-text, Nova-3)",
-        "https://console.deepgram.com/signup",
-    ),
-    (
-        "elevenlabs_api_key",
-        "ElevenLabs (text-to-speech, Flash v2.5)",
-        "https://elevenlabs.io/app/sign-up",
-    ),
-]
+# The two provider keys okuro voice needs, by key-catalog id. Names, labels
+# and signup URLs come from okuro/keys/catalog.yaml (single source of truth);
+# adding a third provider = one catalog entry + one id here. Signup URLs are
+# printed verbatim so the user can click through a terminal that supports
+# link detection.
+_VOICE_ENTRIES: tuple[str, ...] = ("deepgram", "elevenlabs")
+
+
+def _required_keys() -> list[tuple[str, str, str]]:
+    from okuro.keys.catalog import entry
+
+    rows = []
+    for eid in _VOICE_ENTRIES:
+        e = entry(eid)
+        rows.append((e.canonical, f"{e.label} — {e.unlocks}", e.get_url or ""))
+    return rows
+
+
+REQUIRED_KEYS: list[tuple[str, str, str]] = _required_keys()
 
 
 @dataclass

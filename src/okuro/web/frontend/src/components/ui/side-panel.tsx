@@ -1,7 +1,8 @@
-import { type ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
 import { Sheet, SheetContent, SheetTitle } from "./sheet";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { cn } from "@/lib/utils";
+import { useConfigOpener } from "@/shell/components/PageTitle";
 
 /**
  * SidePanel — one primitive, two layouts.
@@ -13,8 +14,9 @@ import { cn } from "@/lib/utils";
  *    takes the full width) and instead portals the same children into a
  *    slide-over Sheet, summoned via `open`/`onOpenChange`.
  *
- * Pages pair this with <MobilePanelTrigger> in a `md:hidden` toolbar to drive
- * the open state. Breakpoint matches Tailwind `md`, so the JS swap here and
+ * A page opens it on a phone with the `opener` prop, which hands it to the
+ * frame's config opener (the bottom-right circle). <MobilePanelTrigger> is the
+ * older inline button and remains only where there is no frame to draw one. Breakpoint matches Tailwind `md`, so the JS swap here and
  * the CSS-hidden trigger never disagree.
  */
 interface SidePanelProps {
@@ -40,6 +42,14 @@ interface SidePanelProps {
    * sheet out over the app instead, on a ground it never belonged to.
    */
   container?: HTMLElement | null;
+  /**
+   * PUBLISH THIS PANEL TO THE FRAME'S CONFIG OPENER on a phone — the owner,
+   * 2026-09-26: one bottom-right circle opens a page's side panel, on every
+   * page. The value names the panel ("library", "filters"). Leave it unset for
+   * a panel that opens because something was SELECTED (a detail view): that is
+   * not a setting, and a leaf has one opener, not one per panel.
+   */
+  opener?: string;
   children: ReactNode;
 }
 
@@ -52,9 +62,19 @@ export function SidePanel({
   sheetClassName,
   contentClassName = "p-4",
   container,
+  opener,
   children,
 }: SidePanelProps) {
   const isMobile = useIsMobile();
+
+  const openerSlot = useMemo(
+    () =>
+      isMobile && opener && onOpenChange
+        ? { label: opener, open, onToggle: () => onOpenChange(!open) }
+        : null,
+    [isMobile, opener, open, onOpenChange],
+  );
+  useConfigOpener(openerSlot);
 
   if (!isMobile) {
     return <aside className={desktopClassName}>{children}</aside>;

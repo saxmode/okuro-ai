@@ -14,15 +14,24 @@
  *   - Border: supersedes-chain head gets accent ring
  *   - Edge:  solid=parent, dashed=supersedes, dotted=tunnel,
  *            thick=memory_ref, labeled=kg_triple, thin-tertiary=progress_ref
+ *
+ * THE DOCK (component.dock, owner K2B): the graph's one instrument, home
+ * bottom-centre — its view group: Legend (shows the key top-right, accent ring
+ * while it shows) and Zoom (− · per cent · + · Fit in the line); no zoom
+ * controls and no legend toggle in the canvas corner. The first fit frames the
+ * graph inside the part the Dock and the shell leave free.
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { Info, Network } from "lucide-react";
+import { useCanvasZoom, useFirstFitInsideChrome } from "@/components/graph/canvas";
+import { Dock, dockZoomItem } from "@/components/ui/dock";
 import { useGraphColorMode } from "@/lib/graph-theme";
+import { useCopresenceTarget } from "@/shell/chat/copresence";
 import {
   ReactFlow,
   ReactFlowProvider,
   Background,
-  Controls,
   Handle,
   Position,
   useReactFlow,
@@ -213,15 +222,52 @@ const EDGE_WIDTH = {
   progress_ref: 1,
 } as const;
 
+// ── The lens (owner D15 A, 2026-11-27) ───────────────────────────────
+//
+// Measured: 841 nodes span ~9,600 flow px and fit whole only at 2 % zoom (cards
+// 3–5 px dots). A big graph opens on its most connected nodes; the Dock's
+// "Most connected" tool shows all of them. The picked node always stays in.
+
+export const LENS_SIZE = 200;
+
+export function lensOf<N extends { id: string }>(nodes: readonly N[], edges: readonly KnowledgeEdge[],
+  keep: string | null | undefined, size = LENS_SIZE): { nodes: N[]; edges: KnowledgeEdge[] } {
+  if (nodes.length <= size) return { nodes: [...nodes], edges: [...edges] };
+  const ids = new Set(nodes.map((n) => n.id));
+  const degree = new Map<string, number>();
+  for (const e of edges) {
+    if (!ids.has(e.source) || !ids.has(e.target)) continue;
+    degree.set(e.source, (degree.get(e.source) ?? 0) + 1);
+    degree.set(e.target, (degree.get(e.target) ?? 0) + 1);
+  }
+  // most connected first; ties keep the caller's order (stable sort)
+  const ranked = nodes.map((n, i) => ({ n, i })).sort((a, b) => (degree.get(b.n.id) ?? 0) - (degree.get(a.n.id) ?? 0) || a.i - b.i);
+  const kept = new Set(ranked.slice(0, size).map((r) => r.n.id));
+  if (keep && ids.has(keep)) kept.add(keep);
+  return {
+    nodes: nodes.filter((n) => kept.has(n.id)),
+    edges: edges.filter((e) => kept.has(e.source) && kept.has(e.target)),
+  };
+}
+
 // ── Main component ───────────────────────────────────────────────────
 
 export function UnifiedGraph({
-  nodes,
-  edges,
+  nodes: allNodes,
+  edges: allEdges,
   onSelect,
   selectedId,
 }: UnifiedGraphProps) {
+  const [lens, setLens] = useState(true);
+  const big = allNodes.length > LENS_SIZE;
+  const { nodes, edges } = useMemo(
+    () => (lens && big ? lensOf(allNodes, allEdges, selectedId) : { nodes: allNodes, edges: allEdges }),
+    [lens, big, allNodes, allEdges, selectedId],
+  );
   const graphColorMode = useGraphColorMode();
+  const surfaceRef = useRef<HTMLDivElement | null>(null);
+  /** The key (what the colours and the lines mean): the Dock's Legend shows it. */
+  const [legend, setLegend] = useState(false);
   // Stable signature of node ids so we only re-layout when the set changes.
   const idSig = useMemo(
     () => nodes.map((n) => n.id).sort().join("|"),
@@ -277,15 +323,20 @@ export function UnifiedGraph({
     [edges],
   );
 
+  /* THE CALLER SIZES THE CANVAS, AND THE GROUND SHOWS THROUGH IT.
+     Was `h-[leaf*0.68]` + `bg-surface-subtle`: measured 2026-11-02 the box
+     stopped 300-670px short of its column (1440..2560 wide) and painted
+     rgb(11,11,11) over a transparent chain — the only one of the seven
+     <ReactFlow> mounts whose wrapper paints a ground. The `--xy-*` bridge
+     (globals.css) already makes the canvas itself transparent. */
   return (
-    <div className="relative h-[calc((100dvh-var(--sh-strip-h,56px))*0.68)] w-full overflow-hidden rounded-sm border border-border-subtle bg-surface-subtle">
+    <div ref={surfaceRef} className="relative h-full w-full overflow-hidden rounded-sm border border-border-subtle">
       <ReactFlowProvider>
         <ReactFlow
           nodes={rfNodes}
           edges={rfEdges}
           nodeTypes={nodeTypes}
-          fitView
-          fitViewOptions={{ padding: 0.15, maxZoom: 1.25 }}
+          // no fitView here: the first fit is the Dock's useFirstFitInsideChrome, inside the chrome
           minZoom={0.1}
           maxZoom={2.5}
           proOptions={{ hideAttribution: true }}
@@ -301,16 +352,55 @@ export function UnifiedGraph({
           colorMode={graphColorMode}
         >
           <Background gap={32} size={1} color="var(--color-border-subtle)" />
-          <Controls
-            showInteractive={false}
-            className="!bg-surface !border !border-border-subtle"
-          />
-          <Legend />
+          <Legend open={legend} />
           <LayerLegend nodes={nodes} />
           <FocusController selectedId={selectedId ?? null} positions={positions} />
         </ReactFlow>
+        <GraphDock surfaceRef={surfaceRef} legend={legend} onLegend={() => setLegend((v) => !v)}
+          lens={big ? { on: lens, shown: nodes.length, total: allNodes.length, toggle: () => setLens((v) => !v) } : null} />
       </ReactFlowProvider>
     </div>
+  );
+}
+
+// ── The Dock ─────────────────────────────────────────────────────────
+//
+// Inside the provider (the zoom is this canvas's), beside React Flow's
+// element in the graph's box: its home slot is the inset every Fit keeps clear.
+
+function GraphDock({ surfaceRef, legend, onLegend, lens }: {
+  surfaceRef: RefObject<HTMLDivElement | null>;
+  legend: boolean;
+  onLegend(): void;
+  /** only on a graph bigger than the lens */
+  lens: { on: boolean; shown: number; total: number; toggle(): void } | null;
+}) {
+  const zoom = useCanvasZoom();
+  useFirstFitInsideChrome(0.15, { maxZoom: 1.25 });
+  const { ref: coLens } = useCopresenceTarget("ui:knowledge.graph-lens", "Most connected");
+  // the node set changed: frame the new one once React Flow has laid it out
+  const lensOn = lens?.on;
+  const fitRef = useRef(zoom.onFit);
+  fitRef.current = zoom.onFit;
+  const firstLens = useRef(true);
+  useEffect(() => {
+    if (firstLens.current) { firstLens.current = false; return undefined; }
+    const t = window.setTimeout(() => fitRef.current(), 80);
+    return () => window.clearTimeout(t);
+  }, [lensOn]);
+  const { ref: coDock } = useCopresenceTarget("ui:knowledge.graph-dock", "Graph tools");
+  const { ref: coLegend } = useCopresenceTarget("ui:knowledge.graph-legend", "Legend");
+  const { ref: coZoom } = useCopresenceTarget("ui:knowledge.graph-zoom", "Zoom");
+  return (
+    <Dock id="knowledge-graph" label="Graph tools" containerRef={surfaceRef} rootRef={coDock} canvasOverlay
+      groups={[{ id: "view", items: [
+        ...(lens ? [{ id: "lens", icon: Network, active: lens.on, memberRef: coLens, onSelect: lens.toggle,
+          label: lens.on ? `Most connected — ${lens.shown} of ${lens.total}; tap to show all`
+            : `All ${lens.total} shown — tap for the ${LENS_SIZE} most connected` }] : []),
+        { id: "legend", icon: Info, active: legend, memberRef: coLegend, onSelect: onLegend,
+          label: legend ? "Legend — shown; tap to hide it" : "Legend — what the colours and the lines mean" },
+        dockZoomItem({ ...zoom, memberRef: coZoom }),
+      ] }]} />
   );
 }
 
@@ -342,7 +432,7 @@ function FocusController({
   return null;
 }
 
-// ── Legend (corner chip) ─────────────────────────────────────────────
+// ── Legend (the key; the Dock shows it) ──────────────────────────────
 
 const LEGEND: Array<{ label: string; kind: "node" | "edge"; sample: KnowledgeNodeType | keyof typeof EDGE_COLOR }> = [
   { label: "memory", kind: "node", sample: "memory" },
@@ -356,46 +446,39 @@ const LEGEND: Array<{ label: string; kind: "node" | "edge"; sample: KnowledgeNod
   { label: "tunnel", kind: "edge", sample: "tunnel" },
 ];
 
-function Legend() {
-  const [open, setOpen] = useState(false);
+/** The key, top-right (clear of the Dock at the bottom); the Dock's Legend shows and hides it. */
+function Legend({ open }: { open: boolean }) {
+  if (!open) return null;
   return (
     <div
-      className="absolute bottom-3 right-3 z-10 max-w-[28rem] rounded-sm border border-border-subtle bg-surface-overlay px-2.5 py-2 text-2xs case-label tracking-wider text-tertiary backdrop-blur"
+      className="absolute right-3 top-3 z-10 max-w-[28rem] rounded-sm border border-border-subtle bg-surface-overlay px-2.5 py-2 text-2xs case-label tracking-wider text-tertiary backdrop-blur"
+      data-testid="knowledge-legend"
     >
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="font-mono hover:text-fg-muted"
-      >
-        {open ? "− legend" : "+ legend"}
-      </button>
-      {open && (
-        <div className="mt-1.5 space-y-1">
-          {LEGEND.map((it) => (
-            <div key={it.label} className="flex items-center gap-2">
-              {it.kind === "node" ? (
-                <span
-                  className={cn(
-                    "inline-block h-2.5 w-2.5 rounded-sm",
-                    TYPE_CLASS[it.sample as KnowledgeNodeType],
-                  )}
-                />
-              ) : (
-                <span
-                  className="inline-block h-px w-5"
-                  style={{
-                    background: EDGE_COLOR[it.sample as keyof typeof EDGE_COLOR],
-                    borderTop: `1px ${
-                      EDGE_DASH[it.sample as keyof typeof EDGE_DASH] ? "dashed" : "solid"
-                    } ${EDGE_COLOR[it.sample as keyof typeof EDGE_COLOR]}`,
-                  }}
-                />
-              )}
-              <span>{it.label}</span>
-            </div>
-          ))}
-        </div>
-      )}
+      <div className="space-y-1">
+        {LEGEND.map((it) => (
+          <div key={it.label} className="flex items-center gap-2">
+            {it.kind === "node" ? (
+              <span
+                className={cn(
+                  "inline-block h-2.5 w-2.5 rounded-sm",
+                  TYPE_CLASS[it.sample as KnowledgeNodeType],
+                )}
+              />
+            ) : (
+              <span
+                className="inline-block h-px w-5"
+                style={{
+                  background: EDGE_COLOR[it.sample as keyof typeof EDGE_COLOR],
+                  borderTop: `1px ${
+                    EDGE_DASH[it.sample as keyof typeof EDGE_DASH] ? "dashed" : "solid"
+                  } ${EDGE_COLOR[it.sample as keyof typeof EDGE_COLOR]}`,
+                }}
+              />
+            )}
+            <span>{it.label}</span>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }

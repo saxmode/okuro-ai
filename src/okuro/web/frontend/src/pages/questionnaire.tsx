@@ -6,8 +6,8 @@
  * single-focus flow. Styling follows the Okuro token set.
  *
  * Two flavours, chosen by the server's `structured` flag:
- *   - structured: render survey_form() → knowledge swipe (with hidden foils)
- *     + depth taps + forced-choice pairs + REI sliders → POST {survey}.
+ *   - structured: render survey_form() → knowledge areas + depth taps +
+ *     forced-choice cards, one per screen → POST {survey}.
  *     Scored deterministically server-side (no LLM).
  *   - legacy free-text: the original textarea questions → POST {responses}.
  *
@@ -23,10 +23,15 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import {
   questionnaireApi,
+  type SurveyConsent,
   type SurveyForm,
   type SurveyStep,
   type StructuredSurveyResponse,
 } from "@/lib/people-api";
+
+// "{sender}" in any catalogue string is the person the survey was sent for.
+const withSender = (s: unknown, sender: string) =>
+  String(s ?? "").split("{sender}").join(sender);
 
 export function QuestionnairePage() {
   const { token } = useParams<{ token: string }>();
@@ -112,9 +117,6 @@ export function QuestionnairePage() {
       <div className="mt-1 text-2xl font-semibold text-fg">
         {data.person_display_name}
       </div>
-      {data.person_role && (
-        <div className="mt-0.5 text-xs text-fg-subtle">{data.person_role}</div>
-      )}
     </div>
   );
 
@@ -132,6 +134,7 @@ export function QuestionnairePage() {
         <StructuredSurvey
           token={token}
           form={data.survey_form}
+          sender={data.sender ?? ""}
           onDone={(count) => setSubmitted({ count })}
         />
       </Shell>
@@ -143,10 +146,79 @@ export function QuestionnairePage() {
       {header}
       <FreeTextSurvey
         token={token}
+        form={data.survey_form}
+        sender={data.sender ?? ""}
         questions={data.questions}
         onDone={() => setSubmitted({ count: 0 })}
       />
     </Shell>
+  );
+}
+
+// ── Privacy notice + consent (first screen of both flavours) ──────────
+//
+// Before any question: who is asking, why, what is kept, for how long, and
+// how to see, correct or delete it. Agreeing produces the consent record the
+// server requires with the answers; declining ends the survey and nothing is
+// sent.
+
+function makeConsent(form: SurveyForm | undefined, sender: string): SurveyConsent {
+  return {
+    agreed: true,
+    notice_version: form?.notice?.version ?? "",
+    given_at: new Date().toISOString(),
+    lang: form?.lang ?? "",
+    sender,
+  };
+}
+
+function ConsentNotice({
+  form,
+  sender,
+  onAgree,
+  onDecline,
+}: {
+  form: SurveyForm | undefined;
+  sender: string;
+  onAgree: () => void;
+  onDecline: () => void;
+}) {
+  const n = form?.notice ?? ({} as Record<string, string>);
+  const N = (k: string) => withSender(n[k], sender);
+  return (
+    <div className="flex flex-col gap-4">
+      <div className="rounded-md border border-border bg-surface-subtle p-4">
+        <div className="mb-3 text-[11px] font-medium uppercase tracking-wider text-fg-subtle">
+          {N("title")}
+        </div>
+        <dl className="flex flex-col gap-3">
+          {["who", "why", "what", "keep", "rights"].map((k) => (
+            <div key={k}>
+              <dt className="text-[11px] uppercase tracking-wider text-fg-subtle">{N(`${k}_label`)}</dt>
+              <dd className="mt-0.5 text-sm leading-relaxed text-fg">{N(k)}</dd>
+            </div>
+          ))}
+        </dl>
+        <p className="mt-3 text-xs text-fg-subtle">{N("voluntary")}</p>
+      </div>
+      <div className="flex flex-wrap justify-between gap-2">
+        <Button variant="outline" onClick={onDecline}>{N("decline")}</Button>
+        <Button onClick={onAgree}>{N("agree")}</Button>
+      </div>
+    </div>
+  );
+}
+
+function Declined({ form }: { form: SurveyForm | undefined }) {
+  const n = form?.notice ?? ({} as Record<string, string>);
+  return (
+    <div className="flex items-start gap-3 rounded-md border border-border bg-surface-subtle p-4">
+      <Check className="mt-0.5 h-5 w-5 shrink-0 text-fg-subtle" />
+      <div>
+        <div className="text-sm font-semibold text-fg">{n["declined_title"] ?? ""}</div>
+        <div className="mt-1 text-xs text-fg-subtle">{n["declined_body"] ?? ""}</div>
+      </div>
+    </div>
   );
 }
 
@@ -193,10 +265,12 @@ function confidenceCaption(v: number, labels?: Record<string, unknown>): string 
 export function StructuredSurvey({
   token,
   form,
+  sender = "",
   onDone,
 }: {
   token: string;
   form: SurveyForm;
+  sender?: string;
   onDone: (count: number) => void;
 }) {
   const steps = form.steps ?? [];
@@ -205,6 +279,22 @@ export function StructuredSurvey({
 
   // The progressive-module gate. null = not asked yet, false = "I'm done".
   const [wantModules, setWantModules] = useState<boolean | null>(null);
+
+  // Agreement to the privacy notice on the first screen. Nothing is sent
+  // without it; declining ends the survey.
+  const [consent, setConsent] = useState<SurveyConsent | null>(null);
+  const [declined, setDeclined] = useState(false);
+
+  // Topic chips carry stable keys; only the label is translated.
+  const domainLabels = form.knowledge.starter_domain_labels ?? {};
+  const areaLabel = (a: string) => domainLabels[a] ?? a;
+  const keyForTyped = (n: string) => {
+    const low = n.toLowerCase();
+    const hit = Object.entries(domainLabels).find(
+      ([k, label]) => k === low || label.toLowerCase() === low,
+    );
+    return hit ? hit[0] : n;
+  };
 
   // Copy lookups. Everything a recipient reads comes from survey_form(lang);
   // the fallbacks exist only so a pre-i18n server still renders, and are the
@@ -247,13 +337,16 @@ export function StructuredSurvey({
 
   const submit = useMutation({
     mutationFn: (survey: StructuredSurveyResponse) =>
-      questionnaireApi.submitSurvey(token, survey),
+      questionnaireApi.submitSurvey(token, survey, consent ?? makeConsent(form, sender)),
     onSuccess: (d) => onDone((d.fields_updated || []).length),
   });
 
   function addArea(name: string) {
-    const n = name.trim();
-    if (!n || areas.some((a) => a.area.toLowerCase() === n.toLowerCase())) return;
+    const typed = name.trim();
+    if (!typed) return;
+    // Typing a chip's label is the same as tapping the chip.
+    const n = keyForTyped(typed);
+    if (areas.some((a) => a.area.toLowerCase() === n.toLowerCase())) return;
     setAreas((a) => [...a, { area: n, depth: null, recency: "current", detail: "" }]);
   }
   function toggleArea(name: string) {
@@ -352,9 +445,12 @@ export function StructuredSurvey({
 
   // Progress counts only the steps this recipient will actually see, so
   // declining the modules shortens the bar instead of stranding it at 30%.
-  const shown = steps.filter((s) => visible(s, wantModules));
+  // The depth loop is a sub-page of "areas" and shares its number: counting
+  // it on its own made the total jump (16 -> 17) once an area was picked.
+  const shown = steps.filter((s) => visible(s, wantModules) && s.id !== "depth");
   const total = shown.length;
-  const shownIdx = step ? shown.findIndex((s) => s.id === step.id) : 0;
+  const here = step?.id === "depth" ? "areas" : step?.id;
+  const shownIdx = step ? shown.findIndex((s) => s.id === here) : 0;
 
   // ── Per-step "answered / can advance" gates ──────────────────────────
   const currentArea = areas[depthIdx];
@@ -363,6 +459,7 @@ export function StructuredSurvey({
     cog["rational"] !== null && cog["experiential"] !== null;
 
   // ── Render ───────────────────────────────────────────────────────────
+  if (declined) return <Declined form={form} />;
   if (!step) {
     return (
       <p className="text-sm text-fg-subtle">
@@ -391,10 +488,15 @@ export function StructuredSurvey({
       <div className="mt-5">
         {step.id === "intro" && (
           <Panel title={step.heading ?? ""} hint="">
-            <p className="text-sm leading-relaxed text-fg-subtle">{step.hint}</p>
+            <p className="text-sm leading-relaxed text-fg-subtle">{withSender(step.hint, sender)}</p>
             {/* Arrow-wrapped: goNext's first parameter is the module answer,
                 and a bare handler would hand it a MouseEvent. */}
-            <Button className="mt-2" onClick={() => goNext()}>{t("start", "Start")}</Button>
+            <ConsentNotice
+              form={form}
+              sender={sender}
+              onAgree={() => { setConsent(makeConsent(form, sender)); goNext(); }}
+              onDecline={() => setDeclined(true)}
+            />
           </Panel>
         )}
 
@@ -459,7 +561,7 @@ export function StructuredSurvey({
             <div className="flex flex-wrap gap-2">
               {form.knowledge.starter_domains.map((d) => (
                 <Chip key={d} active={areas.some((a) => a.area === d)} onClick={() => toggleArea(d)}>
-                  {d}
+                  {areaLabel(d)}
                 </Chip>
               ))}
             </div>
@@ -486,7 +588,7 @@ export function StructuredSurvey({
             <div>
               <div className="flex items-start justify-between gap-3">
                 <div className="text-sm font-semibold text-fg">
-                  {String(step.heading ?? "").replace("{area}", currentArea.area)}
+                  {String(step.heading ?? "").replace("{area}", areaLabel(currentArea.area))}
                 </div>
                 <div className="shrink-0 text-xs text-fg-subtle">
                   {t("of_count", "{i} of {n}")
@@ -740,10 +842,13 @@ function Recap({
     return cardLabel(itemById.get(axis)?.cards ?? [], v);
   };
 
+  // Stored values are keys ("manager", "operations"); the recap shows labels.
+  const seniorityLabel = form.identity.seniority_labels?.[seniority] ?? seniority;
+  const domainLabels = form.knowledge.starter_domain_labels ?? {};
   const identityBits = [
     profession.trim() && `${profession.trim()}`,
     fn && L("closest_to").replace("{fn}", fn),
-    seniority && seniority,
+    seniority && seniorityLabel,
   ].filter(Boolean);
   if (identityBits.length) {
     lines.push(<>{L("you_are").replace("{bits}", identityBits.join(", "))}</>);
@@ -751,7 +856,7 @@ function Recap({
 
   const deep = areas
     .filter((a) => a.depth !== null && (a.depth as number) >= 3)
-    .map((a) => a.area);
+    .map((a) => domainLabels[a.area] ?? a.area);
   if (deep.length) lines.push(<>{L("deep_in").replace("{areas}", deep.join(", "))}</>);
 
   const explain = weaknesses.filter((w) => w.mode === "explain").map((w) => w.area);
@@ -763,6 +868,7 @@ function Recap({
   /* One labelled line per measured axis, in step order. */
   const RECAP_LABEL: Record<string, string> = {
     need_for_cognition: "reasoning",
+    detail: "detail",
     visual_verbal: "format",
     density: "density",
     ambiguity: "uncertainty",
@@ -1053,21 +1159,42 @@ function ProgressBar({
 
 function FreeTextSurvey({
   token,
+  form,
+  sender,
   questions,
   onDone,
 }: {
   token: string;
+  form: SurveyForm | undefined;
+  sender: string;
   questions: Array<{ id: string; prompt: string }>;
   onDone: () => void;
 }) {
   const [responses, setResponses] = useState<Record<string, string>>({});
+  const [consent, setConsent] = useState<SurveyConsent | null>(null);
+  const [declined, setDeclined] = useState(false);
   const submit = useMutation({
-    mutationFn: () => questionnaireApi.submit(token, responses),
+    mutationFn: () =>
+      questionnaireApi.submit(token, responses, consent ?? makeConsent(form, sender)),
     onSuccess: () => onDone(),
   });
   const allAnswered = questions.every(
     (q) => (responses[q.id] || "").trim().length > 0,
   );
+
+  // Same notice, same rule as the structured survey: no questions until the
+  // respondent has read who is asking and agreed.
+  if (declined) return <Declined form={form} />;
+  if (!consent) {
+    return (
+      <ConsentNotice
+        form={form}
+        sender={sender}
+        onAgree={() => setConsent(makeConsent(form, sender))}
+        onDecline={() => setDeclined(true)}
+      />
+    );
+  }
 
   return (
     <div>

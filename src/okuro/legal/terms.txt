@@ -1,0 +1,86 @@
+okuro — Terms of Use
+Version: 1
+Effective: 2026-10-12
+
+Please read these terms. You must accept them to install or start okuro.
+
+
+1. What okuro is
+
+okuro is software you install and run on your own computer. It starts
+AI agents (for example Claude Code, Codex or Gemini CLI) and gives them
+tools. Those agents run with the rights of YOUR user account on YOUR
+machine: they can read, change and delete files, run programs and reach
+the network wherever your account can.
+
+
+2. You decide, and you are responsible
+
+You decide which agents run, which tools and permissions they get, and
+what they are asked to do. You are responsible for everything the agents
+do on your machine or on your behalf, for what they produce, and for how
+you or anyone else uses it. Check agent output before you rely on it.
+Keep backups of anything you cannot afford to lose.
+
+
+3. Third-party models and services
+
+okuro works with AI models and services made by others: cloud providers,
+local models, model hubs and other tools. Each has its own licence, terms
+and usage policy. You are responsible for having the right to use them
+and for following their terms, including any limits on commercial use.
+
+Where okuro shows a summary of a licence, that summary is an automated AI
+reading for orientation only. It is not legal advice and it can be
+wrong. The licence text itself is what counts.
+
+
+4. Your data
+
+okuro keeps its data on your machine (by default in ~/.okuro). Data
+leaves your machine only where you connect an external service, for
+example a cloud AI provider, a web search or a remote repository. What
+that service does with your data is governed by its terms, not these.
+
+
+5. No warranty
+
+To the extent permitted by applicable law, okuro is provided "as is" and
+"as available", without warranty of any kind, express or implied,
+including merchantability, fitness for a particular purpose, accuracy of
+output and non-infringement. This is the same as section 7 of the Apache
+License 2.0, under which okuro's code is released.
+
+
+6. Limitation of liability
+
+To the extent permitted by applicable law, the authors and contributors
+of okuro are not liable for any damage or loss that arises from
+installing or using okuro, or from the actions or outputs of AI agents
+run with it. This includes loss of data, damage to systems, costs of
+third-party services and claims by third parties.
+
+Nothing in these terms excludes or limits liability that cannot be
+excluded or limited by law, such as liability for intent or gross
+negligence or mandatory product liability. Nothing in these terms takes
+away rights you have as a consumer under mandatory law.
+
+
+7. The code licence
+
+okuro's code is licensed under the Apache License 2.0. These terms do
+not reduce the rights that licence gives you. Where these terms and the
+licence differ about the code itself, the licence applies.
+
+
+8. Acceptance and changes
+
+You accept these terms by typing "I accept" when the installer or okuro
+asks, or by running the installer with --accept-terms. okuro records on
+your machine which version you accepted, when, and under which user
+account. Nothing about it is sent anywhere.
+
+When these terms change, their version number changes and okuro asks you
+again before the new version is installed or started.
+
+If you do not accept these terms, do not install or use okuro.

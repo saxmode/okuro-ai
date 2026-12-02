@@ -270,8 +270,7 @@ def _parse(text: str) -> dict:
 
     ``response_format="json"`` is honoured by local-http providers only — CLI
     providers (claude/codex/gemini) ignore it and answer in text, so the
-    fenced/chatty cases are the norm rather than the exception. Mirrors the
-    tolerant parse in ai_models/prompt_research.py.
+    fenced/chatty cases are the norm rather than the exception.
     """
     if not text:
         return {}
@@ -344,10 +343,12 @@ def extract_items(
     project: str | None = None,
     capability: str = "standard",
 ) -> list[ExtractedItem]:
-    """Run one note through the bridge. Returns [] on any failure.
+    """Run one note through the bridge.
 
-    Best-effort by contract: this runs on a cron, and a bridge outage must
-    never poison the watermark or raise into the daemon. The caller only
+    Returns [] only when the note genuinely holds nothing (too short, or the
+    model answered an empty ``items`` array). A bridge failure raises
+    :class:`BridgeUnavailable`, an unreadable answer :class:`UnparseableOutput`
+    — neither may poison the watermark. The caller only
     advances a note's watermark when this returns successfully — see
     engine.extract_once.
     """
@@ -367,15 +368,22 @@ def extract_items(
         temperature=0.1,
     )
 
+    from okuro.bridge import spend_guard
+
+    if spend_guard.refused(result):
+        raise SpendDeferred(result.get("error") or "background spend guard")
     if not result.get("success"):
         log.warning("notes_extract bridge failed: %s", result.get("error"))
         raise BridgeUnavailable(result.get("error") or "bridge invoke failed")
 
     parsed = _parse(result.get("output", ""))
-    raw_items = parsed.get("items")
+    raw_items = parsed.get("items") if isinstance(parsed, dict) else None
     if not isinstance(raw_items, list):
-        log.debug("notes_extract: no items array in output")
-        return []
+        # Not "the note had nothing in it" ({"items": []} is that): the model
+        # answered something we cannot read. Raised so the engine leaves the
+        # note's watermark alone and the next tick retries it.
+        log.warning("notes_extract: no items array in output")
+        raise UnparseableOutput("model output has no items array")
 
     items: list[ExtractedItem] = []
     seen: set[str] = set()
@@ -402,9 +410,21 @@ class BridgeUnavailable(RuntimeError):
     """
 
 
+class SpendDeferred(BridgeUnavailable):
+    """The bridge spend guard refused the call (okuro.bridge.spend_guard): the
+    run's bound, not the provider. Unwatermarked like any bridge failure, but
+    the run counts it deferred, never failed, and stops calling."""
+
+
+class UnparseableOutput(RuntimeError):
+    """The model answered, but not with an ``items`` array — retry, never 'done'."""
+
+
 __all__ = [
     "ExtractedItem",
     "BridgeUnavailable",
+    "SpendDeferred",
+    "UnparseableOutput",
     "extract_items",
     "build_prompt",
     "item_key",

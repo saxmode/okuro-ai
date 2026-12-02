@@ -213,7 +213,11 @@ def _tools_json(tools: Any) -> str | None:
     return json.dumps(tools)
 
 
-def _validate(role_id: str, tier: Any, tools: Any) -> None:
+#: The stored grades a writer may set; each passes the shape check on write.
+_BODY_COLUMNS = ("prompt", "lean_prompt", "micro_prompt")
+
+
+def _validate(role_id: str, tier: Any, tools: Any, bodies: dict | None = None) -> None:
     """Run BOTH halves of the vocabulary gate.
 
     ``live=`` is not optional here even though the signature allows it. Without
@@ -233,6 +237,12 @@ def _validate(role_id: str, tier: Any, tools: Any) -> None:
         {"role_id": role_id, "tier": tier, "tools": tools},
         live=live_tool_names(),
     )
+    # Generator leftovers (roles/body_sanitize.leftover_problems): the reader
+    # hides them from agents; this keeps a writer from storing a new one.
+    from okuro.roles.body_sanitize import leftover_problems
+
+    for col in _BODY_COLUMNS:
+        problems += leftover_problems((bodies or {}).get(col), column=col)
     if problems:
         raise RoleWriteRefused(problems)
 
@@ -393,7 +403,7 @@ def insert_role(row: dict, *, actor: str) -> dict:
     if not row.get("domain"):
         raise ValueError(f"insert_role({role_id}) needs a domain")
 
-    _validate(role_id, row.get("tier"), row.get("tools"))
+    _validate(role_id, row.get("tier"), row.get("tools"), row)
 
     db = get_db()
     description = row.get("description")
@@ -480,7 +490,7 @@ def upsert_role(row: dict, *, actor: str) -> dict:
     if not row.get("domain"):
         raise ValueError(f"upsert_role({role_id}) needs a domain")
 
-    _validate(role_id, row.get("tier"), row.get("tools"))
+    _validate(role_id, row.get("tier"), row.get("tools"), row)
 
     db = get_db()
     existing = db.fetchone(
@@ -600,6 +610,7 @@ def update_role_fields(role_id: str, fields: dict, *, actor: str) -> dict:
         role_id,
         fields["tier"] if "tier" in fields else current["tier"],
         fields["tools"] if "tools" in fields else current["tools"],
+        fields,
     )
 
     writes = dict(fields)

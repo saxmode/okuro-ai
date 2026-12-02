@@ -3,7 +3,8 @@
 # role: code
 # purpose: okuro·prism — ONE depth dialect on the read side. L1-L4 is what
 #   humans and agents see; the deck2 store's L0-L2+l3 keys stay where they are.
-# index: DISPLAY_LEVELS | to_display | from_display | display_map
+# index: DISPLAY_LEVELS | to_display | from_display | display_map | entry_level |
+#   for_viewer
 # AGENT_HEADER_END -->
 """The depth naming, in one place.
 
@@ -30,8 +31,8 @@ DELIBERATELY NOT a storage rename. Renaming the persisted keys breaks the
 export build and every stored deck, and it needs a hash-alias table so existing
 links resolve. That is its own phase with its own migration, not a line item.
 
-ON THE LAYOUTS REGISTRY: layouts.json declares L1/L2/L3 and zero L4 while
-components.json has L4 on 6 entries. That is BY DESIGN, not a mismatch to
+ON THE LAYOUTS REGISTRY: layouts.json declares L1/L2/L3 and zero L4 while the
+component contract has L4 on 6 entries. That is BY DESIGN, not a mismatch to
 resolve — L4 is a DocView (continuous prose with a TOC), not a grid slide, so
 it has no arrangement to select. Recorded here so the next reader stops
 re-opening it.
@@ -80,5 +81,36 @@ def display_levels(obj: Any) -> Any:
     return obj
 
 
-__all__ = ["DISPLAY_LEVELS", "display_levels", "display_map",
-           "from_display", "to_display"]
+#: The deck2 VIEWER's level keys (deck-types.ts DeckLevel). L3 is the doc view
+#: the store keeps as ``topic.l3`` — the viewer's third dialect, and the reason
+#: a stamped display rung must never be read as a viewer key directly: "L1"
+#: displayed is "L0" in the viewer, so a raw read seats every reader one rung
+#: too shallow, silently and plausibly.
+_VIEWER_LEVELS = ("L0", "L1", "L2", "L3")
+
+
+def entry_level(doc: Mapping[str, Any]) -> str | None:
+    """The viewer level a reader ENTERS at, from the doc's ``entry_rung``.
+
+    ``entry_rung`` is stamped in the L1-L4 display dialect (engine A's
+    long-standing contract, and what rungs.normalize_doc_rungs enforces). The
+    translation goes through :func:`display_map` — the one mapping this
+    boundary has — inverted over the viewer's own keys, so no fourth mapping
+    exists anywhere. None when the doc carries no (recognisable) entry rung.
+    """
+    by_display = {shown: key for shown, key in display_map({k: k for k in _VIEWER_LEVELS}).items()}
+    return by_display.get(doc.get("entry_rung"))
+
+
+def for_viewer(doc: dict[str, Any]) -> dict[str, Any]:
+    """A deck2 doc as the viewer receives it: plus ``entryLevel`` when known.
+
+    The viewer never parses ``entry_rung`` itself; every API response that
+    hands it a DeckDoc goes through here. The stored doc is not modified.
+    """
+    level = entry_level(doc)
+    return {**doc, "entryLevel": level} if level else doc
+
+
+__all__ = ["DISPLAY_LEVELS", "display_levels", "display_map", "entry_level",
+           "for_viewer", "from_display", "to_display"]

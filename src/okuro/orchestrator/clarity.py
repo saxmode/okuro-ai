@@ -6,8 +6,9 @@
 #   imports
 #   def assess_task_clarity
 #   def _build_assessment_prompt
-#   def _parse_assessment
+#   CLARITY_SCHEMA / _normalize_assessment
 #   def _fallback_question
+#   CLARITY_LEVELS / MISSING_PIECES / def _decide_assessment   (bridge decide mode)
 # AGENT_HEADER_END -->
 """Orchestrator intake gate — assess task clarity before decomposition.
 
@@ -29,10 +30,7 @@ the bridge_invoke cost.
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
-import re
-from functools import lru_cache
 from typing import Optional
 
 logger = logging.getLogger("okuro.orchestrator.clarity")
@@ -77,7 +75,7 @@ Score CONFIDENCE 0.0-1.0:
 - 0.3 = ambiguous goal, no specific files, unclear scope
 - 0.0 = single vague verb, no nouns, no scope
 
-If confidence < 0.6, list up to 5 SPECIFIC missing pieces. Pick from:
+If confidence < {threshold}, list up to 5 SPECIFIC missing pieces. Pick from:
 - target file/module (which file or directory?)
 - success criteria (what does "done" look like?)
 - scope (one file, one module, the whole project?)
@@ -106,33 +104,30 @@ def _build_assessment_prompt(description: str, project_context: Optional[dict]) 
     return _ASSESSMENT_PROMPT.format(
         description=description.strip(),
         project_context_block=ctx_block,
+        # R11 — the SAME threshold the gate blocks on. The prompt used to ask
+        # for missing pieces only below 0.6 while the gate blocked below 0.9,
+        # so a 0.75 score blocked creation with nothing to answer.
+        threshold=CONFIDENCE_THRESHOLD,
     )
 
 
-def _parse_assessment(raw: str) -> dict:
-    """Parse the model's JSON response. Tolerant of code-fence wrappers."""
-    if not raw:
-        raise ValueError("empty response")
+CLARITY_SCHEMA: dict = {
+    "type": "object",
+    "required": ["confidence", "missing"],
+    "properties": {
+        "confidence": {"type": "number"},
+        "missing": {"type": "array", "items": {"type": "string"}},
+    },
+}
 
-    # Try to peel a fenced JSON block first
-    fence_match = re.search(r"```(?:json)?\s*(.*?)```", raw, re.DOTALL)
-    if fence_match:
-        raw = fence_match.group(1).strip()
+# A blocked brief always carries at least this to answer (R11).
+_FALLBACK_MISSING = ["success criteria"]
 
-    # Find first { ... } substring (model often wraps with prose)
-    obj_match = re.search(r"\{.*?\}", raw, re.DOTALL)
-    if not obj_match:
-        raise ValueError("no JSON object in response")
 
-    payload = json.loads(obj_match.group(0))
-    confidence = float(payload.get("confidence", 0.0))
-    missing = payload.get("missing") or []
-    if not isinstance(missing, list):
-        missing = []
-    # Coerce + truncate
-    missing = [str(m).strip() for m in missing if str(m).strip()][:MAX_QUESTIONS]
-    confidence = max(0.0, min(1.0, confidence))
-    return {"confidence": confidence, "missing": missing}
+def _normalize_assessment(payload: dict) -> dict:
+    confidence = max(0.0, min(1.0, float(payload.get("confidence", 0.0))))
+    missing = [str(m).strip() for m in (payload.get("missing") or []) if str(m).strip()]
+    return {"confidence": confidence, "missing": missing[:MAX_QUESTIONS]}
 
 
 def _missing_to_questions(missing: list[str]) -> list[str]:
@@ -187,50 +182,80 @@ def _hash_key(description: str, project_slug: Optional[str]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-# Module-level cache of (cache_key -> assessment dict). lru_cache decorates a
-# private worker so callers can pass un-hashable dicts (project_context).
-@lru_cache(maxsize=256)
-def _cached_assessment(cache_key: str, prompt: str, capability: str) -> str:
-    """Cached bridge_invoke call. Returns the raw JSON string from the model.
+# Parsed assessments by description+project hash. Only a JUDGEMENT is cached:
+# the old lru_cache stored the raw reply before parsing, so one malformed reply
+# failed the gate open for that description for the life of the API process.
+_CACHE: "dict[str, dict]" = {}
+_CACHE_MAX = 256
 
-    Cache key is the description+project hash, NOT the prompt — so prompt
-    template tweaks during the same process don't invalidate the cache, but
-    a different description does. Returns the raw response string so parsing
-    errors can be retried without re-paying the LLM cost.
-    """
-    from okuro.bridge.invoke import invoke as bridge_invoke
 
-    logger.info(
-        "[clarity] assessing description (cache_key=%s, cap=%s)",
-        cache_key[:8], capability,
-    )
-    result = bridge_invoke(
-        prompt=prompt,
-        capability=capability,
-        timeout=ASSESSMENT_TIMEOUT_SECONDS,
-    )
-    if not result.get("success"):
-        # Don't cache failure — drop it so the next call re-tries
-        logger.warning(
-            "[clarity] bridge_invoke failed: %s — defaulting to PASS",
-            result.get("error", "unknown"),
-        )
-        # Signal failure with a sentinel value the parent can handle
-        raise RuntimeError(f"clarity bridge_invoke failed: {result.get('error')}")
-    return result.get("output") or ""
+# The rubric of _ASSESSMENT_PROMPT as one ordered SCORE question; confidence
+# is the expected value of the level probabilities.
+CLARITY_LEVELS: dict = {
+    "vague": "a single vague verb, no nouns, no scope",
+    "ambiguous": "ambiguous goal, no specific files, unclear scope",
+    "plannable": "enough to plan, but some details are fuzzy",
+    "concrete": "target files or modules named, success criteria explicit, scope bounded",
+}
+_LEVEL_VALUES = (0.0, 0.3, 0.6, 1.0)
+# One yes/no per P0 piece: is it missing in a way a planner would need?
+# Labels are the keys _missing_to_questions maps to user-facing questions.
+MISSING_PIECES = ("target file/module", "success criteria", "scope", "tool/cli constraint",
+                  "deadline or priority", "inputs/outputs expected")
+
+
+def _decide_questions() -> dict:
+    qs = {"clarity": {"type": "score",
+                      "instructions": ("How concrete is this task description for an "
+                                       "autonomous planner?"),
+                      "criteria": CLARITY_LEVELS}}
+    for i, piece in enumerate(MISSING_PIECES):
+        qs[f"missing_{i}"] = {
+            "type": "noul",
+            "instructions": (f"A planner would need the user to specify the {piece}, and "
+                             "the description does not state it."),
+        }
+    return qs
+
+
+def _decide_assessment(prompt_state: str, capability: str, timeout: int) -> Optional[dict]:
+    """The assessment through the bridge's decide mode, or None (no judgement)."""
+    from okuro.bridge.decide import decide
+
+    res = decide(prompt_state, _decide_questions(), capability=capability, timeout=timeout)
+    if not res.get("ok"):
+        logger.warning("[clarity] no judgement via %s: %s",
+                       res.get("provider") or "decide", res.get("error"))
+        return None
+    answers = res.get("answers") or {}
+    probs = (answers.get("clarity") or {}).get("probabilities") or {}
+    confidence = sum(float(probs.get(str(i), 0.0)) * v for i, v in enumerate(_LEVEL_VALUES))
+    ranked = sorted(((float((answers.get(f"missing_{i}") or {}).get("noul", 0.0)), piece)
+                     for i, piece in enumerate(MISSING_PIECES)), reverse=True)
+    return _normalize_assessment({"confidence": round(confidence, 4),
+                                  "missing": [piece for p, piece in ranked if p >= 0.5]})
+
+
+# Cloud fallback tier: STANDARD. The intake gate runs once per user-submitted
+# orchestrator task (low volume) and its verdict decides whether the user is
+# interrupted with questions or a whole decomposition is spent on a vague
+# brief — the owner already lifted it off the fast tier once for quality
+# (memory 7ea61e0a). Per-call tier choice: the owner, 2026-10-01.
+from okuro.bridge.decide import FALLBACK_CAPABILITY as _CLARITY_CAPABILITY  # noqa: E402
 
 
 def assess_task_clarity(
     description: str,
     project_context: Optional[dict] = None,
-    capability: str = "fast-draft",
+    capability: str = _CLARITY_CAPABILITY,
 ) -> dict:
     """Assess whether a task description is concrete enough to decompose.
 
     Args:
         description: User-supplied task description.
         project_context: Optional dict {project, recent_progress, path}.
-        capability: Bridge capability route — default "fast-draft" for speed.
+        capability: Cloud-fallback capability for the bridge's decide mode —
+            default the standard tier (see _CLARITY_CAPABILITY).
 
     Returns:
         {confidence: float 0.0-1.0, missing: list[str], questions: list[str]}
@@ -256,26 +281,41 @@ def assess_task_clarity(
     cache_key = _hash_key(description, project_slug)
     prompt = _build_assessment_prompt(description, project_context)
 
-    try:
-        raw = _cached_assessment(cache_key, prompt, capability)
-        parsed = _parse_assessment(raw)
-    except RuntimeError as exc:
-        # bridge failure — fail open
-        logger.warning("[clarity] FAIL OPEN: %s", exc)
-        return {"confidence": 1.0, "missing": [], "questions": []}
-    except (ValueError, json.JSONDecodeError) as exc:
-        # parse failure — fail open with a warning so we don't block the user
-        logger.warning("[clarity] parse failure (%s) — FAIL OPEN", exc)
-        return {"confidence": 1.0, "missing": [], "questions": []}
+    cached = _CACHE.get(cache_key)
+    if cached is None:
+        logger.info("[clarity] assessing description (cache_key=%s, cap=%s)",
+                    cache_key[:8], capability)
+        # The decision model reads the task (and project context) as its
+        # state; the rubric and the missing pieces are typed questions.
+        state = prompt[prompt.index("Task description:"):prompt.index("Score CONFIDENCE")].strip()
+        try:
+            cached = _decide_assessment(state, capability, ASSESSMENT_TIMEOUT_SECONDS)
+        except Exception as exc:  # noqa: BLE001 — the gate fails open, never raises
+            logger.warning("[clarity] decide failed: %s", exc)
+            cached = None
+        if cached is None:
+            # No judgement (outage, or nothing answered). Policy: never block
+            # the user on an LLM failure — fail open, and do NOT cache it, so
+            # the next submission asks again.
+            logger.warning("[clarity] FAIL OPEN")
+            return {"confidence": 1.0, "missing": [], "questions": []}
+        if len(_CACHE) >= _CACHE_MAX:
+            _CACHE.pop(next(iter(_CACHE)))
+        _CACHE[cache_key] = cached
 
-    questions = _missing_to_questions(parsed["missing"]) if parsed["missing"] else []
+    missing = list(cached["missing"])
+    if cached["confidence"] < CONFIDENCE_THRESHOLD and not missing:
+        # R11 — the gate blocks below the threshold, so a blocked brief must
+        # carry something to answer.
+        missing = list(_FALLBACK_MISSING)
+    questions = _missing_to_questions(missing) if missing else []
     return {
-        "confidence": parsed["confidence"],
-        "missing": parsed["missing"],
+        "confidence": cached["confidence"],
+        "missing": missing,
         "questions": questions,
     }
 
 
 def clear_cache() -> None:
-    """Test-only: reset the LRU cache between cases."""
-    _cached_assessment.cache_clear()
+    """Test-only: reset the assessment cache between cases."""
+    _CACHE.clear()

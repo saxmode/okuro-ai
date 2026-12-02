@@ -22,12 +22,6 @@
 .site-nav .nav-brand { display: flex; align-items: baseline; gap: 12px; font-weight: 600; letter-spacing: 0.5px; font-size: 14px; }
 .site-nav a.nav-brand { text-decoration: none; color: var(--fg-primary); }
 .site-nav a.nav-brand:hover .mark { opacity: 0.8; }
-.site-nav .nav-brand .mark {
-  display: inline-block; width: 24px; height: 22px;
-  background: var(--accent);
-  -webkit-mask: var(--brand-ic) center / contain no-repeat;
-  mask: var(--brand-ic) center / contain no-repeat;
-}
 .site-nav .nav-brand .sub { color: var(--fg-tertiary); font-weight: 400; font-size: 12px; }
 .site-nav .nav-links { display: flex; gap: 24px; margin-left: auto; }
 .site-nav .nav-links a {
@@ -67,8 +61,16 @@
    hiding the beginning of the content. `safe` centres while it fits and falls back
    to flex-start once it does not, making overflow one-directional: the slide always
    reads from its start. Identical rendering whenever the content fits. */
+/* P3.3: `height` was FIXED at --canvas-h with overflow:hidden, so an over-tall
+   slide did not get smaller, it got CUT — `safe center` only chose which end lost
+   its content. min-height keeps the canvas contract for a slide that fits (byte-
+   identical rendering) and lets a taller one make its box taller, which is the
+   height the ZoomStage now scales by, so the whole slide stays on the stage.
+   Same change, same reason, as `.zoom-canvas` and `.composed-slide` — the fixed
+   box that hides its excess was the class, and `.slide` is the archetype half of
+   it (hero + every SlideView cell). */
 .slide {
-  width: var(--canvas-w); height: var(--canvas-h);
+  width: var(--canvas-w); min-height: var(--canvas-h);
   padding: 80px var(--gutter) 96px;
   display: flex; flex-direction: column; justify-content: safe center;
   background: var(--bg-base);

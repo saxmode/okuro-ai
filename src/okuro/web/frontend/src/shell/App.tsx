@@ -20,7 +20,7 @@
  * drives is Law 2, the failure that cost two separate bugs in the mockup.
  */
 
-import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate, useNavigationType } from "react-router";
 import { IA, type TopicId } from "./ia";
 import { installBackdropGlass } from "./lib/backdrop-glass";
@@ -35,16 +35,18 @@ import {
   togglePanel,
   type ChromeState,
 } from "./state";
-import { pathFor, pathWithView, resolveEntry, shouldAnimate, stepPath } from "./routes";
+import { mergeHash, pathFor, pathWithView, resolveEntry, shouldAnimate, stepPath } from "./routes";
 import { applyThemeMode, currentThemeMode, type ThemeMode } from "@/lib/theme";
 import { useDividerHeights, useStateColumnWidth } from "./hooks/useSlide";
 import { TopicBar } from "./components/TopicBar";
-import { slotId } from "./components/PageTitle";
+import { CONFIG_FAB_MOUNT, FRAME_OVERLAY_MOUNT, slotId } from "./components/PageTitle";
 import { useBandHeight } from "./hooks/useBandHeight";
+import { useShownChrome } from "./hooks/useShownChrome";
 import { Chrome, Sidebar } from "./components/Sidebar";
 import { CHROME_PLATE_H, TOKENS, TOP_LINE_Y, rightGutter, restingStates } from "./geometry";
 import { TOPIC_COUNT } from "./ia";
 import type { Resolved } from "./routes";
+import { AppWindowEdges } from "@/components/shell/window-chrome";
 
 /**
  * VERIFICATION IS MEASUREMENT, NOT SCREENSHOTS.
@@ -78,8 +80,37 @@ declare global {
   }
 }
 
+/* HOW LONG A SCROLLER STAYS "SCROLLING" AFTER ITS LAST EVENT.
+   NOT a motion token, and that is the same argument `--interaction-duration`
+   makes in `tokens.css`: this is a judgement about when a human has STOPPED,
+   not a speed a brand gets to author. Shorter and the thumb blinks between two
+   flicks of a trackpad; longer and it lingers after the page is still. */
+const SCROLL_IDLE_MS = 700;
+
+/**
+ * THE RAIL'S FOUR RESTING VALUES, WRITTEN STRAIGHT TO THE DOM — the frame's
+ * topic, the index every geometric member reads, which bar is open and which
+ * title slot is on. Nothing else. ONE writer for the click path (`openRail`)
+ * and the reconciliation after a navigation, so the two cannot disagree about
+ * what "the rail shows a topic" means. Returns false for an unknown topic.
+ */
+function writeRail(app: HTMLElement, topic: TopicId): boolean {
+  const index = IA.findIndex((t) => t.id === topic);
+  if (index < 0) return false;
+  if (app.dataset.topic !== topic) app.dataset.topic = topic;
+  app.style.setProperty("--sh-active-i", String(index));
+  for (const bar of app.querySelectorAll<HTMLElement>(".bar")) {
+    bar.toggleAttribute("data-active", bar.dataset.bar === topic);
+  }
+  const on = slotId(topic);
+  for (const slot of app.querySelectorAll<HTMLElement>(".c-slot")) {
+    slot.toggleAttribute("data-on", slot.id === on);
+  }
+  return true;
+}
+
 export function App() {
-  const { pathname, search } = useLocation();
+  const { pathname, search, hash, state: locationState, key: locationKey } = useLocation();
   const navigate = useNavigate();
   const navigationType = useNavigationType();
 
@@ -121,6 +152,12 @@ export function App() {
      there for why both. */
   const activeIndex = IA.findIndex((t) => t.id === resolved.topic);
 
+  /* A PAGE'S FULL SCREEN — the chrome switch (lib/chrome-context, provided by
+     Frame.tsx) held hidden by a page is the content-max mode: shown, never saved
+     (`chrome` stays the owner's own choice and is all that persists), and it ends
+     when its pane stops being the active one (hooks/useShownChrome). */
+  const shown = useShownChrome(chrome, `${resolved.topic}/${resolved.leafIndex}`);
+
   const animate = shouldAnimate(previousTopic.current, navigationType);
 
   // Record where we ended up, for the next bare-topic resolution.
@@ -135,6 +172,43 @@ export function App() {
   }, [resolved.redirect, resolved.topic, resolved.leafIndex]);
 
   useEffect(() => saveChrome(chrome), [chrome]);
+
+  /**
+   * THE SCROLLBAR IS ONLY INKED WHILE SOMETHING IS SCROLLING.
+   *
+   * The owner, 2026-10-01: *"scrollbar: hide on not scrolling -> problem
+   * solved."* It answers the top plate's overlap by removing the thing being
+   * overlapped — see `.content`'s `overflow-y` in `shell.css` for the CSS half
+   * and for why the reserved gutter stays.
+   *
+   * ONE CAPTURING LISTENER ON THE FRAME, NOT ONE PER PANE. `scroll` does not
+   * bubble, but it does CAPTURE, so a single listener on `.app` sees every
+   * scroller the shell will ever mount — the five section panes today and
+   * whatever a leaf adds tomorrow. Binding per pane would mean re-binding on
+   * every route change and leaking one listener per unmount.
+   *
+   * THE TIMER IS PER ELEMENT, in a `WeakMap`, because two panes can scroll in
+   * the same breath (a leaf inside a section) and one shared timer would let
+   * the faster one clear the slower one's ink mid-gesture. The map is weak so
+   * an unmounted pane takes its entry with it.
+   */
+  useEffect(() => {
+    const app = appRef.current;
+    if (!app) return;
+    const timers = new WeakMap<Element, number>();
+    const onScroll = (e: Event) => {
+      const el = e.target;
+      if (!(el instanceof HTMLElement)) return;
+      el.setAttribute("data-scrolling", "");
+      window.clearTimeout(timers.get(el));
+      timers.set(
+        el,
+        window.setTimeout(() => el.removeAttribute("data-scrolling"), SCROLL_IDLE_MS),
+      );
+    };
+    app.addEventListener("scroll", onScroll, true);
+    return () => app.removeEventListener("scroll", onScroll, true);
+  }, []);
 
   /**
    * THE APPEARANCE, AND IT IS NOT PART OF `chrome`.
@@ -178,20 +252,8 @@ export function App() {
    * reach the same resting rules through React's own commit, one commit later.
    */
   const openRail = useCallback((topic: TopicId) => {
-    /* Four writes: the frame's topic, the index every geometric member reads,
-       which bar is open, and which title slot is on. Nothing else. */
     const app = appRef.current;
-    const index = IA.findIndex((t) => t.id === topic);
-    if (!app || index < 0) return;
-    app.dataset.topic = topic;
-    app.style.setProperty("--sh-active-i", String(index));
-    for (const bar of app.querySelectorAll<HTMLElement>(".bar")) {
-      bar.toggleAttribute("data-active", bar.dataset.bar === topic);
-    }
-    const on = slotId(topic);
-    for (const slot of app.querySelectorAll<HTMLElement>(".c-slot")) {
-      slot.toggleAttribute("data-on", slot.id === on);
-    }
+    if (!app || !writeRail(app, topic)) return;
 
     /* A FIFTH WRITE: THE SWITCH SAYS WHILE IT IS RUNNING. The owner, 2026-09-19:
        *"in transition phases of the section bars: hover effect disabled."*
@@ -217,6 +279,28 @@ export function App() {
     };
     app.addEventListener("transitionend", done);
   }, []);
+
+  /**
+   * THE COMMITTED LOCATION OWNS THE RAIL AGAIN, ON EVERY NAVIGATION.
+   *
+   * `openRail` writes ahead of React, and the paragraph above promises that a
+   * router resolving "somewhere else after all" just moves the values on. That
+   * holds only when React's value CHANGES. A click's route change runs inside
+   * `startTransition`, so a later navigation can supersede it before it ever
+   * commits — measured 2026-10-13 in WebKitGTK: a bar press on SYSTEM whose
+   * leaf was still loading, then `navigate('/work/tasks')`, left `.app` at
+   * `data-topic="system"` on `/work/tasks` for good. React's own value had
+   * never left "work", so it had nothing to re-write, and the attributes a
+   * click wrote stayed on a section nobody was in.
+   *
+   * KEYED ON THE LOCATION, NOT ON EVERY RENDER. While a click's transition is
+   * pending, the committed location is still the old one; an unrelated render
+   * in that window must not pull the rail back mid-switch. A new location is
+   * the moment the router has decided, and then the committed resolution is
+   * the truth. When it already matches the DOM the writes change nothing. */
+  useLayoutEffect(() => {
+    if (appRef.current) writeRail(appRef.current, resolved.topic);
+  }, [locationKey, resolved.topic]);
 
   /**
    * ONE FUNNEL FOR EVERY SECTION ACTIVATION — a bar's body, its label, its leaf
@@ -390,10 +474,25 @@ export function App() {
    * IT CANNOT LOOP. Navigating to the canonical path makes `resolveEntry`
    * return no `redirect`, so the effect does not fire again; the dependency is
    * the redirect string itself, so a re-render with the same value is inert.
+   *
+   * THE FRAGMENT RIDES ALONG — `mergeHash`. A bare `navigate(redirect)` dropped
+   * it, which sent every `/prism/deck#d=…` deep link to the deck's cover.
+   *
+   * AND SO DOES LOCATION STATE, for the same reason and with a worse failure.
+   * A dropped fragment is visible — you land on the deck's cover. A dropped
+   * STATE is silent: okuro hands a chat seed over in router state rather than
+   * the query, because a six-turn transcript has no business in browser
+   * history (`lib/chat-handover.ts`), so a redirect that forgot it would open
+   * an EMPTY chat and look exactly like a working one. CHAT becoming a leaf
+   * 2026-09-24 made `/chat` a redirect target and turned that from latent into
+   * live; the two callers were repointed as well, and this is the half that
+   * holds for the caller nobody repointed.
    */
   useEffect(() => {
-    if (resolved.redirect) navigate(resolved.redirect, { replace: true });
-  }, [resolved.redirect, navigate]);
+    if (resolved.redirect) {
+      navigate(mergeHash(resolved.redirect, hash), { replace: true, state: locationState });
+    }
+  }, [resolved.redirect, hash, locationState, navigate]);
 
   /**
    * GLASS FOR AN ENGINE THAT WILL NOT PAINT `backdrop-filter`.
@@ -424,7 +523,7 @@ export function App() {
       ref={appRef}
       data-topic={resolved.topic}
       data-panel={chrome.panel}
-      data-content={chrome.content}
+      data-content={shown.content}
       /* `--sh-active-i` — HOW FAR THE OPEN COLUMN SITS FROM THE LEFT, IN
          COLLAPSED BARS, AND THE ONE FACT THE SECTION CHANGE IS BUILT ON.
          ---------------------------------------------------------------------
@@ -599,6 +698,17 @@ export function App() {
           sidebar's whole 64px head is itself a button, which is why the left
           edge is the plane's and not the frame's. */}
       <div className="pywebview-drag-region" aria-hidden="true" />
+      {/* AND ITS EIGHT RESIZE EDGES (todo 5f8dc4e8) — the window is frameless,
+          so these strips are its only border; only inside the desktop window. */}
+      <AppWindowEdges />
+
+      {/* WHERE A LEAF'S CONFIG OPENER IS DRAWN — `ConfigFab` in PageTitle.tsx.
+          Inside `.app` so it inherits `--sh-overlay-bottom`, outside `.plane`
+          so no bar's transform can capture its fixed position. */}
+      <div className="sh-fab-mount" id={CONFIG_FAB_MOUNT} />
+      {/* THE FRAME'S OVERLAY LAYER — a leaf's fixed drawer portals here
+          (`FRAME_OVERLAY_MOUNT`): same frame tokens, no pane to capture it. */}
+      <div className="sh-overlay-mount" id={FRAME_OVERLAY_MOUNT} />
 
       <Chrome
         maxed={chrome.content === "max"}
